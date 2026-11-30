@@ -295,6 +295,9 @@ object AiNetworkAnalyzer {
     }
 
     private fun buildSystemPrompt(mode: AiAnalysisMode): String {
+        if (mode == AiAnalysisMode.USER_FRIENDLY_AUTOPILOT) {
+            return AiUserReportParser.buildPlainAutopilotSystemPrompt()
+        }
         val baseRules = """
             Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v1.6.
             Trình bày bằng tiếng Việt kỹ thuật chuẩn xác, sắc bén, có cấu trúc rõ ràng dùng tiêu đề ###, in đậm **...**, gạch đầu dòng và khối lệnh ```...```.
@@ -315,6 +318,7 @@ object AiNetworkAnalyzer {
         """.trimIndent()
 
         val specific = when (mode) {
+            AiAnalysisMode.USER_FRIENDLY_AUTOPILOT -> ""
             AiAnalysisMode.DEEP_ROOT_CAUSE_FIX -> """
                 CHẾ ĐỘ CHẨN ĐOÁN SÂU & HƯỚNG DẪN FIX CHUẨN NHẤT:
                 Hãy trả lời ĐẦY ĐỦ 5 PHẦN sau (chi tiết, đúng kỹ thuật, không chung chung):

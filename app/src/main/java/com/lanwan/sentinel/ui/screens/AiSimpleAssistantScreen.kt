@@ -1,0 +1,641 @@
+package com.lanwan.sentinel.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.FactCheck
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.lanwan.sentinel.SentinelApplication
+import com.lanwan.sentinel.engine.ai.AiUserReportParser
+import com.lanwan.sentinel.model.AiFinalUserReport
+import com.lanwan.sentinel.model.CommandRiskLevel
+import com.lanwan.sentinel.model.RouterCommandTarget
+import com.lanwan.sentinel.model.SimpleHealthStatus
+import com.lanwan.sentinel.ui.MainViewModel
+import com.lanwan.sentinel.ui.components.*
+import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import java.io.File
+
+/**
+ * Default User-Friendly AI Autopilot Home Screen (v1.7).
+ * Regular users ONLY type/tap what they want; AI runs ALL diagnostics and safe fixes automatically
+ * and returns ONLY a crystal-clear, jargon-free final result card.
+ * Experienced IT admins can switch 1 tap to "Chuyên sâu (IT)" at the top.
+ */
+@Composable
+fun AiSimpleAssistantScreen(
+    vm: MainViewModel,
+    selectedModeTab: Int,
+    onSelectModeTab: (Int) -> Unit,
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
+    onInstallApk: (File) -> Unit,
+    onOpenSettingsTab: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+            HyperSegmentedTabs(
+                tabs = listOf("Trợ lý AI (Đơn giản)", "Chuyên sâu (IT)"),
+                selectedIndex = selectedModeTab,
+                onSelect = onSelectModeTab
+            )
+        }
+
+        if (selectedModeTab == 0) {
+            SimpleAiAutopilotContent(
+                vm = vm,
+                onRequestBiometricGate = onRequestBiometricGate,
+                onInstallApk = onInstallApk,
+                onOpenSettingsTab = onOpenSettingsTab
+            )
+        } else {
+            AiAdvisorScreen(
+                vm = vm,
+                onRequestBiometricGate = onRequestBiometricGate,
+                onInstallApk = onInstallApk
+            )
+        }
+    }
+}
+
+@Composable
+private fun SimpleAiAutopilotContent(
+    vm: MainViewModel,
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
+    onInstallApk: (File) -> Unit,
+    onOpenSettingsTab: () -> Unit
+) {
+    val p = LocalHyperPalette.current
+    val aiConfig by vm.repo.aiConfig.collectAsState()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
+    val finalReport by vm.repo.lastFinalUserReport.collectAsState()
+    val devices by vm.repo.devices.collectAsState()
+    val wifiScan by vm.repo.wifiScan.collectAsState()
+    val routers by vm.repo.routers.collectAsState()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsState()
+    val fullSweepBusy by vm.fullSweepBusy.collectAsState()
+    val fullSweepStatus by vm.fullSweepStatus.collectAsState()
+    val autopilotProgress by vm.autopilotProgress.collectAsState()
+    val routerActionBusy by vm.routerActionBusy.collectAsState()
+    val otaUpdate by vm.otaUpdateInfo.collectAsState()
+    val otaBusy by vm.otaBusy.collectAsState()
+    val otaProgress by vm.otaDownloadProgress.collectAsState()
+
+    var lastCrashLog by remember { mutableStateOf(SentinelApplication.instance.readLastCrashReport()) }
+    var userRequest by remember { mutableStateOf("") }
+    var showTechDetails by remember { mutableStateOf(false) }
+
+    val onlineCount = devices.count { it.isOnline }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 108.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // OTA Online Update Banner right at the top when available
+        otaUpdate?.let { upd ->
+            item {
+                HyperCard(padding = 14.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            HyperBadge("Có bản mới v${upd.versionName}", HyperColors.HyperBlue)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Bấm Cập nhật để nâng cấp tự động phiên bản mới nhất.",
+                                color = p.textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        HyperPrimaryButton(
+                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật",
+                            icon = Icons.Rounded.SystemUpdateAlt,
+                            compact = true,
+                            enabled = !otaBusy,
+                            onClick = { vm.downloadAndInstallOta(onInstallApk) }
+                        )
+                    }
+                    if (otaBusy) {
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { otaProgress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                    }
+                }
+            }
+        }
+
+        // CrashGuard brief dismissible notice if prior crash happened
+        if (lastCrashLog != null) {
+            item {
+                HyperCard(padding = 12.dp) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Ứng dụng vừa khôi phục an toàn sau lỗi phiên trước.", color = HyperColors.HyperAmber, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        TextButton(onClick = {
+                            SentinelApplication.instance.clearLastCrashReport()
+                            lastCrashLog = null
+                        }) { Text("Đã hiểu", fontSize = 12.sp) }
+                    }
+                }
+            }
+        }
+
+        // 1. Flagship HyperOS 4 Friendly Gradient Greeting & Status Hero
+        item {
+            val heroBrush = when (finalReport?.status) {
+                SimpleHealthStatus.NGUY_HIEM -> Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFFB91C1C)))
+                SimpleHealthStatus.CAN_CHU_Y -> Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
+                SimpleHealthStatus.AN_TOAN -> Brush.linearGradient(listOf(Color(0xFF059669), Color(0xFF047857)))
+                null -> Brush.linearGradient(listOf(Color(0xFF0A66FF), Color(0xFF4F46E5)))
+            }
+            val heroIcon = when (finalReport?.status) {
+                SimpleHealthStatus.NGUY_HIEM -> Icons.Rounded.GppBad
+                SimpleHealthStatus.CAN_CHU_Y -> Icons.Rounded.WarningAmber
+                SimpleHealthStatus.AN_TOAN -> Icons.Rounded.VerifiedUser
+                null -> Icons.Rounded.AutoAwesome
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp)),
+                shape = RoundedCornerShape(28.dp),
+                shadowElevation = if (p.isDark) 4.dp else 10.dp
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(heroBrush)
+                        .padding(18.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.22f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(heroIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = finalReport?.status?.labelVi ?: "Trợ lý Mạng AI Tự động",
+                                color = Color.White,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 18.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = finalReport?.headline?.ifBlank { null }
+                                    ?: "Bạn chỉ cần yêu cầu, AI sẽ tự kiểm tra toàn bộ mạng, tìm lỗi và xử lý giúp bạn.",
+                                color = Color.White.copy(alpha = 0.90f),
+                                fontSize = 12.5.sp,
+                                lineHeight = 17.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HyperBadge("$onlineCount thiết bị đang dùng", Color.White, onDarkSurface = true)
+                        HyperBadge("${wifiScan.accessPoints.size} Wi-Fi quanh đây", Color.White, onDarkSurface = true)
+                        HyperBadge(
+                            if (aiConfig.isConfigured) "AI sẵn sàng" else "Chưa cài Key",
+                            Color.White,
+                            onDarkSurface = true
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Simple AI Request Box + 4 Everyday 1-Tap Actions
+        item {
+            HyperCard {
+                Text(
+                    "Yêu cầu AI kiểm tra & xử lý giúp bạn",
+                    color = p.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.5.sp
+                )
+                Text(
+                    "Không cần hiểu kỹ thuật — cứ nói việc bạn cần, AI tự làm hết và trả kết quả dễ hiểu.",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = userRequest,
+                    onValueChange = { userRequest = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("VD: Kiểm tra mạng giúp mình, tìm thiết bị lạ hoặc lỗi mạng chậm và sửa giúp luôn", fontSize = 12.5.sp) },
+                    maxLines = 3,
+                    shape = RoundedCornerShape(16.dp)
+                )
+
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (fullSweepBusy) "AI đang kiểm tra & xử lý..." else "Gửi AI kiểm tra & xử lý ngay",
+                    icon = if (fullSweepBusy) Icons.Rounded.Sync else Icons.Rounded.AutoAwesome,
+                    accentColor = HyperColors.HyperBlue,
+                    enabled = !fullSweepBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val req = userRequest
+                        userRequest = ""
+                        vm.runAiAutopilotRequest(req)
+                    }
+                )
+
+                // Friendly 1-line progress bar when AI is working
+                if (fullSweepBusy) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = fullSweepStatus,
+                        color = HyperColors.HyperBlue,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(5.dp))
+                    LinearProgressIndicator(
+                        progress = { autopilotProgress.coerceIn(0.05f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = HyperColors.HyperBlue,
+                        trackColor = p.surfaceSubtle
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Text("Hoặc chọn nhanh 1 chạm:", color = p.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperTonalButton(
+                            text = "Kiểm tra toàn mạng",
+                            icon = Icons.AutoMirrored.Rounded.FactCheck,
+                            compact = true,
+                            enabled = !fullSweepBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { vm.runAiAutopilotRequest("Kiểm tra toàn bộ mạng giúp mình, xem có lỗi gì không và hướng dẫn cách xử lý dễ hiểu nhất") }
+                        )
+                        HyperTonalButton(
+                            text = "Lỗi mạng chậm/rớt",
+                            icon = Icons.Rounded.Speed,
+                            accentColor = HyperColors.HyperCyan,
+                            compact = true,
+                            enabled = !fullSweepBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { vm.runAiAutopilotRequest("Mạng đang chậm hoặc hay rớt kết nối, hãy tìm đúng nguyên nhân và chỉ cách khắc phục nhanh nhất") }
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperTonalButton(
+                            text = "Tìm & chặn máy lạ",
+                            icon = Icons.Rounded.PersonSearch,
+                            accentColor = HyperColors.HyperCrimson,
+                            compact = true,
+                            enabled = !fullSweepBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { vm.runAiAutopilotRequest("Kiểm tra xem có thiết bị lạ hoặc ai dùng trộm Wi-Fi/mạng không, nêu đúng tên thiết bị và chặn giúp mình") }
+                        )
+                        HyperTonalButton(
+                            text = "Bảo mật Router/Cam",
+                            icon = Icons.Rounded.Shield,
+                            accentColor = HyperColors.HyperIndigo,
+                            compact = true,
+                            enabled = !fullSweepBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { vm.runAiAutopilotRequest("Kiểm tra lỗi bảo mật của Router và Camera, tự động khóa các lỗ hổng an toàn và cấu hình bảo vệ giúp mình") }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = p.border)
+                Spacer(Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Cho phép AI tự động sửa lỗi an toàn", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text(
+                            "AI tự tắt cổng kém an toàn & chặn kết nối xấu; không bao giờ reset hay làm mất mạng Router.",
+                            color = p.textSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = aiAutoObserver.aiAutoFixSafeEnabled,
+                        onCheckedChange = { vm.toggleAiAutoFixSafe(it) }
+                    )
+                }
+
+                if (!aiConfig.isConfigured) {
+                    Spacer(Modifier.height(10.dp))
+                    HyperOutlineButton(
+                        text = "Nhập API Key AI để bật AI thông minh (9r.nobihome.vn)",
+                        icon = Icons.Rounded.Key,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onOpenSettingsTab
+                    )
+                }
+            }
+        }
+
+        // 3. KẾT QUẢ CUỐI CÙNG — Zero-Jargon Final User Report Card
+        val report = finalReport
+        if (report != null) {
+            item {
+                FinalPlainResultCard(
+                    report = report,
+                    hasRouterSaved = routers.isNotEmpty(),
+                    routerActionBusy = routerActionBusy,
+                    showTechDetails = showTechDetails,
+                    onToggleTechDetails = { showTechDetails = !showTechDetails },
+                    onApproveAction = { act ->
+                        val run = { vm.executeAiRouterAction(act, routers.firstOrNull()?.id) }
+                        if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                            onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
+                        } else {
+                            run()
+                        }
+                    },
+                    onApproveRule = { rule ->
+                        vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
+                        vm.postToast("Đã bật chặn ${rule.value} thành công!")
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FinalPlainResultCard(
+    report: AiFinalUserReport,
+    hasRouterSaved: Boolean,
+    routerActionBusy: Boolean,
+    showTechDetails: Boolean,
+    onToggleTechDetails: () -> Unit,
+    onApproveAction: (com.lanwan.sentinel.model.AiRouterAction) -> Unit,
+    onApproveRule: (com.lanwan.sentinel.model.AiSuggestedRule) -> Unit
+) {
+    val p = LocalHyperPalette.current
+    val statusColor = when (report.status) {
+        SimpleHealthStatus.AN_TOAN -> HyperColors.HyperEmerald
+        SimpleHealthStatus.CAN_CHU_Y -> HyperColors.HyperAmber
+        SimpleHealthStatus.NGUY_HIEM -> HyperColors.HyperCrimson
+    }
+
+    HyperCard {
+        // Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            HyperBadge("Kết quả: ${report.status.labelVi}", statusColor)
+            Text(
+                text = formatTimestamp(report.generatedAtMs),
+                color = p.textMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = report.headline,
+            color = p.textPrimary,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 16.sp,
+            lineHeight = 22.sp
+        )
+        if (report.plainSummary.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = report.plainSummary,
+                color = p.textSecondary,
+                fontSize = 13.sp,
+                lineHeight = 19.sp
+            )
+        }
+
+        // Section A: What AI ALREADY auto-fixed for the user!
+        if (report.autoFixedItems.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.16f else 0.10f))
+                    .border(1.dp, HyperColors.HyperEmerald.copy(alpha = 0.30f), RoundedCornerShape(16.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Rounded.CheckCircle, null, tint = HyperColors.HyperEmerald, modifier = Modifier.size(18.dp))
+                    Text("AI đã tự xử lý giúp bạn (${report.autoFixedItems.size})", color = HyperColors.HyperEmerald, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+                report.autoFixedItems.forEach { fixed ->
+                    Text("✓ $fixed", color = p.textPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                }
+            }
+        }
+
+        // Section B: Found Issues & Easy Step-by-Step Fix
+        Spacer(Modifier.height(12.dp))
+        if (report.foundIssues.isEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.surfaceSubtle)
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Rounded.ThumbUp, null, tint = HyperColors.HyperEmerald, modifier = Modifier.size(20.dp))
+                Text(
+                    "Không phát hiện lỗi nguy hiểm nào trong ${report.devicesChecked} thiết bị đã kiểm tra.",
+                    color = p.textPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        } else {
+            Text(
+                "Các lỗi AI tìm thấy & Cách xử lý (${report.foundIssues.size})",
+                color = p.textPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp
+            )
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                report.foundIssues.forEach { issue ->
+                    val ic = severityColor(issue.severity)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(p.surfaceSubtle)
+                            .border(1.dp, ic.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+                            .padding(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(ic))
+                            Text(issue.title, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(issue.explanation, color = p.textSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                        Spacer(Modifier.height(6.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(HyperColors.HyperBlue.copy(alpha = if (p.isDark) 0.16f else 0.09f))
+                                .padding(9.dp)
+                        ) {
+                            Text("Hướng xử lý tốt nhất:", color = HyperColors.HyperBlue, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                            Text(issue.howToFix, color = p.textPrimary, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(top = 2.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section C: 1-Tap Pending Fixes (Plain Vietnamese — Zero Scary Jargon!)
+        val executablePending = report.pendingActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED }
+        if (executablePending.isNotEmpty() || report.pendingRules.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text("Bấm để AI xử lý giúp bạn ngay:", color = HyperColors.HyperIndigo, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+            Spacer(Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                executablePending.forEach { act ->
+                    val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasRouterSaved
+                    HyperPrimaryButton(
+                        text = AiUserReportParser.toPlainVietnameseActionLabel(act),
+                        icon = Icons.Rounded.AutoFixHigh,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        enabled = !routerActionBusy && canRun,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onApproveAction(act) }
+                    )
+                }
+                report.pendingRules.forEach { r ->
+                    HyperTonalButton(
+                        text = "Chặn ${r.value} (${r.reason})",
+                        icon = Icons.Rounded.Shield,
+                        accentColor = HyperColors.HyperCrimson,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onApproveRule(r) }
+                    )
+                }
+            }
+            if (executablePending.any { it.target != RouterCommandTarget.LOCAL_DPI_RULE } && !hasRouterSaved) {
+                Text(
+                    "Lưu ý: Để AI tự bấm chỉnh trực tiếp trên Router, hãy thêm tài khoản Router trong mục Thiết bị -> Router & Site.",
+                    color = p.textMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+        }
+
+        // Section D: Best Practical Advice
+        if (report.bestAdvice.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text("Lời khuyên tốt nhất cho mạng của bạn", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+            Spacer(Modifier.height(6.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.surfaceSubtle)
+                    .padding(11.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                report.bestAdvice.forEach { tip ->
+                    Text("• $tip", color = p.textSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                }
+            }
+        }
+
+        // Section E: Collapsible Technical Details (Closed by default — for IT engineers only!)
+        if (report.technicalReport.isNotBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onToggleTechDetails)
+                    .padding(vertical = 6.dp, horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (showTechDetails) "Ẩn chi tiết kỹ thuật (IT)" else "Xem chi tiết kỹ thuật (dành cho IT)",
+                    color = HyperColors.HyperBlue,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp
+                )
+                Icon(
+                    imageVector = if (showTechDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = HyperColors.HyperBlue,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            if (showTechDetails) {
+                Spacer(Modifier.height(4.dp))
+                HyperRichMarkdownView(markdown = report.technicalReport)
+            }
+        }
+    }
+}

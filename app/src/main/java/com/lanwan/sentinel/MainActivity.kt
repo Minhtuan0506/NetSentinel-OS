@@ -133,7 +133,8 @@ private fun NetSentinelRoot(
     val alerts by vm.repo.alerts.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
 
-    var currentTab by remember { mutableStateOf(MainNavTab.DASHBOARD) }
+    var currentTab by remember { mutableStateOf(MainNavTab.AI_SOC) }
+    var aiModeTab by remember { mutableIntStateOf(0) }
     var selectedDeviceIp by remember { mutableStateOf<String?>(null) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -240,6 +241,7 @@ private fun NetSentinelRoot(
             onDiagnoseWithAi = { dev ->
                 vm.diagnoseSpecificDeviceWithAi(dev)
                 selectedDeviceIp = null
+                aiModeTab = 1
                 currentTab = MainNavTab.AI_SOC
             }
         )
@@ -262,18 +264,18 @@ private fun NetSentinelRoot(
             Column(modifier = Modifier.fillMaxSize()) {
                 HyperIslandHeader(
                     title = when (currentTab) {
-                        MainNavTab.DASHBOARD -> "NetSentinel OS"
-                        MainNavTab.DEVICES -> "LAN • Router • Wi-Fi"
-                        MainNavTab.PACKETS -> "Gói tin DPI & IDS"
-                        MainNavTab.AI_SOC -> "AI SOC & Bảo mật"
-                        MainNavTab.WAN_TOOLS -> "WAN & Công cụ IT"
+                        MainNavTab.AI_SOC -> "NetSentinel AI"
+                        MainNavTab.DASHBOARD -> "Tổng quan Mạng"
+                        MainNavTab.DEVICES -> "Thiết bị & Router"
+                        MainNavTab.PACKETS -> "Bảo vệ & Cảnh báo"
+                        MainNavTab.WAN_TOOLS -> "Cài đặt & Công cụ"
                     },
                     subtitle = when (currentTab) {
-                        MainNavTab.DASHBOARD -> "Trung tâm Kiểm soát Mạng Doanh nghiệp"
-                        MainNavTab.DEVICES -> "Tài sản LAN • MikroTik REST • Phổ Wi-Fi"
-                        MainNavTab.PACKETS -> "Deep Packet Inspection • Firewall • DLP"
-                        MainNavTab.AI_SOC -> "AI Phân tích 9r.nobihome.vn • Keystore Vault"
-                        MainNavTab.WAN_TOOLS -> "SLA • Speed • SSL • Dig • WHOIS • VLSM"
+                        MainNavTab.AI_SOC -> "AI tự kiểm tra, tìm lỗi & xử lý mạng giúp bạn"
+                        MainNavTab.DASHBOARD -> "Trung tâm giám sát LAN / WAN trực tiếp"
+                        MainNavTab.DEVICES -> "Thiết bị trong mạng • Router • Sóng Wi-Fi"
+                        MainNavTab.PACKETS -> "Tường lửa • Chặn kết nối xấu • Cảnh báo"
+                        MainNavTab.WAN_TOOLS -> "API Key • Cập nhật OTA • Đo mạng • Công cụ IT"
                     },
                     vpnActive = vpnRunning,
                     collectorActive = collectorRunning,
@@ -286,6 +288,14 @@ private fun NetSentinelRoot(
 
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     when (currentTab) {
+                        MainNavTab.AI_SOC -> AiSimpleAssistantScreen(
+                            vm = vm,
+                            selectedModeTab = aiModeTab,
+                            onSelectModeTab = { aiModeTab = it },
+                            onRequestBiometricGate = onRequestBiometric,
+                            onInstallApk = { apk -> installDownloadedApk(apk) },
+                            onOpenSettingsTab = { currentTab = MainNavTab.WAN_TOOLS }
+                        )
                         MainNavTab.DASHBOARD -> DashboardScreen(
                             vm = vm,
                             onToggleVpnRequest = { toggleVpnWithConsent() },
@@ -295,6 +305,7 @@ private fun NetSentinelRoot(
                             onInstallApk = { apk -> installDownloadedApk(apk) },
                             onAnalyzeAlertWithAi = { alert ->
                                 vm.analyzeSpecificAlertWithAi(alert)
+                                aiModeTab = 1
                                 currentTab = MainNavTab.AI_SOC
                             }
                         )
@@ -308,16 +319,14 @@ private fun NetSentinelRoot(
                             onShareFile = { shareExportFile(it) },
                             onAnalyzeAlertWithAi = { alert ->
                                 vm.analyzeSpecificAlertWithAi(alert)
+                                aiModeTab = 1
                                 currentTab = MainNavTab.AI_SOC
                             }
                         )
-                        MainNavTab.AI_SOC -> AiAdvisorScreen(
+                        MainNavTab.WAN_TOOLS -> SettingsAndToolsContainer(
                             vm = vm,
                             onRequestBiometricGate = onRequestBiometric,
-                            onInstallApk = { apk -> installDownloadedApk(apk) }
-                        )
-                        MainNavTab.WAN_TOOLS -> WanAndToolboxContainer(
-                            vm = vm,
+                            onInstallApk = { apk -> installDownloadedApk(apk) },
                             onShareFile = { shareExportFile(it) }
                         )
                     }
@@ -336,24 +345,30 @@ private fun NetSentinelRoot(
 }
 
 @Composable
-private fun WanAndToolboxContainer(
+private fun SettingsAndToolsContainer(
     vm: MainViewModel,
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
+    onInstallApk: (File) -> Unit,
     onShareFile: (String) -> Unit
 ) {
     var subTab by remember { mutableIntStateOf(0) }
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
             HyperSegmentedTabs(
-                tabs = listOf("WAN / SLA / SSL", "Bộ công cụ IT Pro"),
+                tabs = listOf("Cài đặt AI • OTA", "WAN / Tốc độ", "Công cụ IT"),
                 selectedIndex = subTab,
                 onSelect = { subTab = it }
             )
         }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (subTab == 0) {
-                WanSecurityScreen(vm = vm, onShareFile = onShareFile)
-            } else {
-                ToolboxScreen(vm = vm)
+            when (subTab) {
+                0 -> AiSettingsAndVaultTab(
+                    vm = vm,
+                    onRequestBiometricGate = onRequestBiometricGate,
+                    onInstallApk = onInstallApk
+                )
+                1 -> WanSecurityScreen(vm = vm, onShareFile = onShareFile)
+                else -> ToolboxScreen(vm = vm)
             }
         }
     }

@@ -328,6 +328,7 @@ data class AiProviderConfig(
 }
 
 enum class AiAnalysisMode(val labelVi: String, val subtitleVi: String) {
+    USER_FRIENDLY_AUTOPILOT("AI Tự xử lý (Đơn giản)", "AI tự quét, tự tìm lỗi, tự sửa lỗi an toàn và trả kết quả dễ hiểu nhất"),
     DEEP_ROOT_CAUSE_FIX("Chẩn đoán & Fix sâu", "Xác định đúng tên thiết bị, đúng lỗi gốc, lời khuyên tối ưu & hướng dẫn fix từng bước"),
     AI_ROUTER_AUTOPILOT("AI Cấu hình Router", "Sinh & thực thi 1 chạm lệnh vá lỗi, siết bảo mật trực tiếp lên MikroTik/OpenWrt/SSH"),
     SOC_DIAGNOSIS("SOC 360°", "Chẩn đoán tổng thể, tương quan đa tầng & các bước xác minh an toàn"),
@@ -583,8 +584,42 @@ data class AiAutoObserverConfig(
     val enabled: Boolean = false,
     val cooldownMinutes: Int = 10,
     val notifyOnHighRisk: Boolean = true,
+    val aiAutoFixSafeEnabled: Boolean = true,
     val lastObservedFingerprint: String = "",
     val lastRunEpochMs: Long = 0L
+)
+
+@Serializable
+enum class SimpleHealthStatus(val labelVi: String) {
+    AN_TOAN("Mạng khỏe & An toàn"),
+    CAN_CHU_Y("Có vấn đề cần xử lý"),
+    NGUY_HIEM("Cảnh báo lỗi nghiêm trọng")
+}
+
+@Serializable
+data class SimpleIssueItem(
+    val title: String,
+    val severity: AlertSeverity = AlertSeverity.WARNING,
+    val explanation: String,
+    val howToFix: String
+)
+
+@Serializable
+data class AiFinalUserReport(
+    val generatedAtMs: Long = System.currentTimeMillis(),
+    val userRequest: String = "",
+    val status: SimpleHealthStatus = SimpleHealthStatus.AN_TOAN,
+    val headline: String = "",
+    val plainSummary: String = "",
+    val foundIssues: List<SimpleIssueItem> = emptyList(),
+    val autoFixedItems: List<String> = emptyList(),
+    val bestAdvice: List<String> = emptyList(),
+    val pendingActions: List<AiRouterAction> = emptyList(),
+    val pendingRules: List<AiSuggestedRule> = emptyList(),
+    val technicalReport: String = "",
+    val modelUsed: String = "",
+    val devicesChecked: Int = 0,
+    val wifiApsChecked: Int = 0
 )
 
 @Serializable

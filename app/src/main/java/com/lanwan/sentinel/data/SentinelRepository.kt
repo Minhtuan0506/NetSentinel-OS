@@ -37,6 +37,7 @@ private data class PersistedState(
     val biometricLockEnabled: Boolean = false,
     val aiAutoObserver: AiAutoObserverConfig = AiAutoObserverConfig(),
     val aiExecutiveVerdict: AiExecutiveVerdict? = null,
+    val lastFinalUserReport: AiFinalUserReport? = null,
     val routerExecLogs: List<RouterExecutionLog> = emptyList()
 )
 
@@ -111,6 +112,9 @@ class SentinelRepository(private val context: Context) {
 
     private val _aiExecutiveVerdict = MutableStateFlow<AiExecutiveVerdict?>(null)
     val aiExecutiveVerdict: StateFlow<AiExecutiveVerdict?> = _aiExecutiveVerdict.asStateFlow()
+
+    private val _lastFinalUserReport = MutableStateFlow<AiFinalUserReport?>(null)
+    val lastFinalUserReport: StateFlow<AiFinalUserReport?> = _lastFinalUserReport.asStateFlow()
 
     private val _sensorCoverage = MutableStateFlow<List<SensorCoverageItem>>(emptyList())
     val sensorCoverage: StateFlow<List<SensorCoverageItem>> = _sensorCoverage.asStateFlow()
@@ -259,6 +263,7 @@ class SentinelRepository(private val context: Context) {
             _biometricLockEnabled.value = state.biometricLockEnabled
             _aiAutoObserver.value = state.aiAutoObserver
             _aiExecutiveVerdict.value = state.aiExecutiveVerdict
+            _lastFinalUserReport.value = state.lastFinalUserReport
             _routerExecLogs.value = state.routerExecLogs.take(50)
         } catch (_: Exception) {
         }
@@ -283,6 +288,7 @@ class SentinelRepository(private val context: Context) {
                 biometricLockEnabled = _biometricLockEnabled.value,
                 aiAutoObserver = _aiAutoObserver.value,
                 aiExecutiveVerdict = _aiExecutiveVerdict.value,
+                lastFinalUserReport = _lastFinalUserReport.value,
                 routerExecLogs = _routerExecLogs.value.take(50)
             )
             val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
@@ -377,6 +383,11 @@ class SentinelRepository(private val context: Context) {
 
     fun updateAiExecutiveVerdict(verdict: AiExecutiveVerdict?) {
         _aiExecutiveVerdict.value = verdict
+        savePersistedState()
+    }
+
+    fun updateFinalUserReport(report: AiFinalUserReport?) {
+        _lastFinalUserReport.value = report
         savePersistedState()
     }
 

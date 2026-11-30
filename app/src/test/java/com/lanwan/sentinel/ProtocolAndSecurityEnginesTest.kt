@@ -4,6 +4,7 @@ import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
+import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.DpiInspector
 import com.lanwan.sentinel.engine.dpi.FirewallDlpEngine
 import com.lanwan.sentinel.engine.dpi.PacketCodec
@@ -32,6 +33,7 @@ import com.lanwan.sentinel.model.CorrelatedFinding
 import com.lanwan.sentinel.model.CorrelationReport
 import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.SecurityAlert
+import com.lanwan.sentinel.model.SimpleHealthStatus
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.DhcpLeaseEntry
 import com.lanwan.sentinel.model.FirewallRule
@@ -777,5 +779,56 @@ class ProtocolAndSecurityEnginesTest {
         val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(aiOutput, "gpt-4o")
         assertEquals(5, verdict.suggestedRouterActions.size)
         assertFalse(verdict.summary.contains("[ROUTER_CMD:"))
+    }
+
+    @Test
+    fun aiPlainUserReportParsingSafeAutoSplitAndFriendlyLabels() {
+        val plainAiResp = """
+            [STATUS:NGUY_HIEM]
+            [HEADLINE:Phát hiện 1 máy lạ dùng ké Wi-Fi và Router đang mở cổng Telnet nguy hiểm]
+            [SUMMARY:Mạng hiện có 8 thiết bị đang chạy. Có 1 điện thoại lạ mới vào mạng và cục phát chính đang bật cổng điều khiển cũ rất dễ bị dò mật khẩu.]
+            [ISSUE:CRITICAL|Router chính RB4011iGS+ đang bật cổng Telnet|Cổng cũ không mã hóa, người xấu ngồi trong mạng có thể đọc trộm mật khẩu quản trị|Tắt cổng Telnet ngay (AI có thể tự tắt giúp bạn an toàn)]
+            [ISSUE:HIGH|Thiết bị lạ 192.168.88.99 đang dùng mạng|Thiết bị này chưa được bạn cho phép nhưng vẫn đang truy cập Internet|Bấm nút chặn thiết bị này hoặc đổi mật khẩu Wi-Fi]
+            [ADVICE:Đặt mật khẩu Wi-Fi dài tối thiểu 12 ký tự có chữ và số]
+            [ADVICE:Tách riêng mạng cho Camera để đảm bảo riêng tư]
+            [ROUTER_CMD:MIKROTIK_DISABLE_SERVICE|DISABLE|telnet|Tắt cổng Telnet kém an toàn|/ip service set telnet disabled=no]
+            [ROUTER_CMD:MIKROTIK_DNS_HARDEN|SET|1.1.1.1,8.8.8.8|Đổi DNS sang 1.1.1.1|/ip dns set servers=192.168.1.1]
+            [ROUTER_CMD:SSH_CLI|EXEC|/system reset-configuration|Lệnh nguy hiểm phải bị chặn|Không có]
+        """.trimIndent()
+
+        // 1. Safe auto-fix split: Telnet disable is SAFE auto; DNS harden is MODERATE (needs confirm); reset is BLOCKED!
+        val (safeAuto, needsConfirm) = AiUserReportParser.extractAllSafeAutoActions(plainAiResp)
+        assertEquals(1, safeAuto.size)
+        assertEquals(RouterCommandTarget.MIKROTIK_DISABLE_SERVICE, safeAuto[0].target)
+        assertEquals(1, needsConfirm.size)
+        assertEquals(RouterCommandTarget.MIKROTIK_DNS_HARDEN, needsConfirm[0].target)
+
+        // 2. Friendly plain-Vietnamese action labels contain no ugly CLI syntax
+        val friendlyLabel = AiUserReportParser.toPlainVietnameseActionLabel(safeAuto[0])
+        assertTrue(friendlyLabel.contains("Tắt cổng điều khiển"))
+        assertFalse(friendlyLabel.contains("/ip service"))
+
+        // 3. Parse final plain user report cleanly with all bracket tags stripped
+        val report = AiUserReportParser.parseFinalUserReport(
+            aiText = plainAiResp,
+            userRequest = "Kiểm tra mạng giúp mình",
+            modelUsed = "gemini-2.5-pro",
+            autoFixedItems = listOf("Đã tự động thực hiện: $friendlyLabel"),
+            pendingActions = needsConfirm,
+            pendingRules = emptyList(),
+            devicesChecked = 8,
+            wifiApsChecked = 5
+        )
+        assertEquals(SimpleHealthStatus.NGUY_HIEM, report.status)
+        assertTrue(report.headline.contains("máy lạ"))
+        assertTrue(report.plainSummary.contains("8 thiết bị"))
+        assertEquals(2, report.foundIssues.size)
+        assertEquals(AlertSeverity.CRITICAL, report.foundIssues[0].severity)
+        assertEquals(2, report.bestAdvice.size)
+        assertEquals(1, report.autoFixedItems.size)
+        assertEquals(1, report.pendingActions.size)
+        assertFalse(report.technicalReport.contains("[STATUS:"))
+        assertFalse(report.technicalReport.contains("[ISSUE:"))
+        assertFalse(report.technicalReport.contains("[ROUTER_CMD:"))
     }
 }

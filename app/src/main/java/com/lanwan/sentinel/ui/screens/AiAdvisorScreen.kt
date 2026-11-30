@@ -577,7 +577,7 @@ private fun AiRouterActionCard(
 }
 
 @Composable
-private fun AiSettingsAndVaultTab(
+fun AiSettingsAndVaultTab(
     vm: MainViewModel,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onInstallApk: (File) -> Unit

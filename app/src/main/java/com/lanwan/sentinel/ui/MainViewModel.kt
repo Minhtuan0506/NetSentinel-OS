@@ -9,6 +9,7 @@ import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
+import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
 import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
@@ -167,8 +168,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _fullSweepBusy = MutableStateFlow(false)
     val fullSweepBusy: StateFlow<Boolean> = _fullSweepBusy.asStateFlow()
 
-    private val _fullSweepStatus = MutableStateFlow("Sẵn sàng quét 360° & AI Quan sát")
+    private val _fullSweepStatus = MutableStateFlow("Sẵn sàng để AI kiểm tra & xử lý mạng")
     val fullSweepStatus: StateFlow<String> = _fullSweepStatus.asStateFlow()
+
+    private val _autopilotProgress = MutableStateFlow(0f)
+    val autopilotProgress: StateFlow<Float> = _autopilotProgress.asStateFlow()
 
     private val _routerActionBusy = MutableStateFlow(false)
     val routerActionBusy: StateFlow<Boolean> = _routerActionBusy.asStateFlow()
@@ -598,6 +602,330 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleAiAutoNotify(notify: Boolean) {
         repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(notifyOnHighRisk = notify))
+    }
+
+    fun toggleAiAutoFixSafe(enabled: Boolean) {
+        repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(aiAutoFixSafeEnabled = enabled))
+        postToast(
+            if (enabled) "Đã bật: AI sẽ tự xử lý các lỗi an toàn giúp bạn"
+            else "Đã tắt tự xử lý: AI sẽ chỉ đề xuất để bạn bấm xác nhận"
+        )
+    }
+
+    /**
+     * Full End-to-End Plain-Vietnamese AI Autopilot:
+     * User simply states what they want (or taps 1 quick action); AI automatically runs ALL scans,
+     * checks Internet/DNS/Wi-Fi/Router, correlates faults, safely auto-fixes confirmed low-risk hazards
+     * (when enabled), and returns ONLY a crystal-clear, jargon-free final result card!
+     */
+    fun runAiAutopilotRequest(userRequest: String) {
+        if (_fullSweepBusy.value) return
+        val cleanRequest = userRequest.trim().ifBlank { "Kiểm tra toàn bộ mạng, tìm lỗi và xử lý giúp tôi" }
+        viewModelScope.launch {
+            _fullSweepBusy.value = true
+            _autopilotProgress.value = 0.08f
+            try {
+                // 1. Local network state
+                _fullSweepStatus.value = "AI đang kiểm tra kết nối Wi-Fi và mạng hiện tại..."
+                val snap = withContext(Dispatchers.IO) {
+                    LocalNetworkInfoProvider.readSnapshot(getApplication())
+                }
+                repo.updateLocalNetwork(snap)
+                initDefaultSlaTargets(snap)
+
+                // 2. Deep LAN discovery & device identification
+                _autopilotProgress.value = 0.22f
+                if (snap.isConnected) {
+                    _isScanningLan.value = true
+                    _fullSweepStatus.value = "AI đang tìm toàn bộ thiết bị, máy tính, camera trong mạng..."
+                    val found = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, _ ->
+                        _scanProgress.value = pct
+                        _autopilotProgress.value = 0.22f + pct * 0.34f
+                    }
+                    repo.upsertDevices(found, markMissingOffline = true)
+                    _isScanningLan.value = false
+                }
+
+                // 3. Wi-Fi RF quality & fake AP scan
+                _autopilotProgress.value = 0.60f
+                _fullSweepStatus.value = "AI đang kiểm tra sóng Wi-Fi, độ nhiễu và bảo mật..."
+                val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), snap.wifiBssid)
+                repo.updateWifiScan(wifi)
+
+                // 4. Internet, DNS & quick latency check + Router sync (if saved)
+                _autopilotProgress.value = 0.72f
+                _fullSweepStatus.value = "AI đang kiểm tra tốc độ đường truyền Internet và bộ phát Router..."
+                val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
+                repo.updateWanTelemetry(updatedWan)
+                val (dnsOk, dnsNote) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
+                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = dnsOk, dnsIntegrityNote = dnsNote))
+                if (!dnsOk) {
+                    repo.addAlert(
+                        severity = AlertSeverity.HIGH,
+                        category = AlertCategory.DNS_TUNNEL,
+                        title = "Bất thường hệ thống tên miền (DNS)",
+                        detail = dnsNote
+                    )
+                }
+
+                // Quick 1-shot ping check on default SLA targets so AI knows real latency
+                val curTargets = repo.pingTargets.value
+                if (curTargets.isNotEmpty()) {
+                    val probed = curTargets.take(3).map { t ->
+                        val rtt = WanMonitorEngine.pingOnce(t.host, timeoutSec = 1)
+                        val sent = t.sent + 1
+                        val lost = if (rtt < 0) t.lost + 1 else t.lost
+                        val hist = (t.historyMs + rtt).takeLast(24)
+                        val valid = hist.filter { it >= 0 }
+                        t.copy(
+                            lastRttMs = rtt,
+                            minRttMs = valid.minOrNull() ?: -1L,
+                            avgRttMs = if (valid.isEmpty()) -1.0 else valid.average(),
+                            maxRttMs = valid.maxOrNull() ?: -1L,
+                            sent = sent,
+                            lost = lost,
+                            historyMs = hist
+                        )
+                    }
+                    repo.updatePingTargets(probed + curTargets.drop(3))
+                }
+
+                // Auto-sync first saved Router if configured
+                val primaryRouter = repo.routers.value.firstOrNull()
+                if (primaryRouter != null) {
+                    runCatching {
+                        when (primaryRouter.connectorType) {
+                            RouterConnectorType.MIKROTIK_REST_HTTPS -> {
+                                val mk = MikroTikRestClient.fetchRouterSnapshot(
+                                    baseUrl = primaryRouter.urlOrHost,
+                                    username = primaryRouter.username,
+                                    password = primaryRouter.password,
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                )
+                                _mikrotikRestState.value = mk
+                                if (mk.error == null) {
+                                    repo.updateMikroTikRestSnapshot(mk)
+                                    repo.fuseRouterLeases(mk.dhcpLeaseEntries)
+                                }
+                            }
+                            RouterConnectorType.UNIFI_REST_HTTPS -> {
+                                val (uSnap, leases) = EnterpriseConnectors.fetchUniFiSnapshot(
+                                    baseUrl = primaryRouter.urlOrHost,
+                                    username = primaryRouter.username,
+                                    password = primaryRouter.password,
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                )
+                                _enterpriseConnectorState.value = uSnap
+                                if (uSnap.error == null) {
+                                    repo.markRouterDataAvailable(true)
+                                    repo.fuseRouterLeases(leases)
+                                }
+                            }
+                            RouterConnectorType.OPENWRT_SSH -> {
+                                val (owSnap, leases) = EnterpriseConnectors.fetchOpenWrtSnapshot(
+                                    host = primaryRouter.urlOrHost,
+                                    port = primaryRouter.port,
+                                    username = primaryRouter.username,
+                                    password = primaryRouter.password
+                                )
+                                _enterpriseConnectorState.value = owSnap
+                                if (owSnap.error == null) {
+                                    repo.markRouterDataAvailable(true)
+                                    repo.fuseRouterLeases(leases)
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+
+                // 5. Cross-layer correlation
+                val corr = repo.recomputeCorrelation()
+                val aiCfg = repo.aiConfig.value
+                val autoFixOn = repo.aiAutoObserver.value.aiAutoFixSafeEnabled
+
+                if (!aiCfg.isConfigured) {
+                    _autopilotProgress.value = 1f
+                    val fallback = AiUserReportParser.buildLocalFallbackUserReport(
+                        userRequest = cleanRequest,
+                        localNet = repo.localNetwork.value,
+                        wan = repo.wanTelemetry.value,
+                        devices = repo.devices.value,
+                        wifiScan = repo.wifiScan.value,
+                        correlation = corr
+                    )
+                    repo.updateFinalUserReport(fallback)
+                    _fullSweepStatus.value = "Đã hoàn tất kiểm tra mạng (hãy cài API Key AI để AI xử lý sâu hơn)"
+                    postToast("Đã kiểm tra xong toàn bộ mạng!")
+                    return@launch
+                }
+
+                // 6. AI Plain-Language Deep Analysis
+                _aiBusy.value = true
+                _autopilotProgress.value = 0.84f
+                _fullSweepStatus.value = "AI đang phân tích lỗi, chuẩn bị cách xử lý dễ hiểu nhất..."
+                val riskyPkts = repo.packets.value.filter {
+                    it.action != PacketAction.ALLOWED ||
+                        it.risk.weight >= RiskLevel.MEDIUM.weight ||
+                        it.protocol == PacketProtocol.SYSLOG
+                }
+                val redacted = AiNetworkAnalyzer.buildRedactedSnapshot(
+                    siteName = repo.activeSite()?.name.orEmpty(),
+                    localNet = repo.localNetwork.value,
+                    wan = repo.wanTelemetry.value,
+                    wifiScan = repo.wifiScan.value,
+                    roamingHistory = repo.roamingHistory.value,
+                    correlation = corr,
+                    devices = repo.devices.value,
+                    alerts = repo.alerts.value,
+                    dlpStats = repo.dlpStats.value,
+                    recentRiskyPackets = riskyPkts,
+                    pingTargets = repo.pingTargets.value,
+                    mikrotikRest = _mikrotikRestState.value,
+                    mikrotikBinary = _mikrotikState.value,
+                    enterpriseConnector = _enterpriseConnectorState.value,
+                    savedRouters = repo.routers.value
+                )
+
+                val plainPrompt = AiUserReportParser.buildPlainUserQuestion(cleanRequest, autoFixOn)
+                val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
+                    config = aiCfg,
+                    mode = AiAnalysisMode.USER_FRIENDLY_AUTOPILOT,
+                    snapshotText = redacted,
+                    history = emptyList(),
+                    customQuestion = plainPrompt
+                )
+
+                if (aiRes.success) {
+                    // 7. Safe Automatic Execution (when enabled) — only SAFE actions + local DPI rules!
+                    val autoFixedLog = mutableListOf<String>()
+                    val (safeAutoActions, remainingActions) = AiUserReportParser.extractAllSafeAutoActions(aiRes.content)
+                    val pendingActionsList = remainingActions.toMutableList()
+                    val pendingRulesList = aiRes.suggestedRules.toMutableList()
+
+                    if (autoFixOn) {
+                        _autopilotProgress.value = 0.93f
+                        _fullSweepStatus.value = "AI đang tự động xử lý các lỗi an toàn giúp bạn..."
+                        // Auto-apply local DPI firewall rules cleanly
+                        for (rule in aiRes.suggestedRules) {
+                            repo.addFirewallRule(rule.type, rule.value, "[AI Tự xử lý] ${rule.reason}")
+                            autoFixedLog += "Đã tự động bật chặn ${rule.value} (${rule.reason})"
+                        }
+                        pendingRulesList.clear()
+
+                        // Auto-apply SAFE router actions if target router is available
+                        for (act in safeAutoActions) {
+                            if (act.target == RouterCommandTarget.LOCAL_DPI_RULE || primaryRouter != null) {
+                                val execRes = RouterAutomationEngine.executeAction(
+                                    cmd = act,
+                                    router = primaryRouter,
+                                    onApplyLocalDpiRule = { type, v, desc -> repo.addFirewallRule(type, v, desc) }
+                                )
+                                execRes.fold(
+                                    onSuccess = { out ->
+                                        val friendly = AiUserReportParser.toPlainVietnameseActionLabel(act)
+                                        autoFixedLog += "Đã tự động thực hiện: $friendly"
+                                        repo.addRouterExecutionLog(
+                                            routerName = primaryRouter?.name ?: "Tường lửa máy",
+                                            commandSummary = "[AI Tự sửa] $friendly",
+                                            success = true,
+                                            output = out,
+                                            rollbackHint = act.rollbackHint
+                                        )
+                                    },
+                                    onFailure = {
+                                        // If router unreachable/error, move cleanly to pendingActions so user can retry!
+                                        pendingActionsList.add(0, act)
+                                    }
+                                )
+                            } else {
+                                pendingActionsList.add(0, act)
+                            }
+                        }
+                    } else {
+                        pendingActionsList.addAll(0, safeAutoActions)
+                    }
+
+                    val fallbackStatus = when {
+                        corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.healthScore < 55 -> SimpleHealthStatus.NGUY_HIEM
+                        corr.findings.isNotEmpty() || corr.healthScore < 85 -> SimpleHealthStatus.CAN_CHU_Y
+                        else -> SimpleHealthStatus.AN_TOAN
+                    }
+
+                    val finalReport = AiUserReportParser.parseFinalUserReport(
+                        aiText = aiRes.content,
+                        userRequest = cleanRequest,
+                        modelUsed = aiRes.modelUsed,
+                        autoFixedItems = autoFixedLog,
+                        pendingActions = pendingActionsList,
+                        pendingRules = pendingRulesList,
+                        devicesChecked = repo.devices.value.size,
+                        wifiApsChecked = repo.wifiScan.value.accessPoints.size,
+                        fallbackStatus = fallbackStatus
+                    )
+                    repo.updateFinalUserReport(finalReport)
+
+                    // Sync also to Executive Verdict & IT AI history
+                    val mappedSev = when (finalReport.status) {
+                        SimpleHealthStatus.NGUY_HIEM -> AlertSeverity.CRITICAL
+                        SimpleHealthStatus.CAN_CHU_Y -> AlertSeverity.WARNING
+                        SimpleHealthStatus.AN_TOAN -> AlertSeverity.INFO
+                    }
+                    repo.updateAiExecutiveVerdict(
+                        AiExecutiveVerdict(
+                            generatedAtMs = finalReport.generatedAtMs,
+                            severity = mappedSev,
+                            headline = finalReport.headline,
+                            summary = finalReport.plainSummary,
+                            immediateAction = finalReport.foundIssues.firstOrNull()?.howToFix
+                                ?: finalReport.bestAdvice.firstOrNull()
+                                ?: "Mạng ổn định, không cần thao tác thêm.",
+                            modelUsed = aiRes.modelUsed,
+                            suggestedRules = pendingRulesList,
+                            suggestedRouterActions = pendingActionsList
+                        )
+                    )
+                    repo.appendAiMessage(role = "user", content = cleanRequest, modeLabel = "Trợ lý AI")
+                    repo.appendAiMessage(
+                        role = "assistant",
+                        content = "**${finalReport.headline}**\n\n${finalReport.plainSummary}\n\n${finalReport.technicalReport}",
+                        modeLabel = "AI Tự xử lý • ${aiRes.latencyMs}ms",
+                        modelUsed = aiRes.modelUsed,
+                        suggestedRules = pendingRulesList,
+                        suggestedRouterActions = pendingActionsList
+                    )
+
+                    if (finalReport.status == SimpleHealthStatus.NGUY_HIEM) {
+                        BackgroundWatchdogService.postAlertNotification(
+                            getApplication(),
+                            "Cảnh báo Mạng: ${finalReport.headline}",
+                            finalReport.foundIssues.firstOrNull()?.howToFix ?: finalReport.plainSummary
+                        )
+                    }
+                    _autopilotProgress.value = 1f
+                    _fullSweepStatus.value = "Hoàn tất! Đã kiểm tra xong toàn bộ mạng."
+                    postToast(finalReport.headline)
+                } else {
+                    val fallback = AiUserReportParser.buildLocalFallbackUserReport(
+                        userRequest = cleanRequest,
+                        localNet = repo.localNetwork.value,
+                        wan = repo.wanTelemetry.value,
+                        devices = repo.devices.value,
+                        wifiScan = repo.wifiScan.value,
+                        correlation = corr
+                    ).copy(
+                        plainSummary = "Đã quét xong toàn bộ thiết bị trên máy, nhưng không gọi được máy chủ AI (${aiRes.error}). Dưới đây là kết quả kiểm tra trực tiếp:"
+                    )
+                    repo.updateFinalUserReport(fallback)
+                    _fullSweepStatus.value = "Không gọi được AI (${aiRes.error}) — đã hiển thị kết quả quét trực tiếp"
+                    postToast("AI tạm lỗi: ${aiRes.error}")
+                }
+            } finally {
+                _isScanningLan.value = false
+                _aiBusy.value = false
+                _fullSweepBusy.value = false
+            }
+        }
     }
 
     fun runFull360SweepAndAiObserve(triggerAi: Boolean = true) {

@@ -644,11 +644,11 @@ fun HyperSegmentedTabs(
 }
 
 enum class MainNavTab(val label: String, val icon: ImageVector) {
+    AI_SOC("Trợ lý AI", Icons.Rounded.AutoAwesome),
     DASHBOARD("Tổng quan", Icons.Rounded.Dashboard),
     DEVICES("Thiết bị", Icons.Rounded.Devices),
-    PACKETS("Gói tin", Icons.Rounded.Shield),
-    AI_SOC("AI SOC", Icons.Rounded.AutoAwesome),
-    WAN_TOOLS("WAN / IT", Icons.Rounded.Terminal)
+    PACKETS("Bảo vệ", Icons.Rounded.Shield),
+    WAN_TOOLS("Cài đặt", Icons.Rounded.Tune)
 }
 
 @Composable
