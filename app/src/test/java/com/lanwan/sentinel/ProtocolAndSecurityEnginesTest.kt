@@ -418,6 +418,126 @@ class ProtocolAndSecurityEnginesTest {
     }
 
     @Test
+    fun adversarialMalformedPacketAndProtocolFuzzing() {
+        // 1. Truncated / corrupt IPv4, TCP, UDP packets must return null safely without throwing
+        assertNull(PacketCodec.parseIpv4(ByteArray(0)))
+        assertNull(PacketCodec.parseIpv4(ByteArray(19)))
+        assertNull(PacketCodec.parseIpv4(byteArrayOf(0x60, 0, 0, 20) + ByteArray(16))) // IPv6 version=6
+        assertNull(PacketCodec.parseIpv4(byteArrayOf(0x40, 0, 0, 20) + ByteArray(16))) // IHL=0 invalid
+        assertNull(PacketCodec.parseIpv4(byteArrayOf(0x4F, 0, 0, 20) + ByteArray(16))) // IHL=60 > totalLen=20
+
+        val validIp = PacketCodec.parseIpv4(
+            PacketCodec.buildIpv4UdpPacket(byteArrayOf(10, 0, 0, 1), 1000, byteArrayOf(8, 8, 8, 8), 53, byteArrayOf(1))
+        )!!
+        assertNull(PacketCodec.parseTcp(ByteArray(25), validIp)) // payload too short for TCP
+
+        // 2. Infinite DNS pointer compression loop (0xC0 0x0C pointing back to offset 12!) must NOT hang or crash
+        val dnsLoop = ByteArray(20)
+        PacketCodec.writeU16(dnsLoop, 0, 0xABCD)
+        PacketCodec.writeU16(dnsLoop, 4, 1) // QDCOUNT=1
+        dnsLoop[12] = 0xC0.toByte()
+        dnsLoop[13] = 0x0C.toByte()
+        // Should terminate cleanly due to guard <= 64
+        DpiInspector.parseDnsPacket(dnsLoop)
+
+        // 3. Truncated / hostile TLS record
+        assertNull(DpiInspector.extractTlsSni(byteArrayOf(0x16, 0x03, 0x01, 0x7F, 0xFF.toByte()) + ByteArray(45)))
+
+        // 4. Truncated / corrupt SNMP BER response
+        assertTrue(SnmpClient.decodeSnmpResponse(byteArrayOf(0x30, 0x82.toByte(), 0xFF.toByte(), 0xFF.toByte())).isEmpty())
+        assertTrue(SnmpClient.decodeSnmpResponse(ByteArray(0)).isEmpty())
+
+        // 5. Bogus NetFlow v5 count=65535 on 30-byte packet must not throw ArrayIndexOutOfBounds
+        val bogusNf = ByteArray(30)
+        PacketCodec.writeU16(bogusNf, 0, 5)
+        PacketCodec.writeU16(bogusNf, 2, 65535)
+        assertTrue(TelemetryParsers.parseNetFlowV5(bogusNf).isEmpty())
+
+        // 6. MikroTik truncated stream
+        assertEquals(-1, MikroTikApiClient.decodeLength(ByteArrayInputStream(ByteArray(0))))
+    }
+
+    @Test
+    fun wifiDuplicateBssidDeduplicationAndOtaValidation() {
+        val dupAps = listOf(
+            WifiApRecord("Corp", "AA:BB:CC:DD:EE:01", "Cisco", -72, 2412, 1, "2.4 GHz", 20, "[WPA2]", "WPA2-PSK", false),
+            WifiApRecord("Corp", "AA:BB:CC:DD:EE:01", "Cisco", -54, 2412, 1, "2.4 GHz", 20, "[WPA2]", "WPA2-PSK", false),
+            WifiApRecord("Guest", "AA:BB:CC:DD:EE:02", "Cisco", -66, 5180, 36, "5 GHz", 80, "[ESS]", "OPEN", true)
+        )
+        val deduped = WifiSpectrumAnalyzer.deduplicateAccessPoints(dupAps)
+        assertEquals(2, deduped.size)
+        assertEquals(-54, deduped.first { it.bssid == "AA:BB:CC:DD:EE:01" }.rssiDbm)
+
+        // OTA manifest URL enforcement
+        val manifest = OtaUpdater.parseUpdateManifest(
+            """{"versionCode":6,"versionName":"1.5.0","apkUrl":"https://soc.tuannguyenminh.com/downloads/NetSentinelOS.apk","sha256":"deadbeef"}"""
+        )
+        assertTrue(SecurityConfigValidator.validateHttpsUrl(manifest.apkUrl).ok)
+        assertFalse(SecurityConfigValidator.validateHttpsUrl("http://soc.tuannguyenminh.com/downloads/NetSentinelOS.apk").ok)
+    }
+
+    @Test
+    fun bidirectionalEndToEndPipelineMatrix() {
+        // FORWARD: LAN Asset -> Router Fusion -> DPI Exfil & Tunneling -> Correlation -> AI Rules -> Firewall Block
+        val rawDevice = NetworkDevice(
+            ip = "192.168.10.88",
+            mac = "",
+            riskLevel = RiskLevel.HIGH,
+            openPorts = listOf(PortFinding(554, "TCP", "RTSP Camera", risk = RiskLevel.HIGH))
+        )
+        val (fusedDevs, fusedCnt) = ThreatCorrelationEngine.fuseRouterLeasesIntoDevices(
+            listOf(rawDevice),
+            listOf(DhcpLeaseEntry("192.168.10.88", "44:19:B6:11:22:33", "CAM-GATE-1", "bound")),
+            "192.168.10.1"
+        )
+        assertEquals(1, fusedCnt)
+
+        val suspiciousDns = DnsWhoisSubnetTools.buildDnsQueryPacket("x9k2m8p4q1w7e3r5t6y8u2i4o6a1s3d5f7g9.c2-drop.invalid", 16)
+        val dpiVerdict = DpiInspector.inspect(PacketCodec.PROTO_UDP, "192.168.10.88", 53000, "8.8.8.8", 53, suspiciousDns)
+        assertEquals(RiskLevel.HIGH, dpiVerdict.risk)
+
+        val outPkt = PacketRecord(
+            id = 99L,
+            protocol = dpiVerdict.protocol,
+            direction = TrafficDirection.OUTBOUND,
+            srcIp = "192.168.10.88",
+            srcPort = 53000,
+            dstIp = "45.33.32.156",
+            dstPort = 443,
+            sizeBytes = 2048,
+            hostOrSni = dpiVerdict.hostOrSni
+        )
+        val corr = ThreatCorrelationEngine.correlate(
+            localNet = LocalNetworkSnapshot(isConnected = true, localIp = "192.168.10.5", gatewayIp = "192.168.10.1"),
+            wan = WanTelemetry(publicIp = "203.0.113.9", dnsIntegrityOk = true),
+            wifiScan = WifiScanSnapshot(),
+            devices = fusedDevs,
+            alerts = emptyList(),
+            packets = listOf(outPkt),
+            dlpStats = emptyList(),
+            pingTargets = emptyList(),
+            activeSite = null,
+            fusedFromRouterCount = fusedCnt
+        )
+        assertEquals(1, corr.exposedOutboundCount)
+
+        // REVERSE: VPS Policy + AI Rule -> DPI Firewall blocks the exact destination IP & Domain immediately
+        val vpsPolicies = VpsSyncClient.parsePolicyRules(
+            """{"rules":[{"type":"BLOCK_DOMAIN","value":"*.c2-drop.invalid","reason":"VPS SOC Block"}]}"""
+        )
+        val aiRules = AiNetworkAnalyzer.extractSuggestedRules(
+            "Khuyến nghị chặn ngay: [RULE:BLOCK_IP|45.33.32.156|Camera đẩy dữ liệu ra WAN trái phép]"
+        )
+        val activeFwRules = (vpsPolicies + aiRules).mapIndexed { i, r ->
+            FirewallRule("fw-$i", r.type, r.value, enabled = true, description = r.reason)
+        }
+        val fwEngine = FirewallDlpEngine()
+        assertTrue(fwEngine.evaluateRules(activeFwRules, "8.8.8.8", 53, dpiVerdict.hostOrSni).blocked)
+        assertTrue(fwEngine.evaluateRules(activeFwRules, "45.33.32.156", 443, "").blocked)
+        assertFalse(fwEngine.evaluateRules(activeFwRules, "1.1.1.1", 443, "google.com").blocked)
+    }
+
+    @Test
     fun wifiSpectrumChannelOverlapAndConfigDiff() {
         assertEquals("2.4 GHz" to 6, WifiSpectrumAnalyzer.frequencyToBandAndChannel(2437))
         assertEquals("5 GHz" to 36, WifiSpectrumAnalyzer.frequencyToBandAndChannel(5180))

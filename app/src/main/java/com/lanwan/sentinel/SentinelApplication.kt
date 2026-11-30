@@ -5,6 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import com.lanwan.sentinel.data.SentinelRepository
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class SentinelApplication : Application() {
 
@@ -14,8 +20,32 @@ class SentinelApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        installCrashGuard()
         repository = SentinelRepository(applicationContext)
         runCatching { createNotificationChannels() }
+    }
+
+    private fun installCrashGuard() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+                val report = "Time: $stamp\nVersion: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\nThread: ${thread.name}\n\n${sw.toString().take(4000)}"
+                File(filesDir, CRASH_LOG_FILE).writeText(report)
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    fun readLastCrashReport(): String? = runCatching {
+        val f = File(filesDir, CRASH_LOG_FILE)
+        if (f.exists()) f.readText().takeIf { it.isNotBlank() } else null
+    }.getOrNull()
+
+    fun clearLastCrashReport() {
+        runCatching { File(filesDir, CRASH_LOG_FILE).delete() }
     }
 
     private fun createNotificationChannels() {
@@ -43,6 +73,7 @@ class SentinelApplication : Application() {
     companion object {
         const val CHANNEL_SHIELD = "netsentinel_shield"
         const val CHANNEL_ALERTS = "netsentinel_alerts"
+        private const val CRASH_LOG_FILE = "last_crash.txt"
 
         @Volatile
         lateinit var instance: SentinelApplication

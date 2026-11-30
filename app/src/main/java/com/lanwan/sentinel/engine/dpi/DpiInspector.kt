@@ -2,6 +2,7 @@ package com.lanwan.sentinel.engine.dpi
 
 import com.lanwan.sentinel.model.PacketProtocol
 import com.lanwan.sentinel.model.RiskLevel
+import java.util.Locale
 import kotlin.math.ln
 
 /**
@@ -91,7 +92,7 @@ object DpiInspector {
             if (dns != null && dns.qName.isNotBlank()) {
                 val risk = if (dns.suspectedTunneling) RiskLevel.HIGH else RiskLevel.SAFE
                 val reason = if (dns.suspectedTunneling) {
-                    "Nghi DNS Tunneling / tuồn dữ liệu (Entropy=${String.format("%.2f", dns.subdomainEntropy)}, label dài)"
+                    "Nghi DNS Tunneling / tuồn dữ liệu (Entropy=${String.format(Locale.US, "%.2f", dns.subdomainEntropy)}, label dài)"
                 } else ""
                 val summary = if (dns.isResponse) {
                     "DNS Ans ${dns.qTypeName} ${dns.qName} -> ${dns.answerIps.joinToString().ifBlank { "OK" }}"

@@ -5,7 +5,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -191,7 +193,7 @@ private fun LanAssetsTab(
                 }
             }
         } else {
-            items(filtered, key = { it.uniqueKey }) { device ->
+            items(filtered, key = { "${it.uniqueKey}_${it.ip}" }) { device ->
                 DeviceListCard(device = device, onClick = { onSelectDevice(device.ip) })
             }
         }
@@ -574,7 +576,7 @@ private fun WifiSpectrumTab(vm: MainViewModel) {
             }
         }
 
-        items(scan.accessPoints, key = { it.bssid.ifBlank { "${it.ssid}_${it.frequencyMhz}" } }) { ap ->
+        itemsIndexed(scan.accessPoints, key = { idx, ap -> "${idx}_${ap.bssid}_${ap.frequencyMhz}" }) { _, ap ->
             val rssiColor = when {
                 ap.rssiDbm >= -60 -> HyperColors.HyperEmerald
                 ap.rssiDbm >= -75 -> HyperColors.HyperBlue
@@ -628,7 +630,10 @@ private fun AddRouterProfileDialog(
         onDismissRequest = onDismiss,
         title = { Text("Thêm Router vào Keystore Vault", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Tên Router") }, singleLine = true)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),

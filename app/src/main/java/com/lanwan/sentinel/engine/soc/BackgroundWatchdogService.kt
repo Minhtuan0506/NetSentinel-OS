@@ -5,8 +5,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
@@ -45,7 +48,15 @@ class BackgroundWatchdogService : Service() {
     private fun startWatchdog() {
         if (loopJob?.isActive == true) return
         val repo = SentinelApplication.instance.repository
-        startForeground(NOTIFICATION_ID, buildForegroundNotification("Đang giám sát LAN/WAN & chống xâm nhập 24/7"))
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else 0
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            buildForegroundNotification("Đang giám sát LAN/WAN & chống xâm nhập 24/7"),
+            fgsType
+        )
         repo.setWatchdogRunning(true)
 
         loopJob = scope.launch {

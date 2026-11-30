@@ -3,9 +3,11 @@ package com.lanwan.sentinel
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -157,8 +159,9 @@ private fun NetSentinelRoot(
     }
 
     LaunchedEffect(toastMsg) {
-        if (toastMsg != null) {
-            snackbarHostState.showSnackbar(toastMsg!!)
+        val currentMsg = toastMsg
+        if (currentMsg != null) {
+            snackbarHostState.showSnackbar(currentMsg)
             vm.consumeToast()
         }
     }
@@ -200,6 +203,15 @@ private fun NetSentinelRoot(
 
     fun installDownloadedApk(apkFile: File) {
         try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.packageManager.canRequestPackageInstalls()) {
+                vm.postToast("Hãy bật 'Cho phép cài từ nguồn này' cho NetSentinel OS rồi bấm Cập nhật lại!")
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${ctx.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(permIntent)
+                return
+            }
             val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
@@ -211,9 +223,10 @@ private fun NetSentinelRoot(
         }
     }
 
-    if (selectedDeviceIp != null) {
+    val activeDeviceIp = selectedDeviceIp
+    if (activeDeviceIp != null) {
         DeviceDetailScreen(
-            deviceIp = selectedDeviceIp!!,
+            deviceIp = activeDeviceIp,
             vm = vm,
             onBack = { selectedDeviceIp = null }
         )

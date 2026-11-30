@@ -3,6 +3,7 @@ package com.lanwan.sentinel.engine.soc
 import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.*
+import java.util.Locale
 
 /**
  * Cross-Layer Enterprise Threat Correlation & Asset Fusion Engine.
@@ -222,7 +223,9 @@ object ThreatCorrelationEngine {
                 id = "corr-wan-sla",
                 severity = AlertSeverity.WARNING,
                 title = "Chất lượng đường truyền LAN/WAN suy giảm (${degradedTargets.size} mục tiêu)",
-                detail = degradedTargets.joinToString(" • ") { "${it.label}: Loss ${String.format("%.1f", it.lossPercent)}%, Jitter ${String.format("%.1f", it.jitterMs)}ms" },
+                detail = degradedTargets.joinToString(" • ") {
+                    "${it.label}: Loss ${String.format(Locale.US, "%.1f", it.lossPercent)}%, Jitter ${String.format(Locale.US, "%.1f", it.jitterMs)}ms"
+                },
                 recommendedAction = "Chạy Traceroute xác định hop nghẽn cổ chai và kiểm tra tải CPU/Interface trên Router chính."
             )
         }

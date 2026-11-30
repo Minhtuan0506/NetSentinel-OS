@@ -9,6 +9,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 /**
  * NetSentinel OS v1.2 Superior OpenAI-Compatible AI SOC Engine.
@@ -360,7 +361,7 @@ object AiNetworkAnalyzer {
         sb.appendLine("Site/Công ty: ${siteName.ifBlank { "Mặc định" }} | Điểm Tương quan SOC: ${correlation.healthScore}/100 (${correlation.threatLevelLabel})")
         sb.appendLine("LAN: transport=${localNet.transportType}, ip=${localNet.localIp}, cidr=${localNet.subnetCidr}, gw=${localNet.gatewayIp} (mac=${localNet.gatewayMac.ifBlank { "chưa xác định từ Android" }}), dns=${localNet.dnsServers.joinToString()}")
         sb.appendLine("Wi-Fi kết nối: ssid=${localNet.wifiSsid.ifBlank { "N/A" }}, bssid=${localNet.wifiBssid.ifBlank { "N/A" }}, rssi=${localNet.rssiDbm}dBm, speed=${localNet.linkSpeedMbps}Mbps, freq=${localNet.frequencyMhz}MHz")
-        sb.appendLine("WAN: publicIp=${wan.publicIp}, isp=${wan.isp} (${wan.asn}), geo=${wan.city}/${wan.country}, dnsIntegrity=${wan.dnsIntegrityOk} (${wan.dnsIntegrityNote}), down=${String.format("%.1f", wan.downloadMbps)}Mbps, up=${String.format("%.1f", wan.uploadMbps)}Mbps")
+        sb.appendLine("WAN: publicIp=${wan.publicIp}, isp=${wan.isp} (${wan.asn}), geo=${wan.city}/${wan.country}, dnsIntegrity=${wan.dnsIntegrityOk} (${wan.dnsIntegrityNote}), down=${String.format(Locale.US, "%.1f", wan.downloadMbps)}Mbps, up=${String.format(Locale.US, "%.1f", wan.uploadMbps)}Mbps")
 
         if (correlation.findings.isNotEmpty()) {
             sb.appendLine("\n[KẾT QUẢ TƯƠNG QUAN ĐA TẦNG (CORRELATION ENGINE)]")
@@ -372,7 +373,7 @@ object AiNetworkAnalyzer {
         if (pingTargets.isNotEmpty()) {
             sb.appendLine("\n[WAN/LAN SLA PING]")
             pingTargets.forEach { t ->
-                sb.appendLine("- ${t.label} (${t.host}): last=${t.lastRttMs}ms avg=${String.format("%.1f", t.avgRttMs)}ms jitter=${String.format("%.1f", t.jitterMs)}ms loss=${String.format("%.1f", t.lossPercent)}%")
+                sb.appendLine("- ${t.label} (${t.host}): last=${t.lastRttMs}ms avg=${String.format(Locale.US, "%.1f", t.avgRttMs)}ms jitter=${String.format(Locale.US, "%.1f", t.jitterMs)}ms loss=${String.format(Locale.US, "%.1f", t.lossPercent)}%")
             }
         }
 

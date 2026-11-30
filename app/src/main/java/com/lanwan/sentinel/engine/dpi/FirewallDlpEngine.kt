@@ -3,6 +3,7 @@ package com.lanwan.sentinel.engine.dpi
 import com.lanwan.sentinel.model.DlpDestinationStat
 import com.lanwan.sentinel.model.FirewallRule
 import com.lanwan.sentinel.model.RuleType
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -91,9 +92,9 @@ class FirewallDlpEngine {
                 stat.alerted = true
                 val mb = stat.bytesOut.toDouble() / (1024.0 * 1024.0)
                 val why = if (stat.bytesOut >= thresholdBytes) {
-                    "Vượt ngưỡng DLP ${thresholdMb}MB gửi ra ngoài (${String.format("%.2f", mb)} MB tới ${stat.destination})"
+                    "Vượt ngưỡng DLP ${thresholdMb}MB gửi ra ngoài (${String.format(Locale.US, "%.2f", mb)} MB tới ${stat.destination})"
                 } else {
-                    "Tỷ lệ đẩy dữ liệu ra WAN bất thường (${String.format("%.2f", mb)} MB out vs ${stat.bytesIn / 1024} KB in tới ${stat.destination})"
+                    "Tỷ lệ đẩy dữ liệu ra WAN bất thường (${String.format(Locale.US, "%.2f", mb)} MB out vs ${stat.bytesIn / 1024} KB in tới ${stat.destination})"
                 }
                 return DlpEvent(stat.destination, dstIp, stat.bytesOut, why)
             }

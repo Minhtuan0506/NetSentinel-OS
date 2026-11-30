@@ -112,8 +112,15 @@ class CredentialVault(private val context: Context) {
     private val deviceCredsFile: File get() = File(context.noBackupFilesDir, "device-creds.enc")
     private val vpsFile: File get() = File(context.noBackupFilesDir, "vps-sync.enc")
 
-    private fun getOrCreateMasterKey(): SecretKey {
+    @Volatile
+    var lastVaultError: String? = null
+        private set
+
+    private fun getOrCreateMasterKey(forceRecreate: Boolean = false): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (forceRecreate && ks.containsAlias(KEY_ALIAS)) {
+            runCatching { ks.deleteEntry(KEY_ALIAS) }
+        }
         val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
 
@@ -132,7 +139,23 @@ class CredentialVault(private val context: Context) {
     }
 
     private fun encryptAndWrite(file: File, plaintext: String) {
-        val key = getOrCreateMasterKey()
+        try {
+            doEncryptAndWrite(file, plaintext, forceRecreate = false)
+            lastVaultError = null
+        } catch (firstErr: Exception) {
+            // Auto-recover if OEM lock-screen reset invalidated the Keystore key
+            try {
+                doEncryptAndWrite(file, plaintext, forceRecreate = true)
+                lastVaultError = null
+            } catch (secondErr: Exception) {
+                lastVaultError = secondErr.message ?: firstErr.message ?: "Lỗi mã hóa Keystore"
+                throw secondErr
+            }
+        }
+    }
+
+    private fun doEncryptAndWrite(file: File, plaintext: String, forceRecreate: Boolean) {
+        val key = getOrCreateMasterKey(forceRecreate)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv // 12 bytes

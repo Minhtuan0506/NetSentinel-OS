@@ -86,13 +86,14 @@ object WifiSpectrumAnalyzer {
                     isInsecure = insecure,
                     isCurrentAp = currentBssid.isNotBlank() && bssid.equals(currentBssid, ignoreCase = true)
                 )
-            }.sortedByDescending { it.rssiDbm }
+            }
+            val dedupedAps = deduplicateAccessPoints(aps)
 
-            val analysis = analyzeChannelOverlap(aps)
+            val analysis = analyzeChannelOverlap(dedupedAps)
             val note = when {
-                aps.isEmpty() -> "Android trả về 0 AP (kiểm tra đã bật Wi-Fi và Dịch vụ Vị trí/GPS trên máy chưa)."
-                !triggerAccepted -> "Đang hiển thị dữ liệu Wi-Fi cache từ Android (bị giới hạn tần suất quét 4 lần/2 phút) — ${aps.size} AP."
-                else -> "Quét trực tiếp thành công: ${aps.size} AP (${aps.count { it.isInsecure }} AP bảo mật yếu/Mở)."
+                dedupedAps.isEmpty() -> "Android trả về 0 AP (kiểm tra đã bật Wi-Fi và Dịch vụ Vị trí/GPS trên máy chưa)."
+                !triggerAccepted -> "Đang hiển thị dữ liệu Wi-Fi cache từ Android (bị giới hạn tần suất quét 4 lần/2 phút) — ${dedupedAps.size} AP."
+                else -> "Quét trực tiếp thành công: ${dedupedAps.size} AP (${dedupedAps.count { it.isInsecure }} AP bảo mật yếu/Mở)."
             }
 
             WifiScanSnapshot(
@@ -100,12 +101,27 @@ object WifiSpectrumAnalyzer {
                 isStaleWarning = !triggerAccepted,
                 permissionGranted = true,
                 statusNote = note,
-                accessPoints = aps,
+                accessPoints = dedupedAps,
                 congestion = analysis.first,
                 recommended24Channel = analysis.second,
                 recommended5Channel = analysis.third
             )
         }
+
+    /**
+     * Deduplicates repeated BSSID beacons returned by Android WifiManager, keeping the strongest RSSI entry.
+     * Prevents Compose LazyColumn duplicate-key crashes on mesh/multi-beacon environments.
+     */
+    fun deduplicateAccessPoints(raw: List<WifiApRecord>): List<WifiApRecord> {
+        val byKey = LinkedHashMap<String, WifiApRecord>()
+        for (ap in raw.sortedByDescending { it.rssiDbm }) {
+            val k = ap.bssid.ifBlank { "${ap.ssid}_${ap.frequencyMhz}_${ap.channel}" }
+            if (!byKey.containsKey(k)) {
+                byKey[k] = ap
+            }
+        }
+        return byKey.values.toList()
+    }
 
     fun frequencyToBandAndChannel(freqMhz: Int): Pair<String, Int> = when {
         freqMhz == 2484 -> "2.4 GHz" to 14

@@ -113,7 +113,8 @@ private fun AiAnalysisChatTab(
                     HyperBadge("${devices.size} Thiết bị", HyperColors.HyperBlue)
                     HyperBadge("${wifiScan.accessPoints.size} Wi-Fi AP", HyperColors.HyperCyan)
                     HyperBadge("${alerts.size} Cảnh báo IDS", if (alerts.isNotEmpty()) HyperColors.HyperCrimson else HyperColors.HyperEmerald)
-                    if (mtRest != null && mtRest!!.error == null) {
+                    val restSnap = mtRest
+                    if (restSnap != null && restSnap.error == null) {
                         HyperBadge("Có Log RouterOS", HyperColors.HyperIndigo)
                     }
                 }
@@ -545,13 +546,14 @@ private fun AiSettingsAndVaultTab(
                         Text(otaStatus, color = p.textSecondary, fontSize = 11.5.sp)
                     }
                     Spacer(Modifier.width(8.dp))
-                    if (otaUpdate != null) {
+                    val pendingOta = otaUpdate
+                    if (pendingOta != null) {
                         Button(
                             onClick = { vm.downloadAndInstallOta(onInstallApk) },
                             enabled = !otaBusy,
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Text(if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cài v${otaUpdate!!.versionName}", fontSize = 11.5.sp)
+                            Text(if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cài v${pendingOta.versionName}", fontSize = 11.5.sp)
                         }
                     } else {
                         FilledTonalButton(

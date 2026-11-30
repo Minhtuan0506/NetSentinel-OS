@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -215,7 +216,10 @@ private fun LivePacketsTab(
             onDismissRequest = { inspectedPacket = null },
             title = { Text("Phân tích Gói tin #${pkt.id} (${pkt.protocol.name})", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text("Nguồn: ${pkt.srcIp}:${pkt.srcPort}", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                     Text("Đích:  ${pkt.dstIp}:${pkt.dstPort}", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                     Text("Hướng: ${pkt.direction.name} • TTL: ${pkt.ttl} • Kích thước: ${pkt.sizeBytes}B", fontSize = 12.sp)

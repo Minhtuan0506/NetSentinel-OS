@@ -18,11 +18,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.RiskLevel
 import com.lanwan.sentinel.model.VpnInspectionMode
@@ -41,6 +44,8 @@ fun DashboardScreen(
     onInstallApk: (java.io.File) -> Unit
 ) {
     val p = LocalHyperPalette.current
+    val clipboard = LocalClipboardManager.current
+    var lastCrashLog by remember { mutableStateOf(SentinelApplication.instance.readLastCrashReport()) }
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
     val otaProgress by vm.otaDownloadProgress.collectAsState()
@@ -85,6 +90,31 @@ fun DashboardScreen(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // -1. CrashGuard Recovery Banner if an uncaught exception occurred in prior session
+        lastCrashLog?.let { crashText ->
+            item {
+                HyperCard(padding = 14.dp) {
+                    Text("CrashGuard: Ghi nhận sự cố phiên trước", color = HyperColors.HyperCrimson, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Text(crashText.take(360), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, maxLines = 6)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(crashText))
+                                vm.postToast("Đã copy Crash Log vào Clipboard")
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("Copy Crash Log", fontSize = 11.5.sp) }
+                        TextButton(onClick = {
+                            SentinelApplication.instance.clearLastCrashReport()
+                            lastCrashLog = null
+                        }) { Text("Ẩn báo cáo", fontSize = 11.5.sp) }
+                    }
+                }
+            }
+        }
+
         // 0. OTA Online Update Available Banner
         otaUpdate?.let { upd ->
             item {
@@ -347,11 +377,12 @@ fun DashboardScreen(
         }
 
         // Quick PCAP Export Banner if file recorded
-        if (lastPcapPath != null && !pcapRecording) {
+        val readyPcap = lastPcapPath
+        if (readyPcap != null && !pcapRecording) {
             item {
                 HyperCard(
                     padding = 12.dp,
-                    onClick = { onShareFile(lastPcapPath!!) }
+                    onClick = { onShareFile(readyPcap) }
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -366,7 +397,7 @@ fun DashboardScreen(
                             Icon(Icons.Rounded.FileDownload, null, tint = HyperColors.HyperBlue)
                             Column {
                                 Text("Bản ghi PCAP sẵn sàng (Mở bằng Wireshark)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Text(lastPcapPath!!.substringAfterLast("/"), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                                Text(readyPcap.substringAfterLast("/"), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                             }
                         }
                         HyperBadge("Xuất / Share", HyperColors.HyperBlue)

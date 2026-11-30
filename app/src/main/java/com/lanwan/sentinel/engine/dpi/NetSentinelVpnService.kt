@@ -3,10 +3,13 @@ package com.lanwan.sentinel.engine.dpi
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.model.*
@@ -105,7 +108,10 @@ class NetSentinelVpnService : VpnService() {
         val repo = SentinelApplication.instance.repository
         val mode = repo.vpnMode.value
 
-        startForeground(NOTIFICATION_ID, buildNotification(mode))
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else 0
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(mode), fgsType)
 
         try {
             val builder = Builder()
@@ -118,6 +124,12 @@ class NetSentinelVpnService : VpnService() {
             when (mode) {
                 VpnInspectionMode.FULL_DPI -> {
                     builder.addRoute("0.0.0.0", 0)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        // Exclude multicast so LAN mDNS/SSDP/ONVIF/Chromecast stays unaffected
+                        runCatching {
+                            builder.excludeRoute(IpPrefix(InetAddress.getByName("224.0.0.0"), 4))
+                        }
+                    }
                 }
                 VpnInspectionMode.DNS_GUARD -> {
                     builder.addRoute(VIRTUAL_DNS_IP, 32)
@@ -128,15 +140,16 @@ class NetSentinelVpnService : VpnService() {
                 }
             }
 
-            tunInterface = builder.establish()
-            if (tunInterface == null) {
+            val established = builder.establish()
+            tunInterface = established
+            if (established == null) {
                 running.set(false)
                 repo.setVpnRunning(false)
                 stopSelf()
                 return
             }
 
-            tunOut = FileOutputStream(tunInterface!!.fileDescriptor)
+            tunOut = FileOutputStream(established.fileDescriptor)
             ioPool = Executors.newCachedThreadPool()
             firewallEngine.reset()
             repo.setVpnRunning(true)
@@ -304,7 +317,13 @@ class NetSentinelVpnService : VpnService() {
             )
         }
 
-        // Forward UDP via protected DatagramSocket
+        // Bounded UDP NAT table to prevent FD exhaustion under traffic floods
+        if (udpSessions.size >= MAX_SESSIONS) {
+            udpSessions.entries.minByOrNull { it.value.lastActiveMs }?.let { oldest ->
+                udpSessions.remove(oldest.key)
+                runCatching { oldest.value.socket.close() }
+            }
+        }
         val key = FlowKey(ip.srcIp, udp.srcPort, ip.dstIp, udp.dstPort)
         val session = udpSessions.computeIfAbsent(key) {
             val sock = DatagramSocket()
@@ -450,6 +469,12 @@ class NetSentinelVpnService : VpnService() {
                 )
             }
 
+            // Bounded TCP proxy table to prevent thread/FD exhaustion
+            if (tcpSessions.size >= MAX_SESSIONS) {
+                tcpSessions.entries.minByOrNull { it.value.lastActiveMs }?.let { oldest ->
+                    closeTcpSession(oldest.key, sendRst = true)
+                }
+            }
             // Close stale session if any, create new TCP proxy session
             closeTcpSession(key, sendRst = false)
             val initServerSeq = (System.nanoTime() and 0x7FFFFFFFL)
@@ -787,6 +812,7 @@ class NetSentinelVpnService : VpnService() {
 
     private fun statsAndHousekeepingLoop() {
         val repo = SentinelApplication.instance.repository
+        var ticks = 0
         while (running.get()) {
             try {
                 Thread.sleep(1000L)
@@ -798,6 +824,9 @@ class NetSentinelVpnService : VpnService() {
             val pps = secPackets.getAndSet(0)
             repo.appendTrafficSample(TrafficSample(System.currentTimeMillis(), rx, tx, pps))
             repo.updateDlpStats(firewallEngine.snapshotDlpStats())
+            if (++ticks % 5 == 0) {
+                repo.recomputeCorrelation()
+            }
 
             val now = System.currentTimeMillis()
             for ((k, s) in udpSessions.entries) {
@@ -871,5 +900,6 @@ class NetSentinelVpnService : VpnService() {
         private const val VIRTUAL_DNS_IP = "10.215.0.2"
         private const val UPSTREAM_DNS_IP = "1.1.1.1"
         private const val TCP_MSS = 1360
+        private const val MAX_SESSIONS = 256
     }
 }
