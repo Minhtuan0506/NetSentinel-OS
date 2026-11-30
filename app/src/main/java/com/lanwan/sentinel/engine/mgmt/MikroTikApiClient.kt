@@ -99,6 +99,102 @@ object MikroTikApiClient {
         }
     }
 
+    suspend fun disableIpService(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        serviceName: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanSvc = serviceName.trim().lowercase()
+        if (cleanSvc !in setOf("telnet", "ftp", "www", "api", "winbox", "ssh", "www-ssl", "api-ssl")) {
+            return@withContext Result.failure(IllegalArgumentException("Dịch vụ RouterOS không hợp lệ: $serviceName"))
+        }
+        var sock: Socket? = null
+        try {
+            sock = openSocket(host, port, useTls)
+            val input = sock.getInputStream()
+            val out = sock.getOutputStream()
+            login(input, out, username, password)
+            val services = runCommand(input, out, listOf("/ip/service/print"))
+            val svcId = services.firstOrNull { it["name"].equals(cleanSvc, ignoreCase = true) }?.get(".id")
+                ?: return@withContext Result.failure(IllegalStateException("Không tìm thấy dịch vụ '$cleanSvc' trên $host"))
+            runCommand(input, out, listOf("/ip/service/set", "=.id=$svcId", "=disabled=yes"))
+            Result.success("Đã tắt dịch vụ '$cleanSvc' trên MikroTik $host qua RouterOS API")
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
+    suspend fun configureSecureDns(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        serversCsv: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        var sock: Socket? = null
+        try {
+            sock = openSocket(host, port, useTls)
+            val input = sock.getInputStream()
+            val out = sock.getOutputStream()
+            login(input, out, username, password)
+            runCommand(
+                input,
+                out,
+                listOf("/ip/dns/set", "=servers=${serversCsv.trim()}", "=allow-remote-requests=yes")
+            )
+            Result.success("Đã thiết lập DNS an toàn ($serversCsv) trên MikroTik $host")
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
+    suspend fun addFirewallDropPort(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        chain: String,
+        protocol: String,
+        dstPort: String,
+        comment: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val safeChain = chain.lowercase().takeIf { it in setOf("input", "forward", "output") } ?: "input"
+        val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
+        var sock: Socket? = null
+        try {
+            sock = openSocket(host, port, useTls)
+            val input = sock.getInputStream()
+            val out = sock.getOutputStream()
+            login(input, out, username, password)
+            runCommand(
+                input,
+                out,
+                listOf(
+                    "/ip/firewall/filter/add",
+                    "=chain=$safeChain",
+                    "=protocol=$safeProto",
+                    "=dst-port=${dstPort.trim()}",
+                    "=action=drop",
+                    "=comment=${comment.ifBlank { "NetSentinel-AI Drop $safeProto/$dstPort" }}"
+                )
+            )
+            Result.success("Đã thêm rule DROP $safeProto/$dstPort (chain=$safeChain) trên MikroTik $host")
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
     suspend fun executeRawApiCommand(
         host: String,
         port: Int = 8728,

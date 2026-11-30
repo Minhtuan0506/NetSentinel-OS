@@ -236,7 +236,12 @@ private fun NetSentinelRoot(
         DeviceDetailScreen(
             deviceIp = activeDeviceIp,
             vm = vm,
-            onBack = { selectedDeviceIp = null }
+            onBack = { selectedDeviceIp = null },
+            onDiagnoseWithAi = { dev ->
+                vm.diagnoseSpecificDeviceWithAi(dev)
+                selectedDeviceIp = null
+                currentTab = MainNavTab.AI_SOC
+            }
         )
         return
     }

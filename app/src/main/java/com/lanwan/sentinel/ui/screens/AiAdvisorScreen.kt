@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -25,6 +26,9 @@ import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.model.AiAnalysisMode
 import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.AiRouterAction
+import com.lanwan.sentinel.model.CommandRiskLevel
+import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.VpsSyncConfig
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
@@ -50,7 +54,7 @@ fun AiAdvisorScreen(
         }
 
         when (subTab) {
-            0 -> AiAnalysisChatTab(vm = vm, onGoSettings = { subTab = 1 })
+            0 -> AiAnalysisChatTab(vm = vm, onGoSettings = { subTab = 1 }, onRequestBiometricGate = onRequestBiometricGate)
             1 -> AiSettingsAndVaultTab(vm = vm, onRequestBiometricGate = onRequestBiometricGate, onInstallApk = onInstallApk)
         }
     }
@@ -59,7 +63,8 @@ fun AiAdvisorScreen(
 @Composable
 private fun AiAnalysisChatTab(
     vm: MainViewModel,
-    onGoSettings: () -> Unit
+    onGoSettings: () -> Unit,
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsState()
@@ -67,13 +72,18 @@ private fun AiAnalysisChatTab(
     val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsState()
     val sensorCoverage by vm.repo.sensorCoverage.collectAsState()
     val aiMessages by vm.repo.aiMessages.collectAsState()
+    val routers by vm.repo.routers.collectAsState()
+    val execLogs by vm.repo.routerExecLogs.collectAsState()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsState()
     val aiBusy by vm.aiBusy.collectAsState()
+    val routerActionBusy by vm.routerActionBusy.collectAsState()
     val fullSweepBusy by vm.fullSweepBusy.collectAsState()
     val fullSweepStatus by vm.fullSweepStatus.collectAsState()
     val statusNote by vm.aiStatusNote.collectAsState()
 
-    var selectedMode by remember { mutableStateOf(AiAnalysisMode.SOC_DIAGNOSIS) }
+    var selectedMode by remember { mutableStateOf(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX) }
     var customQuestion by remember { mutableStateOf("") }
+    var selectedRouterId by remember(routers) { mutableStateOf(routers.firstOrNull()?.id) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -379,10 +389,62 @@ private fun AiAnalysisChatTab(
                     } else {
                         HyperRichMarkdownView(markdown = msg.content)
                     }
+                    if (msg.suggestedRouterActions.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "AI Cấu hình Router & Vá lỗi Tự động (${msg.suggestedRouterActions.size} lệnh • Duyệt 1 chạm):",
+                            color = HyperColors.HyperIndigo,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                        if (routers.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Router đích:", color = p.textMuted, fontSize = 11.sp)
+                                routers.forEach { r ->
+                                    FilterChip(
+                                        selected = selectedRouterId == r.id,
+                                        onClick = { selectedRouterId = r.id },
+                                        label = { Text("${r.name} (${r.connectorType.labelVi.substringBefore(" ")})", fontSize = 10.5.sp) }
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(
+                                "Chưa lưu Router trong mục Thiết bị -> Router & Site (vẫn chạy được lệnh DPI cục bộ).",
+                                color = HyperColors.HyperAmber,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(top = 3.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            msg.suggestedRouterActions.forEach { act ->
+                                AiRouterActionCard(
+                                    action = act,
+                                    busy = routerActionBusy,
+                                    hasRouter = routers.isNotEmpty() || act.target == RouterCommandTarget.LOCAL_DPI_RULE,
+                                    onExecute = {
+                                        val run = { vm.executeAiRouterAction(act, selectedRouterId) }
+                                        if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                                            onRequestBiometricGate("Xác thực thực thi lệnh lên Router: ${act.description}", run)
+                                        } else {
+                                            run()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+
                     if (msg.suggestedRules.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            "Luật tường lửa AI đề xuất (1 chạm duyệt áp dụng):",
+                            "Luật tường lửa DPI cục bộ AI đề xuất (1 chạm duyệt áp dụng):",
                             color = HyperColors.HyperCrimson,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.5.sp
@@ -407,6 +469,110 @@ private fun AiAnalysisChatTab(
                 }
             }
         }
+
+        // 4. Recent Router Execution Audit Log (when AI actions were applied)
+        if (execLogs.isNotEmpty()) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Text("Nhật ký AI Cấu hình Router gần nhất (${execLogs.size})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(Modifier.height(8.dp))
+                    execLogs.take(5).forEach { log ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p.surfaceSubtle)
+                                .padding(10.dp)
+                        ) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                HyperBadge(
+                                    text = if (log.success) "THÀNH CÔNG • ${log.routerName}" else "THẤT BẠI • ${log.routerName}",
+                                    color = if (log.success) HyperColors.HyperEmerald else HyperColors.HyperCrimson
+                                )
+                                Text(formatTimestamp(log.timestampMs), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(log.commandSummary, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            Text(log.output, color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                            if (log.rollbackHint.isNotBlank()) {
+                                Text("Rollback: ${log.rollbackHint}", color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiRouterActionCard(
+    action: AiRouterAction,
+    busy: Boolean,
+    hasRouter: Boolean,
+    onExecute: () -> Unit
+) {
+    val p = LocalHyperPalette.current
+    val riskTint = when (action.riskLevel) {
+        CommandRiskLevel.SAFE -> HyperColors.HyperEmerald
+        CommandRiskLevel.MODERATE -> HyperColors.HyperAmber
+        CommandRiskLevel.HIGH_IMPACT -> Color(0xFFFF6B00)
+        CommandRiskLevel.BLOCKED -> HyperColors.HyperCrimson
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(p.surfaceSubtle)
+            .border(1.dp, riskTint.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(11.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            HyperBadge(action.target.labelVi, HyperColors.HyperIndigo)
+            HyperBadge(action.riskLevel.labelVi, riskTint)
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(action.description, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+        Spacer(Modifier.height(4.dp))
+        Surface(shape = RoundedCornerShape(10.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "${action.action} -> ${action.payload}",
+                color = Color(0xFF7DD3FC),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                modifier = Modifier.padding(8.dp)
+            )
+        }
+        if (action.safetyReason.isNotBlank()) {
+            Text(action.safetyReason, color = riskTint, fontSize = 10.5.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+        if (action.rollbackHint.isNotBlank()) {
+            Text(
+                text = "Hoàn tác (Rollback): ${action.rollbackHint}",
+                color = p.textMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        HyperPrimaryButton(
+            text = when {
+                action.riskLevel == CommandRiskLevel.BLOCKED -> "Bị chặn bởi lớp bảo vệ an toàn"
+                busy -> "Đang thực thi lên Router..."
+                action.target == RouterCommandTarget.LOCAL_DPI_RULE -> "Áp dụng lên DPI Firewall"
+                else -> "Duyệt & Thực thi lên Router"
+            },
+            icon = if (action.riskLevel == CommandRiskLevel.BLOCKED) Icons.Rounded.Block else Icons.Rounded.PlayArrow,
+            accentColor = if (action.riskLevel == CommandRiskLevel.BLOCKED) HyperColors.HyperCrimson else HyperColors.HyperIndigo,
+            compact = true,
+            enabled = !busy && hasRouter && action.riskLevel != CommandRiskLevel.BLOCKED,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onExecute
+        )
     }
 }
 

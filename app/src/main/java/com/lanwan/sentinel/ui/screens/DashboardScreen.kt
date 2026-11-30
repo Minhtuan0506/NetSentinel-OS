@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.model.AlertSeverity
+import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.RiskLevel
 import com.lanwan.sentinel.model.SecurityAlert
@@ -89,6 +90,7 @@ fun DashboardScreen(
     val scanStatus by vm.scanStatus.collectAsState()
     val fullSweepBusy by vm.fullSweepBusy.collectAsState()
     val fullSweepStatus by vm.fullSweepStatus.collectAsState()
+    val routerActionBusy by vm.routerActionBusy.collectAsState()
 
     val securityScore = remember(devices, alerts, vpnRunning, wifiScan, correlation) {
         minOf(vm.repo.computeSecurityScore(), correlation.healthScore)
@@ -501,6 +503,22 @@ fun DashboardScreen(
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 12.sp
                         )
+                        if (verdict.suggestedRouterActions.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            verdict.suggestedRouterActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED }.take(2).forEach { act ->
+                                HyperPrimaryButton(
+                                    text = "Chạy Router: ${act.description}",
+                                    icon = Icons.Rounded.PlayArrow,
+                                    accentColor = HyperColors.HyperIndigo,
+                                    compact = true,
+                                    enabled = !routerActionBusy,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp),
+                                    onClick = { vm.executeAiRouterAction(act) }
+                                )
+                            }
+                        }
                         if (verdict.suggestedRules.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
                             verdict.suggestedRules.take(2).forEach { rule ->

@@ -107,6 +107,25 @@ object OuiDatabase {
         "D4:72:26" to ("ZTE Modem/ONT" to DeviceCategory.MODEM),
         "A4:F4:C2" to ("VNPT Technology" to DeviceCategory.MODEM),
         "D4:9A:A0" to ("VNPT Technology" to DeviceCategory.MODEM),
+        "00:1E:42" to ("Viettel / Teltonika" to DeviceCategory.MODEM),
+        "28:9E:97" to ("Viettel ONT/Router" to DeviceCategory.MODEM),
+        "50:0F:80" to ("FPT Telecom ONT" to DeviceCategory.MODEM),
+        "78:44:76" to ("FPT Telecom ONT" to DeviceCategory.MODEM),
+        "78:44:FD" to ("TOTOLINK" to DeviceCategory.ROUTER),
+        "F4:28:53" to ("TOTOLINK" to DeviceCategory.ROUTER),
+        "00:13:49" to ("Zyxel" to DeviceCategory.ROUTER),
+        "00:1B:17" to ("Palo Alto Networks" to DeviceCategory.ROUTER),
+        "00:17:C5" to ("SonicWall" to DeviceCategory.ROUTER),
+        "00:0C:E7" to ("MediaTek / OpenWrt" to DeviceCategory.ROUTER),
+        "C0:A0:BB" to ("D-Link" to DeviceCategory.SWITCH_AP),
+        "EC:08:6B" to ("TP-Link Omada" to DeviceCategory.SWITCH_AP),
+        "3C:84:6A" to ("TP-Link Omada" to DeviceCategory.SWITCH_AP),
+        "00:15:65" to ("Yealink IP Phone" to DeviceCategory.IOT),
+        "80:5E:C0" to ("Yealink IP Phone" to DeviceCategory.IOT),
+        "00:0B:82" to ("Grandstream VoIP" to DeviceCategory.IOT),
+        "C0:74:AD" to ("Grandstream VoIP" to DeviceCategory.IOT),
+        "00:25:90" to ("Supermicro Server" to DeviceCategory.SERVER_NAS),
+        "AC:1F:6B" to ("Supermicro Server" to DeviceCategory.SERVER_NAS),
 
         // Hikvision / Ezviz / Dahua / Imou / KBVision / Axis / Reolink / Uniview / Bosch
         "00:BC:00" to ("Hikvision" to DeviceCategory.CAMERA_NVR),
@@ -236,15 +255,19 @@ object OuiDatabase {
         openPorts: Set<Int>,
         services: List<String>,
         hostname: String,
-        isGateway: Boolean
+        isGateway: Boolean,
+        modelName: String = ""
     ): DeviceCategory {
         if (isGateway) return DeviceCategory.ROUTER
-        val svcJoined = (services.joinToString(" ") + " " + hostname).lowercase()
+        val svcJoined = (services.joinToString(" ") + " " + hostname + " " + modelName).lowercase()
 
         if (554 in openPorts || 8000 in openPorts || 37777 in openPorts ||
             34567 in openPorts || svcJoined.contains("onvif") ||
             svcJoined.contains("hikvision") || svcJoined.contains("dahua") ||
-            svcJoined.contains("camera") || svcJoined.contains("nvr") ||
+            svcJoined.contains("ezviz") || svcJoined.contains("imou") ||
+            svcJoined.contains("kbvision") || svcJoined.contains("uniview") ||
+            svcJoined.contains("reolink") || svcJoined.contains("camera") ||
+            svcJoined.contains("nvr") || svcJoined.contains("dvr") ||
             svcJoined.contains("ipcam") || svcJoined.contains("rtsp")
         ) {
             return DeviceCategory.CAMERA_NVR
@@ -253,20 +276,45 @@ object OuiDatabase {
         if (8728 in openPorts || 8291 in openPorts || 179 in openPorts ||
             svcJoined.contains("mikrotik") || svcJoined.contains("routeros") ||
             svcJoined.contains("openwrt") || svcJoined.contains("pfsense") ||
-            svcJoined.contains("draytek") || svcJoined.contains("gateway")
+            svcJoined.contains("opnsense") || svcJoined.contains("draytek") ||
+            svcJoined.contains("fortigate") || svcJoined.contains("vigor") ||
+            svcJoined.contains("igate") || svcJoined.contains("gateway")
         ) {
             return DeviceCategory.ROUTER
         }
 
+        if (svcJoined.contains("unifi") || svcJoined.contains("omada") ||
+            svcJoined.contains("ruijie") || svcJoined.contains("reyee") ||
+            svcJoined.contains("aruba") || svcJoined.contains("switch") ||
+            svcJoined.contains("access point")
+        ) {
+            return DeviceCategory.SWITCH_AP
+        }
+
         if (9100 in openPorts || 631 in openPorts || 515 in openPorts ||
             svcJoined.contains("printer") || svcJoined.contains("ipp") ||
+            svcJoined.contains("laserjet") || svcJoined.contains("officejet") ||
             svcJoined.contains("epson") || svcJoined.contains("canon") || svcJoined.contains("brother")
         ) {
             return DeviceCategory.PRINTER
         }
 
-        if (3389 in openPorts || 445 in openPorts || 135 in openPorts || 139 in openPorts) {
-            if (5000 in openPorts || 5001 in openPorts || 8006 in openPorts || 9090 in openPorts) {
+        if (svcJoined.contains("iphone") || svcJoined.contains("ipad") ||
+            svcJoined.contains("android") || svcJoined.contains("galaxy") ||
+            svcJoined.contains("xiaomi") || svcJoined.contains("redmi") ||
+            svcJoined.contains("airplay")
+        ) {
+            return DeviceCategory.MOBILE
+        }
+
+        if (3389 in openPorts || 445 in openPorts || 135 in openPorts || 139 in openPorts ||
+            svcJoined.contains("macbook") || svcJoined.contains("imac") ||
+            svcJoined.contains("desktop-") || svcJoined.contains("laptop-") ||
+            svcJoined.contains("workstation")
+        ) {
+            if (5000 in openPorts || 5001 in openPorts || 8006 in openPorts || 9090 in openPorts ||
+                svcJoined.contains("synology") || svcJoined.contains("qnap") || svcJoined.contains("proxmox")
+            ) {
                 return DeviceCategory.SERVER_NAS
             }
             return DeviceCategory.PC_WORKSTATION
@@ -274,8 +322,9 @@ object OuiDatabase {
 
         if (3306 in openPorts || 5432 in openPorts || 6379 in openPorts ||
             8006 in openPorts || 5000 in openPorts || 2049 in openPorts ||
-            svcJoined.contains("synology") || svcJoined.contains("proxmox") ||
-            svcJoined.contains("esxi") || svcJoined.contains("nas") || svcJoined.contains("server")
+            svcJoined.contains("synology") || svcJoined.contains("qnap") ||
+            svcJoined.contains("proxmox") || svcJoined.contains("esxi") ||
+            svcJoined.contains("truenas") || svcJoined.contains("nas") || svcJoined.contains("server")
         ) {
             return DeviceCategory.SERVER_NAS
         }

@@ -135,7 +135,8 @@ class BackgroundWatchdogService : Service() {
                             pingTargets = repo.pingTargets.value,
                             mikrotikRest = null,
                             mikrotikBinary = null,
-                            enterpriseConnector = null
+                            enterpriseConnector = null,
+                            savedRouters = repo.routers.value
                         )
                         val reason = if (corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.evilTwinCount > 0) {
                             "Phát hiện sự cố CRITICAL / Evil Twin trên mạng"
@@ -173,7 +174,8 @@ class BackgroundWatchdogService : Service() {
                                 content = "**[AI Guardian Tự động • ${verdict.severity.labelVi}]** ${verdict.headline}\n\n${verdict.summary}\n\n**Ưu tiên #1:** ${verdict.immediateAction}",
                                 modeLabel = "AI Auto-Observer • ${aiRes.latencyMs}ms",
                                 modelUsed = aiRes.modelUsed,
-                                suggestedRules = verdict.suggestedRules
+                                suggestedRules = verdict.suggestedRules,
+                                suggestedRouterActions = verdict.suggestedRouterActions
                             )
                             if (observerCfg.notifyOnHighRisk &&
                                 (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL)

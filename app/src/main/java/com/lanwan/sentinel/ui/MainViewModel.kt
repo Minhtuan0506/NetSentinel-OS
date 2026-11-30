@@ -170,6 +170,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _fullSweepStatus = MutableStateFlow("Sẵn sàng quét 360° & AI Quan sát")
     val fullSweepStatus: StateFlow<String> = _fullSweepStatus.asStateFlow()
 
+    private val _routerActionBusy = MutableStateFlow(false)
+    val routerActionBusy: StateFlow<Boolean> = _routerActionBusy.asStateFlow()
+
     private var slaJob: Job? = null
     private var pingToolJob: Job? = null
 
@@ -264,9 +267,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (snap.error != null) {
                 postToast("RouterOS REST: ${snap.error}")
             } else {
-                repo.markRouterDataAvailable(true)
+                repo.updateMikroTikRestSnapshot(snap)
                 val fused = repo.fuseRouterLeases(snap.dhcpLeaseEntries)
-                postToast("Đọc RouterOS ${snap.identity.ifBlank { snap.boardName }} OK • Gộp $fused MAC/Host vào LAN!")
+                postToast("Đọc RouterOS ${snap.identity.ifBlank { snap.boardName }} OK • Gộp $fused MAC/Host • ${snap.enabledInsecureServices.size} dịch vụ rủi ro!")
             }
             _mikrotikRestBusy.value = false
         }
@@ -529,13 +532,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pingTargets = repo.pingTargets.value,
                 mikrotikRest = _mikrotikRestState.value,
                 mikrotikBinary = _mikrotikState.value,
-                enterpriseConnector = _enterpriseConnectorState.value
+                enterpriseConnector = _enterpriseConnectorState.value,
+                savedRouters = repo.routers.value
             )
 
             val priorHistory = repo.aiMessages.value
             val userLabel = if (customQuestion.isNotBlank()) "[${mode.labelVi}] $customQuestion" else "Phân tích toàn mạng chế độ: ${mode.labelVi}"
             repo.appendAiMessage(role = "user", content = userLabel, modeLabel = mode.labelVi)
-            _aiStatusNote.value = "Đang phân tích tương quan đa tầng bằng ${cfg.selectedModel.ifBlank { "AI" }}..."
+            _aiStatusNote.value = "Đang phân tích sâu bằng ${cfg.selectedModel.ifBlank { "AI" }}..."
 
             val res = AiNetworkAnalyzer.analyzeSnapshot(cfg, mode, snapshot, priorHistory, customQuestion)
             if (res.success) {
@@ -544,10 +548,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     content = res.content,
                     modeLabel = "${mode.labelVi} • ${res.latencyMs}ms",
                     modelUsed = res.modelUsed,
-                    suggestedRules = res.suggestedRules
+                    suggestedRules = res.suggestedRules,
+                    suggestedRouterActions = res.suggestedRouterActions
                 )
+                val extras = buildList {
+                    if (res.suggestedRouterActions.isNotEmpty()) add("${res.suggestedRouterActions.size} lệnh Router")
+                    if (res.suggestedRules.isNotEmpty()) add("${res.suggestedRules.size} luật DPI")
+                }.joinToString(", ")
                 _aiStatusNote.value = "Phân tích xong (${res.latencyMs}ms • ${res.modelUsed})" +
-                    if (res.suggestedRules.isNotEmpty()) " • Đề xuất ${res.suggestedRules.size} luật chặn!" else ""
+                    if (extras.isNotBlank()) " • Đề xuất $extras!" else ""
             } else {
                 repo.appendAiMessage(
                     role = "assistant",
@@ -651,7 +660,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                                 _mikrotikRestState.value = mk
                                 if (mk.error == null) {
-                                    repo.markRouterDataAvailable(true)
+                                    repo.updateMikroTikRestSnapshot(mk)
                                     repo.fuseRouterLeases(mk.dhcpLeaseEntries)
                                 }
                             }
@@ -711,12 +720,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         pingTargets = repo.pingTargets.value,
                         mikrotikRest = _mikrotikRestState.value,
                         mikrotikBinary = _mikrotikState.value,
-                        enterpriseConnector = _enterpriseConnectorState.value
+                        enterpriseConnector = _enterpriseConnectorState.value,
+                        savedRouters = repo.routers.value
                     )
                     val prompt = AiAutoSentinelEngine.buildAutonomousObserverPrompt("Quét toàn mạng 360° theo lệnh quản trị viên IT")
                     val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
                         config = aiCfg,
-                        mode = AiAnalysisMode.SOC_DIAGNOSIS,
+                        mode = AiAnalysisMode.DEEP_ROOT_CAUSE_FIX,
                         snapshotText = redacted,
                         history = emptyList(),
                         customQuestion = prompt
@@ -753,7 +763,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             content = "**[AI Guardian 360° • ${verdict.severity.labelVi}]** ${verdict.headline}\n\n${verdict.summary}\n\n**Ưu tiên #1:** ${verdict.immediateAction}",
                             modeLabel = "AI Quan sát 360° • ${aiRes.latencyMs}ms",
                             modelUsed = aiRes.modelUsed,
-                            suggestedRules = verdict.suggestedRules
+                            suggestedRules = verdict.suggestedRules,
+                            suggestedRouterActions = verdict.suggestedRouterActions
                         )
                         if (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL) {
                             repo.addAlert(
@@ -809,6 +820,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appendLine("3. Các bước cô lập & kiểm tra an toàn ngay lập tức (kèm thẻ [RULE:...] nếu cần chặn IP/Domain/Port).")
         }
         runAiNetworkAnalysis(AiAnalysisMode.THREAT_HUNT, question)
+    }
+
+    fun diagnoseSpecificDeviceWithAi(device: NetworkDevice) {
+        val question = buildString {
+            appendLine("Phân tích CHUYÊN SÂU & HƯỚNG DẪN FIX CHUẨN NHẤT cho đúng thiết bị sau:")
+            appendLine("- Tên hiển thị: ${device.displayName}")
+            appendLine("- IP: ${device.ip} | MAC: ${device.mac.ifBlank { "chưa xác định từ Android" }}")
+            appendLine("- Hãng: ${device.vendor} | Model: ${device.modelName.ifBlank { "chưa rõ" }} | OS/FW: ${device.osHint.ifBlank { "chưa rõ" }}")
+            appendLine("- Nguồn nhận diện: ${device.fingerprintSource.ifBlank { "TCP/ARP" }} | Loại: ${device.category.labelVi} | Tin cậy: ${device.isTrusted}")
+            appendLine("- Cổng mở & Banner: ${device.openPorts.joinToString("; ") { "${it.port}/${it.service} (${it.risk.labelVi}) ${it.banner}" }.ifBlank { "không có cổng mở" }}")
+            if (device.detectedFaults.isNotEmpty()) {
+                appendLine("- Lỗi đã phát hiện trực tiếp: ${device.detectedFaults.joinToString(" | ")}")
+            }
+            if (device.discoveredServices.isNotEmpty()) {
+                appendLine("- Dịch vụ nhận diện được: ${device.discoveredServices.take(6).joinToString(" | ")}")
+            }
+            appendLine()
+            appendLine("Hãy chỉ rõ: (1) Xác nhận chính xác vai trò & model thiết bị, (2) Phân tích kỹ từng lỗi/lỗ hổng thực tế, (3) Lời khuyên cấu hình tốt nhất, (4) Hướng dẫn Fix từng bước chuẩn theo đúng hãng thiết bị này, (5) Sinh thẻ [ROUTER_CMD:...] và [RULE:...] nếu cần cô lập hoặc vá ngay trên Router.")
+        }
+        runAiNetworkAnalysis(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX, question)
+    }
+
+    fun executeAiRouterAction(action: AiRouterAction, routerId: String? = null) {
+        if (_routerActionBusy.value) return
+        viewModelScope.launch {
+            _routerActionBusy.value = true
+            try {
+                val routers = repo.routers.value
+                val targetRouter = if (routerId != null) {
+                    routers.firstOrNull { it.id == routerId }
+                } else {
+                    routers.firstOrNull()
+                }
+                val routerLabel = if (action.target == RouterCommandTarget.LOCAL_DPI_RULE) {
+                    "DPI Firewall cục bộ"
+                } else {
+                    targetRouter?.name ?: "Chưa chọn Router"
+                }
+
+                // Auto-backup config via SSH before SSH_CLI mutation when possible
+                if (action.target == RouterCommandTarget.SSH_CLI && targetRouter != null) {
+                    val hostOnly = targetRouter.urlOrHost.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+                    val backupCmd = when (targetRouter.connectorType) {
+                        RouterConnectorType.OPENWRT_SSH -> "uci export"
+                        else -> "/export terse"
+                    }
+                    runCatching {
+                        val bk = SshClientManager.executeCommand(hostOnly, targetRouter.port, targetRouter.username, targetRouter.password, backupCmd)
+                        bk.getOrNull()?.takeIf { it.isNotBlank() }?.let { content ->
+                            repo.addConfigBackup(hostOnly, targetRouter.name, "Auto-Backup trước AI Action", content)
+                        }
+                    }
+                }
+
+                val res = RouterAutomationEngine.executeAction(
+                    cmd = action,
+                    router = targetRouter,
+                    onApplyLocalDpiRule = { type, value, desc ->
+                        repo.addFirewallRule(type, value, desc)
+                    }
+                )
+                res.fold(
+                    onSuccess = { msg ->
+                        repo.addRouterExecutionLog(
+                            routerName = routerLabel,
+                            commandSummary = "${action.target.labelVi}: ${action.description}",
+                            success = true,
+                            output = msg,
+                            rollbackHint = action.rollbackHint
+                        )
+                        _aiStatusNote.value = "Thực thi Router thành công: $msg"
+                        postToast("Thành công ($routerLabel): $msg")
+                        // Refresh MikroTik REST state to reflect applied changes immediately!
+                        if (targetRouter != null && targetRouter.connectorType == RouterConnectorType.MIKROTIK_REST_HTTPS && action.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                            fetchMikroTikRest(targetRouter)
+                        }
+                    },
+                    onFailure = { err ->
+                        val errMsg = err.message ?: "Lỗi thực thi lệnh Router"
+                        repo.addRouterExecutionLog(
+                            routerName = routerLabel,
+                            commandSummary = "${action.target.labelVi}: ${action.description}",
+                            success = false,
+                            output = errMsg,
+                            rollbackHint = action.rollbackHint
+                        )
+                        _aiStatusNote.value = "Lỗi thực thi Router: $errMsg"
+                        postToast("Lỗi thực thi ($routerLabel): $errMsg")
+                    }
+                )
+            } finally {
+                _routerActionBusy.value = false
+            }
+        }
     }
 
     fun wipeAllEncryptedCredentials() {

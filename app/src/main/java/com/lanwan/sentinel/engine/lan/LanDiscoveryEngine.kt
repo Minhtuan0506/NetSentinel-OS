@@ -2,7 +2,6 @@ package com.lanwan.sentinel.engine.lan
 
 import android.content.Context
 import android.net.wifi.WifiManager
-import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -20,17 +19,30 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Multi-protocol Enterprise LAN Asset Discovery Engine:
- * 1) Active IPv4 Subnet Sweep (ICMP reachability + rapid multi-port TCP probe for Routers/Cameras/PCs/Printers)
- * 2) ARP / Neighbor cache harvest (/proc/net/arp + ip neigh)
- * 3) NetBIOS NBNS (UDP 137) hostname & MAC query (Windows PCs, Servers, NAS)
- * 4) SSDP / UPnP (239.255.255.250:1900) multicast discovery (Routers, Modems, Cameras, NAS)
- * 5) WS-Discovery (239.255.255.250:3702) multicast SOAP probe (ONVIF IP Cameras & NVRs!)
- * 6) Reverse DNS + MAC OUI vendor lookup + Category fingerprinting
+ * Deep Multi-Protocol Enterprise LAN Asset Discovery & Fingerprinting Engine (v1.6):
+ * 1) Active IPv4 Subnet Sweep (ICMP + multi-port TCP probe covering Routers/Cameras/PCs/Printers/NAS/DBs)
+ * 2) mDNS / Bonjour (224.0.0.251:5353) — Apple, Linux/Avahi, Printers, NAS, UniFi, Smart TVs
+ * 3) SSDP / UPnP (239.255.255.250:1900) + UPnP XML Description Fetch (exact friendlyName/manufacturer/modelName!)
+ * 4) WS-Discovery (239.255.255.250:3702) + ONVIF Scopes Parser (exact IP Camera name & hardware model!)
+ * 5) ARP/Neighbor table + NetBIOS NBNS (UDP 137) + Reverse DNS
+ * 6) Active Identity Probing per discovered host: HTTP <title>/Server/Auth, TLS Cert CN/Org, SSH/RTSP Banner, Fast SNMP sysName/sysDescr
  */
 object LanDiscoveryEngine {
 
-    private val quickDiscoveryPorts = listOf(80, 443, 22, 554, 445, 3389, 8080, 8291, 8728, 8000, 9100, 23, 37777)
+    private val quickDiscoveryPorts = listOf(
+        80, 443, 22, 554, 445, 3389, 8080, 8291, 8728, 8729, 8000, 8443, 5000, 5001, 8006, 9100, 23, 21, 37777, 34567
+    )
+
+    private data class SsdpDiscoveryRecord(
+        val summaries: MutableList<String> = mutableListOf(),
+        var locationUrl: String = ""
+    )
+
+    private data class OnvifDiscoveryRecord(
+        val xAddr: String,
+        val name: String = "",
+        val hardware: String = ""
+    )
 
     suspend fun discoverSubnet(
         context: Context,
@@ -50,16 +62,18 @@ object LanDiscoveryEngine {
         }.getOrNull()
 
         try {
-            onProgress(0.05f, "Khởi chạy multicast SSDP / ONVIF WS-Discovery...")
+            onProgress(0.05f, "Khởi chạy multicast mDNS / SSDP / ONVIF WS-Discovery...")
 
-            val ssdpServices = ConcurrentHashMap<String, MutableList<String>>()
-            val onvifEndpoints = ConcurrentHashMap<String, String>()
+            val mdnsNames = ConcurrentHashMap<String, MutableList<String>>()
+            val ssdpRecords = ConcurrentHashMap<String, SsdpDiscoveryRecord>()
+            val onvifRecords = ConcurrentHashMap<String, OnvifDiscoveryRecord>()
             val discoveredHosts = ConcurrentHashMap<String, HostProbeResult>()
 
-            // Run multicast discovery in parallel with active subnet sweep
+            // Phase 1: Parallel multicast discovery (mDNS + SSDP + ONVIF) + Active IPv4 sweep
             coroutineScope {
-                val ssdpJob = async { probeSsdp(ssdpServices) }
-                val onvifJob = async { probeWsDiscoveryOnvif(onvifEndpoints) }
+                val mdnsJob = async { DeviceFingerprintEngine.probeMdns(mdnsNames) }
+                val ssdpJob = async { probeSsdp(ssdpRecords) }
+                val onvifJob = async { probeWsDiscoveryOnvif(onvifRecords) }
 
                 val targets = computeScanHosts(snapshot.localIp, snapshot.prefixLength, maxHosts = 254)
                 val semaphore = Semaphore(48)
@@ -75,22 +89,23 @@ object LanDiscoveryEngine {
                             }
                             completed++
                             if (completed % 12 == 0 || completed == total) {
-                                val pct = 0.1f + (completed.toFloat() / total.toFloat()) * 0.65f
+                                val pct = 0.08f + (completed.toFloat() / total.toFloat()) * 0.54f
                                 onProgress(pct, "Quét LAN: $completed/$total IP (${discoveredHosts.size} thiết bị)")
                             }
                         }
                     }
                 }
                 jobs.awaitAll()
+                mdnsJob.await()
                 ssdpJob.await()
                 onvifJob.await()
             }
 
-            onProgress(0.82f, "Đọc bảng ARP/Neighbor & truy vấn NetBIOS/OUI...")
+            onProgress(0.66f, "Đọc ARP/Neighbor & nhận diện sâu Model/OS/Lỗi từng thiết bị...")
             val arpTable = LocalNetworkInfoProvider.readArpTable()
 
-            // Merge any IP found in ARP, SSDP, or ONVIF that didn't answer quick sweep
-            (arpTable.keys + ssdpServices.keys + onvifEndpoints.keys + listOfNotNull(
+            // Merge any IP discovered via ARP, mDNS, SSDP, or ONVIF that didn't reply to TCP/ICMP
+            (arpTable.keys + mdnsNames.keys + ssdpRecords.keys + onvifRecords.keys + listOfNotNull(
                 snapshot.gatewayIp.takeIf { it.isNotBlank() },
                 snapshot.localIp.takeIf { it.isNotBlank() }
             )).distinct().forEach { ip ->
@@ -105,38 +120,108 @@ object LanDiscoveryEngine {
                 }
             }
 
-            // Enrich all discovered hosts with NetBIOS (UDP 137) + Reverse DNS concurrently
+            // Phase 2: Deep Multi-Protocol Fingerprinting on every discovered device concurrently
+            val totalHosts = discoveredHosts.size.coerceAtLeast(1)
+            var fingerprinted = 0
+
             val devices = coroutineScope {
-                val sem = Semaphore(24)
+                val sem = Semaphore(16)
                 discoveredHosts.values.map { host ->
                     async {
                         sem.withPermit {
-                            val nb = queryNetBios(host.ip)
-                            val mac = arpTable[host.ip].orEmpty().ifBlank { nb?.second.orEmpty() }
-                            val rdns = runCatching {
-                                val addr = InetAddress.getByName(host.ip)
-                                val ch = addr.canonicalHostName
-                                if (ch != host.ip) ch else ""
-                            }.getOrDefault("")
-                            val hostname = nb?.first.orEmpty().ifBlank { rdns }.ifBlank { host.hostname }
-
-                            val (vendor, vendorCat) = OuiDatabase.lookup(mac)
-                            val services = mutableListOf<String>()
-                            ssdpServices[host.ip]?.let { services += it }
-                            val onvifUrl = onvifEndpoints[host.ip].orEmpty()
-                            if (onvifUrl.isNotBlank()) services += "ONVIF Camera ($onvifUrl)"
-                            if (nb != null && nb.first.isNotBlank()) services += "NetBIOS: ${nb.first}"
-
-                            val openPortNumbers = host.openPorts.map { it.port }.toSet()
                             val isGw = host.ip == snapshot.gatewayIp
                             val isSelf = host.ip == snapshot.localIp
+                            val openPortNumbers = host.openPorts.map { it.port }.toSet()
 
-                            val category = OuiDatabase.inferCategoryFromSignals(
-                                vendorCategory = vendorCat,
-                                openPorts = openPortNumbers,
-                                services = services,
-                                hostname = hostname,
-                                isGateway = isGw
+                            // NetBIOS + rDNS
+                            val nb = if (!isSelf) queryNetBios(host.ip) else null
+                            val mac = arpTable[host.ip].orEmpty().ifBlank { nb?.second.orEmpty() }
+                            val rdns = if (!isSelf) {
+                                runCatching {
+                                    val addr = InetAddress.getByName(host.ip)
+                                    val ch = addr.canonicalHostName
+                                    if (ch != host.ip) ch else ""
+                                }.getOrDefault("")
+                            } else ""
+
+                            // UPnP XML description fetch (if SSDP LOCATION present)
+                            val ssdpRec = ssdpRecords[host.ip]
+                            val upnpMeta = ssdpRec?.locationUrl?.takeIf { it.isNotBlank() }?.let {
+                                DeviceFingerprintEngine.fetchUpnpDeviceXml(it)
+                            }
+
+                            // Active Banner & TLS Certificate Fingerprinting (strictly for open ports)
+                            val httpPort = listOf(80, 8080, 8000, 5000).firstOrNull { it in openPortNumbers }
+                            val httpId = if (!isSelf && httpPort != null) {
+                                DeviceFingerprintEngine.probeHttpIdentity(host.ip, httpPort)
+                            } else null
+
+                            val tlsPort = listOf(443, 8443, 8006, 5001).firstOrNull { it in openPortNumbers }
+                            val tlsId = if (!isSelf && tlsPort != null) {
+                                DeviceFingerprintEngine.probeTlsCertificateIdentity(host.ip, tlsPort)
+                            } else null
+
+                            val sshBanner = if (!isSelf && 22 in openPortNumbers) {
+                                DeviceFingerprintEngine.probeTextServiceBanner(host.ip, 22)
+                            } else ""
+
+                            val rtspBanner = if (!isSelf && 554 in openPortNumbers) {
+                                DeviceFingerprintEngine.probeTextServiceBanner(host.ip, 554)
+                            } else ""
+
+                            // Fast SNMPv2c identity probe (for gateways, infra, printers, or devices without clear identity)
+                            val snmpId = if (!isSelf && (isGw || 9100 in openPortNumbers || 22 in openPortNumbers || 8291 in openPortNumbers || openPortNumbers.isEmpty())) {
+                                DeviceFingerprintEngine.probeSnmpQuickIdentity(host.ip)
+                            } else null
+
+                            val onvifRec = onvifRecords[host.ip]
+                            val baseServices = mutableListOf<String>()
+                            ssdpRec?.summaries?.let { baseServices += it }
+                            if (onvifRec != null) baseServices += "ONVIF Camera (${onvifRec.xAddr})"
+                            if (nb != null && nb.first.isNotBlank()) baseServices += "NetBIOS: ${nb.first}"
+
+                            // Attach observed banners directly to the open PortFindings!
+                            val enrichedPorts = host.openPorts.map { pf ->
+                                when {
+                                    pf.port == httpPort && httpId != null -> {
+                                        val b = listOfNotNull(
+                                            httpId.serverHeader.takeIf { it.isNotBlank() },
+                                            httpId.title.takeIf { it.isNotBlank() }?.let { "Title: $it" }
+                                        ).joinToString(" | ")
+                                        val extraRisk = if (httpId.usesCleartextBasicAuth) RiskLevel.HIGH else pf.risk
+                                        pf.copy(banner = b.ifBlank { pf.banner }, risk = extraRisk)
+                                    }
+                                    pf.port == tlsPort && tlsId != null -> {
+                                        val b = listOf(tlsId.commonName, tlsId.organization).filter { it.isNotBlank() }.joinToString(" / ")
+                                        pf.copy(banner = if (b.isNotBlank()) "Cert: $b" else pf.banner)
+                                    }
+                                    pf.port == 22 && sshBanner.isNotBlank() -> pf.copy(banner = sshBanner)
+                                    pf.port == 554 && rtspBanner.isNotBlank() -> {
+                                        val unauth = rtspBanner.contains("200 OK", true) && !rtspBanner.contains("401", true)
+                                        pf.copy(banner = rtspBanner, risk = if (unauth) RiskLevel.CRITICAL else pf.risk)
+                                    }
+                                    else -> pf
+                                }
+                            }
+
+                            val synthesized = DeviceFingerprintEngine.synthesizeIdentity(
+                                ip = host.ip,
+                                mac = mac,
+                                isGateway = isGw,
+                                isLocalDevice = isSelf,
+                                netbiosName = nb?.first.orEmpty().ifBlank { host.hostname },
+                                rdnsName = rdns,
+                                mdnsTokens = mdnsNames[host.ip].orEmpty().distinct(),
+                                upnpMeta = upnpMeta,
+                                onvifName = onvifRec?.name.orEmpty(),
+                                onvifHardware = onvifRec?.hardware.orEmpty(),
+                                httpIdentity = httpId,
+                                tlsIdentity = tlsId,
+                                sshBanner = sshBanner,
+                                rtspBanner = rtspBanner,
+                                snmpIdentity = snmpId,
+                                openPorts = enrichedPorts,
+                                baseServices = baseServices
                             )
 
                             val webPort = when {
@@ -146,40 +231,56 @@ object LanDiscoveryEngine {
                                 8443 in openPortNumbers -> 8443
                                 8000 in openPortNumbers -> 8000
                                 8006 in openPortNumbers -> 8006
+                                5001 in openPortNumbers -> 5001
+                                5000 in openPortNumbers -> 5000
                                 isGw -> 80
                                 else -> null
                             }
 
-                            val rtsp = if (554 in openPortNumbers || category == DeviceCategory.CAMERA_NVR) {
+                            val rtsp = if (554 in openPortNumbers || synthesized.category == DeviceCategory.CAMERA_NVR) {
                                 "rtsp://${host.ip}:554/stream1"
                             } else ""
 
-                            val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(host.openPorts)
+                            val (portRisk, portReasons) = PortVulnerabilityScanner.evaluateDeviceRisk(enrichedPorts)
+                            val finalReasons = (synthesized.detectedFaults + portReasons).distinct()
+                            val finalRisk = when {
+                                synthesized.detectedFaults.any { it.contains("NGUY HIỂM") || it.contains("không yêu cầu xác thực") } -> RiskLevel.CRITICAL
+                                synthesized.detectedFaults.isNotEmpty() && portRisk.weight < RiskLevel.MEDIUM.weight -> RiskLevel.MEDIUM
+                                else -> portRisk
+                            }
+
+                            fingerprinted++
+                            val pct = 0.68f + (fingerprinted.toFloat() / totalHosts.toFloat()) * 0.30f
+                            onProgress(pct, "Nhận diện sâu $fingerprinted/$totalHosts: ${synthesized.hostname.ifBlank { synthesized.modelName.ifBlank { host.ip } }}")
 
                             NetworkDevice(
                                 ip = host.ip,
                                 mac = mac,
-                                hostname = hostname,
-                                vendor = if (isSelf && vendor.startsWith("Không xác định")) "Thiết bị quản trị (Máy này)" else vendor,
-                                category = if (isSelf && category == DeviceCategory.UNKNOWN) DeviceCategory.MOBILE else category,
+                                hostname = synthesized.hostname,
+                                vendor = synthesized.vendor,
+                                category = synthesized.category,
                                 isOnline = true,
                                 isGateway = isGw,
                                 isLocalDevice = isSelf,
                                 rttMs = host.rttMs,
-                                openPorts = host.openPorts,
-                                discoveredServices = services.distinct(),
-                                riskLevel = risk,
-                                riskReasons = reasons,
+                                openPorts = enrichedPorts,
+                                discoveredServices = (baseServices + synthesized.extraServices).distinct(),
+                                modelName = synthesized.modelName,
+                                osHint = synthesized.osHint,
+                                fingerprintSource = synthesized.fingerprintSource,
+                                detectedFaults = synthesized.detectedFaults,
+                                riskLevel = finalRisk,
+                                riskReasons = finalReasons,
                                 webAdminPort = webPort,
                                 rtspUrl = rtsp,
-                                onvifEndpoint = onvifUrl
+                                onvifEndpoint = onvifRec?.xAddr.orEmpty()
                             )
                         }
                     }
                 }.awaitAll()
             }
 
-            onProgress(1.0f, "Hoàn tất: phát hiện ${devices.size} thiết bị trên ${snapshot.subnetCidr}")
+            onProgress(1.0f, "Hoàn tất: nhận diện ${devices.size} thiết bị trên ${snapshot.subnetCidr}")
             devices
         } finally {
             runCatching { multicastLock?.release() }
@@ -246,17 +347,17 @@ object LanDiscoveryEngine {
     fun queryNetBios(ip: String): Pair<String, String>? {
         return try {
             val req = byteArrayOf(
-                0xA2.toByte(), 0x48, 0x00, 0x00, // Transaction ID + flags
-                0x00, 0x01, 0x00, 0x00,          // Questions=1, Answers=0
-                0x00, 0x00, 0x00, 0x00,          // Authority=0, Additional=0
-                0x20,                            // Name length 32
-                0x43, 0x4B,                      // '*' encoded
+                0xA2.toByte(), 0x48, 0x00, 0x00,
+                0x00, 0x01, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+                0x20,
+                0x43, 0x4B,
                 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
                 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
                 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
-                0x00,                            // Terminator
-                0x00, 0x21,                      // NBSTAT
-                0x00, 0x01                       // IN
+                0x00,
+                0x00, 0x21,
+                0x00, 0x01
             )
             DatagramSocket().use { sock ->
                 sock.soTimeout = 280
@@ -296,9 +397,9 @@ object LanDiscoveryEngine {
     }
 
     /**
-     * SSDP / UPnP multicast discovery on 239.255.255.250:1900.
+     * SSDP / UPnP multicast discovery on 239.255.255.250:1900 — captures SERVER + LOCATION XML URL.
      */
-    private fun probeSsdp(out: ConcurrentHashMap<String, MutableList<String>>) {
+    private fun probeSsdp(out: ConcurrentHashMap<String, SsdpDiscoveryRecord>) {
         runCatching {
             val payload = (
                 "M-SEARCH * HTTP/1.1\r\n" +
@@ -309,10 +410,10 @@ object LanDiscoveryEngine {
                 ).toByteArray(Charsets.US_ASCII)
 
             DatagramSocket().use { sock ->
-                sock.soTimeout = 1200
+                sock.soTimeout = 1100
                 val group = InetAddress.getByName("239.255.255.250")
                 sock.send(DatagramPacket(payload, payload.size, group, 1900))
-                val deadline = System.currentTimeMillis() + 1400L
+                val deadline = System.currentTimeMillis() + 1300L
                 val buf = ByteArray(2048)
                 while (System.currentTimeMillis() < deadline) {
                     try {
@@ -328,8 +429,10 @@ object LanDiscoveryEngine {
                             server.takeIf { it.isNotBlank() }?.let { "UPnP: $it" },
                             loc.takeIf { it.isNotBlank() }?.let { "URL: $it" }
                         ).joinToString(" | ")
-                        if (ip.isNotBlank() && summary.isNotBlank()) {
-                            out.computeIfAbsent(ip) { mutableListOf() }.add(summary)
+                        if (ip.isNotBlank()) {
+                            val rec = out.computeIfAbsent(ip) { SsdpDiscoveryRecord() }
+                            if (summary.isNotBlank() && rec.summaries.size < 4) rec.summaries.add(summary)
+                            if (loc.isNotBlank() && rec.locationUrl.isBlank()) rec.locationUrl = loc
                         }
                     } catch (_: Exception) {
                         break
@@ -340,9 +443,9 @@ object LanDiscoveryEngine {
     }
 
     /**
-     * WS-Discovery multicast SOAP probe on 239.255.255.250:3702 to find ONVIF IP Cameras & NVRs.
+     * WS-Discovery multicast SOAP probe on 239.255.255.250:3702 — extracts XAddr + exact ONVIF name/hardware scopes!
      */
-    private fun probeWsDiscoveryOnvif(out: ConcurrentHashMap<String, String>) {
+    private fun probeWsDiscoveryOnvif(out: ConcurrentHashMap<String, OnvifDiscoveryRecord>) {
         runCatching {
             val uuid = UUID.randomUUID().toString()
             val probeXml = """
@@ -365,10 +468,10 @@ object LanDiscoveryEngine {
             """.trimIndent().toByteArray(Charsets.UTF_8)
 
             DatagramSocket().use { sock ->
-                sock.soTimeout = 1300
+                sock.soTimeout = 1200
                 val group = InetAddress.getByName("239.255.255.250")
                 sock.send(DatagramPacket(probeXml, probeXml.size, group, 3702))
-                val deadline = System.currentTimeMillis() + 1600L
+                val deadline = System.currentTimeMillis() + 1500L
                 val buf = ByteArray(8192)
                 while (System.currentTimeMillis() < deadline) {
                     try {
@@ -377,8 +480,9 @@ object LanDiscoveryEngine {
                         val ip = dp.address.hostAddress.orEmpty()
                         val xml = String(dp.data, 0, dp.length, Charsets.UTF_8)
                         val xAddr = extractOnvifXAddr(xml) ?: "http://$ip/onvif/device_service"
+                        val (camName, camHw) = DeviceFingerprintEngine.extractOnvifScopeMetadata(xml)
                         if (ip.isNotBlank()) {
-                            out[ip] = xAddr
+                            out[ip] = OnvifDiscoveryRecord(xAddr, camName, camHw)
                         }
                     } catch (_: Exception) {
                         break
@@ -397,7 +501,6 @@ object LanDiscoveryEngine {
         val parts = localIp.split(".").mapNotNull { it.toIntOrNull() }
         if (parts.size != 4) return emptyList()
         val ipInt = (parts[0] shl 24) or (parts[1] shl 16) or (parts[2] shl 8) or parts[3]
-        // For huge enterprise subnets (/16, /20), scan the local /24 block around the admin's IP
         val effectivePrefix = prefixLength.coerceIn(24, 30)
         val mask = -1 shl (32 - effectivePrefix)
         val network = ipInt and mask

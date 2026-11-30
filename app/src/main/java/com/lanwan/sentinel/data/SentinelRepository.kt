@@ -36,7 +36,8 @@ private data class PersistedState(
     val flagSecureEnabled: Boolean = true,
     val biometricLockEnabled: Boolean = false,
     val aiAutoObserver: AiAutoObserverConfig = AiAutoObserverConfig(),
-    val aiExecutiveVerdict: AiExecutiveVerdict? = null
+    val aiExecutiveVerdict: AiExecutiveVerdict? = null,
+    val routerExecLogs: List<RouterExecutionLog> = emptyList()
 )
 
 class SentinelRepository(private val context: Context) {
@@ -114,6 +115,9 @@ class SentinelRepository(private val context: Context) {
     private val _sensorCoverage = MutableStateFlow<List<SensorCoverageItem>>(emptyList())
     val sensorCoverage: StateFlow<List<SensorCoverageItem>> = _sensorCoverage.asStateFlow()
 
+    private val _routerExecLogs = MutableStateFlow<List<RouterExecutionLog>>(emptyList())
+    val routerExecLogs: StateFlow<List<RouterExecutionLog>> = _routerExecLogs.asStateFlow()
+
     @Volatile
     private var lastObservedBssid: String = ""
 
@@ -122,6 +126,9 @@ class SentinelRepository(private val context: Context) {
 
     @Volatile
     private var hasRouterSnapshot: Boolean = false
+
+    @Volatile
+    private var lastMikroTikRestSnapshot: MikroTikRestSnapshot? = null
 
     private val _localNetwork = MutableStateFlow(LocalNetworkSnapshot())
     val localNetwork: StateFlow<LocalNetworkSnapshot> = _localNetwork.asStateFlow()
@@ -252,6 +259,7 @@ class SentinelRepository(private val context: Context) {
             _biometricLockEnabled.value = state.biometricLockEnabled
             _aiAutoObserver.value = state.aiAutoObserver
             _aiExecutiveVerdict.value = state.aiExecutiveVerdict
+            _routerExecLogs.value = state.routerExecLogs.take(50)
         } catch (_: Exception) {
         }
     }
@@ -274,7 +282,8 @@ class SentinelRepository(private val context: Context) {
                 flagSecureEnabled = _flagSecureEnabled.value,
                 biometricLockEnabled = _biometricLockEnabled.value,
                 aiAutoObserver = _aiAutoObserver.value,
-                aiExecutiveVerdict = _aiExecutiveVerdict.value
+                aiExecutiveVerdict = _aiExecutiveVerdict.value,
+                routerExecLogs = _routerExecLogs.value.take(50)
             )
             val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
             tmp.writeText(json.encodeToString(state))
@@ -311,7 +320,8 @@ class SentinelRepository(private val context: Context) {
         content: String,
         modeLabel: String = "",
         modelUsed: String = "",
-        suggestedRules: List<AiSuggestedRule> = emptyList()
+        suggestedRules: List<AiSuggestedRule> = emptyList(),
+        suggestedRouterActions: List<AiRouterAction> = emptyList()
     ) {
         val msg = AiMessage(
             id = "ai-${UUID.randomUUID().toString().take(8)}",
@@ -319,10 +329,36 @@ class SentinelRepository(private val context: Context) {
             modeLabel = modeLabel,
             modelUsed = modelUsed,
             content = content,
-            suggestedRules = suggestedRules
+            suggestedRules = suggestedRules,
+            suggestedRouterActions = suggestedRouterActions
         )
         _aiMessages.update { (it + msg).takeLast(40) }
         savePersistedState()
+    }
+
+    fun addRouterExecutionLog(
+        routerName: String,
+        commandSummary: String,
+        success: Boolean,
+        output: String,
+        rollbackHint: String = ""
+    ) {
+        val entry = RouterExecutionLog(
+            id = "exec-${UUID.randomUUID().toString().take(8)}",
+            routerName = routerName,
+            commandSummary = commandSummary,
+            success = success,
+            output = output.take(400),
+            rollbackHint = rollbackHint
+        )
+        _routerExecLogs.update { (listOf(entry) + it).take(50) }
+        savePersistedState()
+    }
+
+    fun updateMikroTikRestSnapshot(snap: MikroTikRestSnapshot?) {
+        lastMikroTikRestSnapshot = snap
+        if (snap != null && snap.error == null) hasRouterSnapshot = true
+        recomputeCorrelation()
     }
 
     fun updateVpsConfig(config: VpsSyncConfig) {
@@ -388,7 +424,8 @@ class SentinelRepository(private val context: Context) {
             dlpStats = _dlpStats.value,
             pingTargets = _pingTargets.value,
             activeSite = activeSite(),
-            fusedFromRouterCount = lastFusedFromRouterCount
+            fusedFromRouterCount = lastFusedFromRouterCount,
+            mikrotikRest = lastMikroTikRestSnapshot
         )
         _correlationReport.value = report
         refreshSensorCoverage()
@@ -595,8 +632,12 @@ class SentinelRepository(private val context: Context) {
                     isTrusted = prev.isTrusted || item.isGateway || item.isLocalDevice,
                     openPorts = mergedPorts,
                     discoveredServices = mergedServices,
-                    riskLevel = if (item.openPorts.isNotEmpty()) item.riskLevel else prev.riskLevel,
-                    riskReasons = if (item.openPorts.isNotEmpty()) item.riskReasons else prev.riskReasons,
+                    modelName = item.modelName.ifBlank { prev.modelName },
+                    osHint = item.osHint.ifBlank { prev.osHint },
+                    fingerprintSource = item.fingerprintSource.ifBlank { prev.fingerprintSource },
+                    detectedFaults = if (item.detectedFaults.isNotEmpty()) item.detectedFaults else prev.detectedFaults,
+                    riskLevel = if (item.openPorts.isNotEmpty() || item.detectedFaults.isNotEmpty()) item.riskLevel else prev.riskLevel,
+                    riskReasons = if (item.riskReasons.isNotEmpty()) item.riskReasons else prev.riskReasons,
                     firstSeenEpochMs = prev.firstSeenEpochMs,
                     lastSeenEpochMs = now,
                     rtspUrl = item.rtspUrl.ifBlank { prev.rtspUrl },

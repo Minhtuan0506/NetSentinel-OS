@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.ai
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -21,9 +22,9 @@ import java.util.Locale
  */
 object AiNetworkAnalyzer {
 
-    private const val CONNECT_TIMEOUT_MS = 10_000
-    private const val READ_TIMEOUT_MS = 50_000
-    private const val MAX_RESPONSE_BYTES = 256 * 1024
+    private const val CONNECT_TIMEOUT_MS = 12_000
+    private const val READ_TIMEOUT_MS = 90_000
+    private const val MAX_RESPONSE_BYTES = 512 * 1024
 
     data class AiCallResult(
         val success: Boolean,
@@ -31,6 +32,7 @@ object AiNetworkAnalyzer {
         val modelUsed: String = "",
         val latencyMs: Long = 0L,
         val suggestedRules: List<AiSuggestedRule> = emptyList(),
+        val suggestedRouterActions: List<AiRouterAction> = emptyList(),
         val error: String? = null
     )
 
@@ -153,7 +155,8 @@ object AiNetworkAnalyzer {
         val res = sendChatCompletion(config.baseUrl, config.apiKey, model, systemPrompt, recentTurns, userPrompt)
         if (res.success) {
             val rules = extractSuggestedRules(res.content)
-            res.copy(suggestedRules = rules)
+            val routerActions = RouterAutomationEngine.extractRouterActions(res.content)
+            res.copy(suggestedRules = rules, suggestedRouterActions = routerActions)
         } else {
             res
         }
@@ -293,48 +296,75 @@ object AiNetworkAnalyzer {
 
     private fun buildSystemPrompt(mode: AiAnalysisMode): String {
         val baseRules = """
-            Bạn là Kiến trúc sư An ninh Mạng & Điều hành SOC cấp cao (Principal Network & Security Engineer) tích hợp trong NetSentinel OS.
-            Trình bày bằng tiếng Việt kỹ thuật sắc bén, dùng tiêu đề ###, in đậm **...**, gạch đầu dòng và khối mã ```...``` rõ ràng.
+            Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v1.6.
+            Trình bày bằng tiếng Việt kỹ thuật chuẩn xác, sắc bén, có cấu trúc rõ ràng dùng tiêu đề ###, in đậm **...**, gạch đầu dòng và khối lệnh ```...```.
             NGUYÊN TẮC CỐT LÕI:
-            - Chỉ kết luận dựa trên bằng chứng thực trong Snapshot & Báo cáo Tương quan; TUYỆT ĐỐI không bịa IP/MAC/model/lỗ hổng.
-            - Luôn chỉ rõ khoảng trống dữ liệu (VD: thiếu MAC do Android hoặc chưa bật Syslog/NetFlow).
-            - Nếu cần đề xuất luật chặn IP/Domain/Port để quản trị viên duyệt 1 chạm trên DPI Firewall, hãy thêm dòng theo đúng định dạng:
+            - Chỉ kết luận dựa trên bằng chứng đo được thực tế trong Snapshot (IP, MAC, Model, OS, Banner cổng, mDNS/UPnP/ONVIF/SNMP/TLS, RouterOS log, Wi-Fi RF, DPI/DLP). TUYỆT ĐỐI không bịa IP/MAC/Model/lỗ hổng.
+            - Luôn nêu rõ: (1) Thiết bị chính xác bị ảnh hưởng (Tên/Model + IP), (2) Bằng chứng lỗi thực tế, (3) Nguyên nhân gốc, (4) Khuyến nghị tốt nhất theo chuẩn doanh nghiệp (Best Practice), (5) Cách Fix từng bước chính xác nhất + lệnh kiểm tra sau khi fix + lệnh Rollback nếu sai.
+            - Để IT Admin bấm DUYỆT 1 CHẠM chặn trên DPI Firewall cục bộ, xuất dòng theo đúng định dạng:
               [RULE:BLOCK_IP|<ip_hoac_cidr>|<lý_do>]
               [RULE:BLOCK_DOMAIN|<domain_hoac_wildcard>|<lý_do>]
               [RULE:BLOCK_PORT|<port>|<lý_do>]
+            - Để IT Admin bấm DUYỆT 1 CHẠM CẤU HÌNH TRỰC TIẾP LÊN ROUTER (MikroTik REST/API/SSH hoặc OpenWrt/Linux SSH), xuất dòng theo ĐÚNG định dạng sau (CHỈ xuất lệnh an toàn, KHÔNG xuất lệnh reset/reboot/xóa toàn bộ):
+              [ROUTER_CMD:MIKROTIK_DISABLE_SERVICE|DISABLE|<telnet|ftp|www|api>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_BLOCK_IP|ADD|<ip_hoac_cidr>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_DNS_HARDEN|SET|<1.1.1.1,8.8.8.8>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_FIREWALL_DROP_PORT|ADD|<tcp|udp>:<port>:<input|forward>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_REST|<POST|PUT|PATCH>|</rest/...>::<json_body>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:SSH_CLI|EXEC|<lệnh_cli_an_toàn>|<mô_tả>|<lệnh_rollback>]
         """.trimIndent()
 
         val specific = when (mode) {
+            AiAnalysisMode.DEEP_ROOT_CAUSE_FIX -> """
+                CHẾ ĐỘ CHẨN ĐOÁN SÂU & HƯỚNG DẪN FIX CHUẨN NHẤT:
+                Hãy trả lời ĐẦY ĐỦ 5 PHẦN sau (chi tiết, đúng kỹ thuật, không chung chung):
+                ### 1. Kiểm kê Thiết bị & Độ phủ Dữ liệu
+                - Tóm tắt các thiết bị quan trọng đã nhận diện đúng tên/model/hãng và chỉ ra điểm mù dữ liệu (nếu thiếu Router DHCP hoặc DPI/Syslog).
+                ### 2. Danh sách Lỗi Thực tế & Nguyên nhân Gốc (Xếp theo độ ưu tiên P0 -> P2)
+                - Với MỖI lỗi phát hiện: ghi rõ Thiết bị (Tên/Model/IP) • Bằng chứng thực (cổng/banner/log/RF) • Tác động thực tế • Nguyên nhân gốc.
+                ### 3. Lời khuyên Tốt nhất (Enterprise Best Practice)
+                - Phân tách VLAN (Management / LAN / Camera-IoT / Guest), chuẩn hóa DNS, siết dịch vụ quản trị, tối ưu Wi-Fi/Router.
+                ### 4. Hướng dẫn Cách Fix Từng Bước Chính xác Nhất
+                - Đưa câu lệnh / thao tác cụ thể theo đúng hãng thiết bị thực tế (MikroTik RouterOS / UniFi / OpenWrt / Hikvision-Dahua Camera / Windows / Switch), kèm **Lệnh xác minh sau khi fix** và **Lệnh Rollback**.
+                ### 5. Lệnh Thực thi Tự động 1 Chạm (nếu có)
+                - Xuất các thẻ `[ROUTER_CMD:...]` và `[RULE:...]` chuẩn xác nhất để kỹ sư IT chỉ cần kiểm tra và bấm chạy ngay.
+            """.trimIndent()
+            AiAnalysisMode.AI_ROUTER_AUTOPILOT -> """
+                CHẾ ĐỘ AI TỰ CẤU HÌNH ROUTER & MẠNG (AUTOPILOT AN TOÀN):
+                - Đối chiếu Router đã lưu trong Snapshot, các dịch vụ không mã hóa đang bật (telnet/ftp/www/api), thiết bị lạ, cổng mở rủi ro, DNS/Firewall.
+                - Giải thích ngắn gọn từng thay đổi cấu hình đề xuất, ảnh hưởng thực tế và cách hoàn tác (Rollback).
+                - BẮT BUỘC xuất danh sách các thẻ `[ROUTER_CMD:...]` cụ thể, an toàn, đúng cú pháp cho Router hiện có (và `[RULE:...]` cho DPI Firewall) để IT bấm nút "Thực thi lên Router" ngay trên ứng dụng.
+            """.trimIndent()
             AiAnalysisMode.SOC_DIAGNOSIS -> """
                 CHẾ ĐỘ SOC 360°:
-                1. Đánh giá nhanh điểm sức khỏe & các tương quan nghiêm trọng nhất (Evil Twin, thiết bị lỗ hổng đang đẩy WAN, ARP/DNS, DLP).
+                1. Đánh giá nhanh điểm sức khỏe & các tương quan nghiêm trọng nhất (Evil Twin, thiết bị lỗ hổng đang đẩy WAN, ARP/DNS, DLP, Router services).
                 2. Chỉ rõ giới hạn dữ liệu quan sát được hiện tại.
                 3. Phân tích nguyên nhân gốc ưu tiên theo tác động doanh nghiệp.
-                4. Đề xuất 3–5 bước kiểm tra & xác minh AN TOÀN (read-only trước).
+                4. Đề xuất 3–5 bước kiểm tra & fix AN TOÀN kèm `[ROUTER_CMD:...]` / `[RULE:...]` nếu cần.
             """.trimIndent()
             AiAnalysisMode.THREAT_HUNT -> """
                 CHẾ ĐỘ SĂN MỐI ĐE DỌA (THREAT HUNTING):
-                - Đối chiếu cổng mở rủi ro, thiết bị lạ, lưu lượng DLP ra WAN, DNS Tunneling, Evil Twin AP và Syslog DROP/Auth-Fail.
-                - Xếp hạng các IOC (Indicators of Compromise) cần cô lập ngay và xuất thẻ [RULE:...] cho các đích độc hại rõ ràng.
+                - Đối chiếu cổng mở rủi ro, banner dịch vụ, thiết bị lạ, lưu lượng DLP ra WAN, DNS Tunneling, Evil Twin AP và Syslog DROP/Auth-Fail.
+                - Xếp hạng các IOC cần cô lập ngay và xuất thẻ `[ROUTER_CMD:MIKROTIK_BLOCK_IP|...]` + `[RULE:...]` để chặn lập tức.
             """.trimIndent()
             AiAnalysisMode.ROUTER_LOG_ANALYSIS -> """
                 CHẾ ĐỘ PHÂN TÍCH ROUTER / SYSLOG / DPI:
-                - Phân tích log RouterOS/UniFi/OpenWrt, DHCP Leases, trạng thái Interface và các gói tin DPI bị chặn/gắn cờ.
-                - Chỉ ra bất thường phần cứng (CPU/RAM/drop), thiết bị nghi brute-force hoặc loop mạng.
+                - Phân tích log RouterOS/UniFi/OpenWrt, IP Services đang bật, DHCP Leases, trạng thái Interface và các gói tin DPI bị chặn/gắn cờ.
+                - Chỉ ra bất thường phần cứng (CPU/RAM/drop), brute-force hoặc loop mạng và xuất lệnh fix `[ROUTER_CMD:...]`.
             """.trimIndent()
             AiAnalysisMode.WIFI_RF_OPTIMIZATION -> """
                 CHẾ ĐỘ TỐI ƯU WI-FI RF & ROAMING:
                 - Phân tích độ chồng kênh 2.4/5/6 GHz, độ rộng kênh, RSSI, bảo mật AP yếu và lịch sử chuyển vùng (Roaming History).
-                - Lập bảng phân kênh cụ thể cho AP doanh nghiệp và xử lý sticky client / AP chồng nhiễu.
+                - Lập bảng phân kênh cụ thể cho AP doanh nghiệp, chỉnh Tx-Power & Min-RSSI để xử lý sticky client / chồng nhiễu.
             """.trimIndent()
             AiAnalysisMode.CONFIG_DIFF_ADVISOR -> """
                 CHẾ ĐỘ SINH CONFIG DIFF & ROLLBACK:
                 - Sinh kịch bản vá lỗi cấu hình (MikroTik RouterOS / OpenWrt / Cisco / VLAN Camera) dạng unified diff (+ thêm / - gỡ) trong khối ```.
-                - BẮT BUỘC có mục 1) Lệnh Backup trước khi làm, 2) Config Diff, 3) Lệnh Rollback khôi phục nếu đứt kết nối.
+                - BẮT BUỘC có mục 1) Lệnh Backup trước khi làm, 2) Config Diff, 3) Lệnh Rollback khôi phục nếu đứt kết nối, kèm `[ROUTER_CMD:...]` tương ứng.
             """.trimIndent()
             AiAnalysisMode.FIREWALL_RULE_GEN -> """
                 CHẾ ĐỘ SINH LUẬT TƯỜNG LỬA DUYỆT 1 CHẠM:
-                - Rà soát toàn bộ thiết bị rủi ro, cổng nguy hiểm, đích DLP và cảnh báo IDS để xuất 2–6 luật tường lửa thiết thực nhất dưới định dạng bắt buộc [RULE:BLOCK_IP|...|...], [RULE:BLOCK_DOMAIN|...|...], [RULE:BLOCK_PORT|...|...].
+                - Rà soát toàn bộ thiết bị rủi ro, cổng nguy hiểm, đích DLP và cảnh báo IDS để xuất 2–6 luật tường lửa thiết thực nhất dưới định dạng `[RULE:...]` và `[ROUTER_CMD:...]`.
                 - Giải thích ngắn gọn tác động của từng luật để kỹ sư IT duyệt trước khi bật.
             """.trimIndent()
         }
@@ -355,7 +385,8 @@ object AiNetworkAnalyzer {
         pingTargets: List<PingTargetStats>,
         mikrotikRest: MikroTikRestSnapshot?,
         mikrotikBinary: MikroTikResourceInfo?,
-        enterpriseConnector: EnterpriseConnectorSnapshot? = null
+        enterpriseConnector: EnterpriseConnectorSnapshot? = null,
+        savedRouters: List<RouterProfile> = emptyList()
     ): String {
         val sb = StringBuilder()
         sb.appendLine("Site/Công ty: ${siteName.ifBlank { "Mặc định" }} | Điểm Tương quan SOC: ${correlation.healthScore}/100 (${correlation.threatLevelLabel})")
@@ -393,9 +424,25 @@ object AiNetworkAnalyzer {
 
         sb.appendLine("\n[THIẾT BỊ LAN/WAN (${devices.size} tổng, ${devices.count { it.isOnline }} online, ${devices.count { !it.isTrusted }} chưa cấp phép, gộp từ Router=${correlation.fusedFromRouterCount})]")
         devices.take(50).forEach { d ->
-            val ports = d.openPorts.joinToString(",") { "${it.port}/${it.service}(${it.risk.name})" }.ifBlank { "none" }
+            val ports = d.openPorts.joinToString(",") { p ->
+                val b = if (p.banner.isNotBlank()) "{${p.banner.take(40)}}" else ""
+                "${p.port}/${p.service}(${p.risk.name})$b"
+            }.ifBlank { "none" }
             val macText = d.mac.ifBlank { "MAC chưa xác định từ Android" }
-            sb.appendLine("- ${d.ip} | MAC=$macText | Vendor=${d.vendor} | Cat=${d.category.name} | Online=${d.isOnline} | Trusted=${d.isTrusted} | Risk=${d.riskLevel.name} | Ports=[$ports]")
+            val modelText = d.modelName.ifBlank { "—" }
+            val osText = d.osHint.ifBlank { "—" }
+            val srcText = d.fingerprintSource.ifBlank { "TCP/ARP" }
+            sb.appendLine("- ${d.ip} | Name=${d.displayName} | Model=$modelText | OS=$osText | Vendor=${d.vendor} | MAC=$macText | Cat=${d.category.name} | Src=[$srcText] | Online=${d.isOnline} | Trusted=${d.isTrusted} | Risk=${d.riskLevel.name} | Ports=[$ports]")
+            if (d.detectedFaults.isNotEmpty()) {
+                sb.appendLine("    * Lỗi xác nhận: ${d.detectedFaults.joinToString("; ")}")
+            }
+        }
+
+        if (savedRouters.isNotEmpty()) {
+            sb.appendLine("\n[ROUTER ĐÃ KẾT NỐI TRONG KHO QUẢN TRỊ (CÓ THỂ THỰC THI LỆNH [ROUTER_CMD:...], KHÔNG KÈM MẬT KHẨU)]")
+            savedRouters.forEach { r ->
+                sb.appendLine("- Router='${r.name}' | Connector=${r.connectorType.name} | Host=${r.urlOrHost}:${r.port} | Vendor=${r.vendor}")
+            }
         }
 
         if (alerts.isNotEmpty()) {
@@ -421,12 +468,18 @@ object AiNetworkAnalyzer {
 
         if (mikrotikRest != null && mikrotikRest.error == null) {
             sb.appendLine("\n[MIKROTIK ROUTEROS REST SNAPSHOT (REDACTED)]")
-            sb.appendLine("- Board=${mikrotikRest.boardName}, Ver=${mikrotikRest.version}, Uptime=${mikrotikRest.uptime}, CPU=${mikrotikRest.cpuLoad}%, Mem=${mikrotikRest.freeMemory}/${mikrotikRest.totalMemory}")
+            sb.appendLine("- Identity=${mikrotikRest.identity}, Board=${mikrotikRest.boardName}, Ver=${mikrotikRest.version}, Uptime=${mikrotikRest.uptime}, CPU=${mikrotikRest.cpuLoad}%, Mem=${mikrotikRest.freeMemory}/${mikrotikRest.totalMemory}, FirewallFilters=${mikrotikRest.firewallFilterCount}")
+            if (mikrotikRest.ipServicesSummary.isNotEmpty()) {
+                sb.appendLine("- IP Services: ${mikrotikRest.ipServicesSummary.joinToString("; ")}")
+            }
+            if (mikrotikRest.enabledInsecureServices.isNotEmpty()) {
+                sb.appendLine("- CẢNH BÁO Dịch vụ không mã hóa đang BẬT: ${mikrotikRest.enabledInsecureServices.joinToString(", ")}")
+            }
             sb.appendLine("- Interfaces(${mikrotikRest.interfacesCount}): ${mikrotikRest.interfacesSummary.take(10).joinToString("; ")}")
-            sb.appendLine("- DHCP Leases(${mikrotikRest.dhcpLeasesCount}): ${mikrotikRest.dhcpLeasesSummary.take(12).joinToString("; ")}")
+            sb.appendLine("- DHCP Leases(${mikrotikRest.dhcpLeasesCount}): ${mikrotikRest.dhcpLeasesSummary.take(15).joinToString("; ")}")
             if (mikrotikRest.recentLogs.isNotEmpty()) {
                 sb.appendLine("- RouterOS Recent Logs:")
-                mikrotikRest.recentLogs.take(20).forEach { sb.appendLine("  * $it") }
+                mikrotikRest.recentLogs.take(25).forEach { sb.appendLine("  * $it") }
             }
         } else if (mikrotikBinary != null && mikrotikBinary.error == null) {
             sb.appendLine("\n[MIKROTIK BINARY API SNAPSHOT (REDACTED)]")

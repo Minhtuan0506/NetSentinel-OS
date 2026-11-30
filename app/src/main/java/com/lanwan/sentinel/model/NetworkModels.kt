@@ -68,7 +68,10 @@ data class NetworkDevice(
     val rttMs: Long = -1,
     val openPorts: List<PortFinding> = emptyList(),
     val discoveredServices: List<String> = emptyList(),
+    val modelName: String = "",
     val osHint: String = "",
+    val fingerprintSource: String = "",
+    val detectedFaults: List<String> = emptyList(),
     val riskLevel: RiskLevel = RiskLevel.SAFE,
     val riskReasons: List<String> = emptyList(),
     val firstSeenEpochMs: Long = System.currentTimeMillis(),
@@ -78,7 +81,11 @@ data class NetworkDevice(
     val onvifEndpoint: String = ""
 ) {
     val displayName: String
-        get() = customLabel.ifBlank { hostname.ifBlank { "$vendor ($ip)" } }
+        get() = customLabel.ifBlank {
+            hostname.ifBlank {
+                modelName.ifBlank { "$vendor ($ip)" }
+            }
+        }
 
     val uniqueKey: String
         get() = if (mac.isNotBlank() && mac != "00:00:00:00:00:00") mac.uppercase() else ip
@@ -321,10 +328,12 @@ data class AiProviderConfig(
 }
 
 enum class AiAnalysisMode(val labelVi: String, val subtitleVi: String) {
-    SOC_DIAGNOSIS("SOC 360°", "Chẩn đoán tổng thể, tương quan đa tầng & 3-5 bước kiểm tra an toàn"),
+    DEEP_ROOT_CAUSE_FIX("Chẩn đoán & Fix sâu", "Xác định đúng tên thiết bị, đúng lỗi gốc, lời khuyên tối ưu & hướng dẫn fix từng bước"),
+    AI_ROUTER_AUTOPILOT("AI Cấu hình Router", "Sinh & thực thi 1 chạm lệnh vá lỗi, siết bảo mật trực tiếp lên MikroTik/OpenWrt/SSH"),
+    SOC_DIAGNOSIS("SOC 360°", "Chẩn đoán tổng thể, tương quan đa tầng & các bước xác minh an toàn"),
     THREAT_HUNT("Săn tấn công", "Truy tìm Evil Twin, MITM, C2, Port Scan & rò rỉ dữ liệu DLP"),
-    ROUTER_LOG_ANALYSIS("Router / DPI", "Đọc log RouterOS/UniFi/OpenWrt, Syslog & gói tin bị chặn"),
-    WIFI_RF_OPTIMIZATION("Wi-Fi / Roaming", "Phân tích chồng kênh 2.4/5/6GHz, nhiễu RF & lịch sử Roaming"),
+    ROUTER_LOG_ANALYSIS("Router / DPI", "Đọc log RouterOS/UniFi/OpenWrt, dịch vụ rủi ro & gói tin bị chặn"),
+    WIFI_RF_OPTIMIZATION("Wi-Fi / Roaming", "Phân tích chồng kênh 2.4/5/6GHz, nhiễu RF & tối ưu Roaming"),
     CONFIG_DIFF_ADVISOR("Config Diff", "Sinh bản vá cấu hình MikroTik/OpenWrt/Cisco kèm Backup & Rollback"),
     FIREWALL_RULE_GEN("Sinh luật chặn", "Đề xuất luật chặn IP/Domain/Port để duyệt áp dụng 1 chạm")
 }
@@ -337,6 +346,48 @@ data class AiSuggestedRule(
 )
 
 @Serializable
+enum class RouterCommandTarget(val labelVi: String) {
+    MIKROTIK_BLOCK_IP("MikroTik Chặn IP"),
+    MIKROTIK_DISABLE_SERVICE("MikroTik Tắt Dịch vụ"),
+    MIKROTIK_DNS_HARDEN("MikroTik Bảo mật DNS"),
+    MIKROTIK_FIREWALL_DROP_PORT("MikroTik Chặn Port"),
+    MIKROTIK_REST("MikroTik REST API"),
+    SSH_CLI("Router/Server SSH CLI"),
+    LOCAL_DPI_RULE("DPI Firewall cục bộ")
+}
+
+@Serializable
+enum class CommandRiskLevel(val labelVi: String) {
+    SAFE("An toàn"),
+    MODERATE("Trung bình"),
+    HIGH_IMPACT("Tác động cao"),
+    BLOCKED("Bị chặn bảo vệ")
+}
+
+@Serializable
+data class AiRouterAction(
+    val id: String = "",
+    val target: RouterCommandTarget,
+    val action: String,
+    val payload: String,
+    val description: String,
+    val rollbackHint: String = "",
+    val riskLevel: CommandRiskLevel = CommandRiskLevel.MODERATE,
+    val safetyReason: String = ""
+)
+
+@Serializable
+data class RouterExecutionLog(
+    val id: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val routerName: String,
+    val commandSummary: String,
+    val success: Boolean,
+    val output: String,
+    val rollbackHint: String = ""
+)
+
+@Serializable
 data class AiMessage(
     val id: String,
     val timestampMs: Long = System.currentTimeMillis(),
@@ -344,7 +395,8 @@ data class AiMessage(
     val modeLabel: String = "",
     val modelUsed: String = "",
     val content: String,
-    val suggestedRules: List<AiSuggestedRule> = emptyList()
+    val suggestedRules: List<AiSuggestedRule> = emptyList(),
+    val suggestedRouterActions: List<AiRouterAction> = emptyList()
 )
 
 // ==================== WI-FI RF & CHANNEL OVERLAP ====================
@@ -451,6 +503,9 @@ data class MikroTikRestSnapshot(
     val dhcpLeasesSummary: List<String> = emptyList(),
     val dhcpLeaseEntries: List<DhcpLeaseEntry> = emptyList(),
     val wifiClientsSummary: List<String> = emptyList(),
+    val ipServicesSummary: List<String> = emptyList(),
+    val enabledInsecureServices: List<String> = emptyList(),
+    val firewallFilterCount: Int = 0,
     val recentLogs: List<String> = emptyList(),
     val error: String? = null
 )
@@ -540,7 +595,8 @@ data class AiExecutiveVerdict(
     val summary: String = "",
     val immediateAction: String = "",
     val modelUsed: String = "",
-    val suggestedRules: List<AiSuggestedRule> = emptyList()
+    val suggestedRules: List<AiSuggestedRule> = emptyList(),
+    val suggestedRouterActions: List<AiRouterAction> = emptyList()
 )
 
 data class SensorCoverageItem(

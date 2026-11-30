@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.engine.ai
 
+import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.model.*
 import java.security.MessageDigest
 
@@ -120,9 +121,10 @@ object AiAutoSentinelEngine {
         [SEVERITY:INFO|WARNING|HIGH|CRITICAL]
         [HEADLINE:<1 câu ngắn tối đa 85 ký tự tóm tắt trạng thái/mối nguy lớn nhất>]
         [ACTION:<1 hành động cụ thể ưu tiên số 1 cho kỹ sư IT>]
-        Nếu có IP/Domain/Port cần chặn ngay, kèm thẻ [RULE:BLOCK_IP|...|...], [RULE:BLOCK_DOMAIN|...|...] hoặc [RULE:BLOCK_PORT|...|...].
+        Nếu có IP/Domain/Port cần chặn ngay trên DPI, kèm thẻ [RULE:BLOCK_IP|...|...], [RULE:BLOCK_DOMAIN|...|...] hoặc [RULE:BLOCK_PORT|...|...].
+        Nếu có thể vá trực tiếp trên Router (MikroTik/SSH), kèm thẻ [ROUTER_CMD:TARGET|ACTION|PAYLOAD|MÔ_TẢ|ROLLBACK].
 
-        Sau 3 thẻ trên, viết tối đa 4 gạch đầu dòng kỹ thuật ngắn gọn nêu rõ: (1) Thiết bị/Cổng/AP/Lưu lượng bất thường, (2) Điểm mù dữ liệu còn thiếu, (3) Bước xử lý an toàn.
+        Sau các thẻ trên, viết tối đa 5 gạch đầu dòng kỹ thuật sâu nêu rõ: (1) Thiết bị chính xác (Tên/Model/IP) & bằng chứng lỗi, (2) Nguyên nhân gốc, (3) Điểm mù dữ liệu còn thiếu, (4) Hướng dẫn fix từng bước chính xác nhất + lệnh Rollback.
     """.trimIndent()
 
     fun parseExecutiveVerdict(
@@ -147,9 +149,10 @@ object AiAutoSentinelEngine {
             ?: "Kiểm tra chi tiết phân tích trong tab AI SOC."
 
         val cleanSummary = aiText
-            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE):[^\]]+\]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD):[^\]]+\]""", RegexOption.IGNORE_CASE), "")
             .trim()
         val rules = AiNetworkAnalyzer.extractSuggestedRules(aiText)
+        val routerActions = RouterAutomationEngine.extractRouterActions(aiText)
 
         return AiExecutiveVerdict(
             generatedAtMs = System.currentTimeMillis(),
@@ -158,7 +161,8 @@ object AiAutoSentinelEngine {
             summary = cleanSummary,
             immediateAction = action,
             modelUsed = modelUsed,
-            suggestedRules = rules
+            suggestedRules = rules,
+            suggestedRouterActions = routerActions
         )
     }
 }

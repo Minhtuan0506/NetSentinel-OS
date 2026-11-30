@@ -95,7 +95,8 @@ object ThreatCorrelationEngine {
         dlpStats: List<DlpDestinationStat>,
         pingTargets: List<PingTargetStats>,
         activeSite: CompanySiteProfile?,
-        fusedFromRouterCount: Int = 0
+        fusedFromRouterCount: Int = 0,
+        mikrotikRest: MikroTikRestSnapshot? = null
     ): CorrelationReport {
         val findings = mutableListOf<CorrelatedFinding>()
         var penalty = 0
@@ -241,6 +242,77 @@ object ThreatCorrelationEngine {
                 detail = "Nên chuyển AP 2.4GHz sang kênh ${wifiScan.recommended24Channel} và 5GHz sang kênh ${wifiScan.recommended5Channel}.",
                 recommendedAction = "Mở AI SOC chế độ 'Wi-Fi / Roaming' để lập kế hoạch phân kênh toàn văn phòng."
             )
+        }
+
+        // 9. Verified Deep Device-Level Faults (SNMP public, Cleartext HTTP Basic Auth, Unauth RTSP, Telnet/Redis/Docker)
+        val devicesWithFaults = devices.filter { it.detectedFaults.isNotEmpty() }
+        if (devicesWithFaults.isNotEmpty()) {
+            val hasCriticalFault = devicesWithFaults.any { d ->
+                d.detectedFaults.any { it.contains("NGUY HIỂM") || it.contains("không yêu cầu xác thực") || it.contains("Telnet") }
+            }
+            penalty += if (hasCriticalFault) 16 else 8
+            findings += CorrelatedFinding(
+                id = "corr-deep-device-faults",
+                severity = if (hasCriticalFault) AlertSeverity.HIGH else AlertSeverity.WARNING,
+                title = "Phát hiện lỗi cấu hình bảo mật trên ${devicesWithFaults.size} thiết bị LAN",
+                detail = devicesWithFaults.take(4).joinToString(" • ") { d ->
+                    "${d.displayName} (${d.ip}): ${d.detectedFaults.first()}"
+                },
+                affectedIps = devicesWithFaults.map { it.ip },
+                recommendedAction = "Chạy AI chế độ 'Chẩn đoán & Fix sâu' hoặc 'AI Cấu hình Router' để lấy lệnh vá chuẩn từng thiết bị."
+            )
+        }
+
+        // 10. RouterOS Live Health, Brute-Force & Insecure Service Audit
+        if (mikrotikRest != null && mikrotikRest.error == null) {
+            if (mikrotikRest.enabledInsecureServices.isNotEmpty()) {
+                penalty += 12
+                findings += CorrelatedFinding(
+                    id = "corr-router-insecure-svc",
+                    severity = AlertSeverity.HIGH,
+                    title = "Router ${mikrotikRest.identity.ifBlank { mikrotikRest.boardName }} đang bật dịch vụ không mã hóa: ${mikrotikRest.enabledInsecureServices.joinToString()}",
+                    detail = "Các dịch vụ cleartext (${mikrotikRest.enabledInsecureServices.joinToString(", ")}) dễ bị nghe lén mật khẩu quản trị trên LAN/WAN.",
+                    recommendedAction = "Dùng 'AI Cấu hình Router' để tắt 1 chạm telnet/ftp/www ngay trên MikroTik."
+                )
+            }
+            val cpu = mikrotikRest.cpuLoad.toIntOrNull() ?: 0
+            if (cpu >= 80) {
+                penalty += 10
+                findings += CorrelatedFinding(
+                    id = "corr-router-cpu",
+                    severity = AlertSeverity.HIGH,
+                    title = "CPU Router quá tải ($cpu%)",
+                    detail = "${mikrotikRest.boardName} (${mikrotikRest.version}) tải CPU cao, dễ gây rớt gói và lag toàn công ty.",
+                    recommendedAction = "Kiểm tra kết nối bất thường / vòng lặp Layer 2 / FastTrack trên MikroTik."
+                )
+            }
+            val bruteCount = mikrotikRest.recentLogs.count {
+                it.contains("login failure", ignoreCase = true) || it.contains("failed", ignoreCase = true)
+            }
+            if (bruteCount >= 3) {
+                penalty += 14
+                findings += CorrelatedFinding(
+                    id = "corr-router-bruteforce",
+                    severity = AlertSeverity.CRITICAL,
+                    title = "RouterOS đang bị dò mật khẩu ($bruteCount log login failure)!",
+                    detail = mikrotikRest.recentLogs.filter { it.contains("login failure", ignoreCase = true) }.take(2).joinToString(" | "),
+                    recommendedAction = "Tắt ngay SSH/WinBox từ WAN, giới hạn address-list quản trị nội bộ và chặn IP tấn công."
+                )
+            }
+        }
+
+        // 11. CGNAT / Double-NAT WAN check
+        if (wan.publicIp.startsWith("100.") || PacketCodec.isPrivateOrLanIp(wan.publicIp)) {
+            val second = wan.publicIp.split(".").getOrNull(1)?.toIntOrNull() ?: -1
+            if (PacketCodec.isPrivateOrLanIp(wan.publicIp) || second in 64..127) {
+                findings += CorrelatedFinding(
+                    id = "corr-cgnat",
+                    severity = AlertSeverity.INFO,
+                    title = "Đường truyền WAN nằm sau CGNAT / Double-NAT (${wan.publicIp})",
+                    detail = "IP WAN không phải IP Public trực tiếp, có thể gây lỗi mở port VPN/Camera từ xa.",
+                    recommendedAction = "Chuyển Modem nhà mạng sang Bridge Mode hoặc yêu cầu ISP cấp Public IPv4 / dùng WireGuard về VPS."
+                )
+            }
         }
 
         val score = (100 - penalty).coerceIn(10, 100)

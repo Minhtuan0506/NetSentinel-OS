@@ -35,6 +35,7 @@ import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
 import com.lanwan.sentinel.engine.mgmt.SshClientManager
 import com.lanwan.sentinel.model.DeviceCategory
+import com.lanwan.sentinel.model.NetworkDevice
 import com.lanwan.sentinel.model.RuleType
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
@@ -45,7 +46,8 @@ import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 fun DeviceDetailScreen(
     deviceIp: String,
     vm: MainViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onDiagnoseWithAi: (NetworkDevice) -> Unit
 ) {
     val p = LocalHyperPalette.current
     val devices by vm.repo.devices.collectAsState()
@@ -158,7 +160,7 @@ fun DeviceDetailScreen(
         // Tab Body
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (activeTab) {
-                0 -> DeviceAuditPortsTab(device.ip, vm)
+                0 -> DeviceAuditPortsTab(device.ip, vm, onDiagnoseWithAi)
                 1 -> DeviceWebAdminTab(device.ip, device.webAdminPort ?: 80)
                 2 -> DeviceMikroTikTab(device.ip, creds, vm)
                 3 -> DeviceSshTab(device.ip, creds, vm)
@@ -214,7 +216,11 @@ fun DeviceDetailScreen(
 }
 
 @Composable
-private fun DeviceAuditPortsTab(ip: String, vm: MainViewModel) {
+private fun DeviceAuditPortsTab(
+    ip: String,
+    vm: MainViewModel,
+    onDiagnoseWithAi: (NetworkDevice) -> Unit
+) {
     val p = LocalHyperPalette.current
     val devices by vm.repo.devices.collectAsState()
     val device = devices.firstOrNull { it.ip == ip } ?: return
@@ -227,6 +233,47 @@ private fun DeviceAuditPortsTab(ip: String, vm: MainViewModel) {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // Deep Observed Identity & 1-Tap AI Root-Cause Fix Card
+        item {
+            HyperCard {
+                Text("Hồ sơ Nhận diện Sâu & Chẩn đoán AI", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Spacer(Modifier.height(6.dp))
+                Text("Tên: ${device.displayName} • Hãng: ${device.vendor}", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                if (device.modelName.isNotBlank() || device.osHint.isNotBlank()) {
+                    Text(
+                        "Model: ${device.modelName.ifBlank { "—" }} • OS/FW: ${device.osHint.ifBlank { "—" }}",
+                        color = HyperColors.HyperBlue,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                }
+                if (device.fingerprintSource.isNotBlank()) {
+                    Text("Nguồn nhận diện: ${device.fingerprintSource}", color = p.textSecondary, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp))
+                }
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = "AI Chẩn đoán sâu & Hướng dẫn Fix thiết bị này",
+                    icon = Icons.Rounded.AutoAwesome,
+                    accentColor = HyperColors.HyperIndigo,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { onDiagnoseWithAi(device) }
+                )
+            }
+        }
+
+        if (device.detectedFaults.isNotEmpty()) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Text("Lỗi thực tế phát hiện trực tiếp (${device.detectedFaults.size})", color = HyperColors.HyperCrimson, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(Modifier.height(6.dp))
+                    device.detectedFaults.forEach { f ->
+                        Text("• $f", color = p.textPrimary, fontSize = 12.sp, modifier = Modifier.padding(vertical = 2.dp))
+                    }
+                }
+            }
+        }
+
         item {
             HyperCard {
                 Text("Quét Cổng sâu & Đánh giá Lỗ hổng (Banner Grabbing)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)

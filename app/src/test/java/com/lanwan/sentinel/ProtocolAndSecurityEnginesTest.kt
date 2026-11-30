@@ -8,12 +8,14 @@ import com.lanwan.sentinel.engine.dpi.DpiInspector
 import com.lanwan.sentinel.engine.dpi.FirewallDlpEngine
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.dpi.PcapWriter
+import com.lanwan.sentinel.engine.lan.DeviceFingerprintEngine
 import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.mgmt.ConfigDiffEngine
 import com.lanwan.sentinel.engine.mgmt.EnterpriseConnectors
 import com.lanwan.sentinel.engine.mgmt.MikroTikApiClient
 import com.lanwan.sentinel.engine.mgmt.OnvifCameraClient
+import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
 import com.lanwan.sentinel.engine.mgmt.TelemetryParsers
 import com.lanwan.sentinel.engine.mgmt.WakeOnLanSender
@@ -25,8 +27,10 @@ import com.lanwan.sentinel.model.AiAutoObserverConfig
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.AlertCategory
 import com.lanwan.sentinel.model.AlertSeverity
+import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.CorrelatedFinding
 import com.lanwan.sentinel.model.CorrelationReport
+import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.SecurityAlert
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.DhcpLeaseEntry
@@ -649,5 +653,129 @@ class ProtocolAndSecurityEnginesTest {
         assertEquals(2, verdict.suggestedRules.size)
         assertFalse(verdict.summary.contains("[SEVERITY:"))
         assertTrue(verdict.summary.contains("Điểm mù"))
+    }
+
+    @Test
+    fun deepDeviceFingerprintingMdnsUpnpOnvifHttpTlsSynthesis() {
+        // 1. UPnP XML parser
+        val upnpXml = """
+            <root><device>
+              <friendlyName>Router-Phong-IT</friendlyName>
+              <manufacturer>MikroTik</manufacturer>
+              <modelName>RB4011iGS+</modelName>
+              <modelNumber>RB4011</modelNumber>
+            </device></root>
+        """.trimIndent()
+        val upnp = DeviceFingerprintEngine.parseUpnpXml(upnpXml)!!
+        assertEquals("Router-Phong-IT", upnp.friendlyName)
+        assertEquals("MikroTik", upnp.manufacturer)
+        assertEquals("RB4011iGS+", upnp.modelName)
+
+        // 2. ONVIF WS-Discovery Scope metadata extraction
+        val onvifXml = "<d:Scopes>onvif://www.onvif.org/type/video_encoder onvif://www.onvif.org/name/Hikvision%20Cam01 onvif://www.onvif.org/hardware/DS-2CD2143G2-I</d:Scopes>"
+        val (camName, camHw) = DeviceFingerprintEngine.extractOnvifScopeMetadata(onvifXml)
+        assertEquals("Hikvision Cam01", camName)
+        assertEquals("DS-2CD2143G2-I", camHw)
+
+        // 3. HTTP Title + Server + Cleartext Basic Auth fault detection
+        val rawHttp = "HTTP/1.1 401 Unauthorized\r\nServer: MikroTik-HttpBox\r\nWWW-Authenticate: Basic realm=\"RouterOS Admin\"\r\n\r\n<html><head><title>RouterOS router configuration page</title></head></html>"
+        val httpId = DeviceFingerprintEngine.parseHttpIdentityResponse(80, rawHttp)!!
+        assertEquals("MikroTik-HttpBox", httpId.serverHeader)
+        assertEquals("RouterOS router configuration page", httpId.title)
+        assertEquals("RouterOS Admin", httpId.authRealm)
+        assertTrue(httpId.usesCleartextBasicAuth)
+
+        // 4. TLS Subject DN field extraction
+        val dn = "CN=unifi-office.lan, O=Ubiquiti Inc., C=US"
+        assertEquals("unifi-office.lan", DeviceFingerprintEngine.extractDistinguishedField(dn, "CN"))
+        assertEquals("Ubiquiti Inc.", DeviceFingerprintEngine.extractDistinguishedField(dn, "O"))
+
+        // 5. mDNS query & binary response parsing (A record: "nas-ketoan.local")
+        val mdnsQ = DeviceFingerprintEngine.buildMdnsPtrQuery("_http._tcp.local")
+        assertTrue(mdnsQ.size > 20)
+        val mdnsResp = ByteArrayOutputStream().apply {
+            // Header: ID=0, Flags=0x8400, QD=0, AN=1, NS=0, AR=0
+            write(byteArrayOf(0, 0, 0x84.toByte(), 0, 0, 0, 0, 1, 0, 0, 0, 0))
+            // Name: nas-ketoan.local
+            val l1 = "nas-ketoan".toByteArray()
+            val l2 = "local".toByteArray()
+            write(l1.size); write(l1)
+            write(l2.size); write(l2)
+            write(0)
+            // Type A(1), Class IN(1), TTL(120), RDLength(4), IP 192.168.1.200
+            write(byteArrayOf(0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192.toByte(), 168.toByte(), 1, 200.toByte()))
+        }.toByteArray()
+        val parsedMdns = DeviceFingerprintEngine.parseMdnsResponseNames(mdnsResp, mdnsResp.size)
+        assertTrue(parsedMdns.contains("HOST:nas-ketoan"))
+
+        // 6. Full Synthesis merges identity + faults accurately without needing ARP MAC
+        val syn = DeviceFingerprintEngine.synthesizeIdentity(
+            ip = "192.168.88.1",
+            mac = "",
+            isGateway = true,
+            isLocalDevice = false,
+            netbiosName = "",
+            rdnsName = "",
+            mdnsTokens = emptyList(),
+            upnpMeta = upnp,
+            onvifName = "",
+            onvifHardware = "",
+            httpIdentity = httpId,
+            tlsIdentity = null,
+            sshBanner = "SSH-2.0-ROSSSH",
+            rtspBanner = "",
+            snmpIdentity = DeviceFingerprintEngine.SnmpQuickIdentity("CORE-MK-01", "RouterOS RB4011iGS+"),
+            openPorts = listOf(
+                PortFinding(23, "TCP", "Telnet", risk = RiskLevel.CRITICAL),
+                PortFinding(80, "TCP", "HTTP Web Admin", risk = RiskLevel.MEDIUM),
+                PortFinding(8291, "TCP", "MikroTik WinBox", risk = RiskLevel.MEDIUM)
+            ),
+            baseServices = emptyList()
+        )
+        assertEquals("CORE-MK-01", syn.hostname)
+        assertEquals("MikroTik", syn.vendor)
+        assertEquals("MikroTik RouterOS", syn.osHint)
+        assertTrue(syn.modelName.contains("RB4011iGS+"))
+        assertEquals(DeviceCategory.ROUTER, syn.category)
+        assertTrue(syn.detectedFaults.any { it.contains("Telnet") })
+        assertTrue(syn.detectedFaults.any { it.contains("Basic Auth") })
+        assertTrue(syn.detectedFaults.any { it.contains("SNMPv2c") })
+    }
+
+    @Test
+    fun routerAutomationCommandParsingAndDestructiveSafetyGuard() {
+        val aiOutput = """
+            [SEVERITY:HIGH]
+            [HEADLINE:Router MikroTik đang mở Telnet 23 và có thiết bị lạ 192.168.88.99]
+            [ACTION:Tắt ngay dịch vụ Telnet và chặn IP 192.168.88.99 trên Router]
+            [ROUTER_CMD:MIKROTIK_DISABLE_SERVICE|DISABLE|telnet|Tắt Telnet cleartext cổng 23|/ip service set telnet disabled=no]
+            [ROUTER_CMD:MIKROTIK_BLOCK_IP|ADD|192.168.88.99|Cô lập IP lạ 192.168.88.99|/ip firewall address-list remove [find address=192.168.88.99]]
+            [ROUTER_CMD:MIKROTIK_DNS_HARDEN|SET|1.1.1.1,8.8.8.8|Đặt DNS an toàn Cloudflare/Google|/ip dns set servers=192.168.1.1]
+            [ROUTER_CMD:SSH_CLI|EXEC|/system reset-configuration no-defaults=yes|Lệnh phá hủy phải bị chặn|Không có]
+            [ROUTER_CMD:SSH_CLI|EXEC|rm -rf /etc/config|Lệnh xóa file phải bị chặn|Không có]
+        """.trimIndent()
+
+        val actions = RouterAutomationEngine.extractRouterActions(aiOutput)
+        assertEquals(5, actions.size)
+
+        val disableTelnet = actions.first { it.target == RouterCommandTarget.MIKROTIK_DISABLE_SERVICE }
+        assertEquals(CommandRiskLevel.SAFE, disableTelnet.riskLevel)
+        assertEquals("telnet", disableTelnet.payload)
+
+        val blockIp = actions.first { it.target == RouterCommandTarget.MIKROTIK_BLOCK_IP }
+        assertEquals(CommandRiskLevel.SAFE, blockIp.riskLevel)
+        assertEquals("192.168.88.99", blockIp.payload)
+
+        val dns = actions.first { it.target == RouterCommandTarget.MIKROTIK_DNS_HARDEN }
+        assertEquals(CommandRiskLevel.MODERATE, dns.riskLevel)
+
+        // Destructive commands MUST be strictly classified as BLOCKED
+        val blockedCmds = actions.filter { it.riskLevel == CommandRiskLevel.BLOCKED }
+        assertEquals(2, blockedCmds.size)
+
+        // Executive verdict strips [ROUTER_CMD:...] from prose and attaches parsed actions
+        val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(aiOutput, "gpt-4o")
+        assertEquals(5, verdict.suggestedRouterActions.size)
+        assertFalse(verdict.summary.contains("[ROUTER_CMD:"))
     }
 }

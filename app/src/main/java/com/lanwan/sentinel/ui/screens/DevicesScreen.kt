@@ -406,7 +406,18 @@ private fun RoutersAndSitesTab(
                         Text("Lỗi: ${snap.error}", color = HyperColors.HyperCrimson, fontSize = 12.sp)
                     } else {
                         Text("${snap.identity.ifBlank { snap.boardName }} • RouterOS ${snap.version}", color = HyperColors.HyperBlue, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
-                        Text("Uptime: ${snap.uptime} • CPU: ${snap.cpuLoad}% • RAM: ${snap.freeMemory}/${snap.totalMemory}", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                        Text("Uptime: ${snap.uptime} • CPU: ${snap.cpuLoad}% • RAM: ${snap.freeMemory}/${snap.totalMemory} • Filter: ${snap.firewallFilterCount}", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                        if (snap.enabledInsecureServices.isNotEmpty()) {
+                            Spacer(Modifier.height(5.dp))
+                            HyperBadge("CẢNH BÁO Dịch vụ cleartext đang bật: ${snap.enabledInsecureServices.joinToString()}", HyperColors.HyperCrimson)
+                        }
+                        if (snap.ipServicesSummary.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text("IP Services:", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                            snap.ipServicesSummary.take(8).forEach { line ->
+                                Text("• $line", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp)
+                            }
+                        }
                         Spacer(Modifier.height(6.dp))
                         Text("Interfaces (${snap.interfacesCount}):", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
                         snap.interfacesSummary.take(8).forEach { line ->
@@ -784,17 +795,40 @@ private fun DeviceListCard(device: NetworkDevice, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis
                 )
 
+                val identitySub = listOf(device.modelName, device.osHint)
+                    .filter { it.isNotBlank() && !it.equals(device.displayName, ignoreCase = true) }
+                    .distinct()
+                    .joinToString(" • ")
+                if (identitySub.isNotBlank()) {
+                    Text(
+                        text = identitySub,
+                        color = HyperColors.HyperBlue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
                 Row(
-                    modifier = Modifier.padding(top = 4.dp),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     HyperBadge(device.category.labelVi, accent)
+                    if (device.detectedFaults.isNotEmpty()) {
+                        HyperBadge("${device.detectedFaults.size} lỗi", HyperColors.HyperCrimson)
+                    }
                     if (!device.isTrusted) {
                         HyperBadge("THIẾT BỊ LẠ", HyperColors.HyperCrimson)
                     }
                     if (device.openPorts.isNotEmpty()) {
                         HyperBadge("${device.openPorts.size} cổng mở", riskColor(device.riskLevel))
+                    }
+                    if (device.fingerprintSource.isNotBlank()) {
+                        HyperBadge(device.fingerprintSource, HyperColors.HyperCyan)
                     }
                 }
             }
