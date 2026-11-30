@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,11 +15,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.BuildConfig
@@ -26,10 +27,10 @@ import com.lanwan.sentinel.model.AiAnalysisMode
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.VpsSyncConfig
 import com.lanwan.sentinel.ui.MainViewModel
-import java.io.File
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import java.io.File
 
 @Composable
 fun AiAdvisorScreen(
@@ -42,7 +43,7 @@ fun AiAdvisorScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
             HyperSegmentedTabs(
-                tabs = listOf("AI Phân tích Mạng", "API Key • VPS • OTA"),
+                tabs = listOf("AI Quan sát & SOC", "API Key • VPS • OTA"),
                 selectedIndex = subTab,
                 onSelect = { subTab = it }
             )
@@ -62,23 +63,24 @@ private fun AiAnalysisChatTab(
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsState()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
+    val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsState()
+    val sensorCoverage by vm.repo.sensorCoverage.collectAsState()
     val aiMessages by vm.repo.aiMessages.collectAsState()
     val aiBusy by vm.aiBusy.collectAsState()
+    val fullSweepBusy by vm.fullSweepBusy.collectAsState()
+    val fullSweepStatus by vm.fullSweepStatus.collectAsState()
     val statusNote by vm.aiStatusNote.collectAsState()
-    val devices by vm.repo.devices.collectAsState()
-    val wifiScan by vm.repo.wifiScan.collectAsState()
-    val alerts by vm.repo.alerts.collectAsState()
-    val mtRest by vm.mikrotikRestState.collectAsState()
 
     var selectedMode by remember { mutableStateOf(AiAnalysisMode.SOC_DIAGNOSIS) }
     var customQuestion by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 108.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Provider & Snapshot Readiness Card
+        // 1. Autonomous AI Guardian Control + 6-Sensor Coverage Card
         item {
             HyperCard {
                 Row(
@@ -87,76 +89,163 @@ private fun AiAnalysisChatTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Chuyên gia AI SOC (OpenAI-Compatible)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text(
+                            "AI Guardian • Quan sát & Cảnh báo Tự động",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         Text(
                             text = if (aiConfig.isConfigured) {
-                                "${aiConfig.baseUrl} • Model: ${aiConfig.selectedModel.ifBlank { "Chưa chọn" }}"
+                                "${aiConfig.baseUrl} • ${aiConfig.selectedModel.ifBlank { "Chưa chọn model" }}"
                             } else {
-                                "URL sẵn sàng: ${aiConfig.baseUrl} — hãy nhập API Key để kích hoạt"
+                                "URL sẵn: ${aiConfig.baseUrl} — nhập API Key để bật"
                             },
                             color = p.textSecondary,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Spacer(Modifier.width(8.dp))
                     HyperBadge(
-                        text = if (aiConfig.isConfigured) "Sẵn sàng" else "Chưa có Key",
-                        color = if (aiConfig.isConfigured) HyperColors.HyperEmerald else HyperColors.HyperAmber
+                        text = when {
+                            !aiConfig.isConfigured -> "Chưa có Key"
+                            aiAutoObserver.enabled -> "AUTO ON"
+                            else -> "Sẵn sàng"
+                        },
+                        color = when {
+                            !aiConfig.isConfigured -> HyperColors.HyperAmber
+                            aiAutoObserver.enabled -> HyperColors.HyperEmerald
+                            else -> HyperColors.HyperIndigo
+                        }
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                SensorCoverageRow(items = sensorCoverage)
+
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = p.border)
+                Spacer(Modifier.height(8.dp))
+
+                // Autonomous Observer Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Tự động quan sát nền & bắn thông báo",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.5.sp
+                        )
+                        Text(
+                            "Chỉ gọi AI khi trạng thái an ninh thay đổi (tiết kiệm token); sự cố Khẩn cấp phá chốt sau 90 giây.",
+                            color = p.textSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = aiAutoObserver.enabled,
+                        onCheckedChange = { vm.toggleAiAutoObserver(it) }
                     )
                 }
 
                 Spacer(Modifier.height(8.dp))
+
+                // Cooldown Selector + High-risk Push Toggle
                 Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    HyperBadge("${devices.size} Thiết bị", HyperColors.HyperBlue)
-                    HyperBadge("${wifiScan.accessPoints.size} Wi-Fi AP", HyperColors.HyperCyan)
-                    HyperBadge("${alerts.size} Cảnh báo IDS", if (alerts.isNotEmpty()) HyperColors.HyperCrimson else HyperColors.HyperEmerald)
-                    val restSnap = mtRest
-                    if (restSnap != null && restSnap.error == null) {
-                        HyperBadge("Có Log RouterOS", HyperColors.HyperIndigo)
+                    Text("Chu kỳ quan sát:", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(5, 10, 30).forEach { mins ->
+                            FilterChip(
+                                selected = aiAutoObserver.cooldownMinutes == mins,
+                                onClick = { vm.setAiAutoCooldown(mins) },
+                                label = { Text("${mins}p", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) },
+                                shape = RoundedCornerShape(50)
+                            )
+                        }
                     }
                 }
 
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(HyperColors.HyperBlue.copy(alpha = 0.08f))
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Rounded.PrivacyTip, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(18.dp))
-                    Text(
-                        text = "Bảo mật: Snapshot giữ cục bộ trên máy. Toàn bộ mật khẩu Router/SSH/Camera & API key được lọc bỏ trước khi gửi — chỉ gửi khi bạn bấm Phân tích.",
-                        color = p.textSecondary,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp
+                Spacer(Modifier.height(10.dp))
+
+                if (!aiConfig.isConfigured) {
+                    HyperPrimaryButton(
+                        text = "Nhập API Key & Quét Model (9r.nobihome.vn)",
+                        icon = Icons.Rounded.Key,
+                        accentColor = HyperColors.HyperIndigo,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onGoSettings
+                    )
+                } else {
+                    HyperPrimaryButton(
+                        text = if (fullSweepBusy) "Đang quét 360° & AI phân tích..." else "Quét 360° & AI Quan sát toàn mạng",
+                        icon = Icons.Rounded.Radar,
+                        accentColor = HyperColors.HyperIndigo,
+                        enabled = !fullSweepBusy && !aiBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { vm.runFull360SweepAndAiObserve(triggerAi = true) }
                     )
                 }
 
-                if (!aiConfig.isConfigured) {
+                if (fullSweepBusy) {
                     Spacer(Modifier.height(8.dp))
-                    FilledTonalButton(
-                        onClick = onGoSettings,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp)
+                    Text(fullSweepStatus, color = HyperColors.HyperIndigo, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
+                }
+
+                // Latest Executive Verdict Summary
+                val verdict = aiVerdict
+                if (verdict != null && verdict.headline.isNotBlank()) {
+                    val vc = severityColor(verdict.severity)
+                    Spacer(Modifier.height(10.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(vc.copy(alpha = if (p.isDark) 0.16f else 0.08f))
+                            .border(1.dp, vc.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                            .padding(11.dp)
                     ) {
-                        Icon(Icons.Rounded.Key, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Nhập API Key & Quét Model từ 9r.nobihome.vn/v1")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            HyperBadge("Kết luận gần nhất: ${verdict.severity.labelVi}", vc)
+                            Text(formatTimestamp(verdict.generatedAtMs), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                        }
+                        Spacer(Modifier.height(5.dp))
+                        Text(verdict.headline, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("→ ${verdict.immediateAction}", color = HyperColors.HyperBlue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 2.dp))
                     }
                 }
             }
         }
 
-        // Mode selector + Custom IT Question + Trigger button
+        // 2. Deep Analysis Mode selector + Custom IT Question + Standardized Buttons
         item {
             HyperCard {
-                Text("Chọn chế độ phân tích chuyên sâu:", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("Chẩn đoán chuyên sâu theo yêu cầu IT", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -178,35 +267,44 @@ private fun AiAnalysisChatTab(
                     value = customQuestion,
                     onValueChange = { customQuestion = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Câu hỏi thêm cho AI (tùy chọn)") },
-                    placeholder = { Text("VD: Kiểm tra giúp mình các cổng nguy hiểm trên Camera & đề xuất rule MikroTik tách VLAN") },
+                    label = { Text("Câu hỏi riêng cho AI SOC (tùy chọn)") },
+                    placeholder = { Text("VD: Kiểm tra cổng mở Camera & sinh rule MikroTik tách VLAN") },
                     maxLines = 3,
-                    shape = RoundedCornerShape(14.dp)
+                    shape = RoundedCornerShape(16.dp)
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HyperPrimaryButton(
+                        text = if (aiBusy) "AI đang phân tích..." else "Phân tích Snapshot ngay",
+                        icon = Icons.Rounded.AutoAwesome,
+                        enabled = !aiBusy && !fullSweepBusy && aiConfig.isConfigured,
+                        modifier = Modifier.weight(1f),
                         onClick = {
                             vm.runAiNetworkAnalysis(selectedMode, customQuestion)
                             customQuestion = ""
-                        },
-                        enabled = !aiBusy && aiConfig.isConfigured,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(if (aiBusy) "AI đang phân tích..." else "Phân tích Snapshot ngay")
-                    }
-                    if (aiMessages.isNotEmpty()) {
-                        FilledTonalIconButton(onClick = { vm.repo.clearAiMessages() }) {
-                            Icon(Icons.Rounded.DeleteSweep, "Xóa hội thoại")
                         }
+                    )
+                    if (aiMessages.isNotEmpty()) {
+                        HyperOutlineButton(
+                            text = "Xóa",
+                            icon = Icons.Rounded.DeleteSweep,
+                            accentColor = HyperColors.HyperCrimson,
+                            onClick = { vm.repo.clearAiMessages() }
+                        )
                     }
                 }
-                if (aiBusy) {
+                if (aiBusy && !fullSweepBusy) {
                     Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)))
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
                 }
                 if (statusNote.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
@@ -215,17 +313,22 @@ private fun AiAnalysisChatTab(
             }
         }
 
-        // AI Responses & History
+        // 3. AI Responses & History
         if (aiMessages.isEmpty()) {
             item {
-                HyperCard(padding = 18.dp) {
-                    Text("Chưa có báo cáo AI nào", color = p.textPrimary, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "Hãy quét LAN / Wi-Fi / đọc RouterOS trước để Snapshot có đủ dữ liệu thực tế, sau đó bấm 'Phân tích Snapshot ngay' để AI chỉ rõ nguyên nhân, bất thường và bước kiểm tra an toàn.",
-                        color = p.textSecondary,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
+                HyperCard(padding = 16.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Rounded.PrivacyTip, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(24.dp))
+                        Column {
+                            Text("Bảo mật Zero-Secret • Chưa có báo cáo AI", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                            Text(
+                                "Toàn bộ mật khẩu Router/SSH/Camera và API Key được lọc sạch trước khi gửi. Bấm 'Quét 360° & AI Quan sát toàn mạng' để bắt đầu.",
+                                color = p.textSecondary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 3.dp)
+                            )
+                        }
+                    }
                 }
             }
         } else {
@@ -240,19 +343,30 @@ private fun AiAnalysisChatTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
                             HyperBadge(
                                 text = if (isUser) "IT Admin" else "AI SOC",
                                 color = if (isUser) HyperColors.HyperIndigo else HyperColors.HyperBlue
                             )
                             if (msg.modeLabel.isNotBlank()) {
-                                Text(msg.modeLabel, color = p.textMuted, fontSize = 10.5.sp)
+                                Text(msg.modeLabel, color = p.textMuted, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
+                        Spacer(Modifier.width(6.dp))
                         Text(formatTimestamp(msg.timestampMs), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp)
                     }
                     if (msg.modelUsed.isNotBlank()) {
-                        Text("Model: ${msg.modelUsed}", color = HyperColors.HyperCyan, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, modifier = Modifier.padding(top = 3.dp))
+                        Text(
+                            "Model: ${msg.modelUsed}",
+                            color = HyperColors.HyperCyan,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.padding(top = 3.dp)
+                        )
                     }
                     Spacer(Modifier.height(6.dp))
                     if (isUser) {
@@ -267,22 +381,26 @@ private fun AiAnalysisChatTab(
                     }
                     if (msg.suggestedRules.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
-                        Text("Đề xuất luật tường lửa từ AI (Bấm để duyệt áp dụng ngay):", color = HyperColors.HyperCrimson, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
-                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            "Luật tường lửa AI đề xuất (1 chạm duyệt áp dụng):",
+                            color = HyperColors.HyperCrimson,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.5.sp
+                        )
+                        Spacer(Modifier.height(6.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             msg.suggestedRules.forEach { rule ->
-                                FilledTonalButton(
+                                HyperTonalButton(
+                                    text = "Chặn ${rule.value} • ${rule.reason}",
+                                    icon = Icons.Rounded.GppGood,
+                                    accentColor = HyperColors.HyperCrimson,
+                                    compact = true,
+                                    modifier = Modifier.fillMaxWidth(),
                                     onClick = {
                                         vm.repo.addFirewallRule(rule.type, rule.value, "[AI SOC] ${rule.reason}")
                                         vm.postToast("Đã áp dụng luật ${rule.type.labelVi}: ${rule.value}")
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Icon(Icons.Rounded.GppGood, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Chặn ${rule.value} (${rule.reason.take(36)})", fontSize = 11.5.sp)
-                                }
+                                    }
+                                )
                             }
                         }
                     }
@@ -324,15 +442,15 @@ private fun AiSettingsAndVaultTab(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. OpenAI-Compatible Provider Config (Pre-filled https://9r.nobihome.vn/v1)
         item {
             HyperCard {
-                Text("Cấu hình API AI (OpenAI-Compatible HTTPS)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text("Cấu hình API AI (OpenAI-Compatible)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Text(
-                    "URL điền sẵn https://9r.nobihome.vn/v1 — hỗ trợ quét danh sách model trực tiếp từ /models. Key mã hóa cục bộ AES-256-GCM, không nhúng trong APK, không ghi log.",
+                    "URL điền sẵn https://9r.nobihome.vn/v1 — tự quét /models. Key mã hóa AES-256-GCM trong Android Keystore, không ghi log.",
                     color = p.textSecondary,
                     fontSize = 11.5.sp,
                     modifier = Modifier.padding(top = 3.dp)
@@ -342,7 +460,7 @@ private fun AiSettingsAndVaultTab(
                 OutlinedTextField(
                     value = baseUrl,
                     onValueChange = { baseUrl = it },
-                    label = { Text("API Base URL (Bắt buộc HTTPS)") },
+                    label = { Text("API Base URL (HTTPS)") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.5.sp),
@@ -373,37 +491,26 @@ private fun AiSettingsAndVaultTab(
                 )
                 Spacer(Modifier.height(8.dp))
 
-                // Scan Models button + Model input
-                Row(
+                OutlinedTextField(
+                    value = selectedModel,
+                    onValueChange = { selectedModel = it },
+                    label = { Text("Model AI đang chọn") },
+                    placeholder = { Text("Bấm 'Quét Model' bên dưới để lấy từ API") },
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = selectedModel,
-                        onValueChange = { selectedModel = it },
-                        label = { Text("Model AI đang chọn") },
-                        placeholder = { Text("Bấm 'Quét Model' ->") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                    FilledTonalButton(
-                        onClick = { vm.scanAiModelsFromApi(baseUrl, apiKey) },
-                        enabled = !aiBusy,
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(Icons.Rounded.Refresh, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Quét Model", fontSize = 12.sp)
-                    }
-                }
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                    shape = RoundedCornerShape(14.dp)
+                )
 
                 // Discovered models from GET /models
                 if (aiConfig.availableModels.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    Text("Danh sách Model quét từ API (${aiConfig.availableModels.size}):", color = p.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Chọn nhanh từ ${aiConfig.availableModels.size} Model đã quét:",
+                        color = p.textSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                     Spacer(Modifier.height(4.dp))
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -423,43 +530,54 @@ private fun AiSettingsAndVaultTab(
                 }
 
                 Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { vm.saveAiProviderSettings(baseUrl, apiKey, selectedModel) },
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HyperTonalButton(
+                        text = "Quét Model",
+                        icon = Icons.Rounded.Refresh,
                         enabled = !aiBusy,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(Icons.Rounded.Save, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Lưu Keystore", fontSize = 12.5.sp)
-                    }
-                    FilledTonalButton(
-                        onClick = { vm.testAiProvider(baseUrl, apiKey, selectedModel) },
+                        onClick = { vm.scanAiModelsFromApi(baseUrl, apiKey) }
+                    )
+                    HyperTonalButton(
+                        text = "Test AI API",
+                        icon = Icons.Rounded.NetworkCheck,
+                        accentColor = HyperColors.HyperEmerald,
                         enabled = !aiBusy,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(Icons.Rounded.NetworkCheck, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Test AI API", fontSize = 12.5.sp)
-                    }
+                        onClick = { vm.testAiProvider(baseUrl, apiKey, selectedModel) }
+                    )
                 }
+                Spacer(Modifier.height(8.dp))
+                HyperPrimaryButton(
+                    text = "Lưu cấu hình AI vào Keystore",
+                    icon = Icons.Rounded.Save,
+                    enabled = !aiBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.saveAiProviderSettings(baseUrl, apiKey, selectedModel) }
+                )
 
-                Spacer(Modifier.height(6.dp))
-                Text("Trạng thái test gần nhất: ${aiConfig.lastTestStatus}", color = HyperColors.HyperBlue, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Trạng thái test: ${aiConfig.lastTestStatus}",
+                    color = HyperColors.HyperBlue,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
                 if (statusNote.isNotBlank()) {
                     Text(statusNote, color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 3.dp))
                 }
             }
         }
 
-        // 2. VPS Cloud Sync (soc.tuannguyenminh.com)
+        // 2. VPS Cloud Sync & Online OTA (soc.tuannguyenminh.com)
         item {
             HyperCard {
-                Text("Đồng bộ VPS Trung tâm (soc.tuannguyenminh.com)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text("VPS Trung tâm & Cập nhật Online (OTA)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Text(
-                    "Đẩy snapshot đã ẩn mật khẩu lên VPS của anh để lưu lịch sử đa chi nhánh & kéo danh sách chặn (Policy) về máy. Token mã hóa AES-256-GCM trong vps-sync.enc.",
+                    "Đồng bộ snapshot đã lọc mật khẩu lên soc.tuannguyenminh.com & kéo danh sách chặn (Policy). Token lưu mã hóa trong vps-sync.enc.",
                     color = p.textSecondary,
                     fontSize = 11.5.sp,
                     modifier = Modifier.padding(top = 3.dp)
@@ -474,7 +592,7 @@ private fun AiSettingsAndVaultTab(
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
                     shape = RoundedCornerShape(14.dp)
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = vpsToken,
@@ -495,7 +613,9 @@ private fun AiSettingsAndVaultTab(
                     )
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -505,69 +625,83 @@ private fun AiSettingsAndVaultTab(
                         vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, it)
                     })
                 }
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilledTonalButton(
-                        onClick = { vm.testVpsHealth(vpsUrl, vpsToken, vpsAgent, vpsAutoSync) },
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HyperTonalButton(
+                        text = "Test VPS",
+                        icon = Icons.Rounded.Dns,
                         enabled = !vpsBusy,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text("Test VPS", fontSize = 11.5.sp) }
-                    Button(
-                        onClick = {
-                            if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, vpsAutoSync)) vm.syncTelemetryToVpsNow()
-                        },
+                        onClick = { vm.testVpsHealth(vpsUrl, vpsToken, vpsAgent, vpsAutoSync) }
+                    )
+                    HyperTonalButton(
+                        text = "Kéo Policy",
+                        icon = Icons.Rounded.Download,
+                        accentColor = HyperColors.HyperCyan,
                         enabled = !vpsBusy,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text("Đẩy Snapshot", fontSize = 11.5.sp) }
-                    FilledTonalButton(
                         onClick = {
                             if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, vpsAutoSync)) vm.pullFirewallPolicyFromVps()
-                        },
-                        enabled = !vpsBusy,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text("Kéo Policy", fontSize = 11.5.sp) }
+                        }
+                    )
                 }
+                Spacer(Modifier.height(8.dp))
+                HyperPrimaryButton(
+                    text = "Đẩy Snapshot lên VPS ngay",
+                    icon = Icons.Rounded.CloudUpload,
+                    enabled = !vpsBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, vpsAutoSync)) vm.syncTelemetryToVpsNow()
+                    }
+                )
                 if (vpsNote.isNotBlank() || vpsConfig.lastSyncStatus.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
                     Text(vpsNote.ifBlank { vpsConfig.lastSyncStatus }, color = HyperColors.HyperCyan, fontSize = 11.5.sp)
                 }
 
-                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = p.border)
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = p.border)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Cập nhật Online (OTA • v${BuildConfig.VERSION_NAME})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                        Text("Cập nhật Online (v${BuildConfig.VERSION_NAME})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
                         Text(otaStatus, color = p.textSecondary, fontSize = 11.5.sp)
                     }
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(10.dp))
                     val pendingOta = otaUpdate
                     if (pendingOta != null) {
-                        Button(
-                            onClick = { vm.downloadAndInstallOta(onInstallApk) },
+                        HyperPrimaryButton(
+                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cài v${pendingOta.versionName}",
+                            icon = Icons.Rounded.SystemUpdateAlt,
+                            compact = true,
                             enabled = !otaBusy,
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cài v${pendingOta.versionName}", fontSize = 11.5.sp)
-                        }
+                            onClick = { vm.downloadAndInstallOta(onInstallApk) }
+                        )
                     } else {
-                        FilledTonalButton(
-                            onClick = { vm.checkOtaUpdate(silent = false) },
+                        HyperTonalButton(
+                            text = if (otaBusy) "Đang kiểm..." else "Kiểm tra OTA",
+                            icon = Icons.Rounded.Update,
+                            compact = true,
                             enabled = !otaBusy,
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(if (otaBusy) "..." else "Kiểm tra OTA", fontSize = 11.5.sp)
-                        }
+                            onClick = { vm.checkOtaUpdate(silent = false) }
+                        )
                     }
                 }
                 if (otaBusy && otaProgress > 0f) {
-                    Spacer(Modifier.height(6.dp))
-                    LinearProgressIndicator(progress = { otaProgress }, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)))
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { otaProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
                 }
             }
         }
@@ -589,6 +723,7 @@ private fun AiSettingsAndVaultTab(
                         Text("FLAG_SECURE (Chặn chụp / quay màn hình)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                         Text("Chống lộ sơ đồ mạng, mật khẩu Router & API key qua ảnh chụp màn hình.", color = p.textSecondary, fontSize = 11.5.sp)
                     }
+                    Spacer(Modifier.width(8.dp))
                     Switch(checked = flagSecure, onCheckedChange = { vm.repo.setFlagSecure(it) })
                 }
 
@@ -603,11 +738,16 @@ private fun AiSettingsAndVaultTab(
                         Text("Khóa Vân tay / PIN khi mở Credential", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                         Text("Yêu cầu BiometricPrompt hoặc mã PIN máy trước khi hiện/xóa API Key & mật khẩu Router.", color = p.textSecondary, fontSize = 11.5.sp)
                     }
+                    Spacer(Modifier.width(8.dp))
                     Switch(checked = bioLock, onCheckedChange = { vm.repo.setBiometricLock(it) })
                 }
 
                 Spacer(Modifier.height(12.dp))
-                OutlinedButton(
+                HyperOutlineButton(
+                    text = "Xóa toàn bộ Credential (AI Key & Router Vault)",
+                    icon = Icons.Rounded.DeleteForever,
+                    accentColor = HyperColors.HyperCrimson,
+                    modifier = Modifier.fillMaxWidth(),
                     onClick = {
                         val doWipe = {
                             vm.wipeAllEncryptedCredentials()
@@ -619,15 +759,8 @@ private fun AiSettingsAndVaultTab(
                         } else {
                             doWipe()
                         }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = HyperColors.HyperCrimson),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Icon(Icons.Rounded.DeleteForever, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Xóa toàn bộ Credential (AI Key & Router Vault)")
-                }
+                    }
+                )
             }
         }
     }

@@ -73,18 +73,15 @@ fun WanSecurityScreen(
                 }
 
                 Spacer(Modifier.height(10.dp))
-                Button(
+                HyperPrimaryButton(
+                    text = "Xuất Báo cáo Kiểm toán LAN/WAN (.md)",
+                    icon = Icons.Rounded.Description,
+                    modifier = Modifier.fillMaxWidth(),
                     onClick = {
                         val file = vm.exportAuditReportFile()
                         onShareFile(file.absolutePath)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Rounded.Description, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Xuất Báo cáo Kiểm toán LAN/WAN (.md)")
-                }
+                    }
+                )
             }
         }
 
@@ -92,17 +89,18 @@ fun WanSecurityScreen(
         item {
             HyperCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text("Đo Băng thông Đường truyền WAN", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Text(wan.speedTestStatus, color = p.textSecondary, fontSize = 11.5.sp)
                     }
-                    Button(
-                        onClick = { vm.runWanSpeedTest() },
+                    Spacer(Modifier.width(8.dp))
+                    HyperPrimaryButton(
+                        text = if (speedBusy) "Đang đo..." else "Đo tốc độ",
+                        icon = Icons.Rounded.Speed,
+                        compact = true,
                         enabled = !speedBusy,
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text(if (speedBusy) "Đang đo..." else "Đo tốc độ", fontSize = 12.sp)
-                    }
+                        onClick = { vm.runWanSpeedTest() }
+                    )
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -150,15 +148,17 @@ fun WanSecurityScreen(
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp)
                     )
-                    FilledTonalButton(
+                    HyperTonalButton(
+                        text = "Thêm",
+                        icon = Icons.Rounded.Add,
+                        modifier = Modifier.height(52.dp),
                         onClick = {
                             if (customSlaHost.isNotBlank()) {
                                 vm.addCustomSlaTarget(customSlaHost, customSlaHost)
                                 customSlaHost = ""
                             }
-                        },
-                        shape = RoundedCornerShape(14.dp)
-                    ) { Text("Thêm") }
+                        }
+                    )
                 }
             }
         }
@@ -213,15 +213,14 @@ fun WanSecurityScreen(
                         singleLine = true
                     )
                 }
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { vm.auditSslCertificate(sslHost, sslPort.toIntOrNull() ?: 443) },
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (sslBusy) "Đang bắt tay TLS..." else "Kiểm tra SSL/TLS Certificate",
+                    icon = Icons.Rounded.Https,
                     enabled = !sslBusy,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Text(if (sslBusy) "Đang bắt tay TLS..." else "Kiểm tra SSL/TLS Certificate")
-                }
+                    onClick = { vm.auditSslCertificate(sslHost, sslPort.toIntOrNull() ?: 443) }
+                )
 
                 sslResult?.let { res ->
                     Spacer(Modifier.height(10.dp))

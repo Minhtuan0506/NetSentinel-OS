@@ -1,11 +1,17 @@
 package com.lanwan.sentinel.ui.screens
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,8 +32,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.SentinelApplication
+import com.lanwan.sentinel.model.AlertSeverity
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.RiskLevel
+import com.lanwan.sentinel.model.SecurityAlert
+import com.lanwan.sentinel.model.SensorCoverageItem
 import com.lanwan.sentinel.model.VpnInspectionMode
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
@@ -41,7 +50,8 @@ fun DashboardScreen(
     onShareFile: (String) -> Unit,
     onNavigateTab: (MainNavTab) -> Unit,
     onSelectDevice: (String) -> Unit,
-    onInstallApk: (java.io.File) -> Unit
+    onInstallApk: (java.io.File) -> Unit,
+    onAnalyzeAlertWithAi: (SecurityAlert) -> Unit
 ) {
     val p = LocalHyperPalette.current
     val clipboard = LocalClipboardManager.current
@@ -56,6 +66,9 @@ fun DashboardScreen(
     val sites by vm.repo.sites.collectAsState()
     val activeSiteId by vm.repo.activeSiteId.collectAsState()
     val aiConfig by vm.repo.aiConfig.collectAsState()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
+    val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsState()
+    val sensorCoverage by vm.repo.sensorCoverage.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
     val correlation by vm.repo.correlationReport.collectAsState()
     val watchdogRunning by vm.repo.watchdogRunning.collectAsState()
@@ -74,42 +87,70 @@ fun DashboardScreen(
     val isScanning by vm.isScanningLan.collectAsState()
     val scanProgress by vm.scanProgress.collectAsState()
     val scanStatus by vm.scanStatus.collectAsState()
+    val fullSweepBusy by vm.fullSweepBusy.collectAsState()
+    val fullSweepStatus by vm.fullSweepStatus.collectAsState()
 
     val securityScore = remember(devices, alerts, vpnRunning, wifiScan, correlation) {
         minOf(vm.repo.computeSecurityScore(), correlation.healthScore)
     }
+    val animatedSweep by animateFloatAsState(
+        targetValue = 270f * (securityScore / 100f),
+        animationSpec = tween(700),
+        label = "heroScoreSweep"
+    )
     val activeSite = remember(sites, activeSiteId) { sites.firstOrNull { it.id == activeSiteId } }
     val onlineCount = devices.count { it.isOnline }
     val rogueCount = devices.count { it.isOnline && !it.isTrusted }
     val cameraCount = devices.count { it.category == DeviceCategory.CAMERA_NVR }
     val infraCount = devices.count { it.category in setOf(DeviceCategory.ROUTER, DeviceCategory.MODEM, DeviceCategory.SWITCH_AP) }
     val riskyCount = devices.count { it.riskLevel == RiskLevel.HIGH || it.riskLevel == RiskLevel.CRITICAL }
+    val activeSensors = sensorCoverage.count { it.active }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // -1. CrashGuard Recovery Banner if an uncaught exception occurred in prior session
+        // -1. CrashGuard Recovery Banner
         lastCrashLog?.let { crashText ->
             item {
                 HyperCard(padding = 14.dp) {
-                    Text("CrashGuard: Ghi nhận sự cố phiên trước", color = HyperColors.HyperCrimson, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(
+                        "CrashGuard: Ghi nhận sự cố phiên trước",
+                        color = HyperColors.HyperCrimson,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
                     Spacer(Modifier.height(4.dp))
-                    Text(crashText.take(360), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, maxLines = 6)
-                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        crashText.take(320),
+                        color = p.textSecondary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        maxLines = 5
+                    )
+                    Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(
+                        HyperTonalButton(
+                            text = "Copy Crash Log",
+                            icon = Icons.Rounded.ContentCopy,
+                            compact = true,
+                            accentColor = HyperColors.HyperCrimson,
+                            modifier = Modifier.weight(1f),
                             onClick = {
                                 clipboard.setText(AnnotatedString(crashText))
                                 vm.postToast("Đã copy Crash Log vào Clipboard")
-                            },
-                            shape = RoundedCornerShape(12.dp)
-                        ) { Text("Copy Crash Log", fontSize = 11.5.sp) }
-                        TextButton(onClick = {
-                            SentinelApplication.instance.clearLastCrashReport()
-                            lastCrashLog = null
-                        }) { Text("Ẩn báo cáo", fontSize = 11.5.sp) }
+                            }
+                        )
+                        HyperOutlineButton(
+                            text = "Ẩn báo cáo",
+                            compact = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                SentinelApplication.instance.clearLastCrashReport()
+                                lastCrashLog = null
+                            }
+                        )
                     }
                 }
             }
@@ -127,115 +168,406 @@ fun DashboardScreen(
                         Column(Modifier.weight(1f)) {
                             HyperBadge("Cập nhật Online v${upd.versionName}", HyperColors.HyperBlue)
                             Spacer(Modifier.height(4.dp))
-                            Text(upd.releaseNotes.ifBlank { "Có phiên bản mới từ soc.tuannguyenminh.com" }, color = p.textSecondary, fontSize = 12.sp)
+                            Text(
+                                upd.releaseNotes.ifBlank { "Có phiên bản mới từ soc.tuannguyenminh.com" },
+                                color = p.textSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = { vm.downloadAndInstallOta(onInstallApk) },
+                        Spacer(Modifier.width(10.dp))
+                        HyperPrimaryButton(
+                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật",
+                            icon = Icons.Rounded.SystemUpdateAlt,
+                            compact = true,
                             enabled = !otaBusy,
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Text(if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật", fontSize = 12.sp)
-                        }
+                            onClick = { vm.downloadAndInstallOta(onInstallApk) }
+                        )
                     }
                     if (otaBusy) {
-                        Spacer(Modifier.height(6.dp))
-                        LinearProgressIndicator(progress = { otaProgress }, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)))
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { otaProgress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
                     }
                 }
             }
         }
 
-        // 1. HyperOS 4 Security Health Score Hero Card
+        // 1. Flagship HyperOS 4 Gradient Security Score Hero Card
         item {
-            val scoreColor = when {
-                securityScore >= 85 -> HyperColors.HyperEmerald
-                securityScore >= 60 -> HyperColors.HyperAmber
-                else -> HyperColors.HyperCrimson
-            }
-            HyperCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp)),
+                shape = RoundedCornerShape(28.dp),
+                shadowElevation = if (p.isDark) 4.dp else 10.dp
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(HyperColors.heroGradient(securityScore))
+                        .padding(18.dp)
                 ) {
-                    Box(
-                        modifier = Modifier.size(84.dp),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            drawArc(
-                                color = p.surfaceSubtle,
-                                startAngle = 135f,
-                                sweepAngle = 270f,
-                                useCenter = false,
-                                style = Stroke(width = 16f, cap = StrokeCap.Round)
-                            )
-                            drawArc(
-                                color = scoreColor,
-                                startAngle = 135f,
-                                sweepAngle = 270f * (securityScore / 100f),
-                                useCenter = false,
-                                style = Stroke(width = 16f, cap = StrokeCap.Round)
-                            )
+                        Box(
+                            modifier = Modifier.size(86.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                drawArc(
+                                    color = Color.White.copy(alpha = 0.22f),
+                                    startAngle = 135f,
+                                    sweepAngle = 270f,
+                                    useCenter = false,
+                                    style = Stroke(width = 16f, cap = StrokeCap.Round)
+                                )
+                                drawArc(
+                                    color = Color.White,
+                                    startAngle = 135f,
+                                    sweepAngle = animatedSweep,
+                                    useCenter = false,
+                                    style = Stroke(width = 16f, cap = StrokeCap.Round)
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "$securityScore",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 26.sp
+                                )
+                                Text(
+                                    text = "SOC",
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp
+                                )
+                            }
                         }
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "$securityScore",
-                                color = p.textPrimary,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 24.sp
-                            )
-                            Text(
-                                text = "SOC",
-                                color = scoreColor,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp
-                            )
-                        }
-                    }
 
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = when {
                                     securityScore >= 85 -> "Hệ thống LAN/WAN An toàn"
                                     securityScore >= 60 -> "Cần kiểm tra Cảnh báo"
                                     else -> "Phát hiện Rủi ro Cao!"
                                 },
-                                color = p.textPrimary,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp
+                                color = Color.White,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 17.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        }
-                        Text(
-                            text = if (localNet.isConnected) {
-                                "${localNet.transportType} • ${localNet.subnetCidr.ifBlank { localNet.localIp }} • GW ${localNet.gatewayIp}"
-                            } else "Chưa phát hiện kết nối LAN",
-                            color = p.textSecondary,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.5.sp
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(top = 4.dp)
-                        ) {
-                            HyperBadge("$onlineCount Online", HyperColors.HyperEmerald)
-                            HyperBadge("${wifiScan.accessPoints.size} AP", HyperColors.HyperCyan)
-                            if (activeSite != null) {
-                                HyperBadge(activeSite.name, HyperColors.HyperIndigo)
-                            } else if (rogueCount > 0) {
-                                HyperBadge("$rogueCount Lạ!", HyperColors.HyperCrimson)
-                            } else if (riskyCount > 0) {
-                                HyperBadge("$riskyCount Lỗ hổng", HyperColors.HyperAmber)
+                            Text(
+                                text = if (localNet.isConnected) {
+                                    "${localNet.transportType} • ${localNet.subnetCidr.ifBlank { localNet.localIp }} • GW ${localNet.gatewayIp}"
+                                } else "Chưa phát hiện kết nối LAN",
+                                color = Color.White.copy(alpha = 0.88f),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(top = 4.dp)
+                            ) {
+                                HyperBadge("$onlineCount Online", Color.White, onDarkSurface = true)
+                                HyperBadge("${wifiScan.accessPoints.size} AP", Color.White, onDarkSurface = true)
+                                if (activeSite != null) {
+                                    HyperBadge(activeSite.name, Color.White, onDarkSurface = true)
+                                } else if (rogueCount > 0) {
+                                    HyperBadge("$rogueCount Lạ!", Color.White, onDarkSurface = true)
+                                } else if (riskyCount > 0) {
+                                    HyperBadge("$riskyCount Lỗ hổng", Color.White, onDarkSurface = true)
+                                }
                             }
                         }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // Hero Primary Action Row — 1-Tap 360° Sweep + AI Guardian Toggle
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { vm.runFull360SweepAndAiObserve(triggerAi = true) },
+                            enabled = !fullSweepBusy,
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .height(44.dp),
+                            shape = RoundedCornerShape(15.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White,
+                                contentColor = Color(0xFF0A47C4),
+                                disabledContainerColor = Color.White.copy(alpha = 0.7f),
+                                disabledContentColor = Color(0xFF0A47C4)
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp)
+                        ) {
+                            Icon(
+                                if (fullSweepBusy) Icons.Rounded.Sync else Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (fullSweepBusy) "Đang quét 360°..." else "Quét 360° + AI",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                if (!aiConfig.isConfigured) {
+                                    onNavigateTab(MainNavTab.AI_SOC)
+                                } else {
+                                    vm.toggleAiAutoObserver(!aiAutoObserver.enabled)
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp),
+                            shape = RoundedCornerShape(15.dp),
+                            border = BorderStroke(1.2.dp, Color.White.copy(alpha = 0.65f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (aiAutoObserver.enabled) Color.White.copy(alpha = 0.22f) else Color.Transparent,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        ) {
+                            Icon(
+                                if (aiAutoObserver.enabled) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (aiAutoObserver.enabled) "AI Tự động: BẬT" else "AI Tự động",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (fullSweepBusy) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = fullSweepStatus,
+                            color = Color.White.copy(alpha = 0.92f),
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(50)),
+                            color = Color.White,
+                            trackColor = Color.White.copy(alpha = 0.25f)
+                        )
                     }
                 }
             }
         }
 
-        // 2. HyperOS 4 Control Center 2x2 Big Squircle Tiles
+        // 2. AI Guardian Whole-Network Executive Brief & 6-Sensor Coverage Matrix
+        item {
+            HyperCard(padding = 15.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(HyperColors.HyperIndigo.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.Psychology,
+                                contentDescription = null,
+                                tint = HyperColors.HyperIndigo,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                "AI Guardian • Quan sát Toàn mạng",
+                                color = p.textPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Phủ cảm biến: $activeSensors/${sensorCoverage.size.coerceAtLeast(6)} tầng" +
+                                    if (aiAutoObserver.enabled) " • Tự động ${aiAutoObserver.cooldownMinutes}p" else " • Thủ công",
+                                color = p.textSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    HyperBadge(
+                        text = when {
+                            !aiConfig.isConfigured -> "Chưa có Key"
+                            aiAutoObserver.enabled -> "AUTO LIVE"
+                            else -> "Sẵn sàng"
+                        },
+                        color = when {
+                            !aiConfig.isConfigured -> HyperColors.HyperAmber
+                            aiAutoObserver.enabled -> HyperColors.HyperEmerald
+                            else -> HyperColors.HyperIndigo
+                        }
+                    )
+                }
+
+                // 6-Sensor Live Coverage Strip
+                if (sensorCoverage.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    SensorCoverageRow(items = sensorCoverage)
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                val verdict = aiVerdict
+                if (verdict != null && verdict.headline.isNotBlank()) {
+                    val vc = severityColor(verdict.severity)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(vc.copy(alpha = if (p.isDark) 0.16f else 0.08f))
+                            .border(1.dp, vc.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+                            .padding(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            HyperBadge("AI: ${verdict.severity.labelVi}", vc)
+                            Text(
+                                text = "${formatTimestamp(verdict.generatedAtMs)} • ${verdict.modelUsed.take(18)}",
+                                color = p.textMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = verdict.headline,
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.5.sp
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Ưu tiên #1: ${verdict.immediateAction}",
+                            color = HyperColors.HyperBlue,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                        if (verdict.suggestedRules.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            verdict.suggestedRules.take(2).forEach { rule ->
+                                HyperTonalButton(
+                                    text = "Áp dụng chặn ${rule.value}",
+                                    icon = Icons.Rounded.GppGood,
+                                    accentColor = HyperColors.HyperCrimson,
+                                    compact = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp),
+                                    onClick = {
+                                        vm.repo.addFirewallRule(rule.type, rule.value, "[AI Guardian] ${rule.reason}")
+                                        vm.postToast("Đã chặn ${rule.value} trên DPI Firewall!")
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperTonalButton(
+                            text = "Xem chi tiết AI SOC",
+                            icon = Icons.Rounded.Forum,
+                            compact = true,
+                            accentColor = HyperColors.HyperIndigo,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onNavigateTab(MainNavTab.AI_SOC) }
+                        )
+                        HyperOutlineButton(
+                            text = "Quan sát lại",
+                            icon = Icons.Rounded.Refresh,
+                            compact = true,
+                            enabled = !fullSweepBusy,
+                            modifier = Modifier.weight(0.85f),
+                            onClick = { vm.runFull360SweepAndAiObserve(triggerAi = true) }
+                        )
+                    }
+                } else {
+                    Text(
+                        text = if (aiConfig.isConfigured) {
+                            "Bấm 'Quét 360° + AI' để gom toàn bộ dữ liệu LAN, Wi-Fi RF, DPI, Router & WAN cho AI kết luận tức thì và bật cảnh báo tự động."
+                        } else {
+                            "Điền API Key cho URL sẵn có (https://9r.nobihome.vn/v1) để kích hoạt AI Guardian tự động quan sát toàn mạng và bắn thông báo khi có bất thường."
+                        },
+                        color = p.textSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    HyperPrimaryButton(
+                        text = if (aiConfig.isConfigured) "Chạy AI Quan sát Toàn mạng ngay" else "Cài API Key & Bật AI Guardian",
+                        icon = if (aiConfig.isConfigured) Icons.Rounded.AutoAwesome else Icons.Rounded.Key,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        enabled = !fullSweepBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            if (aiConfig.isConfigured) vm.runFull360SweepAndAiObserve(triggerAi = true)
+                            else onNavigateTab(MainNavTab.AI_SOC)
+                        }
+                    )
+                }
+            }
+        }
+
+        // 3. HyperOS 4 Control Center 2x3 Tactile Squircle Tiles
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -244,7 +576,7 @@ fun DashboardScreen(
                 ) {
                     HyperControlTile(
                         title = "DPI Firewall",
-                        subtitle = if (vpnRunning) vpnMode.labelVi else "Chạm để bật kiểm tra gói tin",
+                        subtitle = if (vpnRunning) vpnMode.labelVi else "Chạm để kiểm tra gói tin",
                         icon = Icons.Rounded.VerifiedUser,
                         active = vpnRunning,
                         accentColor = HyperColors.HyperBlue,
@@ -253,7 +585,7 @@ fun DashboardScreen(
                     )
                     HyperControlTile(
                         title = "Syslog / NetFlow",
-                        subtitle = if (collectorRunning) "UDP 5140 & 2055 LIVE" else "Thu log Router toàn công ty",
+                        subtitle = if (collectorRunning) "UDP 5140 & 2055 LIVE" else "Thu log Router công ty",
                         icon = Icons.Rounded.Hub,
                         active = collectorRunning,
                         accentColor = HyperColors.HyperIndigo,
@@ -292,7 +624,7 @@ fun DashboardScreen(
                 ) {
                     HyperControlTile(
                         title = "Watchdog 24/7",
-                        subtitle = if (watchdogRunning) "Đang canh ARP/WAN/EvilTwin" else "Bật cảnh báo chạy nền",
+                        subtitle = if (watchdogRunning) "Canh ARP • WAN • AI Guard" else "Bật cảnh báo chạy nền",
                         icon = Icons.Rounded.NotificationsActive,
                         active = watchdogRunning,
                         accentColor = HyperColors.HyperAmber,
@@ -315,6 +647,32 @@ fun DashboardScreen(
             }
         }
 
+        // Live scan progress pill when scanning LAN standalone
+        if (isScanning && !fullSweepBusy) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(scanStatus, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.width(8.dp))
+                        Text("${(scanProgress * 100).toInt()}%", color = HyperColors.HyperEmerald, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { scanProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = HyperColors.HyperEmerald,
+                        trackColor = p.surfaceSubtle
+                    )
+                }
+            }
+        }
+
         // Interactive LAN/WAN Topology Map Card
         item {
             HyperTopologyMapCard(
@@ -329,9 +687,25 @@ fun DashboardScreen(
         if (correlation.findings.isNotEmpty()) {
             item {
                 HyperCard(padding = 14.dp) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Tương quan An ninh Đa tầng (${correlation.findings.size})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
-                        HyperBadge(correlation.threatLevelLabel, if (correlation.healthScore >= 70) HyperColors.HyperEmerald else HyperColors.HyperCrimson)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Tương quan An ninh Đa tầng (${correlation.findings.size})",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        HyperBadge(
+                            correlation.threatLevelLabel,
+                            if (correlation.healthScore >= 70) HyperColors.HyperEmerald else HyperColors.HyperCrimson
+                        )
                     }
                     Spacer(Modifier.height(8.dp))
                     correlation.findings.take(4).forEach { f ->
@@ -339,7 +713,14 @@ fun DashboardScreen(
                         Column(modifier = Modifier.padding(vertical = 4.dp)) {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 HyperBadge(f.severity.labelVi, fc)
-                                Text(f.title, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    f.title,
+                                    color = p.textPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             Text(f.detail, color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 2.dp))
                             if (f.recommendedAction.isNotBlank()) {
@@ -347,31 +728,6 @@ fun DashboardScreen(
                             }
                         }
                     }
-                }
-            }
-        }
-
-        // Live scan progress pill when scanning
-        if (isScanning) {
-            item {
-                HyperCard(padding = 14.dp) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(scanStatus, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                        Text("${(scanProgress * 100).toInt()}%", color = HyperColors.HyperEmerald, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { scanProgress.coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(50)),
-                        color = HyperColors.HyperEmerald,
-                        trackColor = p.surfaceSubtle
-                    )
                 }
             }
         }
@@ -396,17 +752,18 @@ fun DashboardScreen(
                         ) {
                             Icon(Icons.Rounded.FileDownload, null, tint = HyperColors.HyperBlue)
                             Column {
-                                Text("Bản ghi PCAP sẵn sàng (Mở bằng Wireshark)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Text(readyPcap.substringAfterLast("/"), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                                Text("Bản ghi PCAP sẵn sàng (Wireshark)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                Text(readyPcap.substringAfterLast("/"), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
+                        Spacer(Modifier.width(8.dp))
                         HyperBadge("Xuất / Share", HyperColors.HyperBlue)
                     }
                 }
             }
         }
 
-        // 3. Real-Time DPI Traffic Telemetry Card
+        // Real-Time DPI Traffic Telemetry Card
         item {
             HyperCard {
                 Row(
@@ -414,21 +771,26 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Lưu lượng & Kiểm tra Gói tin", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Text(
                             text = if (collectorRunning) collectorStats else "Chế độ VPN: ${vpnMode.labelVi}",
                             color = p.textSecondary,
-                            fontSize = 11.5.sp
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    TextButton(onClick = {
-                        val next = if (vpnMode == VpnInspectionMode.FULL_DPI) VpnInspectionMode.DNS_GUARD else VpnInspectionMode.FULL_DPI
-                        vm.repo.setVpnMode(next)
-                        vm.postToast("Đã chuyển sang chế độ: ${next.labelVi} (tắt/bật lại DPI Shield để áp dụng)")
-                    }) {
-                        Text(if (vpnMode == VpnInspectionMode.FULL_DPI) "Full DPI" else "DNS Guard", fontSize = 12.sp)
-                    }
+                    Spacer(Modifier.width(8.dp))
+                    HyperTonalButton(
+                        text = if (vpnMode == VpnInspectionMode.FULL_DPI) "Full DPI" else "DNS Guard",
+                        compact = true,
+                        onClick = {
+                            val next = if (vpnMode == VpnInspectionMode.FULL_DPI) VpnInspectionMode.DNS_GUARD else VpnInspectionMode.FULL_DPI
+                            vm.repo.setVpnMode(next)
+                            vm.postToast("Đã chuyển sang: ${next.labelVi} (tắt/bật lại DPI Shield để áp dụng)")
+                        }
+                    )
                 }
 
                 Spacer(Modifier.height(10.dp))
@@ -452,7 +814,7 @@ fun DashboardScreen(
             }
         }
 
-        // 4. Enterprise Infrastructure Bento Summary (Devices & WAN)
+        // Enterprise Infrastructure Bento Summary (Devices & WAN)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -466,7 +828,7 @@ fun DashboardScreen(
                     Icon(Icons.Rounded.Router, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(22.dp))
                     Spacer(Modifier.height(6.dp))
                     Text("Hạ tầng & Camera", color = p.textSecondary, fontSize = 11.5.sp)
-                    Text("$infraCount Router • $cameraCount Cam", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text("$infraCount Router • $cameraCount Cam", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${devices.size} tổng tài sản LAN", color = p.textMuted, fontSize = 11.sp)
                 }
                 HyperCard(
@@ -497,52 +859,7 @@ fun DashboardScreen(
             }
         }
 
-        // Quick AI SOC Advisor & Local Privacy Banner
-        item {
-            HyperCard(
-                padding = 14.dp,
-                onClick = { onNavigateTab(MainNavTab.AI_SOC) }
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(HyperColors.HyperIndigo.copy(alpha = 0.14f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Rounded.AutoAwesome, null, tint = HyperColors.HyperIndigo, modifier = Modifier.size(20.dp))
-                        }
-                        Column {
-                            Text("AI SOC Chẩn đoán Toàn mạng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            Text(
-                                text = if (aiConfig.isConfigured) {
-                                    "Model: ${aiConfig.selectedModel.ifBlank { "Quét từ 9r.nobihome.vn/v1" }} • Chỉ gửi snapshot khi yêu cầu"
-                                } else {
-                                    "Sẵn URL 9r.nobihome.vn/v1 • Snapshot giữ cục bộ trên máy"
-                                },
-                                color = p.textSecondary,
-                                fontSize = 11.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    HyperBadge(if (aiConfig.isConfigured) "Phân tích" else "Cài Key", HyperColors.HyperIndigo)
-                }
-            }
-        }
-
-        // 5. Recent Critical / High Security Alerts
+        // Recent Critical / High Security Alerts with 1-Tap AI Diagnosis
         item {
             HyperSectionTitle(
                 title = "Cảnh báo An ninh mới nhất (${alerts.size})",
@@ -558,7 +875,7 @@ fun DashboardScreen(
                         Icon(Icons.Rounded.CheckCircle, null, tint = HyperColors.HyperEmerald, modifier = Modifier.size(28.dp))
                         Column {
                             Text("Chưa ghi nhận cảnh báo xâm nhập nào", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text("Bật DPI Firewall & Quét toàn LAN để thiết lập lớp bảo vệ chủ động.", color = p.textSecondary, fontSize = 12.sp)
+                            Text("Bấm 'Quét 360° + AI' hoặc bật DPI Firewall để chủ động giám sát LAN/WAN.", color = p.textSecondary, fontSize = 12.sp)
                         }
                     }
                 }
@@ -572,7 +889,7 @@ fun DashboardScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Box(Modifier.size(8.dp).clip(CircleShape).background(c))
                             HyperBadge(alert.category.labelVi, c)
                         }
@@ -581,6 +898,63 @@ fun DashboardScreen(
                     Spacer(Modifier.height(6.dp))
                     Text(alert.title, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                     Text(alert.detail, color = p.textSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(8.dp))
+                    HyperTonalButton(
+                        text = "AI phân tích cảnh báo này",
+                        icon = Icons.Rounded.AutoAwesome,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onAnalyzeAlertWithAi(alert) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SensorCoverageRow(items: List<SensorCoverageItem>) {
+    val p = LocalHyperPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        items.forEach { item ->
+            val dotColor = if (item.active) HyperColors.HyperEmerald else p.textMuted.copy(alpha = 0.45f)
+            val bgColor = if (item.active) HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.16f else 0.10f) else p.surfaceSubtle
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(bgColor)
+                    .border(
+                        1.dp,
+                        if (item.active) HyperColors.HyperEmerald.copy(alpha = 0.30f) else p.border,
+                        RoundedCornerShape(12.dp)
+                    )
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                Column {
+                    Text(
+                        text = item.label,
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = item.detail,
+                        color = if (item.active) HyperColors.HyperEmerald else p.textMuted,
+                        fontSize = 9.5.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }

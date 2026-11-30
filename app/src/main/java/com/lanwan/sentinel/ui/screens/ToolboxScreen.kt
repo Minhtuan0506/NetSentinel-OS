@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -106,12 +107,14 @@ private fun PingToolView(vm: MainViewModel, defaultHost: String) {
                 Text("Ping Pro (ICMP / TCP RTT & Packet Loss)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP / Domain") }, modifier = Modifier.weight(1f), singleLine = true)
-                    Button(
-                        onClick = { vm.togglePingTool(host) },
-                        colors = ButtonDefaults.buttonColors(containerColor = if (running) HyperColors.HyperCrimson else HyperColors.HyperBlue),
-                        shape = RoundedCornerShape(14.dp)
-                    ) { Text(if (running) "Dừng" else "Ping") }
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP / Domain") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(14.dp))
+                    HyperPrimaryButton(
+                        text = if (running) "Dừng" else "Ping",
+                        icon = if (running) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                        accentColor = if (running) HyperColors.HyperCrimson else HyperColors.HyperBlue,
+                        modifier = Modifier.height(52.dp),
+                        onClick = { vm.togglePingTool(host) }
+                    )
                 }
                 if (history.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
@@ -155,10 +158,14 @@ private fun TracerouteToolView(vm: MainViewModel) {
                 Text("Traceroute (Theo vết từng Hop định tuyến)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Đích WAN / LAN") }, modifier = Modifier.weight(1f), singleLine = true)
-                    Button(onClick = { vm.runTracerouteTool(host) }, enabled = !running, shape = RoundedCornerShape(14.dp)) {
-                        Text(if (running) "Đang dò..." else "Trace")
-                    }
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Đích WAN / LAN") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(14.dp))
+                    HyperPrimaryButton(
+                        text = if (running) "Đang dò..." else "Trace",
+                        icon = Icons.Rounded.Route,
+                        enabled = !running,
+                        modifier = Modifier.height(52.dp),
+                        onClick = { vm.runTracerouteTool(host) }
+                    )
                 }
             }
         }
@@ -196,10 +203,14 @@ private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
                 OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("IP / Hostname đích") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(value = ports, onValueChange = { ports = it }, label = { Text("Cổng (VD: 22,80,443 hoặc 1-1024)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                Spacer(Modifier.height(8.dp))
-                Button(onClick = { vm.runToolboxPortScan(ip, ports) }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                    Text(if (busy) "Đang quét cổng & lấy banner..." else "Quét ngay")
-                }
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang quét cổng & banner..." else "Quét cổng ngay",
+                    icon = Icons.Rounded.Security,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.runToolboxPortScan(ip, ports) }
+                )
             }
         }
         items(results) { pf ->
@@ -243,10 +254,14 @@ private fun DnsDigToolView(vm: MainViewModel) {
                         FilterChip(selected = recType == t, onClick = { recType = t }, label = { Text(t, fontSize = 11.5.sp) })
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                Button(onClick = { vm.runDnsDigTool(domain, recType, server) }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                    Text(if (busy) "Đang truy vấn DNS..." else "Truy vấn DNS $recType")
-                }
+                Spacer(Modifier.height(8.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang truy vấn DNS..." else "Truy vấn DNS $recType",
+                    icon = Icons.Rounded.Dns,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.runDnsDigTool(domain, recType, server) }
+                )
             }
         }
         result?.let { r ->
@@ -288,10 +303,14 @@ private fun WhoisToolView(vm: MainViewModel) {
                 Text("WHOIS Lookup (TCP 43 + Auto IANA Referral)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = query, onValueChange = { query = it }, label = { Text("IP WAN hoặc Domain") }, modifier = Modifier.weight(1f), singleLine = true)
-                    Button(onClick = { vm.runWhoisTool(query) }, enabled = !busy, shape = RoundedCornerShape(14.dp)) {
-                        Text(if (busy) "..." else "Tra cứu")
-                    }
+                    OutlinedTextField(value = query, onValueChange = { query = it }, label = { Text("IP WAN hoặc Domain") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(14.dp))
+                    HyperPrimaryButton(
+                        text = if (busy) "..." else "Tra cứu",
+                        icon = Icons.Rounded.Search,
+                        enabled = !busy,
+                        modifier = Modifier.height(52.dp),
+                        onClick = { vm.runWhoisTool(query) }
+                    )
                 }
             }
         }
@@ -408,13 +427,14 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
                     modifier = Modifier.fillMaxWidth(),
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                 )
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { vm.runRawSocketTool(host, port.toIntOrNull() ?: 80, isUdp, payload, isHex) },
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang gửi gói..." else "Gửi gói Raw ${if (isUdp) "UDP" else "TCP"}",
+                    icon = Icons.AutoMirrored.Rounded.Send,
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp)
-                ) { Text(if (busy) "Đang gửi gói..." else "Gửi gói Raw ${if (isUdp) "UDP" else "TCP"}") }
+                    onClick = { vm.runRawSocketTool(host, port.toIntOrNull() ?: 80, isUdp, payload, isHex) }
+                )
             }
         }
         if (output.isNotBlank()) {
@@ -448,12 +468,13 @@ private fun WakeOnLanToolView(vm: MainViewModel) {
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
                 )
-                Spacer(Modifier.height(8.dp))
-                Button(onClick = { vm.sendWakeOnLan(mac) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                    Icon(Icons.Rounded.PowerSettingsNew, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Gửi Magic Packet (UDP 9)")
-                }
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = "Gửi Magic Packet (UDP 9)",
+                    icon = Icons.Rounded.PowerSettingsNew,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.sendWakeOnLan(mac) }
+                )
             }
         }
     }

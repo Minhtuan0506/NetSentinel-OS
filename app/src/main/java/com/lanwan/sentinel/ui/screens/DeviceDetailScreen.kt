@@ -60,7 +60,7 @@ fun DeviceDetailScreen(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("Không tìm thấy thiết bị $deviceIp", color = p.textPrimary)
                 Spacer(Modifier.height(10.dp))
-                Button(onClick = onBack) { Text("Quay lại") }
+                HyperPrimaryButton(text = "Quay lại", onClick = onBack)
             }
         }
         return
@@ -197,10 +197,14 @@ fun DeviceDetailScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    vm.repo.setDeviceLabel(device.ip, customName, selectedCat)
-                    showEditName = false
-                }) { Text("Lưu") }
+                HyperPrimaryButton(
+                    text = "Lưu",
+                    compact = true,
+                    onClick = {
+                        vm.repo.setDeviceLabel(device.ip, customName, selectedCat)
+                        showEditName = false
+                    }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { showEditName = false }) { Text("Hủy") }
@@ -240,16 +244,13 @@ private fun DeviceAuditPortsTab(ip: String, vm: MainViewModel) {
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                Button(
-                    onClick = { vm.deepScanDevicePorts(ip, profile) },
+                HyperPrimaryButton(
+                    text = if (scanning) "Đang quét cổng ${(progress * 100).toInt()}%..." else "Chạy Audit Cổng & Banner",
+                    icon = Icons.Rounded.Security,
                     enabled = !scanning,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Rounded.Security, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (scanning) "Đang quét cổng ${(progress * 100).toInt()}%..." else "Chạy Audit Cổng & Banner")
-                }
+                    onClick = { vm.deepScanDevicePorts(ip, profile) }
+                )
                 if (scanning) {
                     Spacer(Modifier.height(8.dp))
                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)))
@@ -331,17 +332,16 @@ private fun DeviceWebAdminTab(ip: String, defaultPort: Int) {
                 textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
                 shape = RoundedCornerShape(14.dp)
             )
-            Button(
+            HyperPrimaryButton(
+                text = "Mở",
+                modifier = Modifier.height(52.dp),
                 onClick = {
                     val fixed = if (urlInput.startsWith("http://") || urlInput.startsWith("https://")) urlInput else "http://$urlInput"
                     urlInput = fixed
                     loadedUrl = fixed
                     webViewRef?.loadUrl(fixed)
-                },
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text("Mở", fontSize = 12.sp)
-            }
+                }
+            )
         }
         Row(
             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -426,22 +426,21 @@ private fun DeviceMikroTikTab(ip: String, creds: com.lanwan.sentinel.model.Devic
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = useTls, onCheckedChange = {
-                            useTls = it
-                            portText = if (it) "8729" else "8728"
-                        })
-                        Text("Dùng API-SSL (TLS 8729)", color = p.textSecondary, fontSize = 12.sp)
-                    }
-                    Button(
-                        onClick = { vm.queryMikroTik(ip, portText.toIntOrNull() ?: 8728, user, pass, useTls) },
-                        enabled = !busy,
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text(if (busy) "Đang đọc..." else "Kết nối & Đọc Router")
-                    }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Checkbox(checked = useTls, onCheckedChange = {
+                        useTls = it
+                        portText = if (it) "8729" else "8728"
+                    })
+                    Text("Dùng API-SSL (TLS 8729)", color = p.textSecondary, fontSize = 12.sp)
                 }
+                Spacer(Modifier.height(6.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang đọc RouterOS..." else "Kết nối & Đọc RouterOS",
+                    icon = Icons.Rounded.Router,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.queryMikroTik(ip, portText.toIntOrNull() ?: 8728, user, pass, useTls) }
+                )
             }
         }
 
@@ -456,19 +455,21 @@ private fun DeviceMikroTikTab(ip: String, creds: com.lanwan.sentinel.model.Devic
                         onValueChange = { blockTargetIp = it },
                         placeholder = { Text("Nhập IP cần cô lập/chặn...") },
                         modifier = Modifier.weight(1f),
-                        singleLine = true
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp)
                     )
-                    Button(
+                    HyperPrimaryButton(
+                        text = "Chặn",
+                        icon = Icons.Rounded.Block,
+                        accentColor = HyperColors.HyperCrimson,
+                        enabled = !busy,
+                        modifier = Modifier.height(52.dp),
                         onClick = {
                             if (blockTargetIp.isNotBlank()) {
                                 vm.blockIpOnMikroTik(ip, portText.toIntOrNull() ?: 8728, user, pass, useTls, blockTargetIp.trim())
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = HyperColors.HyperCrimson),
-                        enabled = !busy
-                    ) {
-                        Text("Chặn ngay")
-                    }
+                        }
+                    )
                 }
             }
         }
@@ -585,17 +586,14 @@ private fun DeviceSshTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCred
                     modifier = Modifier.fillMaxWidth(),
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                 )
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { vm.runSshCommand(ip, portText.toIntOrNull() ?: 22, user, pass, cmd) },
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang thực thi SSH..." else "Thực thi lệnh SSH",
+                    icon = Icons.Rounded.Terminal,
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Icon(Icons.Rounded.Terminal, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (busy) "Đang thực thi SSH..." else "Thực thi lệnh SSH")
-                }
+                    onClick = { vm.runSshCommand(ip, portText.toIntOrNull() ?: 22, user, pass, cmd) }
+                )
             }
         }
 
@@ -663,26 +661,24 @@ private fun DeviceBackupDiffTab(
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            vm.backupDeviceConfigViaSsh(ip, deviceName, creds.sshPort, creds.sshUser, creds.sshPassword, exportCmd)
-                        },
+                    HyperPrimaryButton(
+                        text = if (sshBusy) "Đang kéo..." else "Sao lưu ngay",
+                        icon = Icons.Rounded.Backup,
                         enabled = !sshBusy,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text(if (sshBusy) "Đang kéo config..." else "Sao lưu ngay", fontSize = 12.sp)
-                    }
-                    if (deviceBackups.size >= 2) {
-                        FilledTonalButton(
-                            onClick = { vm.compareConfigBackups(deviceBackups[1], deviceBackups[0]) },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Text("Diff 2 bản mới nhất", fontSize = 12.sp)
+                        onClick = {
+                            vm.backupDeviceConfigViaSsh(ip, deviceName, creds.sshPort, creds.sshUser, creds.sshPassword, exportCmd)
                         }
+                    )
+                    if (deviceBackups.size >= 2) {
+                        HyperTonalButton(
+                            text = "So sánh Diff",
+                            icon = Icons.Rounded.Difference,
+                            modifier = Modifier.weight(1f),
+                            onClick = { vm.compareConfigBackups(deviceBackups[1], deviceBackups[0]) }
+                        )
                     }
                 }
             }
@@ -763,14 +759,13 @@ private fun DeviceSnmpTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCre
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                 )
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { vm.runSnmpWalk(ip, portText.toIntOrNull() ?: 161, community, oid) },
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = "Chạy SNMP Walk",
+                    icon = Icons.Rounded.AccountTree,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Text("Chạy SNMP Walk")
-                }
+                    onClick = { vm.runSnmpWalk(ip, portText.toIntOrNull() ?: 161, community, oid) }
+                )
                 if (status.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
                     Text(status, color = p.textSecondary, fontSize = 12.sp)
@@ -822,17 +817,14 @@ private fun DeviceOnvifCameraTab(ip: String, creds: com.lanwan.sentinel.model.De
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { vm.probeOnvifCamera(ip, portText.toIntOrNull() ?: 80, user, pass) },
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang truy vấn ONVIF / RTSP..." else "Kiểm tra Camera ONVIF & Audit RTSP",
+                    icon = Icons.Rounded.Videocam,
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Icon(Icons.Rounded.Videocam, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (busy) "Đang truy vấn ONVIF / RTSP / Snapshot..." else "Kiểm tra Camera ONVIF & Audit RTSP")
-                }
+                    onClick = { vm.probeOnvifCamera(ip, portText.toIntOrNull() ?: 80, user, pass) }
+                )
             }
         }
 

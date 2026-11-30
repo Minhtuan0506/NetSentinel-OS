@@ -521,6 +521,35 @@ data class OtaUpdateInfo(
     val mandatory: Boolean = false
 )
 
+// ==================== AI AUTO-SENTINEL & SENSOR COVERAGE ====================
+
+@Serializable
+data class AiAutoObserverConfig(
+    val enabled: Boolean = false,
+    val cooldownMinutes: Int = 10,
+    val notifyOnHighRisk: Boolean = true,
+    val lastObservedFingerprint: String = "",
+    val lastRunEpochMs: Long = 0L
+)
+
+@Serializable
+data class AiExecutiveVerdict(
+    val generatedAtMs: Long = 0L,
+    val severity: AlertSeverity = AlertSeverity.INFO,
+    val headline: String = "",
+    val summary: String = "",
+    val immediateAction: String = "",
+    val modelUsed: String = "",
+    val suggestedRules: List<AiSuggestedRule> = emptyList()
+)
+
+data class SensorCoverageItem(
+    val key: String,
+    val label: String,
+    val active: Boolean,
+    val detail: String
+)
+
 data class EnterpriseConnectorSnapshot(
     val vendorLabel: String,
     val host: String,

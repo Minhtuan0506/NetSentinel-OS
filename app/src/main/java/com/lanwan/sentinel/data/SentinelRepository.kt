@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.data
 
 import android.content.Context
+import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +34,9 @@ private data class PersistedState(
     val dlpThresholdMb: Int = 25,
     val darkTheme: Boolean = false,
     val flagSecureEnabled: Boolean = true,
-    val biometricLockEnabled: Boolean = false
+    val biometricLockEnabled: Boolean = false,
+    val aiAutoObserver: AiAutoObserverConfig = AiAutoObserverConfig(),
+    val aiExecutiveVerdict: AiExecutiveVerdict? = null
 )
 
 class SentinelRepository(private val context: Context) {
@@ -102,11 +105,23 @@ class SentinelRepository(private val context: Context) {
     private val _watchdogRunning = MutableStateFlow(false)
     val watchdogRunning: StateFlow<Boolean> = _watchdogRunning.asStateFlow()
 
+    private val _aiAutoObserver = MutableStateFlow(AiAutoObserverConfig())
+    val aiAutoObserver: StateFlow<AiAutoObserverConfig> = _aiAutoObserver.asStateFlow()
+
+    private val _aiExecutiveVerdict = MutableStateFlow<AiExecutiveVerdict?>(null)
+    val aiExecutiveVerdict: StateFlow<AiExecutiveVerdict?> = _aiExecutiveVerdict.asStateFlow()
+
+    private val _sensorCoverage = MutableStateFlow<List<SensorCoverageItem>>(emptyList())
+    val sensorCoverage: StateFlow<List<SensorCoverageItem>> = _sensorCoverage.asStateFlow()
+
     @Volatile
     private var lastObservedBssid: String = ""
 
     @Volatile
     private var lastFusedFromRouterCount: Int = 0
+
+    @Volatile
+    private var hasRouterSnapshot: Boolean = false
 
     private val _localNetwork = MutableStateFlow(LocalNetworkSnapshot())
     val localNetwork: StateFlow<LocalNetworkSnapshot> = _localNetwork.asStateFlow()
@@ -168,6 +183,7 @@ class SentinelRepository(private val context: Context) {
 
     init {
         loadPersistedState()
+        refreshSensorCoverage()
     }
 
     private fun defaultRules(): List<FirewallRule> = listOf(
@@ -234,6 +250,8 @@ class SentinelRepository(private val context: Context) {
             _darkTheme.value = state.darkTheme
             _flagSecureEnabled.value = state.flagSecureEnabled
             _biometricLockEnabled.value = state.biometricLockEnabled
+            _aiAutoObserver.value = state.aiAutoObserver
+            _aiExecutiveVerdict.value = state.aiExecutiveVerdict
         } catch (_: Exception) {
         }
     }
@@ -254,7 +272,9 @@ class SentinelRepository(private val context: Context) {
                 dlpThresholdMb = _dlpThresholdMb.value,
                 darkTheme = _darkTheme.value,
                 flagSecureEnabled = _flagSecureEnabled.value,
-                biometricLockEnabled = _biometricLockEnabled.value
+                biometricLockEnabled = _biometricLockEnabled.value,
+                aiAutoObserver = _aiAutoObserver.value,
+                aiExecutiveVerdict = _aiExecutiveVerdict.value
             )
             val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
             tmp.writeText(json.encodeToString(state))
@@ -314,6 +334,33 @@ class SentinelRepository(private val context: Context) {
         _watchdogRunning.value = running
     }
 
+    fun updateAiAutoObserver(config: AiAutoObserverConfig) {
+        _aiAutoObserver.value = config
+        savePersistedState()
+    }
+
+    fun updateAiExecutiveVerdict(verdict: AiExecutiveVerdict?) {
+        _aiExecutiveVerdict.value = verdict
+        savePersistedState()
+    }
+
+    fun markRouterDataAvailable(available: Boolean = true) {
+        hasRouterSnapshot = available
+        refreshSensorCoverage()
+    }
+
+    fun refreshSensorCoverage() {
+        _sensorCoverage.value = AiAutoSentinelEngine.computeSensorCoverage(
+            localNet = _localNetwork.value,
+            devices = _devices.value,
+            wifiScan = _wifiScan.value,
+            vpnRunning = _vpnRunning.value,
+            collectorRunning = _collectorRunning.value,
+            wan = _wanTelemetry.value,
+            hasRouterData = hasRouterSnapshot || lastFusedFromRouterCount > 0
+        )
+    }
+
     fun fuseRouterLeases(leases: List<DhcpLeaseEntry>): Int {
         if (leases.isEmpty()) return 0
         val (merged, count) = ThreatCorrelationEngine.fuseRouterLeasesIntoDevices(
@@ -322,6 +369,7 @@ class SentinelRepository(private val context: Context) {
             gatewayIp = _localNetwork.value.gatewayIp
         )
         lastFusedFromRouterCount = count
+        hasRouterSnapshot = true
         if (count > 0) {
             upsertDevices(merged, markMissingOffline = false)
         }
@@ -343,6 +391,7 @@ class SentinelRepository(private val context: Context) {
             fusedFromRouterCount = lastFusedFromRouterCount
         )
         _correlationReport.value = report
+        refreshSensorCoverage()
         return report
     }
 
@@ -448,6 +497,7 @@ class SentinelRepository(private val context: Context) {
 
     fun setVpnRunning(running: Boolean) {
         _vpnRunning.value = running
+        refreshSensorCoverage()
     }
 
     fun setPcapRecording(recording: Boolean, filePath: String? = _lastPcapPath.value) {
@@ -458,6 +508,7 @@ class SentinelRepository(private val context: Context) {
     fun setCollectorRunning(running: Boolean, stats: String? = null) {
         _collectorRunning.value = running
         if (stats != null) _collectorStats.value = stats
+        refreshSensorCoverage()
     }
 
     fun setDlpThresholdMb(mb: Int) {
@@ -504,6 +555,7 @@ class SentinelRepository(private val context: Context) {
 
     fun updateWanTelemetry(telemetry: WanTelemetry) {
         _wanTelemetry.value = telemetry
+        refreshSensorCoverage()
     }
 
     fun updatePingTargets(targets: List<PingTargetStats>) {
@@ -583,6 +635,7 @@ class SentinelRepository(private val context: Context) {
             )
         }
         savePersistedState()
+        refreshSensorCoverage()
     }
 
     fun updateSingleDevice(ip: String, transform: (NetworkDevice) -> NetworkDevice) {

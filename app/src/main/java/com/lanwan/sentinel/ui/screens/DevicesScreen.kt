@@ -186,9 +186,12 @@ private fun LanAssetsTab(
                         Icon(Icons.Rounded.DevicesOther, null, tint = p.textMuted, modifier = Modifier.size(38.dp))
                         Text("Chưa có thiết bị nào khớp bộ lọc", color = p.textPrimary, fontWeight = FontWeight.SemiBold)
                         Text("Bấm nút Radar để quét toàn bộ thiết bị LAN (ARP, TCP, NetBIOS, SSDP, ONVIF Camera) hoặc bấm '+' để thêm IP WAN/VLAN.", color = p.textSecondary, fontSize = 12.sp)
-                        Button(onClick = { vm.startLanDiscovery() }, shape = RoundedCornerShape(16.dp)) {
-                            Text("Quét toàn bộ mạng LAN ngay")
-                        }
+                        HyperPrimaryButton(
+                            text = "Quét toàn bộ mạng LAN ngay",
+                            icon = Icons.Rounded.Radar,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { vm.startLanDiscovery() }
+                        )
                     }
                 }
             }
@@ -301,11 +304,12 @@ private fun RoutersAndSitesTab(
                             color = p.textSecondary,
                             fontSize = 12.sp
                         )
-                        Button(onClick = { showAddRouter = true }, shape = RoundedCornerShape(14.dp)) {
-                            Icon(Icons.Rounded.Add, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Thêm Router đầu tiên")
-                        }
+                        HyperPrimaryButton(
+                            text = "Thêm Router đầu tiên",
+                            icon = Icons.Rounded.Add,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { showAddRouter = true }
+                        )
                     }
                 }
             }
@@ -334,37 +338,34 @@ private fun RoutersAndSitesTab(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         when (rtr.connectorType) {
                             RouterConnectorType.MIKROTIK_REST_HTTPS -> {
-                                Button(
-                                    onClick = { vm.fetchMikroTikRest(rtr) },
+                                HyperPrimaryButton(
+                                    text = if (mtRestBusy) "Đang đọc REST..." else "Đọc RouterOS + Gộp MAC",
+                                    icon = Icons.Rounded.Sync,
                                     enabled = !mtRestBusy,
                                     modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(14.dp)
-                                ) {
-                                    Text(if (mtRestBusy) "Đang đọc REST..." else "Đọc RouterOS + Gộp MAC", fontSize = 12.sp)
-                                }
+                                    onClick = { vm.fetchMikroTikRest(rtr) }
+                                )
                             }
                             RouterConnectorType.UNIFI_REST_HTTPS, RouterConnectorType.OPENWRT_SSH -> {
-                                Button(
-                                    onClick = { vm.fetchEnterpriseConnector(rtr) },
+                                HyperPrimaryButton(
+                                    text = if (mtRestBusy) "Đang kết nối..." else "Đọc ${rtr.connectorType.labelVi.substringBefore(" ")} + Gộp MAC",
+                                    icon = Icons.Rounded.Sync,
                                     enabled = !mtRestBusy,
                                     modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(14.dp)
-                                ) {
-                                    Text(if (mtRestBusy) "Đang kết nối..." else "Đọc ${rtr.connectorType.labelVi.substringBefore(" ")} + Gộp MAC", fontSize = 12.sp)
-                                }
+                                    onClick = { vm.fetchEnterpriseConnector(rtr) }
+                                )
                             }
                             else -> {
                                 val hostOnly = rtr.urlOrHost.removePrefix("https://").removePrefix("http://").substringBefore(":").substringBefore("/")
-                                Button(
+                                HyperPrimaryButton(
+                                    text = "Mở bảng điều khiển",
+                                    icon = Icons.Rounded.SettingsEthernet,
+                                    modifier = Modifier.weight(1f),
                                     onClick = {
                                         vm.addManualDevice(hostOnly, rtr.name, DeviceCategory.ROUTER)
                                         onOpenDevice(hostOnly)
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(14.dp)
-                                ) {
-                                    Text("Mở bảng điều khiển", fontSize = 12.sp)
-                                }
+                                    }
+                                )
                             }
                         }
                     }
@@ -460,23 +461,27 @@ private fun RoutersAndSitesTab(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    if (siteName.isNotBlank()) {
-                        vm.repo.saveCompanySite(
-                            CompanySiteProfile(
-                                id = "",
-                                name = siteName.trim(),
-                                expectedSsid = localNet.wifiSsid,
-                                expectedBssid = localNet.wifiBssid,
-                                expectedGatewayIp = localNet.gatewayIp,
-                                expectedSubnetCidr = localNet.subnetCidr,
-                                notes = notes.trim()
+                HyperPrimaryButton(
+                    text = "Lưu Site",
+                    compact = true,
+                    onClick = {
+                        if (siteName.isNotBlank()) {
+                            vm.repo.saveCompanySite(
+                                CompanySiteProfile(
+                                    id = "",
+                                    name = siteName.trim(),
+                                    expectedSsid = localNet.wifiSsid,
+                                    expectedBssid = localNet.wifiBssid,
+                                    expectedGatewayIp = localNet.gatewayIp,
+                                    expectedSubnetCidr = localNet.subnetCidr,
+                                    notes = notes.trim()
+                                )
                             )
-                        )
-                        vm.postToast("Đã lưu hồ sơ công ty '$siteName'")
-                        showAddSite = false
+                            vm.postToast("Đã lưu hồ sơ công ty '$siteName'")
+                            showAddSite = false
+                        }
                     }
-                }) { Text("Lưu Site") }
+                )
             },
             dismissButton = { TextButton(onClick = { showAddSite = false }) { Text("Hủy") } }
         )
@@ -507,13 +512,13 @@ private fun WifiSpectrumTab(vm: MainViewModel) {
                             fontSize = 11.5.sp
                         )
                     }
-                    FilledTonalButton(
-                        onClick = { vm.scanWifiSpectrum() },
+                    HyperTonalButton(
+                        text = if (scanning) "Đang quét..." else "Quét AP",
+                        icon = Icons.Rounded.WifiFind,
+                        compact = true,
                         enabled = !scanning,
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text(if (scanning) "Đang quét..." else "Quét AP", fontSize = 12.sp)
-                    }
+                        onClick = { vm.scanWifiSpectrum() }
+                    )
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
@@ -695,21 +700,25 @@ private fun AddRouterProfileDialog(
             }
         },
         confirmButton = {
-            Button(onClick = {
-                onSave(
-                    RouterProfile(
-                        id = "",
-                        name = name.trim(),
-                        connectorType = connector,
-                        urlOrHost = urlOrHost.trim(),
-                        port = portText.toIntOrNull() ?: 443,
-                        mac = mac.trim(),
-                        username = username.trim(),
-                        password = password,
-                        allowSelfSignedLan = allowSelfSigned
+            HyperPrimaryButton(
+                text = "Lưu mã hóa",
+                compact = true,
+                onClick = {
+                    onSave(
+                        RouterProfile(
+                            id = "",
+                            name = name.trim(),
+                            connectorType = connector,
+                            urlOrHost = urlOrHost.trim(),
+                            port = portText.toIntOrNull() ?: 443,
+                            mac = mac.trim(),
+                            username = username.trim(),
+                            password = password,
+                            allowSelfSignedLan = allowSelfSigned
+                        )
                     )
-                )
-            }) { Text("Lưu mã hóa") }
+                }
+            )
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Hủy") } }
     )
@@ -845,9 +854,11 @@ private fun AddManualDeviceDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { if (ip.isNotBlank()) onAdd(ip, label, category) }) {
-                Text("Thêm & Giám sát")
-            }
+            HyperPrimaryButton(
+                text = "Thêm & Giám sát",
+                compact = true,
+                onClick = { if (ip.isNotBlank()) onAdd(ip, label, category) }
+            )
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Hủy") }

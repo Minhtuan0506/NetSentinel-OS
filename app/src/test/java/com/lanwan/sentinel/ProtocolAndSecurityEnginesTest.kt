@@ -2,6 +2,7 @@ package com.lanwan.sentinel
 
 import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.dpi.DpiInspector
 import com.lanwan.sentinel.engine.dpi.FirewallDlpEngine
@@ -20,8 +21,13 @@ import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
 import com.lanwan.sentinel.engine.vps.OtaUpdater
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
+import com.lanwan.sentinel.model.AiAutoObserverConfig
 import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.AlertCategory
+import com.lanwan.sentinel.model.AlertSeverity
+import com.lanwan.sentinel.model.CorrelatedFinding
 import com.lanwan.sentinel.model.CorrelationReport
+import com.lanwan.sentinel.model.SecurityAlert
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.DhcpLeaseEntry
 import com.lanwan.sentinel.model.FirewallRule
@@ -561,5 +567,87 @@ class ProtocolAndSecurityEnginesTest {
         assertEquals(2, diff.addedCount)
         assertEquals(1, diff.removedCount)
         assertEquals(2, diff.unchangedCount)
+    }
+
+    @Test
+    fun aiAutoSentinelCoverageCooldownAndVerdictParsing() {
+        val local = LocalNetworkSnapshot(
+            isConnected = true,
+            localIp = "192.168.10.20",
+            subnetCidr = "192.168.10.0/24",
+            gatewayIp = "192.168.10.1",
+            gatewayMac = "D4:CA:6D:00:11:22"
+        )
+        val wan = WanTelemetry(publicIp = "203.0.113.10", dnsIntegrityOk = true, lastUpdatedMs = 1_700_000_000_000L)
+        val dev = NetworkDevice(ip = "192.168.10.50", isOnline = true, isTrusted = false)
+        val wifi = WifiScanSnapshot(
+            accessPoints = listOf(
+                WifiApRecord("Corp", "00:11:22:33:44:55", "Cisco", -55, 5180, 36, "5 GHz", 80, "[WPA2]", "WPA2", false, true)
+            )
+        )
+
+        // 1. 6-sensor coverage matrix accuracy
+        val cov = AiAutoSentinelEngine.computeSensorCoverage(
+            localNet = local,
+            devices = listOf(dev),
+            wifiScan = wifi,
+            vpnRunning = true,
+            collectorRunning = false,
+            wan = wan,
+            hasRouterData = true
+        )
+        assertEquals(6, cov.size)
+        assertEquals(5, cov.count { it.active })
+        assertFalse(cov.first { it.key == "SOC" }.active)
+        assertTrue(cov.first { it.key == "ROUTER" }.active)
+
+        // 2. Deterministic posture fingerprint & sensitivity
+        val corrClean = CorrelationReport(healthScore = 95)
+        val fp1 = AiAutoSentinelEngine.computePostureFingerprint(local, listOf(dev), emptyList(), corrClean, emptyList(), wan)
+        val fp2 = AiAutoSentinelEngine.computePostureFingerprint(local, listOf(dev), emptyList(), corrClean, emptyList(), wan)
+        assertEquals(fp1, fp2)
+        val alert = SecurityAlert("a1", severity = AlertSeverity.CRITICAL, category = AlertCategory.ARP_SPOOF, title = "ARP", detail = "Spoof", sourceIp = "192.168.10.99")
+        val fpChanged = AiAutoSentinelEngine.computePostureFingerprint(local, listOf(dev), listOf(alert), corrClean.copy(evilTwinCount = 1), emptyList(), wan)
+        assertNotEquals(fp1, fpChanged)
+
+        // 3. Smart trigger gate: disabled / first-run / unchanged / normal cooldown / critical 90s bypass
+        val aiCfg = AiProviderConfig(baseUrl = "https://9r.nobihome.vn/v1", apiKey = "sk-test", selectedModel = "gpt-4o")
+        val t0 = 1_700_000_000_000L
+        assertFalse(AiAutoSentinelEngine.shouldTriggerAutoAnalysis(AiAutoObserverConfig(enabled = false), aiCfg, fp1, corrClean, t0))
+        assertTrue(AiAutoSentinelEngine.shouldTriggerAutoAnalysis(AiAutoObserverConfig(enabled = true, lastRunEpochMs = 0L), aiCfg, fp1, corrClean, t0))
+
+        val ranCfg = AiAutoObserverConfig(enabled = true, cooldownMinutes = 10, lastObservedFingerprint = fp1, lastRunEpochMs = t0)
+        // Same fingerprint even after 15 minutes -> skip (zero token waste!)
+        assertFalse(AiAutoSentinelEngine.shouldTriggerAutoAnalysis(ranCfg, aiCfg, fp1, corrClean, t0 + 15 * 60_000L))
+        // Changed fingerprint before 10 min normal cooldown -> wait
+        assertFalse(AiAutoSentinelEngine.shouldTriggerAutoAnalysis(ranCfg, aiCfg, fpChanged, corrClean, t0 + 5 * 60_000L))
+        // Changed fingerprint after 10 min normal cooldown -> trigger
+        assertTrue(AiAutoSentinelEngine.shouldTriggerAutoAnalysis(ranCfg, aiCfg, fpChanged, corrClean, t0 + 11 * 60_000L))
+        // CRITICAL finding bypasses 10 min cooldown after 90s!
+        val corrCrit = CorrelationReport(
+            healthScore = 40,
+            evilTwinCount = 1,
+            findings = listOf(CorrelatedFinding("f1", AlertSeverity.CRITICAL, "Evil Twin", "Rogue AP", emptyList(), "Block"))
+        )
+        assertFalse(AiAutoSentinelEngine.shouldTriggerAutoAnalysis(ranCfg, aiCfg, fpChanged, corrCrit, t0 + 60_000L))
+        assertTrue(AiAutoSentinelEngine.shouldTriggerAutoAnalysis(ranCfg, aiCfg, fpChanged, corrCrit, t0 + 95_000L))
+
+        // 4. Structured Executive Verdict parsing
+        val rawAi = """
+            [SEVERITY:CRITICAL]
+            [HEADLINE:Phát hiện Evil Twin giả mạo SSID Corp & Camera 192.168.10.50 đẩy WAN]
+            [ACTION:Cô lập ngay IP 192.168.10.50 trên MikroTik và tắt AP giả DE:AD:BE:EF:00:01]
+            [RULE:BLOCK_IP|45.33.32.156|Chặn máy chủ C2 nhận luồng Camera]
+            [RULE:BLOCK_DOMAIN|*.evil-exfil.net|Chặn DNS tunneling]
+            - Thiết bị Camera chưa tin cậy đang gửi lưu lượng ra ngoài.
+            - Điểm mù: Syslog/NetFlow đang tắt.
+        """.trimIndent()
+        val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(rawAi, "gemini-2.5-pro")
+        assertEquals(AlertSeverity.CRITICAL, verdict.severity)
+        assertTrue(verdict.headline.contains("Evil Twin"))
+        assertTrue(verdict.immediateAction.contains("192.168.10.50"))
+        assertEquals(2, verdict.suggestedRules.size)
+        assertFalse(verdict.summary.contains("[SEVERITY:"))
+        assertTrue(verdict.summary.contains("Điểm mù"))
     }
 }

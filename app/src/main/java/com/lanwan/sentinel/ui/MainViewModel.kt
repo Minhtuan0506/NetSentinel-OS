@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
 import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
@@ -162,6 +163,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _otaDownloadProgress = MutableStateFlow(0f)
     val otaDownloadProgress: StateFlow<Float> = _otaDownloadProgress.asStateFlow()
 
+    // 360° Full Network Sweep + Autonomous AI Guardian states
+    private val _fullSweepBusy = MutableStateFlow(false)
+    val fullSweepBusy: StateFlow<Boolean> = _fullSweepBusy.asStateFlow()
+
+    private val _fullSweepStatus = MutableStateFlow("Sẵn sàng quét 360° & AI Quan sát")
+    val fullSweepStatus: StateFlow<String> = _fullSweepStatus.asStateFlow()
+
     private var slaJob: Job? = null
     private var pingToolJob: Job? = null
 
@@ -256,6 +264,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (snap.error != null) {
                 postToast("RouterOS REST: ${snap.error}")
             } else {
+                repo.markRouterDataAvailable(true)
                 val fused = repo.fuseRouterLeases(snap.dhcpLeaseEntries)
                 postToast("Đọc RouterOS ${snap.identity.ifBlank { snap.boardName }} OK • Gộp $fused MAC/Host vào LAN!")
             }
@@ -285,6 +294,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (snap.error != null) {
                 postToast("${snap.vendorLabel}: ${snap.error}")
             } else {
+                repo.markRouterDataAvailable(true)
                 val fused = repo.fuseRouterLeases(leases)
                 postToast("${snap.vendorLabel} OK • Gộp $fused thiết bị/MAC vào LAN!")
             }
@@ -550,6 +560,257 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- Autonomous AI Guardian: 360° Full Sweep, Auto-Observer & 1-Tap Alert Diagnosis ---
+    fun toggleAiAutoObserver(enabled: Boolean) {
+        if (enabled && !repo.aiConfig.value.isConfigured) {
+            postToast("Hãy nhập API Key & Quét Model trong tab AI SOC trước khi bật AI Tự động!")
+            return
+        }
+        val curr = repo.aiAutoObserver.value
+        repo.updateAiAutoObserver(curr.copy(enabled = enabled))
+        if (enabled) {
+            if (!repo.watchdogRunning.value) {
+                toggleWatchdogService()
+            }
+            postToast("Đã bật AI Guardian Tự động quan sát & cảnh báo mỗi ${curr.cooldownMinutes} phút")
+            if (repo.aiExecutiveVerdict.value == null && !_fullSweepBusy.value) {
+                runFull360SweepAndAiObserve(triggerAi = true)
+            }
+        } else {
+            postToast("Đã tắt chế độ AI Guardian tự động chạy nền")
+        }
+    }
+
+    fun setAiAutoCooldown(minutes: Int) {
+        val clamped = minutes.coerceIn(2, 120)
+        repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(cooldownMinutes = clamped))
+        postToast("Chu kỳ AI Guardian: tối thiểu mỗi $clamped phút (sự cố Khẩn cấp phá chốt sau 90 giây)")
+    }
+
+    fun toggleAiAutoNotify(notify: Boolean) {
+        repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(notifyOnHighRisk = notify))
+    }
+
+    fun runFull360SweepAndAiObserve(triggerAi: Boolean = true) {
+        if (_fullSweepBusy.value) return
+        viewModelScope.launch {
+            _fullSweepBusy.value = true
+            try {
+                // 1. Local network snapshot
+                _fullSweepStatus.value = "1/5 • Đọc trạng thái LAN, Gateway, DNS & Wi-Fi..."
+                val snap = withContext(Dispatchers.IO) {
+                    LocalNetworkInfoProvider.readSnapshot(getApplication())
+                }
+                repo.updateLocalNetwork(snap)
+                initDefaultSlaTargets(snap)
+
+                // 2. Active LAN subnet discovery
+                if (snap.isConnected) {
+                    _isScanningLan.value = true
+                    _fullSweepStatus.value = "2/5 • Quét toàn bộ thiết bị trên subnet ${snap.subnetCidr}..."
+                    val found = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, msg ->
+                        _scanProgress.value = pct
+                        _scanStatus.value = msg
+                        _fullSweepStatus.value = "2/5 • $msg"
+                    }
+                    repo.upsertDevices(found, markMissingOffline = true)
+                    _isScanningLan.value = false
+                }
+
+                // 3. Wi-Fi RF Spectrum scan
+                _fullSweepStatus.value = "3/5 • Quét phổ Wi-Fi RF, chồng kênh & Evil Twin..."
+                val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), snap.wifiBssid)
+                repo.updateWifiScan(wifi)
+
+                // 4. WAN + DNS integrity + primary Router DHCP lease fusion (if configured)
+                _fullSweepStatus.value = "4/5 • Kiểm tra WAN, DNS Hijack & đồng bộ Router..."
+                val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
+                repo.updateWanTelemetry(updatedWan)
+                val (dnsOk, dnsNote) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
+                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = dnsOk, dnsIntegrityNote = dnsNote))
+                if (!dnsOk) {
+                    repo.addAlert(
+                        severity = AlertSeverity.HIGH,
+                        category = AlertCategory.DNS_TUNNEL,
+                        title = "Cảnh báo bất thường DNS / DNS Hijack",
+                        detail = dnsNote
+                    )
+                }
+
+                // Auto-pull first saved router profile for MAC/DHCP fusion
+                val primaryRouter = repo.routers.value.firstOrNull()
+                if (primaryRouter != null) {
+                    runCatching {
+                        when (primaryRouter.connectorType) {
+                            RouterConnectorType.MIKROTIK_REST_HTTPS -> {
+                                val mk = MikroTikRestClient.fetchRouterSnapshot(
+                                    baseUrl = primaryRouter.urlOrHost,
+                                    username = primaryRouter.username,
+                                    password = primaryRouter.password,
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                )
+                                _mikrotikRestState.value = mk
+                                if (mk.error == null) {
+                                    repo.markRouterDataAvailable(true)
+                                    repo.fuseRouterLeases(mk.dhcpLeaseEntries)
+                                }
+                            }
+                            RouterConnectorType.UNIFI_REST_HTTPS -> {
+                                val (uSnap, leases) = EnterpriseConnectors.fetchUniFiSnapshot(
+                                    baseUrl = primaryRouter.urlOrHost,
+                                    username = primaryRouter.username,
+                                    password = primaryRouter.password,
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                )
+                                _enterpriseConnectorState.value = uSnap
+                                if (uSnap.error == null) {
+                                    repo.markRouterDataAvailable(true)
+                                    repo.fuseRouterLeases(leases)
+                                }
+                            }
+                            RouterConnectorType.OPENWRT_SSH -> {
+                                val (owSnap, leases) = EnterpriseConnectors.fetchOpenWrtSnapshot(
+                                    host = primaryRouter.urlOrHost,
+                                    port = primaryRouter.port,
+                                    username = primaryRouter.username,
+                                    password = primaryRouter.password
+                                )
+                                _enterpriseConnectorState.value = owSnap
+                                if (owSnap.error == null) {
+                                    repo.markRouterDataAvailable(true)
+                                    repo.fuseRouterLeases(leases)
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+
+                // 5. Cross-layer correlation + Autonomous AI Guardian Verdict
+                val corr = repo.recomputeCorrelation()
+                val aiCfg = repo.aiConfig.value
+                if (triggerAi && aiCfg.isConfigured) {
+                    _aiBusy.value = true
+                    _fullSweepStatus.value = "5/5 • AI Guardian đang tổng hợp toàn bộ 6 cảm biến..."
+                    val riskyPkts = repo.packets.value.filter {
+                        it.action != PacketAction.ALLOWED ||
+                            it.risk.weight >= RiskLevel.MEDIUM.weight ||
+                            it.protocol == PacketProtocol.SYSLOG
+                    }
+                    val redacted = AiNetworkAnalyzer.buildRedactedSnapshot(
+                        siteName = repo.activeSite()?.name.orEmpty(),
+                        localNet = repo.localNetwork.value,
+                        wan = repo.wanTelemetry.value,
+                        wifiScan = repo.wifiScan.value,
+                        roamingHistory = repo.roamingHistory.value,
+                        correlation = corr,
+                        devices = repo.devices.value,
+                        alerts = repo.alerts.value,
+                        dlpStats = repo.dlpStats.value,
+                        recentRiskyPackets = riskyPkts,
+                        pingTargets = repo.pingTargets.value,
+                        mikrotikRest = _mikrotikRestState.value,
+                        mikrotikBinary = _mikrotikState.value,
+                        enterpriseConnector = _enterpriseConnectorState.value
+                    )
+                    val prompt = AiAutoSentinelEngine.buildAutonomousObserverPrompt("Quét toàn mạng 360° theo lệnh quản trị viên IT")
+                    val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
+                        config = aiCfg,
+                        mode = AiAnalysisMode.SOC_DIAGNOSIS,
+                        snapshotText = redacted,
+                        history = emptyList(),
+                        customQuestion = prompt
+                    )
+                    if (aiRes.success) {
+                        val fallbackSev = when {
+                            corr.findings.any { it.severity == AlertSeverity.CRITICAL } -> AlertSeverity.CRITICAL
+                            corr.findings.any { it.severity == AlertSeverity.HIGH } -> AlertSeverity.HIGH
+                            corr.findings.isNotEmpty() -> AlertSeverity.WARNING
+                            else -> AlertSeverity.INFO
+                        }
+                        val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(
+                            aiText = aiRes.content,
+                            modelUsed = aiRes.modelUsed,
+                            fallbackSeverity = fallbackSev
+                        )
+                        val fp = AiAutoSentinelEngine.computePostureFingerprint(
+                            localNet = repo.localNetwork.value,
+                            devices = repo.devices.value,
+                            alerts = repo.alerts.value,
+                            correlation = corr,
+                            dlpStats = repo.dlpStats.value,
+                            wan = repo.wanTelemetry.value
+                        )
+                        repo.updateAiExecutiveVerdict(verdict)
+                        repo.updateAiAutoObserver(
+                            repo.aiAutoObserver.value.copy(
+                                lastObservedFingerprint = fp,
+                                lastRunEpochMs = System.currentTimeMillis()
+                            )
+                        )
+                        repo.appendAiMessage(
+                            role = "assistant",
+                            content = "**[AI Guardian 360° • ${verdict.severity.labelVi}]** ${verdict.headline}\n\n${verdict.summary}\n\n**Ưu tiên #1:** ${verdict.immediateAction}",
+                            modeLabel = "AI Quan sát 360° • ${aiRes.latencyMs}ms",
+                            modelUsed = aiRes.modelUsed,
+                            suggestedRules = verdict.suggestedRules
+                        )
+                        if (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL) {
+                            repo.addAlert(
+                                severity = verdict.severity,
+                                category = AlertCategory.VULNERABILITY,
+                                title = "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
+                                detail = verdict.immediateAction
+                            )
+                            BackgroundWatchdogService.postAlertNotification(
+                                getApplication(),
+                                "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
+                                verdict.immediateAction
+                            )
+                        }
+                        _fullSweepStatus.value = "Hoàn tất 360° + AI Guardian (${aiRes.latencyMs}ms) • ${verdict.severity.labelVi}"
+                        _aiStatusNote.value = "AI 360° xong (${aiRes.latencyMs}ms): ${verdict.headline}"
+                        postToast("AI Guardian 360° xong: ${verdict.headline}")
+                    } else {
+                        _fullSweepStatus.value = "Quét 360° xong • Lỗi gọi AI: ${aiRes.error}"
+                        _aiStatusNote.value = "Lỗi AI: ${aiRes.error}"
+                        postToast("Quét mạng xong nhưng AI lỗi: ${aiRes.error}")
+                    }
+                    _aiBusy.value = false
+                } else {
+                    _fullSweepStatus.value = "Quét 360° hoàn tất (${repo.devices.value.count { it.isOnline }} máy • ${repo.wifiScan.value.accessPoints.size} AP)"
+                    if (triggerAi && !aiCfg.isConfigured) {
+                        postToast("Đã quét 360° xong! Nhập API Key trong tab AI SOC để AI tự động đánh giá.")
+                    } else {
+                        postToast("Hoàn tất quét toàn mạng 360°")
+                    }
+                }
+            } finally {
+                _isScanningLan.value = false
+                _aiBusy.value = false
+                _fullSweepBusy.value = false
+            }
+        }
+    }
+
+    fun analyzeSpecificAlertWithAi(alert: SecurityAlert) {
+        val question = buildString {
+            appendLine("Phân tích CHUYÊN SÂU riêng cảnh báo an ninh sau đây:")
+            appendLine("- Mức độ: ${alert.severity.labelVi} (${alert.severity.name})")
+            appendLine("- Phân loại: ${alert.category.labelVi}")
+            appendLine("- Tiêu đề: ${alert.title}")
+            appendLine("- Chi tiết: ${alert.detail}")
+            if (alert.sourceIp.isNotBlank()) appendLine("- IP nguồn: ${alert.sourceIp}")
+            if (alert.targetIp.isNotBlank()) appendLine("- IP đích: ${alert.targetIp}")
+            appendLine()
+            appendLine("Hãy trả lời gọn và sắc bén:")
+            appendLine("1. Khả năng tấn công thật vs cảnh báo giả (False Positive) dựa trên toàn bộ Snapshot LAN/WAN.")
+            appendLine("2. Nguyên nhân gốc và phạm vi ảnh hưởng tới thiết bị trong công ty.")
+            appendLine("3. Các bước cô lập & kiểm tra an toàn ngay lập tức (kèm thẻ [RULE:...] nếu cần chặn IP/Domain/Port).")
+        }
+        runAiNetworkAnalysis(AiAnalysisMode.THREAT_HUNT, question)
+    }
+
     fun wipeAllEncryptedCredentials() {
         repo.wipeAllVaultCredentials()
         _aiStatusNote.value = "Đã xóa sạch toàn bộ API Key & mật khẩu Router trong Android Keystore Vault."
@@ -793,7 +1054,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mikrotikUseTls = useTls
             )
             repo.saveDeviceCredentials(creds)
-            _mikrotikState.value = MikroTikApiClient.fetchDashboard(ip, port, user, pass, useTls)
+            val mkRes = MikroTikApiClient.fetchDashboard(ip, port, user, pass, useTls)
+            _mikrotikState.value = mkRes
+            if (mkRes.error == null) repo.markRouterDataAvailable(true)
             _mikrotikBusy.value = false
         }
     }

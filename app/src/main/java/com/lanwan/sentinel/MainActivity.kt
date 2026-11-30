@@ -27,6 +27,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lanwan.sentinel.ui.MainViewModel
@@ -59,6 +60,12 @@ class MainActivity : FragmentActivity() {
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
+            }
+
+            LaunchedEffect(darkTheme) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.isAppearanceLightStatusBars = !darkTheme
+                controller.isAppearanceLightNavigationBars = !darkTheme
             }
 
             NetSentinelTheme(darkTheme = darkTheme) {
@@ -120,6 +127,7 @@ private fun NetSentinelRoot(
 
     val vpnRunning by vm.repo.vpnRunning.collectAsState()
     val collectorRunning by vm.repo.collectorRunning.collectAsState()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
     val darkTheme by vm.repo.darkTheme.collectAsState()
     val trafficHistory by vm.repo.trafficHistory.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
@@ -264,6 +272,7 @@ private fun NetSentinelRoot(
                     },
                     vpnActive = vpnRunning,
                     collectorActive = collectorRunning,
+                    aiAutoActive = aiAutoObserver.enabled,
                     rxBytesSec = latestSample?.rxBytesPerSec ?: 0L,
                     txBytesSec = latestSample?.txBytesPerSec ?: 0L,
                     darkTheme = darkTheme,
@@ -278,7 +287,11 @@ private fun NetSentinelRoot(
                             onShareFile = { shareExportFile(it) },
                             onNavigateTab = { currentTab = it },
                             onSelectDevice = { ip -> selectedDeviceIp = ip },
-                            onInstallApk = { apk -> installDownloadedApk(apk) }
+                            onInstallApk = { apk -> installDownloadedApk(apk) },
+                            onAnalyzeAlertWithAi = { alert ->
+                                vm.analyzeSpecificAlertWithAi(alert)
+                                currentTab = MainNavTab.AI_SOC
+                            }
                         )
                         MainNavTab.DEVICES -> DevicesScreen(
                             vm = vm,
@@ -287,7 +300,11 @@ private fun NetSentinelRoot(
                         MainNavTab.PACKETS -> PacketDpiScreen(
                             vm = vm,
                             onToggleVpnRequest = { toggleVpnWithConsent() },
-                            onShareFile = { shareExportFile(it) }
+                            onShareFile = { shareExportFile(it) },
+                            onAnalyzeAlertWithAi = { alert ->
+                                vm.analyzeSpecificAlertWithAi(alert)
+                                currentTab = MainNavTab.AI_SOC
+                            }
                         )
                         MainNavTab.AI_SOC -> AiAdvisorScreen(
                             vm = vm,

@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -12,12 +13,18 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
+import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
+import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.WanMonitorEngine
+import com.lanwan.sentinel.model.AiAnalysisMode
 import com.lanwan.sentinel.model.AlertCategory
 import com.lanwan.sentinel.model.AlertSeverity
+import com.lanwan.sentinel.model.PacketAction
+import com.lanwan.sentinel.model.PacketProtocol
+import com.lanwan.sentinel.model.RiskLevel
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -97,6 +104,94 @@ class BackgroundWatchdogService : Service() {
                         )
                     }
 
+                    // Autonomous AI Guardian Whole-Network Observer (triggers only on posture changes or CRITICAL incidents)
+                    val observerCfg = repo.aiAutoObserver.value
+                    val aiCfg = repo.aiConfig.value
+                    val fp = AiAutoSentinelEngine.computePostureFingerprint(
+                        localNet = snap,
+                        devices = repo.devices.value,
+                        alerts = repo.alerts.value,
+                        correlation = corr,
+                        dlpStats = repo.dlpStats.value,
+                        wan = repo.wanTelemetry.value
+                    )
+                    if (AiAutoSentinelEngine.shouldTriggerAutoAnalysis(observerCfg, aiCfg, fp, corr)) {
+                        val riskyPkts = repo.packets.value.filter {
+                            it.action != PacketAction.ALLOWED ||
+                                it.risk.weight >= RiskLevel.MEDIUM.weight ||
+                                it.protocol == PacketProtocol.SYSLOG
+                        }
+                        val redacted = AiNetworkAnalyzer.buildRedactedSnapshot(
+                            siteName = repo.activeSite()?.name.orEmpty(),
+                            localNet = snap,
+                            wan = repo.wanTelemetry.value,
+                            wifiScan = repo.wifiScan.value,
+                            roamingHistory = repo.roamingHistory.value,
+                            correlation = corr,
+                            devices = repo.devices.value,
+                            alerts = repo.alerts.value,
+                            dlpStats = repo.dlpStats.value,
+                            recentRiskyPackets = riskyPkts,
+                            pingTargets = repo.pingTargets.value,
+                            mikrotikRest = null,
+                            mikrotikBinary = null,
+                            enterpriseConnector = null
+                        )
+                        val reason = if (corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.evilTwinCount > 0) {
+                            "Phát hiện sự cố CRITICAL / Evil Twin trên mạng"
+                        } else {
+                            "Thay đổi trạng thái an ninh LAN/WAN định kỳ"
+                        }
+                        val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
+                            config = aiCfg,
+                            mode = AiAnalysisMode.SOC_DIAGNOSIS,
+                            snapshotText = redacted,
+                            history = emptyList(),
+                            customQuestion = AiAutoSentinelEngine.buildAutonomousObserverPrompt(reason)
+                        )
+                        if (aiRes.success) {
+                            val fallbackSev = when {
+                                corr.findings.any { it.severity == AlertSeverity.CRITICAL } -> AlertSeverity.CRITICAL
+                                corr.findings.any { it.severity == AlertSeverity.HIGH } -> AlertSeverity.HIGH
+                                corr.findings.isNotEmpty() -> AlertSeverity.WARNING
+                                else -> AlertSeverity.INFO
+                            }
+                            val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(
+                                aiText = aiRes.content,
+                                modelUsed = aiRes.modelUsed,
+                                fallbackSeverity = fallbackSev
+                            )
+                            repo.updateAiExecutiveVerdict(verdict)
+                            repo.updateAiAutoObserver(
+                                observerCfg.copy(
+                                    lastObservedFingerprint = fp,
+                                    lastRunEpochMs = System.currentTimeMillis()
+                                )
+                            )
+                            repo.appendAiMessage(
+                                role = "assistant",
+                                content = "**[AI Guardian Tự động • ${verdict.severity.labelVi}]** ${verdict.headline}\n\n${verdict.summary}\n\n**Ưu tiên #1:** ${verdict.immediateAction}",
+                                modeLabel = "AI Auto-Observer • ${aiRes.latencyMs}ms",
+                                modelUsed = aiRes.modelUsed,
+                                suggestedRules = verdict.suggestedRules
+                            )
+                            if (observerCfg.notifyOnHighRisk &&
+                                (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL)
+                            ) {
+                                repo.addAlert(
+                                    severity = verdict.severity,
+                                    category = AlertCategory.VULNERABILITY,
+                                    title = "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
+                                    detail = verdict.immediateAction
+                                )
+                                postSystemAlertNotification(
+                                    "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
+                                    verdict.immediateAction
+                                )
+                            }
+                        }
+                    }
+
                     // Auto-sync redacted telemetry to VPS if enabled
                     val vpsCfg = repo.vpsConfig.value
                     if (vpsCfg.isConfigured && vpsCfg.autoSyncOnWatchdog && tick % 2 == 0) {
@@ -125,25 +220,7 @@ class BackgroundWatchdogService : Service() {
     }
 
     private fun postSystemAlertNotification(title: String, body: String) {
-        runCatching {
-            val nm = getSystemService(NotificationManager::class.java) ?: return
-            val openIntent = PendingIntent.getActivity(
-                this,
-                2,
-                Intent(this, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            val notif = NotificationCompat.Builder(this, SentinelApplication.CHANNEL_ALERTS)
-                .setSmallIcon(android.R.drawable.stat_sys_warning)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setAutoCancel(true)
-                .setContentIntent(openIntent)
-                .build()
-            nm.notify(alertNotifId.getAndIncrement(), notif)
-        }
+        postAlertNotification(this, title, body, alertNotifId.getAndIncrement())
     }
 
     private fun buildForegroundNotification(text: String): Notification {
@@ -154,7 +231,7 @@ class BackgroundWatchdogService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, SentinelApplication.CHANNEL_SHIELD)
-            .setContentTitle("NetSentinel OS • Watchdog 24/7")
+            .setContentTitle("NetSentinel OS • Watchdog & AI Guardian")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
@@ -179,5 +256,33 @@ class BackgroundWatchdogService : Service() {
         const val ACTION_START = "com.lanwan.sentinel.WATCHDOG_START"
         const val ACTION_STOP = "com.lanwan.sentinel.WATCHDOG_STOP"
         private const val NOTIFICATION_ID = 4103
+        private val sharedNotifSeq = AtomicInteger(5600)
+
+        fun postAlertNotification(
+            context: Context,
+            title: String,
+            body: String,
+            notifId: Int = sharedNotifSeq.getAndIncrement()
+        ) {
+            runCatching {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                val openIntent = PendingIntent.getActivity(
+                    context,
+                    2,
+                    Intent(context, MainActivity::class.java),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val notif = NotificationCompat.Builder(context, SentinelApplication.CHANNEL_ALERTS)
+                    .setSmallIcon(android.R.drawable.stat_sys_warning)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(openIntent)
+                    .build()
+                nm.notify(notifId, notif)
+            }
+        }
     }
 }

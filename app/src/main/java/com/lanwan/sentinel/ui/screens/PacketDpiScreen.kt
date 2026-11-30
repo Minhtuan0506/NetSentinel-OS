@@ -32,7 +32,8 @@ import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 fun PacketDpiScreen(
     vm: MainViewModel,
     onToggleVpnRequest: () -> Unit,
-    onShareFile: (String) -> Unit
+    onShareFile: (String) -> Unit,
+    onAnalyzeAlertWithAi: (SecurityAlert) -> Unit
 ) {
     val p = LocalHyperPalette.current
     var subTab by remember { mutableIntStateOf(0) }
@@ -55,7 +56,7 @@ fun PacketDpiScreen(
         when (subTab) {
             0 -> LivePacketsTab(vm, onToggleVpnRequest)
             1 -> FirewallDlpTab(vm, onToggleVpnRequest, onShareFile)
-            2 -> SecurityAlertsTab(vm)
+            2 -> SecurityAlertsTab(vm, onAnalyzeAlertWithAi)
         }
     }
 }
@@ -149,9 +150,12 @@ private fun LivePacketsTab(
                             color = p.textSecondary,
                             fontSize = 12.sp
                         )
-                        Button(onClick = onToggleVpnRequest, shape = RoundedCornerShape(16.dp)) {
-                            Text("Bật DPI Packet Shield ngay")
-                        }
+                        HyperPrimaryButton(
+                            text = "Bật DPI Packet Shield ngay",
+                            icon = Icons.Rounded.VerifiedUser,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = onToggleVpnRequest
+                        )
                     }
                 }
             }
@@ -329,21 +333,20 @@ private fun FirewallDlpTab(
                     valueRange = 5f..500f
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { vm.togglePcapRecording() },
+                    HyperOutlineButton(
+                        text = if (pcapRecording) "Dừng ghi .PCAP" else "Ghi gói .PCAP",
+                        icon = Icons.Rounded.FiberManualRecord,
+                        accentColor = if (pcapRecording) HyperColors.HyperCrimson else null,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text(if (pcapRecording) "Dừng ghi .PCAP" else "Ghi gói .PCAP", fontSize = 12.sp)
-                    }
+                        onClick = { vm.togglePcapRecording() }
+                    )
                     if (lastPcap != null) {
-                        Button(
-                            onClick = { onShareFile(lastPcap!!) },
+                        HyperPrimaryButton(
+                            text = "Xuất Wireshark",
+                            icon = Icons.Rounded.FileDownload,
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Text("Xuất Wireshark", fontSize = 12.sp)
-                        }
+                            onClick = { onShareFile(lastPcap!!) }
+                        )
                     }
                 }
             }
@@ -454,12 +457,16 @@ private fun FirewallDlpTab(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    if (value.isNotBlank()) {
-                        vm.repo.addFirewallRule(type, value, desc)
-                        showAddRule = false
+                HyperPrimaryButton(
+                    text = "Lưu luật",
+                    compact = true,
+                    onClick = {
+                        if (value.isNotBlank()) {
+                            vm.repo.addFirewallRule(type, value, desc)
+                            showAddRule = false
+                        }
                     }
-                }) { Text("Lưu luật") }
+                )
             },
             dismissButton = { TextButton(onClick = { showAddRule = false }) { Text("Hủy") } }
         )
@@ -467,27 +474,35 @@ private fun FirewallDlpTab(
 }
 
 @Composable
-private fun SecurityAlertsTab(vm: MainViewModel) {
+private fun SecurityAlertsTab(
+    vm: MainViewModel,
+    onAnalyzeAlertWithAi: (SecurityAlert) -> Unit
+) {
     val p = LocalHyperPalette.current
     val alerts by vm.repo.alerts.collectAsState()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(
-                    onClick = { vm.repo.acknowledgeAllAlerts() },
+                HyperTonalButton(
+                    text = "Đánh dấu đã xem",
+                    icon = Icons.Rounded.DoneAll,
+                    compact = true,
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(14.dp)
-                ) { Text("Đánh dấu đã xem", fontSize = 12.sp) }
-                OutlinedButton(
-                    onClick = { vm.repo.clearAlerts() },
+                    onClick = { vm.repo.acknowledgeAllAlerts() }
+                )
+                HyperOutlineButton(
+                    text = "Xóa lịch sử",
+                    icon = Icons.Rounded.DeleteSweep,
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(14.dp)
-                ) { Text("Xóa lịch sử", fontSize = 12.sp) }
+                    onClick = { vm.repo.clearAlerts() }
+                )
             }
         }
 
@@ -521,6 +536,15 @@ private fun SecurityAlertsTab(vm: MainViewModel) {
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }
+                    Spacer(Modifier.height(8.dp))
+                    HyperTonalButton(
+                        text = "AI phân tích cảnh báo này",
+                        icon = Icons.Rounded.AutoAwesome,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onAnalyzeAlertWithAi(a) }
+                    )
                 }
             }
         }
