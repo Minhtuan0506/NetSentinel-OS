@@ -1,0 +1,296 @@
+package com.lanwan.sentinel.ui.screens
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.lanwan.sentinel.engine.mgmt.TelemetryCollectorService
+import com.lanwan.sentinel.ui.MainViewModel
+import com.lanwan.sentinel.ui.components.*
+import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import java.util.Locale
+
+@Composable
+fun WanSecurityScreen(
+    vm: MainViewModel,
+    onShareFile: (String) -> Unit
+) {
+    val p = LocalHyperPalette.current
+    val localNet by vm.repo.localNetwork.collectAsState()
+    val wan by vm.repo.wanTelemetry.collectAsState()
+    val pingTargets by vm.repo.pingTargets.collectAsState()
+    val slaMonitoring by vm.slaMonitoring.collectAsState()
+    val speedBusy by vm.speedTestBusy.collectAsState()
+    val sslResult by vm.sslAuditResult.collectAsState()
+    val sslBusy by vm.sslBusy.collectAsState()
+
+    var customSlaHost by remember { mutableStateOf("") }
+    var sslHost by remember { mutableStateOf("cloudflare.com") }
+    var sslPort by remember { mutableStateOf("443") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // 1. WAN & Perimeter Identity Card + Audit Report Export
+        item {
+            HyperCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Thông tin Đường truyền WAN & Biên mạng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.5.sp)
+                    IconButton(onClick = { vm.refreshNetworkAndWan() }) {
+                        Icon(Icons.Rounded.Refresh, "Cập nhật WAN", tint = HyperColors.HyperBlue)
+                    }
+                }
+                InfoRow("Public IPv4", wan.publicIp, HyperColors.HyperBlue)
+                InfoRow("Nhà mạng (ISP)", wan.isp, p.textPrimary)
+                InfoRow("ASN / Vị trí", "${wan.asn} • ${wan.city}, ${wan.country}", p.textSecondary)
+                InfoRow("Gateway LAN", "${localNet.gatewayIp} (${localNet.gatewayMac.ifBlank { "MAC N/A" }})", p.textSecondary)
+                InfoRow("DNS Servers", localNet.dnsServers.joinToString(", ").ifBlank { "—" }, p.textSecondary)
+                InfoRow("Wi-Fi RF", if (localNet.wifiSsid.isNotBlank()) "${localNet.wifiSsid} • ${localNet.rssiDbm}dBm • ${localNet.linkSpeedMbps}Mbps (${localNet.frequencyMhz}MHz)" else localNet.transportType, p.textSecondary)
+
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(
+                        if (wan.dnsIntegrityOk) Icons.Rounded.VerifiedUser else Icons.Rounded.Warning,
+                        null,
+                        tint = if (wan.dnsIntegrityOk) HyperColors.HyperEmerald else HyperColors.HyperCrimson,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(wan.dnsIntegrityNote, color = if (wan.dnsIntegrityOk) HyperColors.HyperEmerald else HyperColors.HyperCrimson, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        val file = vm.exportAuditReportFile()
+                        onShareFile(file.absolutePath)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(Icons.Rounded.Description, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Xuất Báo cáo Kiểm toán LAN/WAN (.md)")
+                }
+            }
+        }
+
+        // 2. WAN Throughput SpeedTest Card
+        item {
+            HyperCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Text("Đo Băng thông Đường truyền WAN", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text(wan.speedTestStatus, color = p.textSecondary, fontSize = 11.5.sp)
+                    }
+                    Button(
+                        onClick = { vm.runWanSpeedTest() },
+                        enabled = !speedBusy,
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text(if (speedBusy) "Đang đo..." else "Đo tốc độ", fontSize = 12.sp)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("DOWNLOAD", color = p.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = String.format(Locale.US, "%.1f Mbps", wan.downloadMbps),
+                            color = HyperColors.HyperEmerald,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 20.sp
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("UPLOAD", color = p.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = String.format(Locale.US, "%.1f Mbps", wan.uploadMbps),
+                            color = HyperColors.HyperBlue,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 20.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Multi-Target Continuous SLA Monitor
+        item {
+            HyperCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Giám sát SLA Đa điểm (Latency / Jitter / Loss)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text("Phát hiện ngay rớt mạng Gateway / ISP / Server công ty", color = p.textSecondary, fontSize = 11.5.sp)
+                    }
+                    Switch(checked = slaMonitoring, onCheckedChange = { vm.toggleSlaMonitor() })
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = customSlaHost,
+                        onValueChange = { customSlaHost = it },
+                        placeholder = { Text("Thêm IP Server / VPN / Domain công ty...", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            if (customSlaHost.isNotBlank()) {
+                                vm.addCustomSlaTarget(customSlaHost, customSlaHost)
+                                customSlaHost = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp)
+                    ) { Text("Thêm") }
+                }
+            }
+        }
+
+        items(pingTargets, key = { it.host }) { t ->
+            val ok = t.lastRttMs >= 0 && t.lossPercent < 5.0
+            HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Text(t.label, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                        Text(t.host, color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                    }
+                    HyperBadge(
+                        text = if (t.lastRttMs >= 0) "${t.lastRttMs} ms" else if (t.sent == 0) "Chờ đo" else "TIMEOUT",
+                        color = if (t.sent == 0) HyperColors.HyperBlue else if (ok) HyperColors.HyperEmerald else HyperColors.HyperCrimson
+                    )
+                }
+                if (t.sent > 0) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "Min %dms • Avg %.1fms • Max %dms • Jitter %.1fms • Loss %.1f%% (%d/%d)",
+                            t.minRttMs, t.avgRttMs, t.maxRttMs, t.jitterMs, t.lossPercent, t.lost, t.sent
+                        ),
+                        color = p.textSecondary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp
+                    )
+                }
+            }
+        }
+
+        // 4. SSL/TLS Certificate & Cipher Auditor
+        item {
+            HyperCard {
+                Text("Kiểm tra Chứng chỉ SSL/TLS & Mã hóa HTTPS", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = sslHost,
+                        onValueChange = { sslHost = it },
+                        label = { Text("Domain / IP HTTPS") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = sslPort,
+                        onValueChange = { sslPort = it },
+                        label = { Text("Port") },
+                        modifier = Modifier.width(84.dp),
+                        singleLine = true
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { vm.auditSslCertificate(sslHost, sslPort.toIntOrNull() ?: 443) },
+                    enabled = !sslBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text(if (sslBusy) "Đang bắt tay TLS..." else "Kiểm tra SSL/TLS Certificate")
+                }
+
+                sslResult?.let { res ->
+                    Spacer(Modifier.height(10.dp))
+                    if (res.error != null) {
+                        Text("Lỗi TLS: ${res.error}", color = HyperColors.HyperCrimson, fontSize = 12.sp)
+                    } else {
+                        val expiryColor = when {
+                            res.daysRemaining <= 14 -> HyperColors.HyperCrimson
+                            res.daysRemaining <= 30 -> HyperColors.HyperAmber
+                            else -> HyperColors.HyperEmerald
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            HyperBadge(res.protocol, HyperColors.HyperBlue)
+                            HyperBadge("Còn ${res.daysRemaining} ngày", expiryColor)
+                            if (res.isSelfSigned) HyperBadge("Self-Signed", HyperColors.HyperAmber)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text("Cipher: ${res.cipherSuite}", color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text("Subject: ${res.subject}", color = p.textSecondary, fontSize = 11.5.sp)
+                        Text("Issuer: ${res.issuer}", color = p.textSecondary, fontSize = 11.5.sp)
+                        Text("Hiệu lực: ${res.validFrom} -> ${res.validUntil}", color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        if (res.sans.isNotEmpty()) {
+                            Text("SANs: ${res.sans.joinToString(", ")}", color = p.textSecondary, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Company-wide Router Syslog & NetFlow Integration Recipe Card
+        item {
+            val myIp = localNet.localIp.ifBlank { "<IP-DIEN-THOAI>" }
+            HyperCard {
+                Text("Đồng bộ Lưu lượng Toàn công ty (Syslog & NetFlow v5)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Text(
+                    "Trên mạng Switch doanh nghiệp, để giám sát 100% gói tin mọi PC/Camera ra WAN ngay trên điện thoại này, hãy trỏ Syslog & Traffic-Flow từ Router chính về:",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                Surface(shape = RoundedCornerShape(14.dp), color = Color(0xFF0C111B)) {
+                    Text(
+                        text = "# MikroTik RouterOS (Syslog + NetFlow v5):\n" +
+                            "/system logging action add name=sentinel target=remote remote=$myIp remote-port=${TelemetryCollectorService.SYSLOG_PORT}\n" +
+                            "/system logging add topics=firewall,critical,warning action=sentinel\n" +
+                            "/ip traffic-flow set enabled=yes\n" +
+                            "/ip traffic-flow target add dst-address=$myIp port=${TelemetryCollectorService.NETFLOW_PORT} version=5",
+                        color = Color(0xFF7DD3FC),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        lineHeight = 15.sp,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String, valueColor: Color) {
+    val p = LocalHyperPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, color = p.textMuted, fontSize = 12.sp)
+        Spacer(Modifier.width(12.dp))
+        Text(value, color = valueColor, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, fontSize = 12.sp)
+    }
+}

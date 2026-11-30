@@ -1,0 +1,1011 @@
+package com.lanwan.sentinel.ui
+
+import android.app.Application
+import android.content.Intent
+import android.os.Build
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.lanwan.sentinel.SentinelApplication
+import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
+import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
+import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
+import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
+import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
+import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
+import com.lanwan.sentinel.engine.mgmt.*
+import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
+import com.lanwan.sentinel.engine.vps.OtaUpdater
+import com.lanwan.sentinel.engine.vps.VpsSyncClient
+import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
+import com.lanwan.sentinel.engine.wan.WanMonitorEngine
+import com.lanwan.sentinel.model.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.abs
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    val repo = SentinelApplication.instance.repository
+
+    private val _scanProgress = MutableStateFlow(0f)
+    val scanProgress: StateFlow<Float> = _scanProgress.asStateFlow()
+
+    private val _scanStatus = MutableStateFlow("Sẵn sàng quét toàn bộ LAN")
+    val scanStatus: StateFlow<String> = _scanStatus.asStateFlow()
+
+    private val _isScanningLan = MutableStateFlow(false)
+    val isScanningLan: StateFlow<Boolean> = _isScanningLan.asStateFlow()
+
+    private val _isScanningPorts = MutableStateFlow(false)
+    val isScanningPorts: StateFlow<Boolean> = _isScanningPorts.asStateFlow()
+
+    private val _portScanProgress = MutableStateFlow(0f)
+    val portScanProgress: StateFlow<Float> = _portScanProgress.asStateFlow()
+
+    private val _mikrotikState = MutableStateFlow<MikroTikResourceInfo?>(null)
+    val mikrotikState: StateFlow<MikroTikResourceInfo?> = _mikrotikState.asStateFlow()
+
+    private val _mikrotikBusy = MutableStateFlow(false)
+    val mikrotikBusy: StateFlow<Boolean> = _mikrotikBusy.asStateFlow()
+
+    private val _sshOutput = MutableStateFlow("Sẵn sàng kết nối SSHv2 (MikroTik / Cisco / OpenWrt / Linux)...")
+    val sshOutput: StateFlow<String> = _sshOutput.asStateFlow()
+
+    private val _sshBusy = MutableStateFlow(false)
+    val sshBusy: StateFlow<Boolean> = _sshBusy.asStateFlow()
+
+    private val _snmpResults = MutableStateFlow<List<SnmpVarBind>>(emptyList())
+    val snmpResults: StateFlow<List<SnmpVarBind>> = _snmpResults.asStateFlow()
+
+    private val _snmpStatus = MutableStateFlow("")
+    val snmpStatus: StateFlow<String> = _snmpStatus.asStateFlow()
+
+    private val _onvifResult = MutableStateFlow<OnvifProbeResult?>(null)
+    val onvifResult: StateFlow<OnvifProbeResult?> = _onvifResult.asStateFlow()
+
+    private val _onvifBusy = MutableStateFlow(false)
+    val onvifBusy: StateFlow<Boolean> = _onvifBusy.asStateFlow()
+
+    private val _sslAuditResult = MutableStateFlow<SslCertAuditResult?>(null)
+    val sslAuditResult: StateFlow<SslCertAuditResult?> = _sslAuditResult.asStateFlow()
+
+    private val _sslBusy = MutableStateFlow(false)
+    val sslBusy: StateFlow<Boolean> = _sslBusy.asStateFlow()
+
+    private val _speedTestBusy = MutableStateFlow(false)
+    val speedTestBusy: StateFlow<Boolean> = _speedTestBusy.asStateFlow()
+
+    private val _slaMonitoring = MutableStateFlow(false)
+    val slaMonitoring: StateFlow<Boolean> = _slaMonitoring.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    // IT Toolbox states
+    private val _pingToolLog = MutableStateFlow<List<String>>(emptyList())
+    val pingToolLog: StateFlow<List<String>> = _pingToolLog.asStateFlow()
+
+    private val _pingToolHistory = MutableStateFlow<List<Long>>(emptyList())
+    val pingToolHistory: StateFlow<List<Long>> = _pingToolHistory.asStateFlow()
+
+    private val _pingRunning = MutableStateFlow(false)
+    val pingRunning: StateFlow<Boolean> = _pingRunning.asStateFlow()
+
+    private val _tracerouteHops = MutableStateFlow<List<WanMonitorEngine.TracerouteHop>>(emptyList())
+    val tracerouteHops: StateFlow<List<WanMonitorEngine.TracerouteHop>> = _tracerouteHops.asStateFlow()
+
+    private val _tracerouteRunning = MutableStateFlow(false)
+    val tracerouteRunning: StateFlow<Boolean> = _tracerouteRunning.asStateFlow()
+
+    private val _dnsDigResult = MutableStateFlow<DnsWhoisSubnetTools.DnsDigResult?>(null)
+    val dnsDigResult: StateFlow<DnsWhoisSubnetTools.DnsDigResult?> = _dnsDigResult.asStateFlow()
+
+    private val _whoisOutput = MutableStateFlow("")
+    val whoisOutput: StateFlow<String> = _whoisOutput.asStateFlow()
+
+    private val _rawSocketOutput = MutableStateFlow("")
+    val rawSocketOutput: StateFlow<String> = _rawSocketOutput.asStateFlow()
+
+    private val _toolboxPortResults = MutableStateFlow<List<PortFinding>>(emptyList())
+    val toolboxPortResults: StateFlow<List<PortFinding>> = _toolboxPortResults.asStateFlow()
+
+    private val _toolBusy = MutableStateFlow(false)
+    val toolBusy: StateFlow<Boolean> = _toolBusy.asStateFlow()
+
+    // AI & RouterOS REST & Wi-Fi Spectrum states
+    private val _aiBusy = MutableStateFlow(false)
+    val aiBusy: StateFlow<Boolean> = _aiBusy.asStateFlow()
+
+    private val _aiStatusNote = MutableStateFlow("")
+    val aiStatusNote: StateFlow<String> = _aiStatusNote.asStateFlow()
+
+    private val _wifiScanning = MutableStateFlow(false)
+    val wifiScanning: StateFlow<Boolean> = _wifiScanning.asStateFlow()
+
+    private val _mikrotikRestState = MutableStateFlow<MikroTikRestSnapshot?>(null)
+    val mikrotikRestState: StateFlow<MikroTikRestSnapshot?> = _mikrotikRestState.asStateFlow()
+
+    private val _mikrotikRestBusy = MutableStateFlow(false)
+    val mikrotikRestBusy: StateFlow<Boolean> = _mikrotikRestBusy.asStateFlow()
+
+    private val _lastConfigDiff = MutableStateFlow("")
+    val lastConfigDiff: StateFlow<String> = _lastConfigDiff.asStateFlow()
+
+    private val _enterpriseConnectorState = MutableStateFlow<EnterpriseConnectorSnapshot?>(null)
+    val enterpriseConnectorState: StateFlow<EnterpriseConnectorSnapshot?> = _enterpriseConnectorState.asStateFlow()
+
+    private val _vpsBusy = MutableStateFlow(false)
+    val vpsBusy: StateFlow<Boolean> = _vpsBusy.asStateFlow()
+
+    private val _vpsStatusNote = MutableStateFlow("")
+    val vpsStatusNote: StateFlow<String> = _vpsStatusNote.asStateFlow()
+
+    // In-App OTA Online Update states
+    private val _otaUpdateInfo = MutableStateFlow<OtaUpdateInfo?>(null)
+    val otaUpdateInfo: StateFlow<OtaUpdateInfo?> = _otaUpdateInfo.asStateFlow()
+
+    private val _otaStatus = MutableStateFlow("Cập nhật Online qua soc.tuannguyenminh.com")
+    val otaStatus: StateFlow<String> = _otaStatus.asStateFlow()
+
+    private val _otaBusy = MutableStateFlow(false)
+    val otaBusy: StateFlow<Boolean> = _otaBusy.asStateFlow()
+
+    private val _otaDownloadProgress = MutableStateFlow(0f)
+    val otaDownloadProgress: StateFlow<Float> = _otaDownloadProgress.asStateFlow()
+
+    private var slaJob: Job? = null
+    private var pingToolJob: Job? = null
+
+    init {
+        refreshNetworkAndWan()
+        scanWifiSpectrum()
+        checkOtaUpdate(silent = true)
+    }
+
+    fun checkOtaUpdate(silent: Boolean = false) {
+        if (_otaBusy.value) return
+        viewModelScope.launch {
+            _otaBusy.value = true
+            val url = repo.vpsConfig.value.baseUrl.ifBlank { VpsSyncConfig.DEFAULT_VPS_URL }
+            val res = OtaUpdater.checkForUpdate(url)
+            _otaStatus.value = res.statusMessage
+            _otaUpdateInfo.value = if (res.hasUpdate) res.info else null
+            if (!silent) {
+                postToast(res.statusMessage)
+            }
+            _otaBusy.value = false
+        }
+    }
+
+    fun downloadAndInstallOta(onReadyToInstall: (File) -> Unit) {
+        val info = _otaUpdateInfo.value ?: return
+        if (_otaBusy.value) return
+        viewModelScope.launch {
+            _otaBusy.value = true
+            _otaDownloadProgress.value = 0f
+            _otaStatus.value = "Đang tải NetSentinel OS v${info.versionName} & kiểm tra SHA-256..."
+            val res = OtaUpdater.downloadAndVerifyApk(getApplication(), info) { pct ->
+                _otaDownloadProgress.value = pct
+            }
+            res.fold(
+                onSuccess = { apkFile ->
+                    _otaStatus.value = "Tải xong & xác thực SHA-256 hợp lệ — đang mở trình cài đặt..."
+                    onReadyToInstall(apkFile)
+                },
+                onFailure = { err ->
+                    _otaStatus.value = "Lỗi cập nhật OTA: ${err.message}"
+                    postToast("Lỗi tải bản cập nhật: ${err.message}")
+                }
+            )
+            _otaBusy.value = false
+        }
+    }
+
+    // --- Wi-Fi Spectrum & Channel Overlap ---
+    fun scanWifiSpectrum() {
+        if (_wifiScanning.value) return
+        viewModelScope.launch {
+            _wifiScanning.value = true
+            val bssid = repo.localNetwork.value.wifiBssid
+            val snap = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), bssid)
+            repo.updateWifiScan(snap)
+            val currentInsecure = snap.accessPoints.firstOrNull { it.isCurrentAp && it.isInsecure }
+            if (currentInsecure != null) {
+                repo.addAlert(
+                    severity = AlertSeverity.HIGH,
+                    category = AlertCategory.VULNERABILITY,
+                    title = "Wi-Fi hiện tại dùng bảo mật yếu (${currentInsecure.securitySummary})",
+                    detail = "SSID ${currentInsecure.ssid} (${currentInsecure.bssid}) — nên nâng cấp lên WPA2-AES hoặc WPA3 và tắt WPS."
+                )
+            }
+            _wifiScanning.value = false
+        }
+    }
+
+    // --- MikroTik REST HTTPS & Router Vault ---
+    fun saveRouterProfileValidated(profile: RouterProfile): Boolean {
+        val check = SecurityConfigValidator.validateRouterProfile(profile)
+        if (!check.ok) {
+            postToast(check.error)
+            return false
+        }
+        repo.saveRouterProfile(profile)
+        postToast("Đã lưu mã hóa Router '${profile.name}' vào Android Keystore")
+        return true
+    }
+
+    fun fetchMikroTikRest(profile: RouterProfile) {
+        viewModelScope.launch {
+            _mikrotikRestBusy.value = true
+            val snap = MikroTikRestClient.fetchRouterSnapshot(
+                baseUrl = profile.urlOrHost,
+                username = profile.username,
+                password = profile.password,
+                allowSelfSignedLan = profile.allowSelfSignedLan
+            )
+            _mikrotikRestState.value = snap
+            if (snap.error != null) {
+                postToast("RouterOS REST: ${snap.error}")
+            } else {
+                val fused = repo.fuseRouterLeases(snap.dhcpLeaseEntries)
+                postToast("Đọc RouterOS ${snap.identity.ifBlank { snap.boardName }} OK • Gộp $fused MAC/Host vào LAN!")
+            }
+            _mikrotikRestBusy.value = false
+        }
+    }
+
+    fun fetchEnterpriseConnector(profile: RouterProfile) {
+        viewModelScope.launch {
+            _mikrotikRestBusy.value = true
+            val (snap, leases) = when (profile.connectorType) {
+                RouterConnectorType.UNIFI_REST_HTTPS -> EnterpriseConnectors.fetchUniFiSnapshot(
+                    baseUrl = profile.urlOrHost,
+                    username = profile.username,
+                    password = profile.password,
+                    allowSelfSignedLan = profile.allowSelfSignedLan
+                )
+                RouterConnectorType.OPENWRT_SSH -> EnterpriseConnectors.fetchOpenWrtSnapshot(
+                    host = profile.urlOrHost,
+                    port = profile.port,
+                    username = profile.username,
+                    password = profile.password
+                )
+                else -> EnterpriseConnectorSnapshot(profile.vendor, profile.urlOrHost, "", error = "Hãy mở bảng điều khiển thiết bị") to emptyList()
+            }
+            _enterpriseConnectorState.value = snap
+            if (snap.error != null) {
+                postToast("${snap.vendorLabel}: ${snap.error}")
+            } else {
+                val fused = repo.fuseRouterLeases(leases)
+                postToast("${snap.vendorLabel} OK • Gộp $fused thiết bị/MAC vào LAN!")
+            }
+            _mikrotikRestBusy.value = false
+        }
+    }
+
+    fun toggleWatchdogService() {
+        val ctx = getApplication<Application>()
+        val running = repo.watchdogRunning.value
+        val intent = Intent(ctx, BackgroundWatchdogService::class.java).apply {
+            action = if (running) BackgroundWatchdogService.ACTION_STOP else BackgroundWatchdogService.ACTION_START
+        }
+        if (!running && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ctx.startForegroundService(intent)
+        } else {
+            ctx.startService(intent)
+        }
+        postToast(if (running) "Đã tắt Watchdog chạy nền 24/7" else "Đã bật Watchdog giám sát 24/7 & đẩy cảnh báo")
+    }
+
+    // --- VPS Sync (https://tuannguyenminh.com) ---
+    fun saveVpsSettings(baseUrl: String, token: String, agentName: String, autoSync: Boolean): Boolean {
+        val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL VPS Sync")
+        if (!check.ok) {
+            _vpsStatusNote.value = check.error
+            postToast(check.error)
+            return false
+        }
+        val curr = repo.vpsConfig.value
+        repo.updateVpsConfig(
+            curr.copy(
+                baseUrl = SecurityConfigValidator.normalizeBaseUrl(baseUrl),
+                apiToken = token.trim(),
+                agentName = agentName.trim().ifBlank { "Android-SOC-Admin" },
+                autoSyncOnWatchdog = autoSync
+            )
+        )
+        _vpsStatusNote.value = "Đã lưu cấu hình VPS vào Android Keystore (vps-sync.enc)"
+        postToast("Đã lưu cấu hình đồng bộ VPS an toàn")
+        return true
+    }
+
+    fun testVpsHealth(baseUrl: String, token: String, agentName: String, autoSync: Boolean) {
+        if (_vpsBusy.value) return
+        if (!saveVpsSettings(baseUrl, token, agentName, autoSync)) return
+        viewModelScope.launch {
+            _vpsBusy.value = true
+            _vpsStatusNote.value = "Đang kiểm tra kết nối HTTPS tới ${SecurityConfigValidator.normalizeBaseUrl(baseUrl)}..."
+            val res = VpsSyncClient.testHealth(repo.vpsConfig.value)
+            _vpsStatusNote.value = res.message
+            postToast(res.message)
+            _vpsBusy.value = false
+        }
+    }
+
+    fun syncTelemetryToVpsNow() {
+        if (_vpsBusy.value) return
+        viewModelScope.launch {
+            _vpsBusy.value = true
+            val cfg = repo.vpsConfig.value
+            val corr = repo.recomputeCorrelation()
+            _vpsStatusNote.value = "Đang đẩy snapshot mã hóa đường truyền (đã ẩn mật khẩu) lên ${cfg.baseUrl}..."
+            val res = VpsSyncClient.pushRedactedTelemetry(
+                config = cfg,
+                siteName = repo.activeSite()?.name.orEmpty(),
+                localNet = repo.localNetwork.value,
+                wan = repo.wanTelemetry.value,
+                correlation = corr,
+                devices = repo.devices.value,
+                alerts = repo.alerts.value,
+                wifiScan = repo.wifiScan.value
+            )
+            repo.updateVpsConfig(cfg.copy(lastSyncMs = System.currentTimeMillis(), lastSyncStatus = res.message))
+            _vpsStatusNote.value = res.message
+            postToast(res.message)
+            _vpsBusy.value = false
+        }
+    }
+
+    fun pullFirewallPolicyFromVps() {
+        if (_vpsBusy.value) return
+        viewModelScope.launch {
+            _vpsBusy.value = true
+            val cfg = repo.vpsConfig.value
+            val res = VpsSyncClient.pullFirewallPolicy(cfg)
+            if (res.ok && res.pulledRules.isNotEmpty()) {
+                res.pulledRules.forEach { r ->
+                    repo.addFirewallRule(r.type, r.value, r.reason)
+                }
+            }
+            _vpsStatusNote.value = res.message
+            postToast(res.message)
+            _vpsBusy.value = false
+        }
+    }
+
+    fun backupDeviceConfigViaSsh(ip: String, deviceName: String, port: Int, user: String, pass: String, exportCmd: String) {
+        viewModelScope.launch {
+            _sshBusy.value = true
+            val res = SshClientManager.executeCommand(ip, port, user, pass, exportCmd)
+            res.fold(
+                onSuccess = { cfg ->
+                    repo.addConfigBackup(ip, deviceName, "SSH: $exportCmd", cfg)
+                    _sshOutput.value = "=== ĐÃ SAO LƯU CẤU HÌNH (${cfg.lines().size} dòng) ===\n\n$cfg"
+                    postToast("Đã sao lưu cấu hình $deviceName (${cfg.lines().size} dòng)")
+                },
+                onFailure = { err ->
+                    _sshOutput.value = "Lỗi sao lưu cấu hình SSH: ${err.message}"
+                    postToast("Lỗi sao lưu SSH: ${err.message}")
+                }
+            )
+            _sshBusy.value = false
+        }
+    }
+
+    fun compareConfigBackups(older: ConfigBackupRecord, newer: ConfigBackupRecord) {
+        val diff = ConfigDiffEngine.computeDiff(older.content, newer.content)
+        _lastConfigDiff.value = diff.toUnifiedText()
+    }
+
+    // --- AI Provider Management & Real End-to-End Analysis ---
+    fun saveAiProviderSettings(baseUrl: String, apiKey: String, selectedModel: String): Boolean {
+        val check = SecurityConfigValidator.validateAiProvider(baseUrl, apiKey, selectedModel)
+        if (!check.ok) {
+            _aiStatusNote.value = check.error
+            postToast(check.error)
+            return false
+        }
+        val curr = repo.aiConfig.value
+        val updated = curr.copy(
+            baseUrl = SecurityConfigValidator.normalizeBaseUrl(baseUrl),
+            apiKey = apiKey.trim(),
+            selectedModel = selectedModel.trim()
+        )
+        repo.updateAiConfig(updated)
+        _aiStatusNote.value = "Đã mã hóa và lưu cấu hình AI vào Android Keystore (noBackupFilesDir/ai-provider.enc)"
+        postToast("Đã lưu cấu hình AI an toàn vào Keystore")
+        return true
+    }
+
+    fun scanAiModelsFromApi(baseUrl: String, apiKey: String) {
+        if (_aiBusy.value) return
+        viewModelScope.launch {
+            _aiBusy.value = true
+            _aiStatusNote.value = "Đang quét danh sách model từ ${SecurityConfigValidator.normalizeBaseUrl(baseUrl)}/models..."
+            val res = AiNetworkAnalyzer.fetchAvailableModels(baseUrl, apiKey)
+            res.fold(
+                onSuccess = { models ->
+                    val curr = repo.aiConfig.value
+                    val chosen = if (curr.selectedModel in models) curr.selectedModel else models.firstOrNull().orEmpty()
+                    val updated = curr.copy(
+                        baseUrl = SecurityConfigValidator.normalizeBaseUrl(baseUrl),
+                        apiKey = apiKey.trim(),
+                        availableModels = models,
+                        selectedModel = chosen,
+                        lastTestedMs = System.currentTimeMillis(),
+                        lastTestStatus = "Quét thành công ${models.size} model"
+                    )
+                    repo.updateAiConfig(updated)
+                    _aiStatusNote.value = "Tìm thấy ${models.size} model từ API. Đang chọn: ${chosen.ifBlank { "Chưa chọn" }}"
+                    postToast("Đã quét được ${models.size} model AI!")
+                },
+                onFailure = { err ->
+                    _aiStatusNote.value = "Lỗi quét model: ${err.message}"
+                    postToast("Lỗi quét /models: ${err.message}")
+                }
+            )
+            _aiBusy.value = false
+        }
+    }
+
+    fun testAiProvider(baseUrl: String, apiKey: String, selectedModel: String) {
+        if (_aiBusy.value) return
+        if (!saveAiProviderSettings(baseUrl, apiKey, selectedModel)) return
+        viewModelScope.launch {
+            _aiBusy.value = true
+            _aiStatusNote.value = "Đang kiểm tra kết nối HTTPS & chạy thử model..."
+            val cfg = repo.aiConfig.value
+            val res = AiNetworkAnalyzer.testProviderConnection(cfg)
+            if (res.success) {
+                val models = AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey).getOrDefault(cfg.availableModels)
+                repo.updateAiConfig(
+                    cfg.copy(
+                        availableModels = models,
+                        selectedModel = res.modelUsed.ifBlank { cfg.selectedModel },
+                        lastTestedMs = System.currentTimeMillis(),
+                        lastTestStatus = "OK (${res.latencyMs}ms • ${res.modelUsed})"
+                    )
+                )
+                _aiStatusNote.value = res.content
+                postToast("AI Provider hoạt động tốt (${res.latencyMs}ms)")
+            } else {
+                repo.updateAiConfig(
+                    cfg.copy(
+                        lastTestedMs = System.currentTimeMillis(),
+                        lastTestStatus = "Lỗi: ${res.error}"
+                    )
+                )
+                _aiStatusNote.value = "Kiểm tra thất bại: ${res.error}"
+                postToast("Lỗi kiểm tra AI: ${res.error}")
+            }
+            _aiBusy.value = false
+        }
+    }
+
+    fun runAiNetworkAnalysis(mode: AiAnalysisMode, customQuestion: String = "") {
+        if (_aiBusy.value) return
+        val cfg = repo.aiConfig.value
+        if (!cfg.isConfigured) {
+            postToast("Chưa cấu hình API Key trong mục Cấu hình AI & Bảo mật")
+            return
+        }
+        viewModelScope.launch {
+            _aiBusy.value = true
+            val siteName = repo.activeSite()?.name.orEmpty()
+            val riskyPkts = repo.packets.value.filter {
+                it.action != PacketAction.ALLOWED || it.risk.weight >= RiskLevel.MEDIUM.weight || it.protocol == PacketProtocol.SYSLOG
+            }
+            val corr = repo.recomputeCorrelation()
+            val snapshot = AiNetworkAnalyzer.buildRedactedSnapshot(
+                siteName = siteName,
+                localNet = repo.localNetwork.value,
+                wan = repo.wanTelemetry.value,
+                wifiScan = repo.wifiScan.value,
+                roamingHistory = repo.roamingHistory.value,
+                correlation = corr,
+                devices = repo.devices.value,
+                alerts = repo.alerts.value,
+                dlpStats = repo.dlpStats.value,
+                recentRiskyPackets = riskyPkts,
+                pingTargets = repo.pingTargets.value,
+                mikrotikRest = _mikrotikRestState.value,
+                mikrotikBinary = _mikrotikState.value,
+                enterpriseConnector = _enterpriseConnectorState.value
+            )
+
+            val priorHistory = repo.aiMessages.value
+            val userLabel = if (customQuestion.isNotBlank()) "[${mode.labelVi}] $customQuestion" else "Phân tích toàn mạng chế độ: ${mode.labelVi}"
+            repo.appendAiMessage(role = "user", content = userLabel, modeLabel = mode.labelVi)
+            _aiStatusNote.value = "Đang phân tích tương quan đa tầng bằng ${cfg.selectedModel.ifBlank { "AI" }}..."
+
+            val res = AiNetworkAnalyzer.analyzeSnapshot(cfg, mode, snapshot, priorHistory, customQuestion)
+            if (res.success) {
+                repo.appendAiMessage(
+                    role = "assistant",
+                    content = res.content,
+                    modeLabel = "${mode.labelVi} • ${res.latencyMs}ms",
+                    modelUsed = res.modelUsed,
+                    suggestedRules = res.suggestedRules
+                )
+                _aiStatusNote.value = "Phân tích xong (${res.latencyMs}ms • ${res.modelUsed})" +
+                    if (res.suggestedRules.isNotEmpty()) " • Đề xuất ${res.suggestedRules.size} luật chặn!" else ""
+            } else {
+                repo.appendAiMessage(
+                    role = "assistant",
+                    content = "⚠ Không thể phân tích AI: ${res.error}",
+                    modeLabel = "Lỗi API"
+                )
+                _aiStatusNote.value = "Lỗi AI: ${res.error}"
+            }
+            _aiBusy.value = false
+        }
+    }
+
+    fun wipeAllEncryptedCredentials() {
+        repo.wipeAllVaultCredentials()
+        _aiStatusNote.value = "Đã xóa sạch toàn bộ API Key & mật khẩu Router trong Android Keystore Vault."
+        postToast("Đã xóa sạch toàn bộ credential mã hóa!")
+    }
+
+    fun consumeToast() {
+        _toastMessage.value = null
+    }
+
+    fun postToast(msg: String) {
+        _toastMessage.value = msg
+    }
+
+    fun refreshNetworkAndWan() {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                LocalNetworkInfoProvider.readSnapshot(getApplication())
+            }
+            repo.updateLocalNetwork(snap)
+            initDefaultSlaTargets(snap)
+            val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
+            repo.updateWanTelemetry(updatedWan)
+            val (ok, note) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
+            repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = ok, dnsIntegrityNote = note))
+            if (!ok) {
+                repo.addAlert(
+                    severity = AlertSeverity.HIGH,
+                    category = AlertCategory.DNS_TUNNEL,
+                    title = "Cảnh báo bất thường DNS / DNS Hijack",
+                    detail = note
+                )
+            }
+        }
+    }
+
+    private fun initDefaultSlaTargets(snap: LocalNetworkSnapshot) {
+        val current = repo.pingTargets.value
+        if (current.isNotEmpty()) return
+        val targets = mutableListOf<PingTargetStats>()
+        if (snap.gatewayIp.isNotBlank()) {
+            targets += PingTargetStats("LAN Gateway", snap.gatewayIp)
+        }
+        snap.dnsServers.firstOrNull()?.let { dns ->
+            if (dns != snap.gatewayIp) targets += PingTargetStats("Company/ISP DNS", dns)
+        }
+        targets += PingTargetStats("Cloudflare WAN", "1.1.1.1")
+        targets += PingTargetStats("Google WAN", "8.8.8.8")
+        repo.updatePingTargets(targets)
+    }
+
+    fun addCustomSlaTarget(label: String, host: String) {
+        val cleanHost = host.trim()
+        if (cleanHost.isBlank()) return
+        val existing = repo.pingTargets.value
+        if (existing.any { it.host.equals(cleanHost, ignoreCase = true) }) return
+        repo.updatePingTargets(existing + PingTargetStats(label.ifBlank { cleanHost }, cleanHost))
+    }
+
+    fun toggleSlaMonitor() {
+        if (_slaMonitoring.value) {
+            slaJob?.cancel()
+            slaJob = null
+            _slaMonitoring.value = false
+            return
+        }
+        _slaMonitoring.value = true
+        slaJob = viewModelScope.launch {
+            while (isActive) {
+                val list = repo.pingTargets.value
+                val updated = list.map { target ->
+                    val rtt = WanMonitorEngine.pingOnce(target.host, timeoutSec = 1)
+                    val sent = target.sent + 1
+                    val lost = if (rtt < 0) target.lost + 1 else target.lost
+                    val hist = (target.historyMs + rtt).takeLast(24)
+                    val valid = hist.filter { it >= 0 }
+                    val min = valid.minOrNull() ?: -1L
+                    val max = valid.maxOrNull() ?: -1L
+                    val avg = if (valid.isEmpty()) -1.0 else valid.average()
+                    val jitter = if (valid.size >= 2) {
+                        valid.zipWithNext { a, b -> abs(a - b) }.average()
+                    } else 0.0
+
+                    if (lost >= 3 && sent >= 3 && rtt < 0) {
+                        repo.addAlert(
+                            severity = AlertSeverity.HIGH,
+                            category = AlertCategory.WAN_OUTAGE,
+                            title = "Mất gói / Gián đoạn kết nối ${target.label}",
+                            detail = "Host ${target.host} mất $lost/$sent gói tin!",
+                            targetIp = target.host
+                        )
+                    }
+                    target.copy(
+                        lastRttMs = rtt,
+                        minRttMs = min,
+                        avgRttMs = avg,
+                        maxRttMs = max,
+                        jitterMs = jitter,
+                        sent = sent,
+                        lost = lost,
+                        historyMs = hist
+                    )
+                }
+                repo.updatePingTargets(updated)
+                delay(2500L)
+            }
+        }
+    }
+
+    fun startLanDiscovery() {
+        if (_isScanningLan.value) return
+        viewModelScope.launch {
+            _isScanningLan.value = true
+            _scanProgress.value = 0.02f
+            val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
+            repo.updateLocalNetwork(snap)
+            if (!snap.isConnected) {
+                _scanStatus.value = "Chưa kết nối Wi-Fi hoặc Ethernet LAN!"
+                _isScanningLan.value = false
+                return@launch
+            }
+            val found = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, msg ->
+                _scanProgress.value = pct
+                _scanStatus.value = msg
+            }
+            repo.upsertDevices(found, markMissingOffline = true)
+            _isScanningLan.value = false
+        }
+    }
+
+    fun addManualDevice(ip: String, label: String, category: DeviceCategory) {
+        val cleanIp = ip.trim()
+        if (cleanIp.isBlank()) return
+        val device = NetworkDevice(
+            ip = cleanIp,
+            customLabel = label.trim(),
+            category = category,
+            vendor = "Quản trị thủ công (LAN/WAN)",
+            isOnline = true,
+            isTrusted = true,
+            webAdminPort = 80
+        )
+        repo.upsertDevices(listOf(device), markMissingOffline = false)
+        postToast("Đã thêm thiết bị $cleanIp vào danh sách giám sát")
+    }
+
+    fun deepScanDevicePorts(ip: String, profile: PortVulnerabilityScanner.ScanProfile) {
+        if (_isScanningPorts.value) return
+        viewModelScope.launch {
+            _isScanningPorts.value = true
+            _portScanProgress.value = 0f
+            val findings = PortVulnerabilityScanner.scanHost(
+                ip = ip,
+                ports = profile.ports,
+                timeoutMs = 380,
+                grabBanner = true
+            ) { pct -> _portScanProgress.value = pct }
+
+            val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(findings)
+            val webPort = findings.firstOrNull { it.port in listOf(443, 80, 8080, 8443, 8000, 8006, 5000, 5001) }?.port
+            val rtsp = if (findings.any { it.port == 554 || it.port == 8554 }) "rtsp://$ip:554/stream1" else ""
+
+            repo.updateSingleDevice(ip) { dev ->
+                dev.copy(
+                    isOnline = findings.isNotEmpty() || dev.isOnline,
+                    openPorts = findings,
+                    riskLevel = risk,
+                    riskReasons = reasons,
+                    webAdminPort = webPort ?: dev.webAdminPort,
+                    rtspUrl = rtsp.ifBlank { dev.rtspUrl }
+                )
+            }
+            if (risk == RiskLevel.CRITICAL || risk == RiskLevel.HIGH) {
+                repo.addAlert(
+                    severity = if (risk == RiskLevel.CRITICAL) AlertSeverity.CRITICAL else AlertSeverity.HIGH,
+                    category = AlertCategory.VULNERABILITY,
+                    title = "Phát hiện cổng dịch vụ rủi ro trên $ip",
+                    detail = reasons.take(3).joinToString(" • "),
+                    targetIp = ip
+                )
+            }
+            _isScanningPorts.value = false
+            postToast("Hoàn tất quét cổng $ip: ${findings.size} cổng mở")
+        }
+    }
+
+    // --- VPN DPI & Collector Services ---
+    fun startVpnService() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, NetSentinelVpnService::class.java).apply {
+            action = NetSentinelVpnService.ACTION_START
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ctx.startForegroundService(intent)
+        } else {
+            ctx.startService(intent)
+        }
+    }
+
+    fun stopVpnService() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, NetSentinelVpnService::class.java).apply {
+            action = NetSentinelVpnService.ACTION_STOP
+        }
+        ctx.startService(intent)
+    }
+
+    fun togglePcapRecording() {
+        if (!repo.vpnRunning.value) {
+            postToast("Hãy bật DPI Firewall Shield trước để ghi gói tin .pcap!")
+            return
+        }
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, NetSentinelVpnService::class.java).apply {
+            action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
+        }
+        ctx.startService(intent)
+    }
+
+    fun toggleCollectorService() {
+        val ctx = getApplication<Application>()
+        val running = repo.collectorRunning.value
+        val intent = Intent(ctx, TelemetryCollectorService::class.java).apply {
+            action = if (running) TelemetryCollectorService.ACTION_STOP else TelemetryCollectorService.ACTION_START
+        }
+        if (!running && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ctx.startForegroundService(intent)
+        } else {
+            ctx.startService(intent)
+        }
+    }
+
+    // --- Infrastructure Management ---
+    fun queryMikroTik(ip: String, port: Int, user: String, pass: String, useTls: Boolean) {
+        viewModelScope.launch {
+            _mikrotikBusy.value = true
+            val creds = repo.getDeviceCredentials(ip).copy(
+                mikrotikApiPort = port,
+                mikrotikUser = user,
+                mikrotikPassword = pass,
+                mikrotikUseTls = useTls
+            )
+            repo.saveDeviceCredentials(creds)
+            _mikrotikState.value = MikroTikApiClient.fetchDashboard(ip, port, user, pass, useTls)
+            _mikrotikBusy.value = false
+        }
+    }
+
+    fun blockIpOnMikroTik(routerIp: String, port: Int, user: String, pass: String, useTls: Boolean, ipToBlock: String) {
+        viewModelScope.launch {
+            _mikrotikBusy.value = true
+            val res = MikroTikApiClient.blockIpOnRouter(routerIp, port, user, pass, useTls, ipToBlock)
+            postToast(res.fold({ it }, { "Lỗi MikroTik: ${it.message}" }))
+            _mikrotikBusy.value = false
+        }
+    }
+
+    fun runSshCommand(ip: String, port: Int, user: String, pass: String, command: String) {
+        viewModelScope.launch {
+            _sshBusy.value = true
+            val creds = repo.getDeviceCredentials(ip).copy(sshPort = port, sshUser = user, sshPassword = pass)
+            repo.saveDeviceCredentials(creds)
+            _sshOutput.value = "$ user@$ip> $command\nĐang thực thi qua SSHv2..."
+            val res = SshClientManager.executeCommand(ip, port, user, pass, command)
+            _sshOutput.value = res.fold(
+                onSuccess = { "$ $user@$ip> $command\n\n$it" },
+                onFailure = { "Lỗi SSH ($ip:$port): ${it.message}" }
+            )
+            _sshBusy.value = false
+        }
+    }
+
+    fun runSnmpWalk(ip: String, port: Int, community: String, rootOid: String) {
+        viewModelScope.launch {
+            val creds = repo.getDeviceCredentials(ip).copy(snmpPort = port, snmpCommunity = community)
+            repo.saveDeviceCredentials(creds)
+            _snmpStatus.value = "Đang truy vấn SNMPv2c $rootOid..."
+            val res = SnmpClient.snmpWalk(ip, port, community, rootOid)
+            res.fold(
+                onSuccess = { list ->
+                    _snmpResults.value = list
+                    _snmpStatus.value = if (list.isEmpty()) "Không có bản ghi OID trả về (kiểm tra Community/SNMP agent)" else "Thu được ${list.size} giá trị MIB"
+                },
+                onFailure = { err ->
+                    _snmpResults.value = emptyList()
+                    _snmpStatus.value = "Lỗi SNMP: ${err.message}"
+                }
+            )
+        }
+    }
+
+    fun probeOnvifCamera(ip: String, port: Int, user: String, pass: String) {
+        viewModelScope.launch {
+            _onvifBusy.value = true
+            val creds = repo.getDeviceCredentials(ip).copy(onvifPort = port, onvifUser = user, onvifPassword = pass)
+            repo.saveDeviceCredentials(creds)
+            val res = OnvifCameraClient.probeCamera(ip, port, user, pass)
+            _onvifResult.value = res
+            if (res.securityFindings.any { it.contains("NGUY HIỂM") || it.contains("CẢNH BÁO") }) {
+                repo.addAlert(
+                    severity = AlertSeverity.HIGH,
+                    category = AlertCategory.VULNERABILITY,
+                    title = "Lỗ hổng cấu hình Camera IP ($ip)",
+                    detail = res.securityFindings.joinToString(" • "),
+                    targetIp = ip
+                )
+            }
+            _onvifBusy.value = false
+        }
+    }
+
+    fun sendWakeOnLan(mac: String) {
+        viewModelScope.launch {
+            val res = WakeOnLanSender.send(mac)
+            postToast(res.fold({ it }, { "Lỗi WoL: ${it.message}" }))
+        }
+    }
+
+    // --- WAN & Security Audit ---
+    fun runWanSpeedTest() {
+        if (_speedTestBusy.value) return
+        viewModelScope.launch {
+            _speedTestBusy.value = true
+            val (down, up) = WanMonitorEngine.runWanSpeedTest { status ->
+                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(speedTestStatus = status))
+            }
+            repo.updateWanTelemetry(
+                repo.wanTelemetry.value.copy(
+                    downloadMbps = down,
+                    uploadMbps = up,
+                    speedTestStatus = "Đo xong lúc ${com.lanwan.sentinel.ui.components.formatTimestamp(System.currentTimeMillis())}"
+                )
+            )
+            _speedTestBusy.value = false
+        }
+    }
+
+    fun auditSslCertificate(host: String, port: Int) {
+        viewModelScope.launch {
+            _sslBusy.value = true
+            _sslAuditResult.value = WanMonitorEngine.inspectSslCertificate(host, port)
+            _sslBusy.value = false
+        }
+    }
+
+    fun exportAuditReportFile(): File =
+        DnsWhoisSubnetTools.exportSecurityAuditReport(
+            context = getApplication(),
+            localNet = repo.localNetwork.value,
+            wan = repo.wanTelemetry.value,
+            devices = repo.devices.value,
+            alerts = repo.alerts.value
+        )
+
+    // --- IT Pro Toolbox ---
+    fun togglePingTool(host: String) {
+        if (_pingRunning.value) {
+            pingToolJob?.cancel()
+            _pingRunning.value = false
+            return
+        }
+        val target = host.trim()
+        if (target.isBlank()) return
+        _pingToolLog.value = listOf("PING $target — đang chạy...")
+        _pingToolHistory.value = emptyList()
+        _pingRunning.value = true
+        pingToolJob = viewModelScope.launch {
+            var seq = 1
+            while (isActive && seq <= 60) {
+                val rtt = WanMonitorEngine.pingOnce(target, 1)
+                val line = if (rtt >= 0) {
+                    "seq=$seq  reply from $target  time=${rtt} ms"
+                } else {
+                    "seq=$seq  Request timed out (100% loss)"
+                }
+                _pingToolLog.value = (listOf(line) + _pingToolLog.value).take(40)
+                _pingToolHistory.value = (_pingToolHistory.value + rtt).takeLast(30)
+                seq++
+                delay(1000L)
+            }
+            _pingRunning.value = false
+        }
+    }
+
+    fun runTracerouteTool(host: String) {
+        val target = host.trim()
+        if (target.isBlank() || _tracerouteRunning.value) return
+        viewModelScope.launch {
+            _tracerouteRunning.value = true
+            _tracerouteHops.value = emptyList()
+            WanMonitorEngine.runTraceroute(target, 18) { hop ->
+                _tracerouteHops.value = _tracerouteHops.value + hop
+            }
+            _tracerouteRunning.value = false
+        }
+    }
+
+    fun runDnsDigTool(domain: String, type: String, server: String) {
+        viewModelScope.launch {
+            _toolBusy.value = true
+            _dnsDigResult.value = DnsWhoisSubnetTools.dnsDig(domain, type, server.ifBlank { "1.1.1.1" })
+            _toolBusy.value = false
+        }
+    }
+
+    fun runWhoisTool(query: String) {
+        viewModelScope.launch {
+            _toolBusy.value = true
+            val res = DnsWhoisSubnetTools.whoisLookup(query)
+            _whoisOutput.value = res.fold({ it }, { "Lỗi WHOIS: ${it.message}" })
+            _toolBusy.value = false
+        }
+    }
+
+    fun runToolboxPortScan(ip: String, portsSpec: String) {
+        viewModelScope.launch {
+            _toolBusy.value = true
+            val ports = parsePortSpec(portsSpec)
+            _toolboxPortResults.value = PortVulnerabilityScanner.scanHost(ip.trim(), ports, 350, true)
+            _toolBusy.value = false
+        }
+    }
+
+    fun runRawSocketTool(host: String, port: Int, isUdp: Boolean, payload: String, isHex: Boolean) {
+        viewModelScope.launch {
+            _toolBusy.value = true
+            val res = DnsWhoisSubnetTools.sendRawSocketPayload(host.trim(), port, isUdp, payload, isHex)
+            _rawSocketOutput.value = res.fold({ it }, { "Lỗi Socket: ${it.message}" })
+            _toolBusy.value = false
+        }
+    }
+
+    private fun parsePortSpec(spec: String): List<Int> {
+        val out = mutableListOf<Int>()
+        for (token in spec.split(",", " ")) {
+            val t = token.trim()
+            if (t.isEmpty()) continue
+            if (t.contains("-")) {
+                val p = t.split("-")
+                val a = p.getOrNull(0)?.toIntOrNull() ?: continue
+                val b = p.getOrNull(1)?.toIntOrNull() ?: continue
+                val lo = minOf(a, b).coerceAtLeast(1)
+                val hi = maxOf(a, b).coerceAtMost(65535)
+                if (hi - lo <= 1024) {
+                    for (port in lo..hi) out += port
+                }
+            } else {
+                t.toIntOrNull()?.takeIf { it in 1..65535 }?.let { out += it }
+            }
+        }
+        return if (out.isEmpty()) PortVulnerabilityScanner.ScanProfile.ENTERPRISE_TOP.ports else out.distinct()
+    }
+
+    override fun onCleared() {
+        slaJob?.cancel()
+        pingToolJob?.cancel()
+        super.onCleared()
+    }
+}

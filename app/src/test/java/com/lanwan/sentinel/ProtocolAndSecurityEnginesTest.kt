@@ -1,0 +1,445 @@
+package com.lanwan.sentinel
+
+import com.lanwan.sentinel.data.OuiDatabase
+import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
+import com.lanwan.sentinel.engine.dpi.DpiInspector
+import com.lanwan.sentinel.engine.dpi.FirewallDlpEngine
+import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.dpi.PcapWriter
+import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
+import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
+import com.lanwan.sentinel.engine.mgmt.ConfigDiffEngine
+import com.lanwan.sentinel.engine.mgmt.EnterpriseConnectors
+import com.lanwan.sentinel.engine.mgmt.MikroTikApiClient
+import com.lanwan.sentinel.engine.mgmt.OnvifCameraClient
+import com.lanwan.sentinel.engine.mgmt.SnmpClient
+import com.lanwan.sentinel.engine.mgmt.TelemetryParsers
+import com.lanwan.sentinel.engine.mgmt.WakeOnLanSender
+import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
+import com.lanwan.sentinel.engine.vps.OtaUpdater
+import com.lanwan.sentinel.engine.vps.VpsSyncClient
+import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
+import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.CorrelationReport
+import com.lanwan.sentinel.model.DeviceCategory
+import com.lanwan.sentinel.model.DhcpLeaseEntry
+import com.lanwan.sentinel.model.FirewallRule
+import com.lanwan.sentinel.model.LocalNetworkSnapshot
+import com.lanwan.sentinel.model.NetworkDevice
+import com.lanwan.sentinel.model.PacketProtocol
+import com.lanwan.sentinel.model.PacketRecord
+import com.lanwan.sentinel.model.PortFinding
+import com.lanwan.sentinel.model.RiskLevel
+import com.lanwan.sentinel.model.RouterConnectorType
+import com.lanwan.sentinel.model.RouterProfile
+import com.lanwan.sentinel.model.RuleType
+import com.lanwan.sentinel.model.TrafficDirection
+import com.lanwan.sentinel.model.VpsSyncConfig
+import com.lanwan.sentinel.model.WanTelemetry
+import com.lanwan.sentinel.model.WifiApRecord
+import com.lanwan.sentinel.model.WifiScanSnapshot
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class ProtocolAndSecurityEnginesTest {
+
+    @Test
+    fun ipv4UdpAndTcpCodecRoundTripAndChecksumValid() {
+        val src = byteArrayOf(10, 0, 0, 5)
+        val dst = byteArrayOf(1, 1, 1, 1)
+        val payload = "HELLO_SENTINEL".toByteArray()
+
+        val udpPkt = PacketCodec.buildIpv4UdpPacket(src, 51234, dst, 53, payload, id = 42)
+        val ip = PacketCodec.parseIpv4(udpPkt)!!
+        assertEquals("10.0.0.5", ip.srcIp)
+        assertEquals("1.1.1.1", ip.dstIp)
+        assertEquals(PacketCodec.PROTO_UDP, ip.protocol)
+        // RFC 1071 checksum over header including checksum field must equal 0
+        assertEquals(0, PacketCodec.computeChecksum(udpPkt, 0, 20))
+
+        val udp = PacketCodec.parseUdp(udpPkt, ip)!!
+        assertEquals(51234, udp.srcPort)
+        assertEquals(53, udp.dstPort)
+        assertEquals("HELLO_SENTINEL", String(udpPkt, udp.payloadOffset, udp.payloadLength))
+
+        val tcpPkt = PacketCodec.buildIpv4TcpPacket(
+            srcIp = dst,
+            srcPort = 443,
+            dstIp = src,
+            dstPort = 54321,
+            seqNum = 1000L,
+            ackNum = 2001L,
+            flags = PacketCodec.TCP_SYN or PacketCodec.TCP_ACK,
+            mssOption = 1360
+        )
+        val tcpIp = PacketCodec.parseIpv4(tcpPkt)!!
+        assertEquals(0, PacketCodec.computeChecksum(tcpPkt, 0, 20))
+        val tcp = PacketCodec.parseTcp(tcpPkt, tcpIp)!!
+        assertTrue(tcp.isSyn && tcp.isAck)
+        assertEquals(24, tcp.headerLength)
+        assertEquals(1000L, tcp.seqNum)
+        assertEquals(2001L, tcp.ackNum)
+    }
+
+    @Test
+    fun tlsClientHelloSniAndAlpnExtraction() {
+        val hostname = "corp-vpn.example.com".toByteArray(Charsets.US_ASCII)
+        // Build real TLS 1.2 ClientHello with SNI extension (0x0000)
+        val sniEntry = ByteArrayOutputStream().apply {
+            write(0x00) // host_name
+            write((hostname.size ushr 8) and 0xFF)
+            write(hostname.size and 0xFF)
+            write(hostname)
+        }.toByteArray()
+        val sniExtData = ByteArrayOutputStream().apply {
+            write((sniEntry.size ushr 8) and 0xFF)
+            write(sniEntry.size and 0xFF)
+            write(sniEntry)
+        }.toByteArray()
+        val extensions = ByteArrayOutputStream().apply {
+            write(0x00); write(0x00) // ext type SNI
+            write((sniExtData.size ushr 8) and 0xFF)
+            write(sniExtData.size and 0xFF)
+            write(sniExtData)
+        }.toByteArray()
+
+        val clientHelloBody = ByteArrayOutputStream().apply {
+            write(0x03); write(0x03) // TLS 1.2
+            write(ByteArray(32) { 0x11 }) // Random
+            write(0x00) // Session ID len 0
+            write(0x00); write(0x02); write(0x13); write(0x01) // 1 cipher suite
+            write(0x01); write(0x00) // compression null
+            write((extensions.size ushr 8) and 0xFF)
+            write(extensions.size and 0xFF)
+            write(extensions)
+        }.toByteArray()
+
+        val handshake = ByteArrayOutputStream().apply {
+            write(0x01) // ClientHello
+            write((clientHelloBody.size ushr 16) and 0xFF)
+            write((clientHelloBody.size ushr 8) and 0xFF)
+            write(clientHelloBody.size and 0xFF)
+            write(clientHelloBody)
+        }.toByteArray()
+
+        val tlsRecord = ByteArrayOutputStream().apply {
+            write(0x16); write(0x03); write(0x01)
+            write((handshake.size ushr 8) and 0xFF)
+            write(handshake.size and 0xFF)
+            write(handshake)
+        }.toByteArray()
+
+        val tls = DpiInspector.extractTlsSni(tlsRecord)
+        assertNotNull(tls)
+        assertEquals("corp-vpn.example.com", tls!!.sni)
+        assertEquals("1.2/1.3", tls.tlsVersion)
+    }
+
+    @Test
+    fun httpCleartextAuthAndDnsTunnelingDetection() {
+        val httpReq = "GET /admin HTTP/1.1\r\nHost: 192.168.1.1\r\nAuthorization: Basic YWRtaW46MTIzNA==\r\n\r\n".toByteArray()
+        val httpVerdict = DpiInspector.inspect(PacketCodec.PROTO_TCP, "192.168.1.50", 50000, "192.168.1.1", 80, httpReq)
+        assertEquals(PacketProtocol.HTTP, httpVerdict.protocol)
+        assertEquals("192.168.1.1", httpVerdict.hostOrSni)
+        assertEquals(RiskLevel.HIGH, httpVerdict.risk)
+
+        val tunnelDomain = "a9f8k3m2p7q4x1z6c8v5b0n2w4e6r8t1y3u5.exfil-c2.example.org"
+        val dnsQuery = DnsWhoisSubnetTools.buildDnsQueryPacket(tunnelDomain, 16, txId = 0x1234)
+        val dnsParsed = DpiInspector.parseDnsPacket(dnsQuery)!!
+        assertEquals(tunnelDomain, dnsParsed.qName)
+        assertTrue("Expected DNS tunneling detection", dnsParsed.suspectedTunneling)
+
+        val blocked = DpiInspector.buildDnsBlockedResponse(dnsQuery)!!
+        val flags = PacketCodec.readU16(blocked, 2)
+        assertEquals(3, flags and 0x0F) // NXDOMAIN
+    }
+
+    @Test
+    fun firewallRulesDlpAndPortScanDetection() {
+        val engine = FirewallDlpEngine()
+        val rules = listOf(
+            FirewallRule("r1", RuleType.BLOCK_DOMAIN, "*.pastebin.com"),
+            FirewallRule("r2", RuleType.BLOCK_IP, "185.220.0.0/16"),
+            FirewallRule("r3", RuleType.BLOCK_PORT, "6660-6669")
+        )
+
+        assertTrue(engine.evaluateRules(rules, "104.20.1.1", 443, "raw.pastebin.com").blocked)
+        assertTrue(engine.evaluateRules(rules, "185.220.101.4", 443, "tor.node").blocked)
+        assertFalse(engine.evaluateRules(rules, "185.221.101.4", 443, "safe.com").blocked)
+        assertTrue(engine.evaluateRules(rules, "8.8.8.8", 6667, "").blocked)
+
+        val dlp = engine.recordFlowTraffic("45.33.32.156", "unknown-drop.io", 30L * 1024 * 1024, 1024, thresholdMb = 25)
+        assertNotNull("Expected DLP alert when outbound > 25MB", dlp)
+
+        var scanTriggered = false
+        for (port in 1001..1020) {
+            if (engine.checkPortScanBurst("192.168.1.99", port, nowMs = 100_000L)) {
+                scanTriggered = true
+                break
+            }
+        }
+        assertTrue("Expected port scan burst detection", scanTriggered)
+    }
+
+    @Test
+    fun pcapWriterProducesValidWiresharkFormat() {
+        val tmp = File.createTempFile("netsentinel_test_", ".pcap")
+        try {
+            val pkt = PacketCodec.buildIpv4UdpPacket(
+                byteArrayOf(192.toByte(), 168.toByte(), 1, 10),
+                12345,
+                byteArrayOf(8, 8, 8, 8),
+                53,
+                byteArrayOf(1, 2, 3, 4)
+            )
+            PcapWriter(tmp).use { w ->
+                w.writePacket(pkt, pkt.size, 1_700_000_000_500L)
+                assertEquals(1L, w.packetCount)
+            }
+            val bytes = tmp.readBytes()
+            assertEquals(24 + 16 + pkt.size, bytes.size)
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(0xa1b2c3d4.toInt(), bb.int) // Magic
+            assertEquals(2.toShort(), bb.short) // Major
+            assertEquals(4.toShort(), bb.short) // Minor
+            bb.int; bb.int; bb.int
+            assertEquals(101, bb.int) // LINKTYPE_RAW
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun mikrotikSnmpOnvifNetFlowSyslogWolSubnetAndOui() {
+        // MikroTik length roundtrip
+        for (len in listOf(0, 1, 127, 128, 16383, 16384, 70000)) {
+            val enc = MikroTikApiClient.encodeLength(len)
+            val dec = MikroTikApiClient.decodeLength(ByteArrayInputStream(enc))
+            assertEquals(len, dec)
+        }
+
+        // SNMP OID roundtrip & packet build
+        val oid = "1.3.6.1.2.1.1.5.0"
+        val encOid = SnmpClient.encodeOid(oid)
+        assertEquals(oid, SnmpClient.decodeOid(encOid))
+        val snmpPkt = SnmpClient.encodeSnmpPacket(1, "public", SnmpClient.PDU_GET_REQUEST, 101, oid)
+        assertEquals(0x30.toByte(), snmpPkt[0])
+
+        // ONVIF WS-Security & XML parsing
+        val (nonce, created, digest) = OnvifCameraClient.createWsSecurityDigest("Secr3t!")
+        assertTrue(nonce.isNotBlank() && created.endsWith("Z") && digest.isNotBlank())
+        val sampleXml = "<tds:Manufacturer>Hikvision</tds:Manufacturer><d:XAddrs>http://192.168.1.64/onvif/device_service</d:XAddrs>"
+        assertEquals("Hikvision", OnvifCameraClient.extractXmlTag(sampleXml, "Manufacturer"))
+        assertEquals("http://192.168.1.64/onvif/device_service", LanDiscoveryEngine.extractOnvifXAddr(sampleXml))
+
+        // NetFlow v5 binary parse (24B header + 48B record)
+        val nf = ByteArray(72)
+        PacketCodec.writeU16(nf, 0, 5) // version 5
+        PacketCodec.writeU16(nf, 2, 1) // 1 flow
+        nf[24] = 192.toByte(); nf[25] = 168.toByte(); nf[26] = 1; nf[27] = 25 // src
+        nf[28] = 8; nf[29] = 8; nf[30] = 8; nf[31] = 8 // dst
+        PacketCodec.writeU32(nf, 24 + 16, 120) // packets
+        PacketCodec.writeU32(nf, 24 + 20, 96000) // bytes
+        PacketCodec.writeU16(nf, 24 + 32, 55000) // srcPort
+        PacketCodec.writeU16(nf, 24 + 34, 443) // dstPort
+        nf[24 + 38] = 6 // TCP
+        val parsedNf = TelemetryParsers.parseNetFlowV5(nf)
+        assertEquals(1, parsedNf.size)
+        assertEquals("192.168.1.25", parsedNf[0].srcIp)
+        assertEquals("8.8.8.8", parsedNf[0].dstIp)
+        assertEquals(96000L, parsedNf[0].bytes)
+
+        // Syslog alert detection
+        val sys = TelemetryParsers.parseSyslog("<36>Nov 28 08:10:00 fw sshd[12]: Failed password for root from 192.168.1.88")
+        assertTrue(sys.isSecurityAlert)
+
+        // Wake-on-LAN 102B magic packet
+        val wol = WakeOnLanSender.buildMagicPacket("D4:CA:6D:11:22:33")
+        assertEquals(102, wol.size)
+        assertEquals(0xFF.toByte(), wol[0])
+        assertEquals(0xD4.toByte(), wol[6])
+
+        // Subnet / VLSM calculation
+        val sub = DnsWhoisSubnetTools.calculateSubnet("192.168.10.55/24").getOrThrow()
+        assertEquals("192.168.10.0", sub.networkAddress)
+        assertEquals("192.168.10.255", sub.broadcastAddress)
+        assertEquals("255.255.255.0", sub.subnetMask)
+        assertEquals("0.0.0.255", sub.wildcardMask)
+        assertEquals(254L, sub.usableHosts)
+
+        // OUI Vendor lookup
+        val (vendor, cat) = OuiDatabase.lookup("D4:CA:6D:AA:BB:CC")
+        assertEquals("MikroTik", vendor)
+        assertEquals(DeviceCategory.ROUTER, cat)
+    }
+
+    @Test
+    fun aiProviderValidationModelScanAndRedactedSnapshot() {
+        assertEquals("https://9r.nobihome.vn/v1", AiProviderConfig.DEFAULT_AI_BASE_URL)
+        assertTrue(SecurityConfigValidator.validateAiProvider("https://9r.nobihome.vn/v1", "sk-test-token", "gpt-4o").ok)
+        assertFalse(SecurityConfigValidator.validateAiProvider("http://9r.nobihome.vn/v1", "sk-test", "").ok)
+        assertFalse(SecurityConfigValidator.validateAiProvider("https://user:pass@9r.nobihome.vn/v1", "sk-test", "").ok)
+        assertFalse(SecurityConfigValidator.validateAiProvider("https://9r.nobihome.vn/v1?x=1", "sk-test", "").ok)
+        assertFalse(SecurityConfigValidator.validateAiProvider("https://9r.nobihome.vn/v1#frag", "sk-test", "").ok)
+
+        val validRouter = RouterProfile(
+            id = "r1",
+            name = "MikroTik Core",
+            connectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+            urlOrHost = "https://192.168.88.1",
+            port = 443,
+            mac = "D4:CA:6D:01:02:03"
+        )
+        assertTrue(SecurityConfigValidator.validateRouterProfile(validRouter).ok)
+        assertFalse(SecurityConfigValidator.validateRouterProfile(validRouter.copy(urlOrHost = "http://192.168.88.1")).ok)
+        assertFalse(SecurityConfigValidator.validateRouterProfile(validRouter.copy(mac = "INVALID-MAC")).ok)
+
+        val modelsJson = """{"object":"list","data":[{"id":"gemini-2.5-pro"},{"id":"gpt-4o-mini"},{"id":"claude-3.7-sonnet"}]}"""
+        val models = AiNetworkAnalyzer.parseModelsResponse(modelsJson)
+        assertEquals(listOf("claude-3.7-sonnet", "gemini-2.5-pro", "gpt-4o-mini"), models)
+
+        val completionJson = """{"choices":[{"message":{"role":"assistant","content":"Phát hiện cổng Telnet 23 mở."}}]}"""
+        assertEquals("Phát hiện cổng Telnet 23 mở.", AiNetworkAnalyzer.extractCompletionContent(completionJson))
+
+        val snap = AiNetworkAnalyzer.buildRedactedSnapshot(
+            siteName = "HQ Hanoi",
+            localNet = LocalNetworkSnapshot(isConnected = true, localIp = "192.168.1.50", gatewayIp = "192.168.1.1"),
+            wan = WanTelemetry(publicIp = "203.0.113.5", isp = "VNPT"),
+            wifiScan = WifiScanSnapshot(),
+            roamingHistory = emptyList(),
+            correlation = CorrelationReport(),
+            devices = emptyList(),
+            alerts = emptyList(),
+            dlpStats = emptyList(),
+            recentRiskyPackets = emptyList(),
+            pingTargets = emptyList(),
+            mikrotikRest = null,
+            mikrotikBinary = null
+        )
+        assertTrue(snap.contains("HQ Hanoi"))
+        assertTrue(snap.contains("192.168.1.50"))
+
+        val aiResp = """
+            ### Phát hiện tấn công
+            - [RULE:BLOCK_IP|185.220.101.4|Nghi C2 độc hại]
+            - [RULE:BLOCK_DOMAIN|*.evil-exfil.xyz|DNS Tunneling]
+            - [RULE:BLOCK_PORT|23|Tắt Telnet cleartext]
+        """.trimIndent()
+        val parsedRules = AiNetworkAnalyzer.extractSuggestedRules(aiResp)
+        assertEquals(3, parsedRules.size)
+        assertEquals(RuleType.BLOCK_IP, parsedRules[0].type)
+        assertEquals("185.220.101.4", parsedRules[0].value)
+    }
+
+    @Test
+    fun threatCorrelationRouterFusionOpenWrtAndVpsSync() {
+        // 1. Router DHCP lease fusion fills missing Android MAC + OUI Vendor
+        val lanWithoutMac = listOf(NetworkDevice(ip = "192.168.1.64", mac = "", vendor = "Không xác định"))
+        val leases = listOf(DhcpLeaseEntry("192.168.1.64", "44:19:B6:AA:BB:CC", "CAM-KHO-01", "bound"))
+        val (fused, count) = ThreatCorrelationEngine.fuseRouterLeasesIntoDevices(lanWithoutMac, leases, "192.168.1.1")
+        assertEquals(1, count)
+        assertEquals("44:19:B6:AA:BB:CC", fused[0].mac)
+        assertEquals("Hikvision", fused[0].vendor)
+        assertEquals(DeviceCategory.CAMERA_NVR, fused[0].category)
+
+        // 2. Cross-layer Evil Twin + Exposed Camera sending WAN traffic correlation
+        val riskyCam = fused[0].copy(
+            riskLevel = RiskLevel.HIGH,
+            openPorts = listOf(PortFinding(554, "TCP", "RTSP Camera", risk = RiskLevel.HIGH))
+        )
+        val outPkt = PacketRecord(
+            id = 1L,
+            protocol = PacketProtocol.TCP,
+            direction = TrafficDirection.OUTBOUND,
+            srcIp = "192.168.1.64",
+            srcPort = 51000,
+            dstIp = "45.33.32.156",
+            dstPort = 443,
+            sizeBytes = 1200
+        )
+        val wifiWithEvilTwin = WifiScanSnapshot(
+            accessPoints = listOf(
+                WifiApRecord("CorpWiFi", "04:18:D6:00:00:01", "Ubiquiti Networks", -50, 5180, 36, "5 GHz", 80, "[WPA2]", "WPA2-PSK", false, true),
+                WifiApRecord("CorpWiFi", "DE:AD:BE:EF:00:01", "Không xác định", -42, 2412, 1, "2.4 GHz", 20, "[ESS]", "OPEN (Không mã hóa!)", true, false)
+            )
+        )
+        val report = ThreatCorrelationEngine.correlate(
+            localNet = LocalNetworkSnapshot(isConnected = true, localIp = "192.168.1.50", gatewayIp = "192.168.1.1", wifiSsid = "CorpWiFi"),
+            wan = WanTelemetry(publicIp = "203.0.113.5", dnsIntegrityOk = true),
+            wifiScan = wifiWithEvilTwin,
+            devices = listOf(riskyCam),
+            alerts = emptyList(),
+            packets = listOf(outPkt),
+            dlpStats = emptyList(),
+            pingTargets = emptyList(),
+            activeSite = null,
+            fusedFromRouterCount = 1
+        )
+        assertEquals(1, report.evilTwinCount)
+        assertEquals(1, report.exposedOutboundCount)
+        assertTrue(report.healthScore < 65)
+
+        // 3. OpenWrt DHCP lease parser
+        val owrtRaw = "===LEASES===\n1732999999 d4:ca:6d:11:22:33 192.168.1.20 router-branch *\n===WIFI==="
+        val owrtLeases = EnterpriseConnectors.parseOpenWrtDhcpLeases(owrtRaw)
+        assertEquals(1, owrtLeases.size)
+        assertEquals("192.168.1.20", owrtLeases[0].ip)
+        assertEquals("D4:CA:6D:11:22:33", owrtLeases[0].mac)
+
+        // 4. VPS Sync default URL, redacted JSON, OTA manifest & policy parsing
+        assertEquals("https://soc.tuannguyenminh.com", VpsSyncConfig.DEFAULT_VPS_URL)
+        val ota = OtaUpdater.parseUpdateManifest(
+            """{"versionCode":5,"versionName":"1.4.0","apkUrl":"https://soc.tuannguyenminh.com/downloads/NetSentinelOS.apk","sha256":"abc123","releaseNotes":"Fix"}"""
+        )
+        assertEquals(5, ota.versionCode)
+        assertEquals("1.4.0", ota.versionName)
+        val vpsJson = VpsSyncClient.buildRedactedTelemetryJson(
+            agentName = "IT-Admin-Phone",
+            siteName = "HQ",
+            localNet = LocalNetworkSnapshot(localIp = "192.168.1.50"),
+            wan = WanTelemetry(publicIp = "1.2.3.4"),
+            correlation = report,
+            devices = listOf(riskyCam),
+            alerts = emptyList(),
+            wifiScan = wifiWithEvilTwin
+        )
+        assertTrue(vpsJson.contains("\"schema\":\"netsentinel-v1.2\""))
+        assertFalse(vpsJson.contains("password"))
+
+        val polRules = VpsSyncClient.parsePolicyRules("""{"rules":[{"type":"BLOCK_DOMAIN","value":"*.malware.test","reason":"VPS Policy"}]}""")
+        assertEquals(1, polRules.size)
+        assertEquals("*.malware.test", polRules[0].value)
+    }
+
+    @Test
+    fun wifiSpectrumChannelOverlapAndConfigDiff() {
+        assertEquals("2.4 GHz" to 6, WifiSpectrumAnalyzer.frequencyToBandAndChannel(2437))
+        assertEquals("5 GHz" to 36, WifiSpectrumAnalyzer.frequencyToBandAndChannel(5180))
+        assertEquals("6 GHz" to 1, WifiSpectrumAnalyzer.frequencyToBandAndChannel(5955))
+
+        assertTrue(WifiSpectrumAnalyzer.classifyWifiSecurity("[ESS]").second)
+        assertTrue(WifiSpectrumAnalyzer.classifyWifiSecurity("[WPA2-PSK-CCMP][WPS][ESS]").second)
+        assertFalse(WifiSpectrumAnalyzer.classifyWifiSecurity("[WPA3-SAE-CCMP][ESS]").second)
+
+        val aps = listOf(
+            WifiApRecord("A1", "00:11:22:33:44:01", "Cisco", -50, 2412, 1, "2.4 GHz", 20, "[WPA2]", "WPA2-PSK", false),
+            WifiApRecord("A2", "00:11:22:33:44:02", "Cisco", -55, 2412, 1, "2.4 GHz", 20, "[WPA2]", "WPA2-PSK", false),
+            WifiApRecord("A3", "00:11:22:33:44:03", "Ubiquiti", -52, 2437, 6, "2.4 GHz", 20, "[WPA2]", "WPA2-PSK", false)
+        )
+        val (_, best24, _) = WifiSpectrumAnalyzer.analyzeChannelOverlap(aps)
+        assertEquals(11, best24) // Ch 1 and Ch 6 congested -> Ch 11 cleanest!
+
+        val oldCfg = "/ip service set telnet disabled=no\n/ip service set ssh disabled=no\n/ip firewall filter add action=accept"
+        val newCfg = "/ip service set telnet disabled=yes\n/ip service set ssh disabled=no\n/ip firewall filter add action=accept\n/ip firewall filter add action=drop"
+        val diff = ConfigDiffEngine.computeDiff(oldCfg, newCfg)
+        assertEquals(2, diff.addedCount)
+        assertEquals(1, diff.removedCount)
+        assertEquals(2, diff.unchangedCount)
+    }
+}

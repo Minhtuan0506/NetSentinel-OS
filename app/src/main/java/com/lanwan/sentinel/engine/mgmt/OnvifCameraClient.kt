@@ -1,0 +1,224 @@
+package com.lanwan.sentinel.engine.mgmt
+
+import com.lanwan.sentinel.model.OnvifProbeResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+/**
+ * Pure-Kotlin ONVIF Camera / NVR SOAP Client (WS-Security PasswordDigest),
+ * RTSP Stream Auditor (OPTIONS / DESCRIBE), and HTTP Snapshot Inspector.
+ */
+object OnvifCameraClient {
+
+    suspend fun probeCamera(
+        ip: String,
+        port: Int = 80,
+        username: String = "admin",
+        password: String = ""
+    ): OnvifProbeResult = withContext(Dispatchers.IO) {
+        val findings = mutableListOf<String>()
+        val xAddr = "http://$ip:$port/onvif/device_service"
+        var manufacturer = ""
+        var model = ""
+        var firmware = ""
+        var serial = ""
+        var errMsg: String? = null
+
+        // 1. ONVIF SOAP GetDeviceInformation
+        try {
+            val soap = buildGetDeviceInformationSoap(username, password)
+            val conn = (URL(xAddr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 3500
+                readTimeout = 4500
+                doOutput = true
+                setRequestProperty("Content-Type", "application/soap+xml; charset=utf-8")
+                setRequestProperty("SOAPAction", "\"http://www.onvif.org/ver10/device/wsdl/GetDeviceInformation\"")
+            }
+            conn.outputStream.use { it.write(soap.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val body = runCatching {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.readText().orEmpty()
+            }.getOrDefault("")
+            conn.disconnect()
+
+            if (code in 200..299) {
+                manufacturer = extractXmlTag(body, "Manufacturer")
+                model = extractXmlTag(body, "Model")
+                firmware = extractXmlTag(body, "FirmwareVersion")
+                serial = extractXmlTag(body, "SerialNumber")
+                if (password.isBlank()) {
+                    findings += "CẢNH BÁO: ONVIF GetDeviceInformation trả thông tin mà không yêu cầu mật khẩu!"
+                }
+            } else if (code == 401) {
+                findings += "ONVIF yêu cầu xác thực Digest/WS-Security (Tốt - HTTP 401)"
+                errMsg = "ONVIF yêu cầu tài khoản/mật khẩu đúng (HTTP 401)"
+            } else {
+                errMsg = "ONVIF endpoint HTTP $code"
+            }
+        } catch (e: Exception) {
+            errMsg = "Không phản hồi ONVIF tại $xAddr (${e.message})"
+        }
+
+        // 2. RTSP Port 554 Security & Stream Probe
+        val rtspCandidates = listOf(
+            "rtsp://$ip:554/Streaming/Channels/101", // Hikvision
+            "rtsp://$ip:554/cam/realmonitor?channel=1&subtype=0", // Dahua
+            "rtsp://$ip:554/stream1",
+            "rtsp://$ip:554/h264/ch1/main/av_stream"
+        )
+        val rtspStatus = probeRtspStream(ip, 554, rtspCandidates.first(), findings)
+
+        // 3. Try HTTP Snapshot grab (if credentials or open snapshot)
+        val snapshot = tryFetchSnapshot(ip, port, username, password, findings)
+
+        OnvifProbeResult(
+            ip = ip,
+            port = port,
+            manufacturer = manufacturer,
+            model = model,
+            firmware = firmware,
+            serialNumber = serial,
+            xAddr = xAddr,
+            rtspCandidates = rtspCandidates,
+            rtspStatus = rtspStatus,
+            snapshotBytes = snapshot,
+            securityFindings = findings,
+            error = if (manufacturer.isBlank() && rtspStatus.startsWith("Không")) errMsg else null
+        )
+    }
+
+    private fun probeRtspStream(ip: String, port: Int, url: String, findings: MutableList<String>): String {
+        return try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(ip, port), 2000)
+                sock.soTimeout = 2500
+                val req = "DESCRIBE $url RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n\r\n"
+                sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                sock.getOutputStream().flush()
+                val br = BufferedReader(InputStreamReader(sock.getInputStream()))
+                val statusLine = br.readLine().orEmpty()
+                when {
+                    statusLine.contains("200") -> {
+                        findings += "NGUY HIỂM: Luồng RTSP $url mở KHÔNG CẦN MẬT KHẨU (200 OK)!"
+                        "MỞ KHÔNG XÁC THỰC: $statusLine"
+                    }
+                    statusLine.contains("401") -> {
+                        findings += "RTSP bật xác thực (401 Unauthorized - Đạt chuẩn)"
+                        "Đã bật xác thực: $statusLine"
+                    }
+                    statusLine.isNotBlank() -> statusLine
+                    else -> "Cổng RTSP 554 mở (không có dòng trạng thái)"
+                }
+            }
+        } catch (_: Exception) {
+            "Không mở RTSP trên cổng $port"
+        }
+    }
+
+    private fun tryFetchSnapshot(
+        ip: String,
+        port: Int,
+        user: String,
+        pass: String,
+        findings: MutableList<String>
+    ): ByteArray? {
+        val paths = listOf(
+            "/ISAPI/Streaming/channels/101/picture",
+            "/cgi-bin/snapshot.cgi",
+            "/onvif-http/snapshot?Profile_1",
+            "/snapshot.jpg"
+        )
+        val authHeader = if (user.isNotBlank()) {
+            "Basic " + Base64.getEncoder().encodeToString("$user:$pass".toByteArray(Charsets.UTF_8))
+        } else null
+
+        for (p in paths) {
+            try {
+                val conn = (URL("http://$ip:$port$p").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 1800
+                    readTimeout = 2500
+                    if (authHeader != null) setRequestProperty("Authorization", authHeader)
+                }
+                if (conn.responseCode == 200 && (conn.contentType?.contains("image") == true)) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    conn.disconnect()
+                    if (bytes.size > 1000) {
+                        if (pass.isBlank()) {
+                            findings += "NGUY HIỂM: Lấy được ảnh Snapshot tại $p không cần mật khẩu!"
+                        }
+                        return bytes
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    fun buildGetDeviceInformationSoap(username: String, password: String): String {
+        val header = if (username.isNotBlank()) {
+            val (nonceB64, created, digest) = createWsSecurityDigest(password)
+            """
+            <s:Header>
+              <Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+                <UsernameToken>
+                  <Username>$username</Username>
+                  <Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">$digest</Password>
+                  <Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">$nonceB64</Nonce>
+                  <Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">$created</Created>
+                </UsernameToken>
+              </Security>
+            </s:Header>
+            """.trimIndent()
+        } else ""
+
+        return """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+              $header
+              <s:Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+                <GetDeviceInformation xmlns="http://www.onvif.org/ver10/device/wsdl"/>
+              </s:Body>
+            </s:Envelope>
+        """.trimIndent()
+    }
+
+    /**
+     * Computes WS-Security PasswordDigest = Base64(SHA-1(nonceBytes + createdUtf8 + passwordUtf8)).
+     */
+    fun createWsSecurityDigest(password: String): Triple<String, String, String> {
+        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val created = fmt.format(Date())
+        val md = MessageDigest.getInstance("SHA-1")
+        md.update(nonce)
+        md.update(created.toByteArray(Charsets.UTF_8))
+        md.update(password.toByteArray(Charsets.UTF_8))
+        val digest = Base64.getEncoder().encodeToString(md.digest())
+        val nonceB64 = Base64.getEncoder().encodeToString(nonce)
+        return Triple(nonceB64, created, digest)
+    }
+
+    fun extractXmlTag(xml: String, tagName: String): String {
+        val m = Regex("<[^>]*$tagName[^>]*>([^<]*)</[^>]*$tagName>", RegexOption.IGNORE_CASE).find(xml)
+        return m?.groupValues?.get(1)?.trim().orEmpty()
+    }
+}

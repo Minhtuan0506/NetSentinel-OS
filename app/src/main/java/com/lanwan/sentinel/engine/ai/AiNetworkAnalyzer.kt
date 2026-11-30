@@ -1,0 +1,444 @@
+package com.lanwan.sentinel.engine.ai
+
+import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.model.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * NetSentinel OS v1.2 Superior OpenAI-Compatible AI SOC Engine.
+ * - Pre-configured for https://9r.nobihome.vn/v1 (or any HTTPS OpenAI-compatible provider)
+ * - Auto-discovers models via GET /models
+ * - Multi-turn conversation memory + Cross-layer Threat Correlation awareness
+ * - Extracts structured actionable Firewall Rules ([RULE:TYPE|VALUE|REASON]) for 1-tap human-in-the-loop approval
+ * - Enforces HTTPS-only, strict timeouts, 256 KB response cap, and 100% password/key redaction.
+ */
+object AiNetworkAnalyzer {
+
+    private const val CONNECT_TIMEOUT_MS = 10_000
+    private const val READ_TIMEOUT_MS = 50_000
+    private const val MAX_RESPONSE_BYTES = 256 * 1024
+
+    data class AiCallResult(
+        val success: Boolean,
+        val content: String,
+        val modelUsed: String = "",
+        val latencyMs: Long = 0L,
+        val suggestedRules: List<AiSuggestedRule> = emptyList(),
+        val error: String? = null
+    )
+
+    suspend fun fetchAvailableModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
+        val validation = SecurityConfigValidator.validateAiProvider(baseUrl, apiKey, "")
+        if (!validation.ok) return@withContext Result.failure(IllegalArgumentException(validation.error))
+        if (apiKey.isBlank()) return@withContext Result.failure(IllegalArgumentException("Vui lòng nhập API Key trước khi quét danh sách model"))
+
+        val endpoint = "${SecurityConfigValidator.normalizeBaseUrl(baseUrl)}/models"
+        runCatching {
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 20_000
+                setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "NetSentinelOS/1.2")
+            }
+            try {
+                val code = conn.responseCode
+                val body = readBoundedStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+                if (code !in 200..299) {
+                    val errDetail = extractApiError(body).ifBlank { "HTTP $code" }
+                    throw IllegalStateException("Lỗi quét /models: $errDetail")
+                }
+                parseModelsResponse(body)
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    fun parseModelsResponse(jsonBody: String): List<String> {
+        val root = Json.parseToJsonElement(jsonBody).jsonObject
+        val arr = (root["data"] ?: root["models"])?.jsonArray
+            ?: throw IllegalStateException("Phản hồi /models không có mảng 'data'")
+        val models = mutableListOf<String>()
+        for (item in arr) {
+            val id = when (item) {
+                is JsonObject -> item["id"]?.jsonPrimitive?.contentOrNull
+                    ?: item["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                is JsonPrimitive -> item.contentOrNull.orEmpty()
+                else -> ""
+            }
+            if (id.isNotBlank()) models += id.trim()
+        }
+        return models.distinct().sorted()
+    }
+
+    suspend fun testProviderConnection(config: AiProviderConfig): AiCallResult = withContext(Dispatchers.IO) {
+        val t0 = System.nanoTime()
+        val modelsRes = fetchAvailableModels(config.baseUrl, config.apiKey)
+        if (modelsRes.isFailure) {
+            return@withContext AiCallResult(
+                success = false,
+                content = "",
+                error = modelsRes.exceptionOrNull()?.message ?: "Không thể kết nối tới Provider"
+            )
+        }
+        val models = modelsRes.getOrThrow()
+        val chosenModel = config.selectedModel.ifBlank { models.firstOrNull().orEmpty() }
+        if (chosenModel.isBlank()) {
+            return@withContext AiCallResult(
+                success = false,
+                content = "",
+                error = "Kết nối /models thành công nhưng server không trả về model nào."
+            )
+        }
+
+        val probeRes = sendChatCompletion(
+            baseUrl = config.baseUrl,
+            apiKey = config.apiKey,
+            model = chosenModel,
+            systemPrompt = "You are a network diagnostics verifier. Reply in 1 short Vietnamese sentence confirming ready.",
+            history = emptyList(),
+            userPrompt = "Ping kiểm tra kết nối NetSentinel OS v1.2."
+        )
+        val elapsed = (System.nanoTime() - t0) / 1_000_000L
+        if (probeRes.success) {
+            probeRes.copy(
+                content = "Kết nối thành công (${elapsed}ms) • Tìm thấy ${models.size} model • Model test: $chosenModel\nPhản hồi AI: ${probeRes.content}",
+                latencyMs = elapsed
+            )
+        } else {
+            probeRes.copy(latencyMs = elapsed)
+        }
+    }
+
+    suspend fun analyzeSnapshot(
+        config: AiProviderConfig,
+        mode: AiAnalysisMode,
+        snapshotText: String,
+        history: List<AiMessage> = emptyList(),
+        customQuestion: String = ""
+    ): AiCallResult = withContext(Dispatchers.IO) {
+        val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
+        if (!validation.ok) return@withContext AiCallResult(false, "", error = validation.error)
+        if (config.apiKey.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key trong tab AI SOC -> Cấu hình")
+        val model = config.selectedModel.ifBlank { config.availableModels.firstOrNull().orEmpty() }
+        if (model.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
+
+        val systemPrompt = buildSystemPrompt(mode)
+        val userPrompt = buildString {
+            appendLine("=== SNAPSHOT TƯƠNG QUAN LAN / WAN / WI-FI / DPI (ĐÃ ẨN MẬT KHẨU & KEY) ===")
+            appendLine(snapshotText.take(30_000))
+            if (customQuestion.isNotBlank()) {
+                appendLine()
+                appendLine("=== YÊU CẦU CỤ THỂ CỦA QUẢN TRỊ VIÊN IT ===")
+                appendLine(customQuestion.trim())
+            }
+        }
+
+        // Pass recent 4 turns for genuine multi-turn contextual memory
+        val recentTurns = history
+            .filter { it.role == "user" || it.role == "assistant" }
+            .takeLast(4)
+            .map { it.role to it.content.take(1600) }
+
+        val res = sendChatCompletion(config.baseUrl, config.apiKey, model, systemPrompt, recentTurns, userPrompt)
+        if (res.success) {
+            val rules = extractSuggestedRules(res.content)
+            res.copy(suggestedRules = rules)
+        } else {
+            res
+        }
+    }
+
+    private fun sendChatCompletion(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        userPrompt: String
+    ): AiCallResult {
+        val endpoint = "${SecurityConfigValidator.normalizeBaseUrl(baseUrl)}/chat/completions"
+        val t0 = System.nanoTime()
+        return try {
+            val payload = buildJsonObject {
+                put("model", model)
+                put("temperature", 0.15)
+                putJsonArray("messages") {
+                    addJsonObject {
+                        put("role", "system")
+                        put("content", systemPrompt)
+                    }
+                    history.forEach { (role, text) ->
+                        addJsonObject {
+                            put("role", role)
+                            put("content", text)
+                        }
+                    }
+                    addJsonObject {
+                        put("role", "user")
+                        put("content", userPrompt)
+                    }
+                }
+            }.toString()
+
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                instanceFollowRedirects = false
+                doOutput = true
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "NetSentinelOS/1.2")
+            }
+            try {
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val body = readBoundedStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+                val latency = (System.nanoTime() - t0) / 1_000_000L
+                if (code !in 200..299) {
+                    val errMsg = extractApiError(body).ifBlank { "HTTP $code" }
+                    return AiCallResult(false, "", model, latency, error = "Lỗi AI API ($code): $errMsg")
+                }
+                val content = extractCompletionContent(body)
+                if (content.isBlank()) {
+                    return AiCallResult(false, "", model, latency, error = "AI trả về phản hồi rỗng")
+                }
+                AiCallResult(true, content, model, latency)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            val latency = (System.nanoTime() - t0) / 1_000_000L
+            AiCallResult(false, "", model, latency, error = e.message ?: "Lỗi kết nối HTTPS tới AI API")
+        }
+    }
+
+    /**
+     * Parses actionable firewall rule tags emitted by AI:
+     *   [RULE:BLOCK_IP|185.220.101.4|Nghi C2 độc hại]
+     *   [RULE:BLOCK_DOMAIN|*.evil.xyz|DNS Tunneling]
+     *   [RULE:BLOCK_PORT|23|Tắt Telnet không mã hóa]
+     */
+    fun extractSuggestedRules(aiText: String): List<AiSuggestedRule> {
+        val regex = Regex("""\[RULE:(BLOCK_IP|BLOCK_DOMAIN|BLOCK_PORT)\|([^|\]]+)\|([^\]]+)\]""", RegexOption.IGNORE_CASE)
+        val out = mutableListOf<AiSuggestedRule>()
+        for (m in regex.findAll(aiText)) {
+            val type = when (m.groupValues[1].uppercase()) {
+                "BLOCK_IP" -> RuleType.BLOCK_IP
+                "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
+                "BLOCK_PORT" -> RuleType.BLOCK_PORT
+                else -> continue
+            }
+            val value = m.groupValues[2].trim()
+            val reason = m.groupValues[3].trim()
+            if (value.isNotBlank()) {
+                out += AiSuggestedRule(type, value, reason)
+            }
+        }
+        return out.distinctBy { "${it.type}:${it.value.lowercase()}" }.take(8)
+    }
+
+    fun extractCompletionContent(jsonBody: String): String {
+        val root = Json.parseToJsonElement(jsonBody).jsonObject
+        val choices = root["choices"]?.jsonArray ?: return ""
+        if (choices.isEmpty()) return ""
+        val first = choices[0].jsonObject
+        val msg = first["message"] as? JsonObject
+        val content = msg?.get("content")?.jsonPrimitive?.contentOrNull
+            ?: first["text"]?.jsonPrimitive?.contentOrNull
+            ?: ""
+        return content.trim()
+    }
+
+    private fun extractApiError(body: String): String {
+        return runCatching {
+            val obj = Json.parseToJsonElement(body).jsonObject
+            val errObj = obj["error"] as? JsonObject
+            errObj?.get("message")?.jsonPrimitive?.contentOrNull
+                ?: obj["message"]?.jsonPrimitive?.contentOrNull
+                ?: body.take(200)
+        }.getOrDefault(body.take(200))
+    }
+
+    private fun readBoundedStream(stream: InputStream?): String {
+        if (stream == null) return ""
+        stream.use { inp ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val r = inp.read(buf)
+                if (r <= 0) break
+                total += r
+                if (total > MAX_RESPONSE_BYTES) {
+                    throw IllegalStateException("Phản hồi vượt giới hạn an toàn 256 KB")
+                }
+                out.write(buf, 0, r)
+            }
+            return out.toString("UTF-8")
+        }
+    }
+
+    private fun buildSystemPrompt(mode: AiAnalysisMode): String {
+        val baseRules = """
+            Bạn là Kiến trúc sư An ninh Mạng & Điều hành SOC cấp cao (Principal Network & Security Engineer) tích hợp trong NetSentinel OS.
+            Trình bày bằng tiếng Việt kỹ thuật sắc bén, dùng tiêu đề ###, in đậm **...**, gạch đầu dòng và khối mã ```...``` rõ ràng.
+            NGUYÊN TẮC CỐT LÕI:
+            - Chỉ kết luận dựa trên bằng chứng thực trong Snapshot & Báo cáo Tương quan; TUYỆT ĐỐI không bịa IP/MAC/model/lỗ hổng.
+            - Luôn chỉ rõ khoảng trống dữ liệu (VD: thiếu MAC do Android hoặc chưa bật Syslog/NetFlow).
+            - Nếu cần đề xuất luật chặn IP/Domain/Port để quản trị viên duyệt 1 chạm trên DPI Firewall, hãy thêm dòng theo đúng định dạng:
+              [RULE:BLOCK_IP|<ip_hoac_cidr>|<lý_do>]
+              [RULE:BLOCK_DOMAIN|<domain_hoac_wildcard>|<lý_do>]
+              [RULE:BLOCK_PORT|<port>|<lý_do>]
+        """.trimIndent()
+
+        val specific = when (mode) {
+            AiAnalysisMode.SOC_DIAGNOSIS -> """
+                CHẾ ĐỘ SOC 360°:
+                1. Đánh giá nhanh điểm sức khỏe & các tương quan nghiêm trọng nhất (Evil Twin, thiết bị lỗ hổng đang đẩy WAN, ARP/DNS, DLP).
+                2. Chỉ rõ giới hạn dữ liệu quan sát được hiện tại.
+                3. Phân tích nguyên nhân gốc ưu tiên theo tác động doanh nghiệp.
+                4. Đề xuất 3–5 bước kiểm tra & xác minh AN TOÀN (read-only trước).
+            """.trimIndent()
+            AiAnalysisMode.THREAT_HUNT -> """
+                CHẾ ĐỘ SĂN MỐI ĐE DỌA (THREAT HUNTING):
+                - Đối chiếu cổng mở rủi ro, thiết bị lạ, lưu lượng DLP ra WAN, DNS Tunneling, Evil Twin AP và Syslog DROP/Auth-Fail.
+                - Xếp hạng các IOC (Indicators of Compromise) cần cô lập ngay và xuất thẻ [RULE:...] cho các đích độc hại rõ ràng.
+            """.trimIndent()
+            AiAnalysisMode.ROUTER_LOG_ANALYSIS -> """
+                CHẾ ĐỘ PHÂN TÍCH ROUTER / SYSLOG / DPI:
+                - Phân tích log RouterOS/UniFi/OpenWrt, DHCP Leases, trạng thái Interface và các gói tin DPI bị chặn/gắn cờ.
+                - Chỉ ra bất thường phần cứng (CPU/RAM/drop), thiết bị nghi brute-force hoặc loop mạng.
+            """.trimIndent()
+            AiAnalysisMode.WIFI_RF_OPTIMIZATION -> """
+                CHẾ ĐỘ TỐI ƯU WI-FI RF & ROAMING:
+                - Phân tích độ chồng kênh 2.4/5/6 GHz, độ rộng kênh, RSSI, bảo mật AP yếu và lịch sử chuyển vùng (Roaming History).
+                - Lập bảng phân kênh cụ thể cho AP doanh nghiệp và xử lý sticky client / AP chồng nhiễu.
+            """.trimIndent()
+            AiAnalysisMode.CONFIG_DIFF_ADVISOR -> """
+                CHẾ ĐỘ SINH CONFIG DIFF & ROLLBACK:
+                - Sinh kịch bản vá lỗi cấu hình (MikroTik RouterOS / OpenWrt / Cisco / VLAN Camera) dạng unified diff (+ thêm / - gỡ) trong khối ```.
+                - BẮT BUỘC có mục 1) Lệnh Backup trước khi làm, 2) Config Diff, 3) Lệnh Rollback khôi phục nếu đứt kết nối.
+            """.trimIndent()
+            AiAnalysisMode.FIREWALL_RULE_GEN -> """
+                CHẾ ĐỘ SINH LUẬT TƯỜNG LỬA DUYỆT 1 CHẠM:
+                - Rà soát toàn bộ thiết bị rủi ro, cổng nguy hiểm, đích DLP và cảnh báo IDS để xuất 2–6 luật tường lửa thiết thực nhất dưới định dạng bắt buộc [RULE:BLOCK_IP|...|...], [RULE:BLOCK_DOMAIN|...|...], [RULE:BLOCK_PORT|...|...].
+                - Giải thích ngắn gọn tác động của từng luật để kỹ sư IT duyệt trước khi bật.
+            """.trimIndent()
+        }
+        return "$baseRules\n\n$specific"
+    }
+
+    fun buildRedactedSnapshot(
+        siteName: String,
+        localNet: LocalNetworkSnapshot,
+        wan: WanTelemetry,
+        wifiScan: WifiScanSnapshot,
+        roamingHistory: List<RoamingEvent>,
+        correlation: CorrelationReport,
+        devices: List<NetworkDevice>,
+        alerts: List<SecurityAlert>,
+        dlpStats: List<DlpDestinationStat>,
+        recentRiskyPackets: List<PacketRecord>,
+        pingTargets: List<PingTargetStats>,
+        mikrotikRest: MikroTikRestSnapshot?,
+        mikrotikBinary: MikroTikResourceInfo?,
+        enterpriseConnector: EnterpriseConnectorSnapshot? = null
+    ): String {
+        val sb = StringBuilder()
+        sb.appendLine("Site/Công ty: ${siteName.ifBlank { "Mặc định" }} | Điểm Tương quan SOC: ${correlation.healthScore}/100 (${correlation.threatLevelLabel})")
+        sb.appendLine("LAN: transport=${localNet.transportType}, ip=${localNet.localIp}, cidr=${localNet.subnetCidr}, gw=${localNet.gatewayIp} (mac=${localNet.gatewayMac.ifBlank { "chưa xác định từ Android" }}), dns=${localNet.dnsServers.joinToString()}")
+        sb.appendLine("Wi-Fi kết nối: ssid=${localNet.wifiSsid.ifBlank { "N/A" }}, bssid=${localNet.wifiBssid.ifBlank { "N/A" }}, rssi=${localNet.rssiDbm}dBm, speed=${localNet.linkSpeedMbps}Mbps, freq=${localNet.frequencyMhz}MHz")
+        sb.appendLine("WAN: publicIp=${wan.publicIp}, isp=${wan.isp} (${wan.asn}), geo=${wan.city}/${wan.country}, dnsIntegrity=${wan.dnsIntegrityOk} (${wan.dnsIntegrityNote}), down=${String.format("%.1f", wan.downloadMbps)}Mbps, up=${String.format("%.1f", wan.uploadMbps)}Mbps")
+
+        if (correlation.findings.isNotEmpty()) {
+            sb.appendLine("\n[KẾT QUẢ TƯƠNG QUAN ĐA TẦNG (CORRELATION ENGINE)]")
+            correlation.findings.forEach { f ->
+                sb.appendLine("- [${f.severity.name}] ${f.title}: ${f.detail} (Khuyến nghị: ${f.recommendedAction})")
+            }
+        }
+
+        if (pingTargets.isNotEmpty()) {
+            sb.appendLine("\n[WAN/LAN SLA PING]")
+            pingTargets.forEach { t ->
+                sb.appendLine("- ${t.label} (${t.host}): last=${t.lastRttMs}ms avg=${String.format("%.1f", t.avgRttMs)}ms jitter=${String.format("%.1f", t.jitterMs)}ms loss=${String.format("%.1f", t.lossPercent)}%")
+            }
+        }
+
+        if (wifiScan.accessPoints.isNotEmpty()) {
+            sb.appendLine("\n[WI-FI SPECTRUM (${wifiScan.accessPoints.size} AP, stale=${wifiScan.isStaleWarning}, rec2.4=CH${wifiScan.recommended24Channel}, rec5=CH${wifiScan.recommended5Channel})]")
+            wifiScan.accessPoints.take(25).forEach { ap ->
+                sb.appendLine("- SSID='${ap.ssid.ifBlank { "<Hidden>" }}' BSSID=${ap.bssid} (${ap.vendor}) CH=${ap.channel} (${ap.band}/${ap.channelWidthMhz}MHz) RSSI=${ap.rssiDbm}dBm Sec=${ap.securitySummary} insecure=${ap.isInsecure}")
+            }
+        }
+
+        if (roamingHistory.isNotEmpty()) {
+            sb.appendLine("\n[LỊCH SỬ ROAMING WI-FI (${roamingHistory.size} lần)]")
+            roamingHistory.take(10).forEach { r ->
+                sb.appendLine("- SSID=${r.ssid}: ${r.fromBssid} -> ${r.toBssid} (${r.rssiDbm}dBm, ${r.frequencyMhz}MHz, ${r.linkSpeedMbps}Mbps)")
+            }
+        }
+
+        sb.appendLine("\n[THIẾT BỊ LAN/WAN (${devices.size} tổng, ${devices.count { it.isOnline }} online, ${devices.count { !it.isTrusted }} chưa cấp phép, gộp từ Router=${correlation.fusedFromRouterCount})]")
+        devices.take(50).forEach { d ->
+            val ports = d.openPorts.joinToString(",") { "${it.port}/${it.service}(${it.risk.name})" }.ifBlank { "none" }
+            val macText = d.mac.ifBlank { "MAC chưa xác định từ Android" }
+            sb.appendLine("- ${d.ip} | MAC=$macText | Vendor=${d.vendor} | Cat=${d.category.name} | Online=${d.isOnline} | Trusted=${d.isTrusted} | Risk=${d.riskLevel.name} | Ports=[$ports]")
+        }
+
+        if (alerts.isNotEmpty()) {
+            sb.appendLine("\n[CẢNH BÁO AN NINH IDS/DLP/ARP (${alerts.size})]")
+            alerts.take(25).forEach { a ->
+                sb.appendLine("- [${a.severity.name}][${a.category.name}] ${a.title}: ${a.detail}")
+            }
+        }
+
+        if (dlpStats.isNotEmpty()) {
+            sb.appendLine("\n[TOP LƯU LƯỢNG RA WAN (DLP)]")
+            dlpStats.take(15).forEach { st ->
+                sb.appendLine("- ${st.destination} (${st.ip}): OUT=${st.bytesOut}B, IN=${st.bytesIn}B, pkts=${st.packetCount}, flagged=${st.flaggedExfil}")
+            }
+        }
+
+        if (recentRiskyPackets.isNotEmpty()) {
+            sb.appendLine("\n[GÓI TIN DPI / SYSLOG / NETFLOW ĐÁNG CHÚ Ý]")
+            recentRiskyPackets.take(20).forEach { p ->
+                sb.appendLine("- [${p.sourceEngine}][${p.protocol.name}][${p.action.name}] ${p.srcIp}:${p.srcPort} -> ${p.dstIp}:${p.dstPort} host=${p.hostOrSni} info=${p.l7Summary.take(100)}")
+            }
+        }
+
+        if (mikrotikRest != null && mikrotikRest.error == null) {
+            sb.appendLine("\n[MIKROTIK ROUTEROS REST SNAPSHOT (REDACTED)]")
+            sb.appendLine("- Board=${mikrotikRest.boardName}, Ver=${mikrotikRest.version}, Uptime=${mikrotikRest.uptime}, CPU=${mikrotikRest.cpuLoad}%, Mem=${mikrotikRest.freeMemory}/${mikrotikRest.totalMemory}")
+            sb.appendLine("- Interfaces(${mikrotikRest.interfacesCount}): ${mikrotikRest.interfacesSummary.take(10).joinToString("; ")}")
+            sb.appendLine("- DHCP Leases(${mikrotikRest.dhcpLeasesCount}): ${mikrotikRest.dhcpLeasesSummary.take(12).joinToString("; ")}")
+            if (mikrotikRest.recentLogs.isNotEmpty()) {
+                sb.appendLine("- RouterOS Recent Logs:")
+                mikrotikRest.recentLogs.take(20).forEach { sb.appendLine("  * $it") }
+            }
+        } else if (mikrotikBinary != null && mikrotikBinary.error == null) {
+            sb.appendLine("\n[MIKROTIK BINARY API SNAPSHOT (REDACTED)]")
+            sb.appendLine("- Identity=${mikrotikBinary.identity}, Board=${mikrotikBinary.boardName}, Ver=${mikrotikBinary.version}, Uptime=${mikrotikBinary.uptime}, CPU=${mikrotikBinary.cpuLoadPercent}%")
+            sb.appendLine("- Interfaces=${mikrotikBinary.interfaces.size}, Leases=${mikrotikBinary.dhcpLeases.size}, ActiveConns=${mikrotikBinary.activeConnections.size}")
+        }
+
+        if (enterpriseConnector != null && enterpriseConnector.error == null) {
+            sb.appendLine("\n[${enterpriseConnector.vendorLabel.uppercase()} CONNECTOR SNAPSHOT]")
+            sb.appendLine("- ${enterpriseConnector.summary}")
+            enterpriseConnector.devicesOrClients.take(15).forEach { sb.appendLine("  * $it") }
+        }
+
+        return sb.toString()
+    }
+}

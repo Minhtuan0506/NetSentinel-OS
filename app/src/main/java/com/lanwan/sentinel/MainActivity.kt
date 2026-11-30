@@ -1,0 +1,325 @@
+package com.lanwan.sentinel
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.lanwan.sentinel.ui.MainViewModel
+import com.lanwan.sentinel.ui.components.HyperCapsuleBottomBar
+import com.lanwan.sentinel.ui.components.HyperIslandHeader
+import com.lanwan.sentinel.ui.components.HyperSegmentedTabs
+import com.lanwan.sentinel.ui.components.MainNavTab
+import com.lanwan.sentinel.ui.screens.*
+import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import com.lanwan.sentinel.ui.theme.NetSentinelTheme
+import java.io.File
+
+class MainActivity : FragmentActivity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        setContent {
+            val vm: MainViewModel = viewModel()
+            val darkTheme by vm.repo.darkTheme.collectAsState()
+            val flagSecure by vm.repo.flagSecureEnabled.collectAsState()
+
+            LaunchedEffect(flagSecure) {
+                if (flagSecure) {
+                    window.setFlags(
+                        WindowManager.LayoutParams.FLAG_SECURE,
+                        WindowManager.LayoutParams.FLAG_SECURE
+                    )
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
+            NetSentinelTheme(darkTheme = darkTheme) {
+                NetSentinelRoot(
+                    vm = vm,
+                    onRequestBiometric = { reason, onSuccess ->
+                        authenticateWithBiometricOrPin(reason, onSuccess) { err ->
+                            vm.postToast(err)
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private fun authenticateWithBiometricOrPin(
+        reason: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val bm = BiometricManager.from(this)
+        if (bm.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
+            onSuccess()
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    onError("Xác thực bị hủy: $errString")
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("NetSentinel OS • Kho Bảo mật")
+            .setSubtitle(reason)
+            .setAllowedAuthenticators(authenticators)
+            .build()
+        prompt.authenticate(info)
+    }
+}
+
+@Composable
+private fun NetSentinelRoot(
+    vm: MainViewModel,
+    onRequestBiometric: (reason: String, onAuthenticated: () -> Unit) -> Unit
+) {
+    val ctx = LocalContext.current
+    val p = LocalHyperPalette.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val vpnRunning by vm.repo.vpnRunning.collectAsState()
+    val collectorRunning by vm.repo.collectorRunning.collectAsState()
+    val darkTheme by vm.repo.darkTheme.collectAsState()
+    val trafficHistory by vm.repo.trafficHistory.collectAsState()
+    val alerts by vm.repo.alerts.collectAsState()
+    val toastMsg by vm.toastMessage.collectAsState()
+
+    var currentTab by remember { mutableStateOf(MainNavTab.DASHBOARD) }
+    var selectedDeviceIp by remember { mutableStateOf<String?>(null) }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            vm.startVpnService()
+            vm.postToast("Đã kích hoạt DPI Firewall Shield!")
+        } else {
+            vm.postToast("Bạn cần cấp quyền VPN cục bộ để kiểm tra gói tin DPI")
+        }
+    }
+
+    val runtimePermsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        vm.refreshNetworkAndWan()
+        vm.scanWifiSpectrum()
+    }
+
+    LaunchedEffect(Unit) {
+        val perms = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms += Manifest.permission.POST_NOTIFICATIONS
+            perms += Manifest.permission.NEARBY_WIFI_DEVICES
+        }
+        runCatching { runtimePermsLauncher.launch(perms.toTypedArray()) }
+    }
+
+    LaunchedEffect(toastMsg) {
+        if (toastMsg != null) {
+            snackbarHostState.showSnackbar(toastMsg!!)
+            vm.consumeToast()
+        }
+    }
+
+    fun toggleVpnWithConsent() {
+        if (vpnRunning) {
+            vm.stopVpnService()
+            vm.postToast("Đã tắt DPI Firewall Shield")
+        } else {
+            val prepIntent = VpnService.prepare(ctx)
+            if (prepIntent != null) {
+                vpnPermissionLauncher.launch(prepIntent)
+            } else {
+                vm.startVpnService()
+                vm.postToast("Đã kích hoạt DPI Firewall Shield!")
+            }
+        }
+    }
+
+    fun shareExportFile(path: String) {
+        try {
+            val file = File(path)
+            if (!file.exists()) {
+                vm.postToast("Không tìm thấy tệp xuất: $path")
+                return
+            }
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+            val mime = if (path.endsWith(".pcap")) "application/vnd.tcpdump.pcap" else "text/markdown"
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            ctx.startActivity(Intent.createChooser(intent, "Xuất / Chia sẻ tệp NetSentinel OS"))
+        } catch (e: Exception) {
+            vm.postToast("Lỗi chia sẻ tệp: ${e.message}")
+        }
+    }
+
+    fun installDownloadedApk(apkFile: File) {
+        try {
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+        } catch (e: Exception) {
+            vm.postToast("Lỗi mở trình cài đặt APK: ${e.message}")
+        }
+    }
+
+    if (selectedDeviceIp != null) {
+        DeviceDetailScreen(
+            deviceIp = selectedDeviceIp!!,
+            vm = vm,
+            onBack = { selectedDeviceIp = null }
+        )
+        return
+    }
+
+    val latestSample = trafficHistory.lastOrNull()
+    val unackedAlerts = alerts.count { !it.acknowledged }
+
+    Scaffold(
+        containerColor = p.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(p.background)
+                .padding(top = innerPadding.calculateTopPadding())
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                HyperIslandHeader(
+                    title = when (currentTab) {
+                        MainNavTab.DASHBOARD -> "NetSentinel OS"
+                        MainNavTab.DEVICES -> "LAN • Router • Wi-Fi"
+                        MainNavTab.PACKETS -> "Gói tin DPI & IDS"
+                        MainNavTab.AI_SOC -> "AI SOC & Bảo mật"
+                        MainNavTab.WAN_TOOLS -> "WAN & Công cụ IT"
+                    },
+                    subtitle = when (currentTab) {
+                        MainNavTab.DASHBOARD -> "Trung tâm Kiểm soát Mạng Doanh nghiệp"
+                        MainNavTab.DEVICES -> "Tài sản LAN • MikroTik REST • Phổ Wi-Fi"
+                        MainNavTab.PACKETS -> "Deep Packet Inspection • Firewall • DLP"
+                        MainNavTab.AI_SOC -> "AI Phân tích 9r.nobihome.vn • Keystore Vault"
+                        MainNavTab.WAN_TOOLS -> "SLA • Speed • SSL • Dig • WHOIS • VLSM"
+                    },
+                    vpnActive = vpnRunning,
+                    collectorActive = collectorRunning,
+                    rxBytesSec = latestSample?.rxBytesPerSec ?: 0L,
+                    txBytesSec = latestSample?.txBytesPerSec ?: 0L,
+                    darkTheme = darkTheme,
+                    onToggleTheme = { vm.repo.toggleDarkTheme() }
+                )
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    when (currentTab) {
+                        MainNavTab.DASHBOARD -> DashboardScreen(
+                            vm = vm,
+                            onToggleVpnRequest = { toggleVpnWithConsent() },
+                            onShareFile = { shareExportFile(it) },
+                            onNavigateTab = { currentTab = it },
+                            onSelectDevice = { ip -> selectedDeviceIp = ip },
+                            onInstallApk = { apk -> installDownloadedApk(apk) }
+                        )
+                        MainNavTab.DEVICES -> DevicesScreen(
+                            vm = vm,
+                            onSelectDevice = { ip -> selectedDeviceIp = ip }
+                        )
+                        MainNavTab.PACKETS -> PacketDpiScreen(
+                            vm = vm,
+                            onToggleVpnRequest = { toggleVpnWithConsent() },
+                            onShareFile = { shareExportFile(it) }
+                        )
+                        MainNavTab.AI_SOC -> AiAdvisorScreen(
+                            vm = vm,
+                            onRequestBiometricGate = onRequestBiometric,
+                            onInstallApk = { apk -> installDownloadedApk(apk) }
+                        )
+                        MainNavTab.WAN_TOOLS -> WanAndToolboxContainer(
+                            vm = vm,
+                            onShareFile = { shareExportFile(it) }
+                        )
+                    }
+                }
+            }
+
+            Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                HyperCapsuleBottomBar(
+                    selectedTab = currentTab,
+                    unackedAlerts = unackedAlerts,
+                    onSelect = { currentTab = it }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WanAndToolboxContainer(
+    vm: MainViewModel,
+    onShareFile: (String) -> Unit
+) {
+    var subTab by remember { mutableIntStateOf(0) }
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+            HyperSegmentedTabs(
+                tabs = listOf("WAN / SLA / SSL", "Bộ công cụ IT Pro"),
+                selectedIndex = subTab,
+                onSelect = { subTab = it }
+            )
+        }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (subTab == 0) {
+                WanSecurityScreen(vm = vm, onShareFile = onShareFile)
+            } else {
+                ToolboxScreen(vm = vm)
+            }
+        }
+    }
+}

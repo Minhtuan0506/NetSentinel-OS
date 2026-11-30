@@ -1,0 +1,287 @@
+package com.lanwan.sentinel.engine.mgmt
+
+import com.lanwan.sentinel.model.MikroTikResourceInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Pure-Kotlin MikroTik RouterOS Binary API client (ports 8728 / TLS 8729).
+ * Supports RouterOS >= 6.43 plain auth and legacy MD5 challenge auth,
+ * live system telemetry, interface/DHCP/connection inspection, and active firewall IP blocking.
+ */
+object MikroTikApiClient {
+
+    suspend fun fetchDashboard(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false
+    ): MikroTikResourceInfo = withContext(Dispatchers.IO) {
+        var sock: Socket? = null
+        try {
+            sock = openSocket(host, port, useTls)
+            val input = sock.getInputStream()
+            val out = sock.getOutputStream()
+            login(input, out, username, password)
+
+            val identity = runCommand(input, out, listOf("/system/identity/print"))
+                .firstOrNull()?.get("name").orEmpty()
+            val res = runCommand(input, out, listOf("/system/resource/print")).firstOrNull().orEmpty()
+            val ifaces = runCommand(input, out, listOf("/interface/print")).take(40)
+            val leases = runCommand(input, out, listOf("/ip/dhcp-server/lease/print")).take(80)
+            val conns = runCommand(input, out, listOf("/ip/firewall/connection/print")).take(80)
+            val fwRules = runCommand(input, out, listOf("/ip/firewall/filter/print")).take(60)
+
+            MikroTikResourceInfo(
+                identity = identity,
+                boardName = res["board-name"].orEmpty(),
+                version = res["version"].orEmpty(),
+                uptime = res["uptime"].orEmpty(),
+                cpuLoadPercent = res["cpu-load"]?.toIntOrNull() ?: 0,
+                freeMemoryBytes = res["free-memory"]?.toLongOrNull() ?: 0L,
+                totalMemoryBytes = res["total-memory"]?.toLongOrNull() ?: 0L,
+                interfaces = ifaces,
+                dhcpLeases = leases,
+                activeConnections = conns,
+                firewallRules = fwRules
+            )
+        } catch (e: Exception) {
+            MikroTikResourceInfo(error = e.message ?: "Lỗi kết nối MikroTik RouterOS API")
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
+    suspend fun blockIpOnRouter(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        targetIp: String,
+        listName: String = "NetSentinel_Block",
+        comment: String = "Blocked by NetSentinel OS"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        var sock: Socket? = null
+        try {
+            sock = openSocket(host, port, useTls)
+            val input = sock.getInputStream()
+            val out = sock.getOutputStream()
+            login(input, out, username, password)
+
+            runCommand(
+                input,
+                out,
+                listOf(
+                    "/ip/firewall/address-list/add",
+                    "=list=$listName",
+                    "=address=$targetIp",
+                    "=comment=$comment"
+                )
+            )
+            Result.success("Đã thêm $targetIp vào danh sách chặn '$listName' trên MikroTik $host")
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
+    suspend fun executeRawApiCommand(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        words: List<String>
+    ): Result<List<Map<String, String>>> = withContext(Dispatchers.IO) {
+        var sock: Socket? = null
+        try {
+            sock = openSocket(host, port, useTls)
+            val input = sock.getInputStream()
+            val out = sock.getOutputStream()
+            login(input, out, username, password)
+            val rows = runCommand(input, out, words)
+            Result.success(rows)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
+    private fun openSocket(host: String, port: Int, useTls: Boolean): Socket {
+        return if (useTls) {
+            val tm = arrayOf<TrustManager>(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            })
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, tm, SecureRandom())
+            val s = ctx.socketFactory.createSocket()
+            s.connect(InetSocketAddress(host, port), 5000)
+            s.soTimeout = 7000
+            s
+        } else {
+            val s = Socket()
+            s.connect(InetSocketAddress(host, port), 5000)
+            s.soTimeout = 7000
+            s
+        }
+    }
+
+    private fun login(input: InputStream, out: OutputStream, username: String, password: String) {
+        // Post-6.43 single-step login
+        writeSentence(out, listOf("/login", "=name=$username", "=password=$password"))
+        val reply = readSentence(input)
+        val first = reply.firstOrNull().orEmpty()
+        if (first == "!done") {
+            val ret = reply.firstOrNull { it.startsWith("=ret=") }?.removePrefix("=ret=")
+            if (ret != null) {
+                // Legacy pre-6.43 challenge
+                val challenge = hexToBytes(ret)
+                val md5 = MessageDigest.getInstance("MD5")
+                md5.update(byteArrayOf(0x00))
+                md5.update(password.toByteArray(Charsets.UTF_8))
+                md5.update(challenge)
+                val response = "00" + md5.digest().joinToString("") { "%02x".format(it) }
+                writeSentence(out, listOf("/login", "=name=$username", "=response=$response"))
+                val legacyReply = readSentence(input)
+                if (legacyReply.firstOrNull() != "!done") {
+                    throw IllegalStateException("Đăng nhập MikroTik thất bại: ${legacyReply.joinToString()}")
+                }
+            }
+            return
+        }
+        val msg = reply.firstOrNull { it.startsWith("=message=") }?.removePrefix("=message=")
+            ?: reply.joinToString(" ")
+        throw IllegalStateException("MikroTik API lỗi đăng nhập: $msg")
+    }
+
+    private fun runCommand(input: InputStream, out: OutputStream, words: List<String>): List<Map<String, String>> {
+        writeSentence(out, words)
+        val rows = mutableListOf<Map<String, String>>()
+        while (true) {
+            val sentence = readSentence(input)
+            if (sentence.isEmpty()) break
+            when (sentence[0]) {
+                "!re" -> {
+                    val map = LinkedHashMap<String, String>()
+                    for (w in sentence.drop(1)) {
+                        if (w.startsWith("=")) {
+                            val eq = w.indexOf('=', 1)
+                            if (eq > 1) {
+                                map[w.substring(1, eq)] = w.substring(eq + 1)
+                            }
+                        }
+                    }
+                    rows += map
+                }
+                "!done" -> break
+                "!trap", "!fatal" -> {
+                    val err = sentence.firstOrNull { it.startsWith("=message=") }?.removePrefix("=message=")
+                        ?: sentence.joinToString(" ")
+                    throw IllegalStateException("MikroTik API: $err")
+                }
+            }
+        }
+        return rows
+    }
+
+    fun writeSentence(out: OutputStream, words: List<String>) {
+        val baos = ByteArrayOutputStream()
+        for (word in words) {
+            val bytes = word.toByteArray(Charsets.UTF_8)
+            baos.write(encodeLength(bytes.size))
+            baos.write(bytes)
+        }
+        baos.write(0) // Empty word terminates sentence
+        out.write(baos.toByteArray())
+        out.flush()
+    }
+
+    fun readSentence(input: InputStream): List<String> {
+        val words = mutableListOf<String>()
+        while (true) {
+            val len = decodeLength(input)
+            if (len <= 0) break
+            val buf = ByteArray(len)
+            var off = 0
+            while (off < len) {
+                val r = input.read(buf, off, len - off)
+                if (r < 0) throw java.io.EOFException("Ngắt kết nối RouterOS API")
+                off += r
+            }
+            words += String(buf, Charsets.UTF_8)
+        }
+        return words
+    }
+
+    fun encodeLength(len: Int): ByteArray = when {
+        len < 0x80 -> byteArrayOf(len.toByte())
+        len < 0x4000 -> {
+            val v = len or 0x8000
+            byteArrayOf(((v ushr 8) and 0xFF).toByte(), (v and 0xFF).toByte())
+        }
+        len < 0x200000 -> {
+            val v = len or 0xC00000
+            byteArrayOf(((v ushr 16) and 0xFF).toByte(), ((v ushr 8) and 0xFF).toByte(), (v and 0xFF).toByte())
+        }
+        len < 0x10000000 -> {
+            val v = len or 0xE0000000.toInt()
+            byteArrayOf(
+                ((v ushr 24) and 0xFF).toByte(),
+                ((v ushr 16) and 0xFF).toByte(),
+                ((v ushr 8) and 0xFF).toByte(),
+                (v and 0xFF).toByte()
+            )
+        }
+        else -> byteArrayOf(
+            0xF0.toByte(),
+            ((len ushr 24) and 0xFF).toByte(),
+            ((len ushr 16) and 0xFF).toByte(),
+            ((len ushr 8) and 0xFF).toByte(),
+            (len and 0xFF).toByte()
+        )
+    }
+
+    fun decodeLength(input: InputStream): Int {
+        val b0 = input.read()
+        if (b0 < 0) return -1
+        return when {
+            (b0 and 0x80) == 0 -> b0
+            (b0 and 0xC0) == 0x80 -> ((b0 and 0x3F) shl 8) or readByteOrThrow(input)
+            (b0 and 0xE0) == 0xC0 -> ((b0 and 0x1F) shl 16) or (readByteOrThrow(input) shl 8) or readByteOrThrow(input)
+            (b0 and 0xF0) == 0xE0 -> ((b0 and 0x0F) shl 24) or (readByteOrThrow(input) shl 16) or (readByteOrThrow(input) shl 8) or readByteOrThrow(input)
+            else -> (readByteOrThrow(input) shl 24) or (readByteOrThrow(input) shl 16) or (readByteOrThrow(input) shl 8) or readByteOrThrow(input)
+        }
+    }
+
+    private fun readByteOrThrow(input: InputStream): Int {
+        val b = input.read()
+        if (b < 0) throw java.io.EOFException("Unexpected EOF in RouterOS API")
+        return b and 0xFF
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        val out = ByteArray(clean.length / 2)
+        for (i in out.indices) {
+            out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
+    }
+}

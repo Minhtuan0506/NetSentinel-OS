@@ -1,0 +1,3 @@
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+-keep class com.lanwan.sentinel.model.** { *; }

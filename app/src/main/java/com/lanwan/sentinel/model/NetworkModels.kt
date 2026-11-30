@@ -1,0 +1,532 @@
+package com.lanwan.sentinel.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class DeviceCategory(val labelVi: String) {
+    ROUTER("Router / Gateway"),
+    MODEM("Modem / ONT"),
+    SWITCH_AP("Switch / Access Point"),
+    CAMERA_NVR("Camera / NVR"),
+    PC_WORKSTATION("Máy tính / PC"),
+    SERVER_NAS("Server / NAS"),
+    PRINTER("Máy in / Scanner"),
+    MOBILE("Di động / Tablet"),
+    IOT("IoT / Smart Device"),
+    UNKNOWN("Thiết bị lạ")
+}
+
+@Serializable
+enum class RiskLevel(val labelVi: String, val weight: Int) {
+    SAFE("An toàn", 0),
+    LOW("Thấp", 1),
+    MEDIUM("Trung bình", 2),
+    HIGH("Cao", 3),
+    CRITICAL("Nghiêm trọng", 4)
+}
+
+@Serializable
+data class PortFinding(
+    val port: Int,
+    val protocol: String = "TCP",
+    val service: String,
+    val banner: String = "",
+    val risk: RiskLevel = RiskLevel.SAFE,
+    val note: String = ""
+)
+
+@Serializable
+data class DeviceCredentials(
+    val ip: String,
+    val sshPort: Int = 22,
+    val sshUser: String = "admin",
+    val sshPassword: String = "",
+    val mikrotikApiPort: Int = 8728,
+    val mikrotikUser: String = "admin",
+    val mikrotikPassword: String = "",
+    val mikrotikUseTls: Boolean = false,
+    val snmpPort: Int = 161,
+    val snmpCommunity: String = "public",
+    val onvifPort: Int = 80,
+    val onvifUser: String = "admin",
+    val onvifPassword: String = "",
+    val webAdminUrl: String = ""
+)
+
+@Serializable
+data class NetworkDevice(
+    val ip: String,
+    val mac: String = "",
+    val hostname: String = "",
+    val customLabel: String = "",
+    val vendor: String = "Không xác định",
+    val category: DeviceCategory = DeviceCategory.UNKNOWN,
+    val isOnline: Boolean = true,
+    val isTrusted: Boolean = false,
+    val isGateway: Boolean = false,
+    val isLocalDevice: Boolean = false,
+    val rttMs: Long = -1,
+    val openPorts: List<PortFinding> = emptyList(),
+    val discoveredServices: List<String> = emptyList(),
+    val osHint: String = "",
+    val riskLevel: RiskLevel = RiskLevel.SAFE,
+    val riskReasons: List<String> = emptyList(),
+    val firstSeenEpochMs: Long = System.currentTimeMillis(),
+    val lastSeenEpochMs: Long = System.currentTimeMillis(),
+    val webAdminPort: Int? = null,
+    val rtspUrl: String = "",
+    val onvifEndpoint: String = ""
+) {
+    val displayName: String
+        get() = customLabel.ifBlank { hostname.ifBlank { "$vendor ($ip)" } }
+
+    val uniqueKey: String
+        get() = if (mac.isNotBlank() && mac != "00:00:00:00:00:00") mac.uppercase() else ip
+}
+
+@Serializable
+enum class PacketProtocol {
+    TCP, UDP, DNS, TLS, HTTP, ICMP, SYSLOG, NETFLOW, OTHER
+}
+
+@Serializable
+enum class TrafficDirection {
+    OUTBOUND, INBOUND, LAN_INTERNAL
+}
+
+@Serializable
+enum class PacketAction {
+    ALLOWED, FLAGGED, BLOCKED
+}
+
+@Serializable
+data class PacketRecord(
+    val id: Long,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val protocol: PacketProtocol,
+    val direction: TrafficDirection,
+    val srcIp: String,
+    val srcPort: Int,
+    val dstIp: String,
+    val dstPort: Int,
+    val sizeBytes: Int,
+    val ttl: Int = 64,
+    val tcpFlags: String = "",
+    val hostOrSni: String = "",
+    val l7Summary: String = "",
+    val action: PacketAction = PacketAction.ALLOWED,
+    val risk: RiskLevel = RiskLevel.SAFE,
+    val threatReason: String = "",
+    val sourceEngine: String = "VPN-DPI",
+    val hexPreview: String = ""
+)
+
+@Serializable
+enum class RuleType(val labelVi: String) {
+    BLOCK_DOMAIN("Chặn Domain / SNI"),
+    BLOCK_IP("Chặn IP / CIDR"),
+    BLOCK_PORT("Chặn Cổng Đích")
+}
+
+@Serializable
+data class FirewallRule(
+    val id: String,
+    val type: RuleType,
+    val value: String,
+    val enabled: Boolean = true,
+    val description: String = "",
+    val hitCount: Long = 0,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+enum class AlertSeverity(val labelVi: String) {
+    INFO("Thông tin"),
+    WARNING("Cảnh báo"),
+    HIGH("Nguy hiểm"),
+    CRITICAL("Khẩn cấp")
+}
+
+@Serializable
+enum class AlertCategory(val labelVi: String) {
+    ROGUE_DEVICE("Thiết bị lạ"),
+    ARP_SPOOF("Giả mạo ARP"),
+    EXFILTRATION_DLP("Rò rỉ dữ liệu DLP"),
+    DNS_TUNNEL("DNS Tunneling"),
+    ATTACK_INTRUSION("Tấn công / Xâm nhập"),
+    FIREWALL_BLOCK("Chặn tường lửa"),
+    VULNERABILITY("Lỗ hổng dịch vụ"),
+    WAN_OUTAGE("Sự cố WAN"),
+    SYSLOG_SECURITY("Cảnh báo Router/Syslog")
+}
+
+@Serializable
+data class SecurityAlert(
+    val id: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val severity: AlertSeverity,
+    val category: AlertCategory,
+    val title: String,
+    val detail: String,
+    val sourceIp: String = "",
+    val targetIp: String = "",
+    val acknowledged: Boolean = false
+)
+
+@Serializable
+data class DlpDestinationStat(
+    val destination: String,
+    val ip: String,
+    val bytesOut: Long,
+    val bytesIn: Long,
+    val packetCount: Long,
+    val flaggedExfil: Boolean = false,
+    val lastSeenMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class LocalNetworkSnapshot(
+    val isConnected: Boolean = false,
+    val interfaceName: String = "",
+    val localIp: String = "",
+    val prefixLength: Int = 24,
+    val subnetMask: String = "255.255.255.0",
+    val subnetCidr: String = "",
+    val gatewayIp: String = "",
+    val gatewayMac: String = "",
+    val dnsServers: List<String> = emptyList(),
+    val wifiSsid: String = "",
+    val wifiBssid: String = "",
+    val rssiDbm: Int = 0,
+    val linkSpeedMbps: Int = 0,
+    val frequencyMhz: Int = 0,
+    val transportType: String = "NONE"
+)
+
+@Serializable
+data class WanTelemetry(
+    val publicIp: String = "Đang kiểm tra...",
+    val isp: String = "—",
+    val asn: String = "—",
+    val country: String = "—",
+    val city: String = "—",
+    val lastUpdatedMs: Long = 0L,
+    val dnsIntegrityOk: Boolean = true,
+    val dnsIntegrityNote: String = "Chưa kiểm tra",
+    val downloadMbps: Double = 0.0,
+    val uploadMbps: Double = 0.0,
+    val speedTestStatus: String = "Sẵn sàng"
+)
+
+@Serializable
+data class PingTargetStats(
+    val label: String,
+    val host: String,
+    val lastRttMs: Long = -1,
+    val minRttMs: Long = -1,
+    val avgRttMs: Double = -1.0,
+    val maxRttMs: Long = -1,
+    val jitterMs: Double = 0.0,
+    val sent: Int = 0,
+    val lost: Int = 0,
+    val historyMs: List<Long> = emptyList()
+) {
+    val lossPercent: Double
+        get() = if (sent == 0) 0.0 else (lost.toDouble() / sent.toDouble()) * 100.0
+}
+
+@Serializable
+enum class VpnInspectionMode(val labelVi: String, val subtitleVi: String) {
+    FULL_DPI("Full DPI Firewall", "Kiểm tra & lọc toàn bộ TCP/UDP/DNS/TLS/HTTP + DLP + PCAP"),
+    DNS_GUARD("DNS Guard (Siêu nhẹ)", "Chặn tên miền độc hại & phát hiện DNS Tunneling")
+}
+
+@Serializable
+data class TrafficSample(
+    val timestampMs: Long,
+    val rxBytesPerSec: Long,
+    val txBytesPerSec: Long,
+    val packetsPerSec: Int
+)
+
+data class SslCertAuditResult(
+    val host: String,
+    val port: Int,
+    val protocol: String,
+    val cipherSuite: String,
+    val subject: String,
+    val issuer: String,
+    val validFrom: String,
+    val validUntil: String,
+    val daysRemaining: Long,
+    val sans: List<String>,
+    val isSelfSigned: Boolean,
+    val error: String? = null
+)
+
+data class MikroTikResourceInfo(
+    val identity: String = "",
+    val boardName: String = "",
+    val version: String = "",
+    val uptime: String = "",
+    val cpuLoadPercent: Int = 0,
+    val freeMemoryBytes: Long = 0,
+    val totalMemoryBytes: Long = 0,
+    val interfaces: List<Map<String, String>> = emptyList(),
+    val dhcpLeases: List<Map<String, String>> = emptyList(),
+    val activeConnections: List<Map<String, String>> = emptyList(),
+    val firewallRules: List<Map<String, String>> = emptyList(),
+    val error: String? = null
+)
+
+data class SnmpVarBind(
+    val oid: String,
+    val name: String,
+    val type: String,
+    val value: String
+)
+
+data class OnvifProbeResult(
+    val ip: String,
+    val port: Int,
+    val manufacturer: String = "",
+    val model: String = "",
+    val firmware: String = "",
+    val serialNumber: String = "",
+    val xAddr: String = "",
+    val rtspCandidates: List<String> = emptyList(),
+    val rtspStatus: String = "",
+    val snapshotBytes: ByteArray? = null,
+    val securityFindings: List<String> = emptyList(),
+    val error: String? = null
+)
+
+// ==================== AI & KEYSTORE CREDENTIALS ====================
+
+@Serializable
+data class AiProviderConfig(
+    val baseUrl: String = DEFAULT_AI_BASE_URL,
+    val apiKey: String = "",
+    val selectedModel: String = "",
+    val availableModels: List<String> = emptyList(),
+    val lastTestedMs: Long = 0L,
+    val lastTestStatus: String = "Chưa kiểm tra"
+) {
+    val isConfigured: Boolean
+        get() = baseUrl.isNotBlank() && apiKey.isNotBlank()
+
+    companion object {
+        const val DEFAULT_AI_BASE_URL = "https://9r.nobihome.vn/v1"
+    }
+}
+
+enum class AiAnalysisMode(val labelVi: String, val subtitleVi: String) {
+    SOC_DIAGNOSIS("SOC 360°", "Chẩn đoán tổng thể, tương quan đa tầng & 3-5 bước kiểm tra an toàn"),
+    THREAT_HUNT("Săn tấn công", "Truy tìm Evil Twin, MITM, C2, Port Scan & rò rỉ dữ liệu DLP"),
+    ROUTER_LOG_ANALYSIS("Router / DPI", "Đọc log RouterOS/UniFi/OpenWrt, Syslog & gói tin bị chặn"),
+    WIFI_RF_OPTIMIZATION("Wi-Fi / Roaming", "Phân tích chồng kênh 2.4/5/6GHz, nhiễu RF & lịch sử Roaming"),
+    CONFIG_DIFF_ADVISOR("Config Diff", "Sinh bản vá cấu hình MikroTik/OpenWrt/Cisco kèm Backup & Rollback"),
+    FIREWALL_RULE_GEN("Sinh luật chặn", "Đề xuất luật chặn IP/Domain/Port để duyệt áp dụng 1 chạm")
+}
+
+@Serializable
+data class AiSuggestedRule(
+    val type: RuleType,
+    val value: String,
+    val reason: String
+)
+
+@Serializable
+data class AiMessage(
+    val id: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val role: String, // "user" | "assistant" | "system"
+    val modeLabel: String = "",
+    val modelUsed: String = "",
+    val content: String,
+    val suggestedRules: List<AiSuggestedRule> = emptyList()
+)
+
+// ==================== WI-FI RF & CHANNEL OVERLAP ====================
+
+@Serializable
+data class WifiApRecord(
+    val ssid: String,
+    val bssid: String,
+    val vendor: String,
+    val rssiDbm: Int,
+    val frequencyMhz: Int,
+    val channel: Int,
+    val band: String, // "2.4 GHz" | "5 GHz" | "6 GHz"
+    val channelWidthMhz: Int,
+    val capabilities: String,
+    val securitySummary: String,
+    val isInsecure: Boolean,
+    val isCurrentAp: Boolean = false
+)
+
+@Serializable
+data class ChannelCongestionInfo(
+    val band: String,
+    val channel: Int,
+    val apCount: Int,
+    val overlappingCount: Int,
+    val strongestRssi: Int
+)
+
+@Serializable
+data class WifiScanSnapshot(
+    val scannedAtMs: Long = 0L,
+    val isStaleWarning: Boolean = false,
+    val permissionGranted: Boolean = true,
+    val statusNote: String = "Chưa quét Wi-Fi",
+    val accessPoints: List<WifiApRecord> = emptyList(),
+    val congestion: List<ChannelCongestionInfo> = emptyList(),
+    val recommended24Channel: Int = 1,
+    val recommended5Channel: Int = 36
+)
+
+// ==================== MULTI-COMPANY SITE & ROUTER PROFILES ====================
+
+@Serializable
+enum class RouterConnectorType(val labelVi: String) {
+    MIKROTIK_REST_HTTPS("MikroTik REST HTTPS"),
+    MIKROTIK_BINARY_API("MikroTik Binary API (8728/8729)"),
+    UNIFI_REST_HTTPS("UniFi OS / Controller HTTPS"),
+    OPENWRT_SSH("OpenWrt (ubus / uci SSH)"),
+    SSH_CLI("SSHv2 CLI (Cisco/Aruba/Ruijie/Linux)"),
+    WEB_ADMIN("Web Admin (Omada/DrayTek/pfSense)")
+}
+
+@Serializable
+data class RouterProfile(
+    val id: String,
+    val name: String,
+    val vendor: String = "MikroTik",
+    val connectorType: RouterConnectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+    val urlOrHost: String,
+    val port: Int = 443,
+    val mac: String = "",
+    val username: String = "admin",
+    val password: String = "",
+    val allowSelfSignedLan: Boolean = false,
+    val siteId: String = "",
+    val notes: String = ""
+)
+
+@Serializable
+data class CompanySiteProfile(
+    val id: String,
+    val name: String,
+    val expectedSsid: String = "",
+    val expectedBssid: String = "",
+    val expectedGatewayIp: String = "",
+    val expectedSubnetCidr: String = "",
+    val notes: String = "",
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class ConfigBackupRecord(
+    val id: String,
+    val deviceIp: String,
+    val deviceName: String,
+    val source: String, // "SSH /export" | "MikroTik REST" | "Manual"
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val content: String
+)
+
+data class MikroTikRestSnapshot(
+    val url: String,
+    val identity: String = "",
+    val version: String = "",
+    val boardName: String = "",
+    val uptime: String = "",
+    val cpuLoad: String = "",
+    val freeMemory: String = "",
+    val totalMemory: String = "",
+    val interfacesCount: Int = 0,
+    val interfacesSummary: List<String> = emptyList(),
+    val dhcpLeasesCount: Int = 0,
+    val dhcpLeasesSummary: List<String> = emptyList(),
+    val dhcpLeaseEntries: List<DhcpLeaseEntry> = emptyList(),
+    val wifiClientsSummary: List<String> = emptyList(),
+    val recentLogs: List<String> = emptyList(),
+    val error: String? = null
+)
+
+@Serializable
+data class DhcpLeaseEntry(
+    val ip: String,
+    val mac: String,
+    val hostname: String = "",
+    val status: String = ""
+)
+
+@Serializable
+data class RoamingEvent(
+    val timestampMs: Long = System.currentTimeMillis(),
+    val ssid: String,
+    val fromBssid: String,
+    val toBssid: String,
+    val rssiDbm: Int,
+    val frequencyMhz: Int,
+    val linkSpeedMbps: Int
+)
+
+@Serializable
+data class CorrelatedFinding(
+    val id: String,
+    val severity: AlertSeverity,
+    val title: String,
+    val detail: String,
+    val affectedIps: List<String> = emptyList(),
+    val recommendedAction: String = ""
+)
+
+@Serializable
+data class CorrelationReport(
+    val generatedAtMs: Long = System.currentTimeMillis(),
+    val healthScore: Int = 100,
+    val threatLevelLabel: String = "Ổn định",
+    val findings: List<CorrelatedFinding> = emptyList(),
+    val evilTwinCount: Int = 0,
+    val exposedOutboundCount: Int = 0,
+    val fusedFromRouterCount: Int = 0
+)
+
+@Serializable
+data class VpsSyncConfig(
+    val baseUrl: String = DEFAULT_VPS_URL,
+    val apiToken: String = "",
+    val agentName: String = "Android-SOC-Admin",
+    val autoSyncOnWatchdog: Boolean = false,
+    val lastSyncMs: Long = 0L,
+    val lastSyncStatus: String = "Chưa đồng bộ"
+) {
+    val isConfigured: Boolean get() = baseUrl.isNotBlank() && apiToken.isNotBlank()
+
+    companion object {
+        const val DEFAULT_VPS_URL = "https://soc.tuannguyenminh.com"
+    }
+}
+
+@Serializable
+data class OtaUpdateInfo(
+    val versionCode: Int,
+    val versionName: String,
+    val apkUrl: String,
+    val sha256: String = "",
+    val releaseNotes: String = "",
+    val mandatory: Boolean = false
+)
+
+data class EnterpriseConnectorSnapshot(
+    val vendorLabel: String,
+    val host: String,
+    val summary: String,
+    val metrics: List<Pair<String, String>> = emptyList(),
+    val devicesOrClients: List<String> = emptyList(),
+    val rawOutput: String = "",
+    val error: String? = null
+)

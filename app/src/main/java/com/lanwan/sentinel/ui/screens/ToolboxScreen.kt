@@ -1,0 +1,505 @@
+package com.lanwan.sentinel.ui.screens
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.lanwan.sentinel.data.OuiDatabase
+import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
+import com.lanwan.sentinel.ui.MainViewModel
+import com.lanwan.sentinel.ui.components.*
+import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+
+private enum class NetTool(val label: String) {
+    PING("Ping Pro"),
+    TRACEROUTE("Traceroute"),
+    PORTS("Port Scan"),
+    DNS_DIG("DNS Dig"),
+    WHOIS("WHOIS"),
+    SUBNET("CIDR / VLSM"),
+    RAW_SOCKET("TCP/UDP Craft"),
+    WOL("Wake-on-LAN"),
+    OUI("MAC OUI")
+}
+
+@Composable
+fun ToolboxScreen(vm: MainViewModel) {
+    val p = LocalHyperPalette.current
+    val localNet by vm.repo.localNetwork.collectAsState()
+    var selectedTool by remember { mutableStateOf(NetTool.PING) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            NetTool.entries.forEach { tool ->
+                val selected = tool == selectedTool
+                Surface(
+                    onClick = { selectedTool = tool },
+                    shape = RoundedCornerShape(50),
+                    color = if (selected) HyperColors.HyperBlue else p.surface,
+                    border = if (selected) null else androidx.compose.foundation.BorderStroke(1.dp, p.border)
+                ) {
+                    Text(
+                        text = tool.label,
+                        color = if (selected) Color.White else p.textPrimary,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (selectedTool) {
+                NetTool.PING -> PingToolView(vm, localNet.gatewayIp.ifBlank { "1.1.1.1" })
+                NetTool.TRACEROUTE -> TracerouteToolView(vm)
+                NetTool.PORTS -> PortScannerToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
+                NetTool.DNS_DIG -> DnsDigToolView(vm)
+                NetTool.WHOIS -> WhoisToolView(vm)
+                NetTool.SUBNET -> SubnetCalculatorView(localNet.subnetCidr.ifBlank { "192.168.1.0/24" })
+                NetTool.RAW_SOCKET -> RawSocketToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
+                NetTool.WOL -> WakeOnLanToolView(vm)
+                NetTool.OUI -> OuiLookupToolView()
+            }
+        }
+    }
+}
+
+@Composable
+private fun PingToolView(vm: MainViewModel, defaultHost: String) {
+    val p = LocalHyperPalette.current
+    val running by vm.pingRunning.collectAsState()
+    val log by vm.pingToolLog.collectAsState()
+    val history by vm.pingToolHistory.collectAsState()
+    var host by remember { mutableStateOf(defaultHost) }
+
+    val valid = history.filter { it >= 0 }
+    val loss = if (history.isEmpty()) 0 else (history.count { it < 0 } * 100 / history.size)
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Ping Pro (ICMP / TCP RTT & Packet Loss)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP / Domain") }, modifier = Modifier.weight(1f), singleLine = true)
+                    Button(
+                        onClick = { vm.togglePingTool(host) },
+                        colors = ButtonDefaults.buttonColors(containerColor = if (running) HyperColors.HyperCrimson else HyperColors.HyperBlue),
+                        shape = RoundedCornerShape(14.dp)
+                    ) { Text(if (running) "Dừng" else "Ping") }
+                }
+                if (history.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperBadge("Avg ${if (valid.isEmpty()) "-" else "${valid.average().toInt()}ms"}", HyperColors.HyperBlue)
+                        HyperBadge("Min ${valid.minOrNull() ?: "-"}ms", HyperColors.HyperEmerald)
+                        HyperBadge("Max ${valid.maxOrNull() ?: "-"}ms", HyperColors.HyperAmber)
+                        HyperBadge("Loss $loss%", if (loss > 0) HyperColors.HyperCrimson else HyperColors.HyperEmerald)
+                    }
+                }
+            }
+        }
+        item {
+            Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = log.joinToString("\n").ifBlank { "Nhập IP hoặc tên miền rồi bấm Ping..." },
+                    color = Color(0xFF6EE7B7),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TracerouteToolView(vm: MainViewModel) {
+    val p = LocalHyperPalette.current
+    val hops by vm.tracerouteHops.collectAsState()
+    val running by vm.tracerouteRunning.collectAsState()
+    var host by remember { mutableStateOf("1.1.1.1") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Traceroute (Theo vết từng Hop định tuyến)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Đích WAN / LAN") }, modifier = Modifier.weight(1f), singleLine = true)
+                    Button(onClick = { vm.runTracerouteTool(host) }, enabled = !running, shape = RoundedCornerShape(14.dp)) {
+                        Text(if (running) "Đang dò..." else "Trace")
+                    }
+                }
+            }
+        }
+        items(hops, key = { it.ttl }) { hop ->
+            HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Hop ${hop.ttl.toString().padStart(2, '0')}   ${hop.hopIp}", color = p.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    HyperBadge(
+                        if (hop.rttMs >= 0) "${hop.rttMs} ms" else "* * *",
+                        if (hop.reachedTarget) HyperColors.HyperEmerald else if (hop.rttMs >= 0) HyperColors.HyperBlue else p.textMuted
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
+    val p = LocalHyperPalette.current
+    val results by vm.toolboxPortResults.collectAsState()
+    val busy by vm.toolBusy.collectAsState()
+    var ip by remember { mutableStateOf(defaultIp) }
+    var ports by remember { mutableStateOf("21,22,23,53,80,443,445,554,3306,3389,8000,8080,8291,8728,37777") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Quét Cổng & Banner Grabbing tùy chỉnh", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("IP / Hostname đích") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = ports, onValueChange = { ports = it }, label = { Text("Cổng (VD: 22,80,443 hoặc 1-1024)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { vm.runToolboxPortScan(ip, ports) }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                    Text(if (busy) "Đang quét cổng & lấy banner..." else "Quét ngay")
+                }
+            }
+        }
+        items(results) { pf ->
+            HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("TCP/${pf.port} • ${pf.service}", color = p.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    HyperBadge(pf.risk.labelVi, riskColor(pf.risk))
+                }
+                if (pf.banner.isNotBlank()) Text("Banner: ${pf.banner}", color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                if (pf.note.isNotBlank()) Text(pf.note, color = p.textSecondary, fontSize = 11.5.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DnsDigToolView(vm: MainViewModel) {
+    val p = LocalHyperPalette.current
+    val result by vm.dnsDigResult.collectAsState()
+    val busy by vm.toolBusy.collectAsState()
+    var domain by remember { mutableStateOf("google.com") }
+    var server by remember { mutableStateOf("1.1.1.1") }
+    var recType by remember { mutableStateOf("A") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("DNS Dig (RFC 1035 Wire Protocol)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("Domain") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(value = server, onValueChange = { server = it }, label = { Text("DNS Server") }, modifier = Modifier.width(120.dp), singleLine = true)
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("A", "AAAA", "MX", "NS", "TXT", "CNAME", "PTR", "SOA").forEach { t ->
+                        FilterChip(selected = recType == t, onClick = { recType = t }, label = { Text(t, fontSize = 11.5.sp) })
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Button(onClick = { vm.runDnsDigTool(domain, recType, server) }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                    Text(if (busy) "Đang truy vấn DNS..." else "Truy vấn DNS $recType")
+                }
+            }
+        }
+        result?.let { r ->
+            item {
+                HyperCard {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("${r.domain} (${r.recordType}) @ ${r.server}", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        HyperBadge("${r.rcode} • ${r.rttMs}ms", if (r.rcode == "NOERROR") HyperColors.HyperEmerald else HyperColors.HyperCrimson)
+                    }
+                    if (r.error != null) Text(r.error, color = HyperColors.HyperCrimson, fontSize = 12.sp)
+                    Spacer(Modifier.height(6.dp))
+                    if (r.answers.isEmpty()) {
+                        Text("Không có bản ghi Answer trả về.", color = p.textSecondary, fontSize = 12.sp)
+                    } else {
+                        r.answers.forEach { ans ->
+                            Text("${ans.type}  TTL=${ans.ttl}s  ->  ${ans.value}", color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.padding(vertical = 2.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WhoisToolView(vm: MainViewModel) {
+    val p = LocalHyperPalette.current
+    val output by vm.whoisOutput.collectAsState()
+    val busy by vm.toolBusy.collectAsState()
+    var query by remember { mutableStateOf("cloudflare.com") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("WHOIS Lookup (TCP 43 + Auto IANA Referral)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(value = query, onValueChange = { query = it }, label = { Text("IP WAN hoặc Domain") }, modifier = Modifier.weight(1f), singleLine = true)
+                    Button(onClick = { vm.runWhoisTool(query) }, enabled = !busy, shape = RoundedCornerShape(14.dp)) {
+                        Text(if (busy) "..." else "Tra cứu")
+                    }
+                }
+            }
+        }
+        if (output.isNotBlank()) {
+            item {
+                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
+                    Text(output.take(6000), color = Color(0xFFE2E8F0), fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubnetCalculatorView(defaultCidr: String) {
+    val p = LocalHyperPalette.current
+    var cidr by remember { mutableStateOf(defaultCidr) }
+    val calc = remember(cidr) { DnsWhoisSubnetTools.calculateSubnet(cidr) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Tính toán Chia mạng CIDR / Subnet / VLSM", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = cidr,
+                    onValueChange = { cidr = it },
+                    label = { Text("Nhập IP/Prefix (VD: 10.20.0.1/22)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
+                )
+            }
+        }
+        item {
+            calc.fold(
+                onSuccess = { c ->
+                    HyperCard {
+                        Text("Kết quả Subnet ${c.inputCidr}", color = HyperColors.HyperBlue, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Spacer(Modifier.height(6.dp))
+                        CalcRow("Network Address", c.networkAddress)
+                        CalcRow("Broadcast Address", c.broadcastAddress)
+                        CalcRow("Subnet Mask", c.subnetMask)
+                        CalcRow("Wildcard Mask (ACL)", c.wildcardMask)
+                        CalcRow("First Usable Host", c.firstHost)
+                        CalcRow("Last Usable Host", c.lastHost)
+                        CalcRow("Usable Hosts", "${c.usableHosts} / ${c.totalAddresses}")
+                        CalcRow("Phân loại IP", c.addressClass)
+                        CalcRow("Binary Mask", c.binaryMask)
+                        if (c.splitHalves.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text("Chia đôi VLSM (2 Subnet con):", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                            c.splitHalves.forEach { s ->
+                                Text("• $s", color = HyperColors.HyperEmerald, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    HyperCard { Text("Định dạng không hợp lệ: ${err.message}", color = HyperColors.HyperCrimson, fontSize = 12.sp) }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CalcRow(k: String, v: String) {
+    val p = LocalHyperPalette.current
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(k, color = p.textMuted, fontSize = 12.sp)
+        Text(v, color = p.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
+    val p = LocalHyperPalette.current
+    val output by vm.rawSocketOutput.collectAsState()
+    val busy by vm.toolBusy.collectAsState()
+    var host by remember { mutableStateOf(defaultHost) }
+    var port by remember { mutableStateOf("80") }
+    var isUdp by remember { mutableStateOf(false) }
+    var isHex by remember { mutableStateOf(false) }
+    var payload by remember { mutableStateOf("HEAD / HTTP/1.0\\r\\nHost: $defaultHost\\r\\n\\r\\n") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Raw TCP / UDP Packet Crafter & Response Inspector", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("Port") }, modifier = Modifier.width(88.dp), singleLine = true)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+                    FilterChip(selected = !isUdp, onClick = { isUdp = false }, label = { Text("TCP") })
+                    FilterChip(selected = isUdp, onClick = { isUdp = true }, label = { Text("UDP") })
+                    FilterChip(selected = !isHex, onClick = { isHex = false }, label = { Text("ASCII") })
+                    FilterChip(selected = isHex, onClick = { isHex = true }, label = { Text("HEX") })
+                }
+                OutlinedTextField(
+                    value = payload,
+                    onValueChange = { payload = it },
+                    label = { Text(if (isHex) "Hex bytes (VD: 48 45 4C 4C 4F)" else "Payload (hỗ trợ \\r\\n)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { vm.runRawSocketTool(host, port.toIntOrNull() ?: 80, isUdp, payload, isHex) },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) { Text(if (busy) "Đang gửi gói..." else "Gửi gói Raw ${if (isUdp) "UDP" else "TCP"}") }
+            }
+        }
+        if (output.isNotBlank()) {
+            item {
+                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
+                    Text(output, color = Color(0xFF93C5FD), fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WakeOnLanToolView(vm: MainViewModel) {
+    val p = LocalHyperPalette.current
+    var mac by remember { mutableStateOf("") }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Wake-on-LAN (Bật Máy tính / Server từ xa)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = mac,
+                    onValueChange = { mac = it },
+                    label = { Text("Địa chỉ MAC (VD: D4:BE:D9:11:22:33)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { vm.sendWakeOnLan(mac) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                    Icon(Icons.Rounded.PowerSettingsNew, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Gửi Magic Packet (UDP 9)")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OuiLookupToolView() {
+    val p = LocalHyperPalette.current
+    var query by remember { mutableStateOf("") }
+    val lookupRes = remember(query) { if (query.length >= 6) OuiDatabase.lookup(query) else null }
+    val allVendors = remember(query) {
+        val q = query.trim().lowercase()
+        OuiDatabase.allVendors().filter {
+            q.isEmpty() || it.first.lowercase().contains(q) || it.second.lowercase().contains(q)
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Tra cứu Hãng Phần cứng MAC OUI (Offline)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Nhập MAC hoặc tên hãng (MikroTik, Hikvision, Cisco...)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                lookupRes?.let { (vendor, cat) ->
+                    Spacer(Modifier.height(8.dp))
+                    HyperBadge("$vendor • ${cat.labelVi}", HyperColors.HyperBlue)
+                }
+            }
+        }
+        items(allVendors.take(60)) { (prefix, label) ->
+            HyperCard(padding = 11.dp, cornerRadius = 14.dp) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(prefix, color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    Text(label, color = p.textPrimary, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
