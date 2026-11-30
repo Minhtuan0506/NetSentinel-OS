@@ -352,10 +352,81 @@ enum class RouterCommandTarget(val labelVi: String) {
     MIKROTIK_DISABLE_SERVICE("MikroTik Tắt Dịch vụ"),
     MIKROTIK_DNS_HARDEN("MikroTik Bảo mật DNS"),
     MIKROTIK_FIREWALL_DROP_PORT("MikroTik Chặn Port"),
+    MIKROTIK_ISOLATE_WAN("MikroTik Cô lập Internet"),
+    MIKROTIK_QOS_LIMIT("MikroTik Giới hạn Băng thông"),
+    MIKROTIK_NAT_PORT_FORWARD("MikroTik Mở Port NAT"),
+    MIKROTIK_WIFI_CONFIG("MikroTik Cấu hình Wi-Fi"),
+    MIKROTIK_DHCP_STATIC("MikroTik Cố định IP DHCP"),
     MIKROTIK_REST("MikroTik REST API"),
     SSH_CLI("Router/Server SSH CLI"),
     LOCAL_DPI_RULE("DPI Firewall cục bộ")
 }
+
+@Serializable
+enum class AiAuthorityLevel(val labelVi: String, val subtitleVi: String) {
+    ADVISORY_ONLY(
+        "Chỉ tư vấn",
+        "AI chỉ phân tích và hướng dẫn; không tự thay đổi cấu hình mạng hay Router"
+    ),
+    SAFE_AUTO(
+        "Tự sửa lỗi an toàn",
+        "AI tự chặn kết nối độc hại và tắt cổng cleartext nguy hiểm; hỏi xác nhận với thay đổi lớn"
+    ),
+    FULL_AUTOPILOT(
+        "Toàn quyền tối đa",
+        "AI tự sao lưu và thực thi mọi lệnh cấu hình Router/Mạng/Trình duyệt đã sinh ra (vẫn chặn lệnh reset/xóa sạch trừ khi mở khóa)"
+    )
+}
+
+@Serializable
+enum class AiReasoningDepth(val labelVi: String) {
+    FAST("Nhanh gọn"),
+    DEEP("Chuyên sâu"),
+    ARCHITECT("Toàn diện (Tối đa)")
+}
+
+@Serializable
+data class AiAdvancedSettings(
+    val authorityLevel: AiAuthorityLevel = AiAuthorityLevel.FULL_AUTOPILOT,
+    val reasoningDepth: AiReasoningDepth = AiReasoningDepth.ARCHITECT,
+    val temperature: Float = 0.15f,
+    val maxTokens: Int = 4096,
+    val historyTurns: Int = 8,
+    val customSystemPrompt: String = "",
+    val browserDesktopMode: Boolean = true,
+    val browserAllowSelfSignedLan: Boolean = true,
+    val browserAiAutoDrive: Boolean = true,
+    val autoBackupBeforeRouterWrite: Boolean = true
+)
+
+@Serializable
+enum class WebDomActionType(val labelVi: String) {
+    FILL("Điền ô nhập"),
+    CLICK("Bấm nút / mục"),
+    SELECT("Chọn danh sách"),
+    TOGGLE("Bật/Tắt công tắc"),
+    NAVIGATE("Mở đường dẫn")
+}
+
+@Serializable
+data class WebDomAction(
+    val id: String = "",
+    val type: WebDomActionType,
+    val selectorOrTarget: String,
+    val value: String = "",
+    val description: String = ""
+)
+
+@Serializable
+data class WebPageSnapshot(
+    val url: String = "",
+    val title: String = "",
+    val headings: List<String> = emptyList(),
+    val inputs: List<String> = emptyList(),
+    val buttons: List<String> = emptyList(),
+    val visibleText: String = "",
+    val capturedAtMs: Long = System.currentTimeMillis()
+)
 
 @Serializable
 enum class CommandRiskLevel(val labelVi: String) {

@@ -36,9 +36,11 @@ private data class PersistedState(
     val flagSecureEnabled: Boolean = true,
     val biometricLockEnabled: Boolean = false,
     val aiAutoObserver: AiAutoObserverConfig = AiAutoObserverConfig(),
+    val aiAdvancedSettings: AiAdvancedSettings = AiAdvancedSettings(),
     val aiExecutiveVerdict: AiExecutiveVerdict? = null,
     val lastFinalUserReport: AiFinalUserReport? = null,
-    val routerExecLogs: List<RouterExecutionLog> = emptyList()
+    val routerExecLogs: List<RouterExecutionLog> = emptyList(),
+    val customBookmarks: List<String> = emptyList()
 )
 
 class SentinelRepository(private val context: Context) {
@@ -109,6 +111,12 @@ class SentinelRepository(private val context: Context) {
 
     private val _aiAutoObserver = MutableStateFlow(AiAutoObserverConfig())
     val aiAutoObserver: StateFlow<AiAutoObserverConfig> = _aiAutoObserver.asStateFlow()
+
+    private val _aiAdvancedSettings = MutableStateFlow(AiAdvancedSettings())
+    val aiAdvancedSettings: StateFlow<AiAdvancedSettings> = _aiAdvancedSettings.asStateFlow()
+
+    private val _customBookmarks = MutableStateFlow<List<String>>(emptyList())
+    val customBookmarks: StateFlow<List<String>> = _customBookmarks.asStateFlow()
 
     private val _aiExecutiveVerdict = MutableStateFlow<AiExecutiveVerdict?>(null)
     val aiExecutiveVerdict: StateFlow<AiExecutiveVerdict?> = _aiExecutiveVerdict.asStateFlow()
@@ -262,9 +270,11 @@ class SentinelRepository(private val context: Context) {
             _flagSecureEnabled.value = state.flagSecureEnabled
             _biometricLockEnabled.value = state.biometricLockEnabled
             _aiAutoObserver.value = state.aiAutoObserver
+            _aiAdvancedSettings.value = state.aiAdvancedSettings
             _aiExecutiveVerdict.value = state.aiExecutiveVerdict
             _lastFinalUserReport.value = state.lastFinalUserReport
             _routerExecLogs.value = state.routerExecLogs.take(50)
+            _customBookmarks.value = state.customBookmarks.take(30)
         } catch (_: Exception) {
         }
     }
@@ -287,9 +297,11 @@ class SentinelRepository(private val context: Context) {
                 flagSecureEnabled = _flagSecureEnabled.value,
                 biometricLockEnabled = _biometricLockEnabled.value,
                 aiAutoObserver = _aiAutoObserver.value,
+                aiAdvancedSettings = _aiAdvancedSettings.value,
                 aiExecutiveVerdict = _aiExecutiveVerdict.value,
                 lastFinalUserReport = _lastFinalUserReport.value,
-                routerExecLogs = _routerExecLogs.value.take(50)
+                routerExecLogs = _routerExecLogs.value.take(50),
+                customBookmarks = _customBookmarks.value.take(30)
             )
             val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
             tmp.writeText(json.encodeToString(state))
@@ -378,6 +390,23 @@ class SentinelRepository(private val context: Context) {
 
     fun updateAiAutoObserver(config: AiAutoObserverConfig) {
         _aiAutoObserver.value = config
+        savePersistedState()
+    }
+
+    fun updateAiAdvancedSettings(settings: AiAdvancedSettings) {
+        _aiAdvancedSettings.value = settings
+        savePersistedState()
+    }
+
+    fun addCustomBookmark(url: String) {
+        val clean = url.trim()
+        if (clean.isBlank()) return
+        _customBookmarks.update { (listOf(clean) + it.filterNot { x -> x.equals(clean, ignoreCase = true) }).take(30) }
+        savePersistedState()
+    }
+
+    fun removeCustomBookmark(url: String) {
+        _customBookmarks.update { it.filterNot { x -> x.equals(url, ignoreCase = true) } }
         savePersistedState()
     }
 

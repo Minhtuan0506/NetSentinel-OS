@@ -25,11 +25,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.model.AiAnalysisMode
+import com.lanwan.sentinel.model.AiAuthorityLevel
 import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.AiReasoningDepth
 import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.RouterCommandTarget
+import com.lanwan.sentinel.model.VpnInspectionMode
 import com.lanwan.sentinel.model.VpsSyncConfig
+import java.util.Locale
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
@@ -595,11 +599,16 @@ fun AiSettingsAndVaultTab(
     val otaStatus by vm.otaStatus.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
     val otaProgress by vm.otaDownloadProgress.collectAsState()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
+    val vpnMode by vm.repo.vpnMode.collectAsState()
+    val dlpThreshold by vm.repo.dlpThresholdMb.collectAsState()
+    val watchdogRunning by vm.repo.watchdogRunning.collectAsState()
 
     var baseUrl by remember(aiConfig.baseUrl) { mutableStateOf(aiConfig.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }) }
     var apiKey by remember(aiConfig.apiKey) { mutableStateOf(aiConfig.apiKey) }
     var selectedModel by remember(aiConfig.selectedModel) { mutableStateOf(aiConfig.selectedModel) }
     var revealKey by remember { mutableStateOf(false) }
+    var customPromptText by remember(advSettings.customSystemPrompt) { mutableStateOf(advSettings.customSystemPrompt) }
 
     var vpsUrl by remember(vpsConfig.baseUrl) { mutableStateOf(vpsConfig.baseUrl.ifBlank { VpsSyncConfig.DEFAULT_VPS_URL }) }
     var vpsToken by remember(vpsConfig.apiToken) { mutableStateOf(vpsConfig.apiToken) }
@@ -734,6 +743,170 @@ fun AiSettingsAndVaultTab(
                 )
                 if (statusNote.isNotBlank()) {
                     Text(statusNote, color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 3.dp))
+                }
+            }
+        }
+
+        // 1B. Full AI Authority, Brain Tuning, Browser & System Customization Center
+        item {
+            HyperCard {
+                Text("Toàn quyền AI & Tùy chỉnh Chuyên sâu Toàn bộ", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    "Thiết lập quyền tự động cấu hình Router/Trình duyệt, độ sâu suy luận, thông số Model AI và luật doanh nghiệp riêng.",
+                    color = p.textSecondary,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.padding(top = 3.dp)
+                )
+
+                Spacer(Modifier.height(10.dp))
+                Text("Mức độ Quyền hạn AI:", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AiAuthorityLevel.entries.forEach { lvl ->
+                        FilterChip(
+                            selected = advSettings.authorityLevel == lvl,
+                            onClick = { vm.updateAiAdvancedSettings(advSettings.copy(authorityLevel = lvl)) },
+                            label = { Text(lvl.labelVi, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+                        )
+                    }
+                }
+                Text(advSettings.authorityLevel.subtitleVi, color = HyperColors.HyperIndigo, fontSize = 11.5.sp, modifier = Modifier.padding(top = 3.dp))
+
+                Spacer(Modifier.height(10.dp))
+                Text("Độ sâu Phân tích AI:", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AiReasoningDepth.entries.forEach { depth ->
+                        FilterChip(
+                            selected = advSettings.reasoningDepth == depth,
+                            onClick = { vm.updateAiAdvancedSettings(advSettings.copy(reasoningDepth = depth)) },
+                            label = { Text(depth.labelVi, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Độ sáng tạo (Temperature): ${String.format(Locale.US, "%.2f", advSettings.temperature)} (0.10–0.20 chuẩn xác nhất cho mạng)",
+                    color = p.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Slider(
+                    value = advSettings.temperature,
+                    onValueChange = { vm.updateAiAdvancedSettings(advSettings.copy(temperature = it)) },
+                    valueRange = 0.0f..1.0f
+                )
+
+                Text(
+                    "Độ dài câu trả lời tối đa (Max Tokens): ${advSettings.maxTokens}",
+                    color = p.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Slider(
+                    value = advSettings.maxTokens.toFloat(),
+                    onValueChange = { vm.updateAiAdvancedSettings(advSettings.copy(maxTokens = (it.toInt() / 512) * 512)) },
+                    valueRange = 1024f..16384f
+                )
+
+                Text(
+                    "Trí nhớ ngữ cảnh hội thoại: ${advSettings.historyTurns} lượt",
+                    color = p.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Slider(
+                    value = advSettings.historyTurns.toFloat(),
+                    onValueChange = { vm.updateAiAdvancedSettings(advSettings.copy(historyTurns = it.toInt())) },
+                    valueRange = 0f..16f
+                )
+
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = customPromptText,
+                    onValueChange = { customPromptText = it },
+                    label = { Text("Quy tắc / Prompt riêng cho AI của bạn (tùy chọn)") },
+                    placeholder = { Text("VD: Công ty dùng MikroTik + VLAN 10 văn phòng, VLAN 20 Camera. Luôn ưu tiên chặn Camera ra Internet.") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 4,
+                    shape = RoundedCornerShape(14.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                HyperTonalButton(
+                    text = "Lưu Quy tắc & Thông số AI",
+                    icon = Icons.Rounded.Save,
+                    accentColor = HyperColors.HyperIndigo,
+                    compact = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        vm.updateAiAdvancedSettings(advSettings.copy(customSystemPrompt = customPromptText.trim()))
+                        vm.postToast("Đã lưu toàn bộ tùy chỉnh AI nâng cao!")
+                    }
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = p.border)
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("AI tự điền cấu hình trên Trình duyệt Web Router", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("Tự điền/chọn ô trên trang Router/Modem khi bật Toàn quyền tối đa.", color = p.textSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = advSettings.browserAiAutoDrive,
+                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(browserAiAutoDrive = it)) }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Trình duyệt giả lập Máy tính (Desktop Mode)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("Hiển thị đầy đủ trang quản trị TP-Link, VNPT, MikroTik, Hikvision.", color = p.textSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = advSettings.browserDesktopMode,
+                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(browserDesktopMode = it)) }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Tự sao lưu cấu hình Router trước khi AI sửa", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("Lưu bản backup trước khi chạy lệnh SSH/Autopilot để khôi phục nhanh.", color = p.textSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = advSettings.autoBackupBeforeRouterWrite,
+                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(autoBackupBeforeRouterWrite = it)) }
+                    )
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = p.border)
+                Text("Tùy chỉnh Tường lửa & Watchdog nhanh:", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VpnInspectionMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = vpnMode == m,
+                            onClick = { vm.repo.setVpnMode(m) },
+                            label = { Text(m.labelVi, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+                Text("Ngưỡng cảnh báo rò rỉ dữ liệu WAN (DLP): $dlpThreshold MB", color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 6.dp))
+                Slider(
+                    value = dlpThreshold.toFloat(),
+                    onValueChange = { vm.repo.setDlpThresholdMb(it.toInt()) },
+                    valueRange = 5f..500f
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Bật Watchdog giám sát chạy nền 24/7", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Switch(checked = watchdogRunning, onCheckedChange = { vm.toggleWatchdogService() })
                 }
             }
         }

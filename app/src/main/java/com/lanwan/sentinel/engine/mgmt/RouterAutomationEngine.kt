@@ -51,6 +51,11 @@ object RouterAutomationEngine {
                 "MIKROTIK_DISABLE_SERVICE" -> RouterCommandTarget.MIKROTIK_DISABLE_SERVICE
                 "MIKROTIK_DNS_HARDEN" -> RouterCommandTarget.MIKROTIK_DNS_HARDEN
                 "MIKROTIK_FIREWALL_DROP_PORT" -> RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT
+                "MIKROTIK_ISOLATE_WAN" -> RouterCommandTarget.MIKROTIK_ISOLATE_WAN
+                "MIKROTIK_QOS_LIMIT" -> RouterCommandTarget.MIKROTIK_QOS_LIMIT
+                "MIKROTIK_NAT_PORT_FORWARD" -> RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD
+                "MIKROTIK_WIFI_CONFIG" -> RouterCommandTarget.MIKROTIK_WIFI_CONFIG
+                "MIKROTIK_DHCP_STATIC" -> RouterCommandTarget.MIKROTIK_DHCP_STATIC
                 "MIKROTIK_REST" -> RouterCommandTarget.MIKROTIK_REST
                 "SSH_CLI", "OPENWRT_SSH", "MIKROTIK_CLI" -> RouterCommandTarget.SSH_CLI
                 "LOCAL_DPI_RULE" -> RouterCommandTarget.LOCAL_DPI_RULE
@@ -105,10 +110,20 @@ object RouterAutomationEngine {
                 CommandRiskLevel.MODERATE to "Đổi Upstream DNS trên Router (tác động phân giải tên miền LAN)."
             RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT ->
                 CommandRiskLevel.MODERATE to "Thêm rule tường lửa DROP cổng đích có gắn nhãn NetSentinel-AI."
+            RouterCommandTarget.MIKROTIK_ISOLATE_WAN ->
+                CommandRiskLevel.SAFE to "Cô lập chiều ra Internet cho Camera/IoT, vẫn xem nội bộ bình thường."
+            RouterCommandTarget.MIKROTIK_QOS_LIMIT ->
+                CommandRiskLevel.SAFE to "Thêm Simple Queue giới hạn băng thông có gắn nhãn NetSentinel_QoS."
+            RouterCommandTarget.MIKROTIK_DHCP_STATIC ->
+                CommandRiskLevel.SAFE to "Cố định IP DHCP cho thiết bị quan trọng."
+            RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD ->
+                CommandRiskLevel.MODERATE to "Mở NAT Port Forward từ WAN vào LAN — kiểm tra kỹ bảo mật đích."
+            RouterCommandTarget.MIKROTIK_WIFI_CONFIG ->
+                CommandRiskLevel.MODERATE to "Thay đổi cấu hình kênh/SSID Wi-Fi trên Router (có thể ngắt Wi-Fi 2–5 giây)."
             RouterCommandTarget.MIKROTIK_REST ->
                 CommandRiskLevel.HIGH_IMPACT to "Gọi trực tiếp RouterOS REST API ($action) — kiểm tra kỹ payload & rollback."
             RouterCommandTarget.SSH_CLI ->
-                CommandRiskLevel.HIGH_IMPACT to "Thực thi lệnh CLI qua SSH — hệ thống sẽ thử sao lưu cấu hình trước khi chạy."
+                CommandRiskLevel.HIGH_IMPACT to "Thực thi lệnh CLI qua SSH — hệ thống sẽ sao lưu cấu hình trước khi chạy."
         }
     }
 
@@ -117,7 +132,12 @@ object RouterAutomationEngine {
         RouterCommandTarget.MIKROTIK_DISABLE_SERVICE -> "/ip service set ${payload.trim()} disabled=no"
         RouterCommandTarget.MIKROTIK_DNS_HARDEN -> "/ip dns set servers=<DNS_cu_cua_ISP>"
         RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT -> "/ip firewall filter remove [find comment~\"NetSentinel-AI\"]"
-        RouterCommandTarget.LOCAL_DPI_RULE -> "Tắt hoặc xóa luật trong tab Gói tin -> Firewall & DLP"
+        RouterCommandTarget.MIKROTIK_ISOLATE_WAN -> "/ip firewall filter remove [find comment~\"NetSentinel-AI Isolate\"]"
+        RouterCommandTarget.MIKROTIK_QOS_LIMIT -> "/queue simple remove [find comment~\"NetSentinel-AI\"]"
+        RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD -> "/ip firewall nat remove [find comment~\"NetSentinel-AI\"]"
+        RouterCommandTarget.MIKROTIK_DHCP_STATIC -> "/ip dhcp-server lease remove [find comment~\"NetSentinel-AI\"]"
+        RouterCommandTarget.MIKROTIK_WIFI_CONFIG -> "Đổi lại kênh/SSID cũ trên giao diện Wi-Fi Router"
+        RouterCommandTarget.LOCAL_DPI_RULE -> "Tắt hoặc xóa luật trong tab Giám sát -> Firewall & DLP"
         else -> "Khôi phục từ bản Backup gần nhất trong tab Thiết bị -> Backup/Diff"
     }
 
@@ -289,6 +309,130 @@ object RouterAutomationEngine {
                             command = "/ip firewall filter add chain=$chain protocol=$proto dst-port=$portSpec action=drop comment=\"NetSentinel-AI\""
                         ).map { "Đã thêm rule DROP $proto/$portSpec ($chain) qua SSH trên ${router.name}" }
                     else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ firewall MikroTik"))
+                }
+            }
+
+            RouterCommandTarget.MIKROTIK_ISOLATE_WAN -> {
+                val srcAddr = cmd.payload.trim()
+                when (router.connectorType) {
+                    RouterConnectorType.MIKROTIK_REST_HTTPS ->
+                        MikroTikRestClient.isolateHostFromWan(
+                            router.urlOrHost, router.username, router.password, srcAddr,
+                            "NetSentinel-AI: ${cmd.description.take(40)}", router.allowSelfSignedLan
+                        )
+                    RouterConnectorType.MIKROTIK_BINARY_API ->
+                        MikroTikApiClient.isolateHostFromWan(
+                            hostOnly, router.port, router.username, router.password, router.port == 8729,
+                            srcAddr, "NetSentinel-AI: ${cmd.description.take(40)}"
+                        )
+                    RouterConnectorType.SSH_CLI ->
+                        SshClientManager.executeCommand(
+                            hostOnly, router.port, router.username, router.password,
+                            "/ip firewall filter add chain=forward src-address=$srcAddr dst-address-type=!local action=drop comment=\"NetSentinel-AI Isolate\""
+                        ).map { "Đã cô lập Internet cho $srcAddr qua SSH trên ${router.name}" }
+                    else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ cô lập WAN kiểu MikroTik"))
+                }
+            }
+
+            RouterCommandTarget.MIKROTIK_QOS_LIMIT -> {
+                val targetIp = cmd.payload.substringBefore("::").trim()
+                val limit = cmd.payload.substringAfter("::", "10M/10M").trim().ifBlank { "10M/10M" }
+                when (router.connectorType) {
+                    RouterConnectorType.MIKROTIK_REST_HTTPS ->
+                        MikroTikRestClient.setSimpleQueueLimit(
+                            router.urlOrHost, router.username, router.password, targetIp, limit,
+                            "NetSentinel-AI QoS", router.allowSelfSignedLan
+                        )
+                    RouterConnectorType.MIKROTIK_BINARY_API ->
+                        MikroTikApiClient.setSimpleQueueLimit(
+                            hostOnly, router.port, router.username, router.password, router.port == 8729,
+                            targetIp, limit, "NetSentinel-AI QoS"
+                        )
+                    RouterConnectorType.SSH_CLI ->
+                        SshClientManager.executeCommand(
+                            hostOnly, router.port, router.username, router.password,
+                            "/queue simple add name=NetSentinel_QoS_${targetIp.replace(".", "_")} target=$targetIp max-limit=$limit comment=\"NetSentinel-AI QoS\""
+                        ).map { "Đã giới hạn băng thông $targetIp = $limit qua SSH trên ${router.name}" }
+                    else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ QoS MikroTik"))
+                }
+            }
+
+            RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD -> {
+                val p = cmd.payload.split(":")
+                val proto = p.getOrNull(0)?.trim().orEmpty().ifBlank { "tcp" }
+                val wanPort = p.getOrNull(1)?.trim().orEmpty()
+                val lanIp = p.getOrNull(2)?.trim().orEmpty()
+                val lanPort = p.getOrNull(3)?.trim().orEmpty().ifBlank { wanPort }
+                if (wanPort.isBlank() || lanIp.isBlank()) {
+                    return Result.failure(IllegalArgumentException("Sai cú pháp NAT Port Forward (cần tcp:wanPort:lanIp:lanPort)"))
+                }
+                when (router.connectorType) {
+                    RouterConnectorType.MIKROTIK_REST_HTTPS ->
+                        MikroTikRestClient.addNatPortForward(
+                            router.urlOrHost, router.username, router.password, proto, wanPort, lanIp, lanPort,
+                            "NetSentinel-AI NAT", router.allowSelfSignedLan
+                        )
+                    RouterConnectorType.MIKROTIK_BINARY_API ->
+                        MikroTikApiClient.addNatPortForward(
+                            hostOnly, router.port, router.username, router.password, router.port == 8729,
+                            proto, wanPort, lanIp, lanPort, "NetSentinel-AI NAT"
+                        )
+                    RouterConnectorType.SSH_CLI ->
+                        SshClientManager.executeCommand(
+                            hostOnly, router.port, router.username, router.password,
+                            "/ip firewall nat add chain=dstnat protocol=$proto dst-port=$wanPort action=dst-nat to-addresses=$lanIp to-ports=$lanPort comment=\"NetSentinel-AI NAT\""
+                        ).map { "Đã mở NAT $proto:$wanPort -> $lanIp:$lanPort qua SSH trên ${router.name}" }
+                    else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ NAT MikroTik"))
+                }
+            }
+
+            RouterCommandTarget.MIKROTIK_WIFI_CONFIG -> {
+                val parts = cmd.payload.split("::")
+                val iface = parts.getOrNull(0)?.trim().orEmpty().ifBlank { "wlan1" }
+                val ssid = parts.getOrNull(1)?.trim().orEmpty()
+                val freq = parts.getOrNull(2)?.trim().orEmpty()
+                when (router.connectorType) {
+                    RouterConnectorType.MIKROTIK_REST_HTTPS ->
+                        MikroTikRestClient.configureWifiBasic(
+                            router.urlOrHost, router.username, router.password, iface, ssid, freq, router.allowSelfSignedLan
+                        )
+                    RouterConnectorType.SSH_CLI -> {
+                        val args = buildList {
+                            if (ssid.isNotBlank()) add("ssid=\"$ssid\"")
+                            if (freq.isNotBlank() && !freq.equals("auto", true)) add("frequency=$freq")
+                        }.joinToString(" ")
+                        SshClientManager.executeCommand(
+                            hostOnly, router.port, router.username, router.password,
+                            "/interface wireless set [find name=$iface] $args"
+                        ).map { "Đã cập nhật Wi-Fi $iface ($args) qua SSH trên ${router.name}" }
+                    }
+                    else -> Result.failure(IllegalStateException("Hãy dùng MikroTik REST HTTPS, SSH hoặc Trình duyệt AI để cấu hình Wi-Fi trên '${router.name}'"))
+                }
+            }
+
+            RouterCommandTarget.MIKROTIK_DHCP_STATIC -> {
+                val parts = cmd.payload.split("::")
+                val ip = parts.getOrNull(0)?.trim().orEmpty()
+                val mac = parts.getOrNull(1)?.trim().orEmpty()
+                val note = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "NetSentinel-AI Static" }
+                if (ip.isBlank() || mac.isBlank()) {
+                    return Result.failure(IllegalArgumentException("Sai cú pháp cố định DHCP (cần ip::mac::ghi_chu)"))
+                }
+                when (router.connectorType) {
+                    RouterConnectorType.MIKROTIK_REST_HTTPS ->
+                        MikroTikRestClient.addStaticDhcpLease(
+                            router.urlOrHost, router.username, router.password, ip, mac, note, router.allowSelfSignedLan
+                        )
+                    RouterConnectorType.MIKROTIK_BINARY_API ->
+                        MikroTikApiClient.addStaticDhcpLease(
+                            hostOnly, router.port, router.username, router.password, router.port == 8729, ip, mac, note
+                        )
+                    RouterConnectorType.SSH_CLI ->
+                        SshClientManager.executeCommand(
+                            hostOnly, router.port, router.username, router.password,
+                            "/ip dhcp-server lease add address=$ip mac-address=$mac comment=\"$note\""
+                        ).map { "Đã cố định IP $ip -> $mac qua SSH trên ${router.name}" }
+                    else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ cố định DHCP kiểu MikroTik"))
                 }
             }
 

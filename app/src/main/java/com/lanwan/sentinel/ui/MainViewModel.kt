@@ -177,6 +177,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _routerActionBusy = MutableStateFlow(false)
     val routerActionBusy: StateFlow<Boolean> = _routerActionBusy.asStateFlow()
 
+    // Built-in Enterprise Router/Modem Admin Browser + AI Co-Pilot states
+    private val _browserUrl = MutableStateFlow("http://192.168.1.1")
+    val browserUrl: StateFlow<String> = _browserUrl.asStateFlow()
+
+    private val _browserAiBusy = MutableStateFlow(false)
+    val browserAiBusy: StateFlow<Boolean> = _browserAiBusy.asStateFlow()
+
+    private val _browserAiReply = MutableStateFlow("")
+    val browserAiReply: StateFlow<String> = _browserAiReply.asStateFlow()
+
+    private val _browserWebActions = MutableStateFlow<List<WebDomAction>>(emptyList())
+    val browserWebActions: StateFlow<List<WebDomAction>> = _browserWebActions.asStateFlow()
+
+    private val _browserRouterActions = MutableStateFlow<List<AiRouterAction>>(emptyList())
+    val browserRouterActions: StateFlow<List<AiRouterAction>> = _browserRouterActions.asStateFlow()
+
+    private val _browserLastSnapshot = MutableStateFlow<WebPageSnapshot?>(null)
+    val browserLastSnapshot: StateFlow<WebPageSnapshot?> = _browserLastSnapshot.asStateFlow()
+
     private var slaJob: Job? = null
     private var pingToolJob: Job? = null
 
@@ -545,7 +564,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repo.appendAiMessage(role = "user", content = userLabel, modeLabel = mode.labelVi)
             _aiStatusNote.value = "Đang phân tích sâu bằng ${cfg.selectedModel.ifBlank { "AI" }}..."
 
-            val res = AiNetworkAnalyzer.analyzeSnapshot(cfg, mode, snapshot, priorHistory, customQuestion)
+            val res = AiNetworkAnalyzer.analyzeSnapshot(
+                config = cfg,
+                mode = mode,
+                snapshotText = snapshot,
+                history = priorHistory,
+                customQuestion = customQuestion,
+                advanced = repo.aiAdvancedSettings.value
+            )
             if (res.success) {
                 repo.appendAiMessage(
                     role = "assistant",
@@ -606,10 +632,109 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleAiAutoFixSafe(enabled: Boolean) {
         repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(aiAutoFixSafeEnabled = enabled))
+        val curAdv = repo.aiAdvancedSettings.value
+        val nextAuth = if (enabled) {
+            if (curAdv.authorityLevel == AiAuthorityLevel.ADVISORY_ONLY) AiAuthorityLevel.SAFE_AUTO else curAdv.authorityLevel
+        } else {
+            AiAuthorityLevel.ADVISORY_ONLY
+        }
+        repo.updateAiAdvancedSettings(curAdv.copy(authorityLevel = nextAuth))
         postToast(
-            if (enabled) "Đã bật: AI sẽ tự xử lý các lỗi an toàn giúp bạn"
-            else "Đã tắt tự xử lý: AI sẽ chỉ đề xuất để bạn bấm xác nhận"
+            if (enabled) "AI tự động xử lý: ${nextAuth.labelVi}"
+            else "Đã chuyển AI sang chế độ Chỉ tư vấn (không tự sửa)"
         )
+    }
+
+    fun updateAiAdvancedSettings(settings: AiAdvancedSettings) {
+        repo.updateAiAdvancedSettings(settings)
+        val autoEnabled = settings.authorityLevel != AiAuthorityLevel.ADVISORY_ONLY
+        if (repo.aiAutoObserver.value.aiAutoFixSafeEnabled != autoEnabled) {
+            repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(aiAutoFixSafeEnabled = autoEnabled))
+        }
+    }
+
+    fun selectAiModelQuick(model: String) {
+        val clean = model.trim()
+        if (clean.isBlank()) return
+        val curr = repo.aiConfig.value
+        repo.updateAiConfig(curr.copy(selectedModel = clean))
+        postToast("Đã chuyển sang Model AI: $clean")
+    }
+
+    fun openInAdminBrowser(url: String) {
+        val clean = url.trim()
+        if (clean.isBlank()) return
+        val normalized = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) clean else "http://$clean"
+        _browserUrl.value = normalized
+    }
+
+    fun runBrowserAiAssist(
+        snapshot: WebPageSnapshot,
+        userGoal: String,
+        onAutoDriveWebActions: (List<WebDomAction>) -> Unit = {}
+    ) {
+        if (_browserAiBusy.value) return
+        val cfg = repo.aiConfig.value
+        if (!cfg.isConfigured) {
+            postToast("Hãy nhập API Key AI trong mục Cài đặt -> Tùy chỉnh AI trước!")
+            return
+        }
+        viewModelScope.launch {
+            _browserAiBusy.value = true
+            _browserLastSnapshot.value = snapshot
+            try {
+                val corr = repo.recomputeCorrelation()
+                val netCtx = AiNetworkAnalyzer.buildRedactedSnapshot(
+                    siteName = repo.activeSite()?.name.orEmpty(),
+                    localNet = repo.localNetwork.value,
+                    wan = repo.wanTelemetry.value,
+                    wifiScan = repo.wifiScan.value,
+                    roamingHistory = repo.roamingHistory.value,
+                    correlation = corr,
+                    devices = repo.devices.value,
+                    alerts = repo.alerts.value,
+                    dlpStats = repo.dlpStats.value,
+                    recentRiskyPackets = emptyList(),
+                    pingTargets = repo.pingTargets.value,
+                    mikrotikRest = _mikrotikRestState.value,
+                    mikrotikBinary = _mikrotikState.value,
+                    enterpriseConnector = _enterpriseConnectorState.value,
+                    savedRouters = repo.routers.value
+                )
+                val adv = repo.aiAdvancedSettings.value
+                val res = AiNetworkAnalyzer.analyzeWebAdminPage(
+                    config = cfg,
+                    page = snapshot,
+                    networkContext = netCtx,
+                    userGoal = userGoal,
+                    advanced = adv
+                )
+                if (res.success) {
+                    _browserAiReply.value = AiUserReportParser.stripAllControlTags(res.content)
+                    _browserWebActions.value = res.suggestedWebActions
+                    _browserRouterActions.value = res.suggestedRouterActions
+                    // In FULL_AUTOPILOT + browserAiAutoDrive, auto-fill/select/toggle form fields (keep final submit safe or driven)
+                    if (adv.browserAiAutoDrive && adv.authorityLevel == AiAuthorityLevel.FULL_AUTOPILOT && res.suggestedWebActions.isNotEmpty()) {
+                        val safeDomOps = res.suggestedWebActions.filter {
+                            it.type == WebDomActionType.FILL || it.type == WebDomActionType.SELECT || it.type == WebDomActionType.TOGGLE
+                        }
+                        if (safeDomOps.isNotEmpty()) {
+                            onAutoDriveWebActions(safeDomOps)
+                            postToast("AI đã tự điền ${safeDomOps.size} trường cấu hình trên trang — kiểm tra rồi bấm Áp dụng!")
+                        } else {
+                            postToast("AI đã phân tích xong trang (${res.suggestedWebActions.size} thao tác sẵn sàng)")
+                        }
+                    } else {
+                        postToast("AI đã đọc xong trang (${res.latencyMs}ms)")
+                    }
+                } else {
+                    _browserAiReply.value = "Lỗi gọi AI: ${res.error}"
+                    postToast("Lỗi AI Trình duyệt: ${res.error}")
+                }
+            } finally {
+                _browserAiBusy.value = false
+            }
+        }
     }
 
     /**
@@ -788,33 +913,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
 
                 val plainPrompt = AiUserReportParser.buildPlainUserQuestion(cleanRequest, autoFixOn)
+                val advSettings = repo.aiAdvancedSettings.value
                 val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
                     config = aiCfg,
                     mode = AiAnalysisMode.USER_FRIENDLY_AUTOPILOT,
                     snapshotText = redacted,
                     history = emptyList(),
-                    customQuestion = plainPrompt
+                    customQuestion = plainPrompt,
+                    advanced = advSettings
                 )
 
                 if (aiRes.success) {
-                    // 7. Safe Automatic Execution (when enabled) — only SAFE actions + local DPI rules!
+                    // 7. Authority-aware Autonomous Execution (ADVISORY_ONLY / SAFE_AUTO / FULL_AUTOPILOT!)
                     val autoFixedLog = mutableListOf<String>()
-                    val (safeAutoActions, remainingActions) = AiUserReportParser.extractAllSafeAutoActions(aiRes.content)
+                    val effectiveAuthority = if (!autoFixOn) AiAuthorityLevel.ADVISORY_ONLY else advSettings.authorityLevel
+                    val (autoExecActions, remainingActions) = AiUserReportParser.splitActionsByAuthority(aiRes.content, effectiveAuthority)
                     val pendingActionsList = remainingActions.toMutableList()
                     val pendingRulesList = aiRes.suggestedRules.toMutableList()
 
-                    if (autoFixOn) {
+                    if (effectiveAuthority != AiAuthorityLevel.ADVISORY_ONLY) {
                         _autopilotProgress.value = 0.93f
-                        _fullSweepStatus.value = "AI đang tự động xử lý các lỗi an toàn giúp bạn..."
-                        // Auto-apply local DPI firewall rules cleanly
+                        _fullSweepStatus.value = if (effectiveAuthority == AiAuthorityLevel.FULL_AUTOPILOT) {
+                            "AI Toàn quyền đang tự cấu hình & xử lý lỗi giúp bạn..."
+                        } else {
+                            "AI đang tự động xử lý các lỗi an toàn giúp bạn..."
+                        }
                         for (rule in aiRes.suggestedRules) {
                             repo.addFirewallRule(rule.type, rule.value, "[AI Tự xử lý] ${rule.reason}")
                             autoFixedLog += "Đã tự động bật chặn ${rule.value} (${rule.reason})"
                         }
                         pendingRulesList.clear()
 
-                        // Auto-apply SAFE router actions if target router is available
-                        for (act in safeAutoActions) {
+                        // Auto-backup router config once before FULL_AUTOPILOT mutations when enabled
+                        if (advSettings.autoBackupBeforeRouterWrite && primaryRouter != null && autoExecActions.any { it.target != RouterCommandTarget.LOCAL_DPI_RULE }) {
+                            val hostOnly = primaryRouter.urlOrHost.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+                            val bkCmd = if (primaryRouter.connectorType == RouterConnectorType.OPENWRT_SSH) "uci export" else "/export terse"
+                            runCatching {
+                                val bk = SshClientManager.executeCommand(hostOnly, if (primaryRouter.connectorType == RouterConnectorType.SSH_CLI || primaryRouter.connectorType == RouterConnectorType.OPENWRT_SSH) primaryRouter.port else 22, primaryRouter.username, primaryRouter.password, bkCmd)
+                                bk.getOrNull()?.takeIf { it.isNotBlank() }?.let { content ->
+                                    repo.addConfigBackup(hostOnly, primaryRouter.name, "Auto-Backup trước AI Autopilot", content)
+                                }
+                            }
+                        }
+
+                        for (act in autoExecActions) {
                             if (act.target == RouterCommandTarget.LOCAL_DPI_RULE || primaryRouter != null) {
                                 val execRes = RouterAutomationEngine.executeAction(
                                     cmd = act,
@@ -827,14 +969,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         autoFixedLog += "Đã tự động thực hiện: $friendly"
                                         repo.addRouterExecutionLog(
                                             routerName = primaryRouter?.name ?: "Tường lửa máy",
-                                            commandSummary = "[AI Tự sửa] $friendly",
+                                            commandSummary = "[AI ${effectiveAuthority.labelVi}] $friendly",
                                             success = true,
                                             output = out,
                                             rollbackHint = act.rollbackHint
                                         )
                                     },
                                     onFailure = {
-                                        // If router unreachable/error, move cleanly to pendingActions so user can retry!
                                         pendingActionsList.add(0, act)
                                     }
                                 )
@@ -843,7 +984,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
                     } else {
-                        pendingActionsList.addAll(0, safeAutoActions)
+                        pendingActionsList.addAll(0, autoExecActions)
                     }
 
                     val fallbackStatus = when {
@@ -1264,6 +1405,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 LocalNetworkInfoProvider.readSnapshot(getApplication())
             }
             repo.updateLocalNetwork(snap)
+            if (snap.gatewayIp.isNotBlank() && _browserUrl.value == "http://192.168.1.1") {
+                _browserUrl.value = "http://${snap.gatewayIp}"
+            }
             initDefaultSlaTargets(snap)
             val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
             repo.updateWanTelemetry(updatedWan)

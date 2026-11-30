@@ -47,7 +47,8 @@ fun DeviceDetailScreen(
     deviceIp: String,
     vm: MainViewModel,
     onBack: () -> Unit,
-    onDiagnoseWithAi: (NetworkDevice) -> Unit
+    onDiagnoseWithAi: (NetworkDevice) -> Unit,
+    onOpenInAiBrowser: (String) -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
     val devices by vm.repo.devices.collectAsState()
@@ -120,6 +121,16 @@ fun DeviceDetailScreen(
                     leadingIcon = { Icon(Icons.Rounded.PowerSettingsNew, null, Modifier.size(16.dp)) }
                 )
             }
+            AssistChip(
+                onClick = {
+                    val pPort = device.webAdminPort ?: 80
+                    val scheme = if (pPort == 443 || pPort == 8443 || pPort == 8006 || pPort == 5001) "https" else "http"
+                    val suffix = if (pPort == 80 || pPort == 443) "" else ":$pPort"
+                    onOpenInAiBrowser("$scheme://${device.ip}$suffix")
+                },
+                label = { Text("Trình duyệt AI", fontSize = 12.sp, color = HyperColors.HyperBlue) },
+                leadingIcon = { Icon(Icons.Rounded.Language, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(16.dp)) }
+            )
             AssistChip(
                 onClick = {
                     vm.repo.addFirewallRule(RuleType.BLOCK_IP, device.ip, "Chặn thiết bị ${device.displayName}")

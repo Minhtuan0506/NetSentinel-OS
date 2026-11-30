@@ -13,8 +13,8 @@ android {
         applicationId = "com.lanwan.sentinel"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.7.0-ai-one-tap-autopilot"
+        versionCode = 9
+        versionName = "1.8.0-ai-browser-full-control"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

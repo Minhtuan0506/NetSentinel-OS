@@ -228,6 +228,16 @@ object AiUserReportParser {
             "Chuyển sang máy chủ DNS an toàn & nhanh hơn (${action.payload})"
         RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT ->
             "Khóa cổng mạng rủi ro (${action.payload}) trên tường lửa Router"
+        RouterCommandTarget.MIKROTIK_ISOLATE_WAN ->
+            "Ngắt đường ra Internet cho Camera/IoT (${action.payload}) nhưng vẫn xem nội bộ"
+        RouterCommandTarget.MIKROTIK_QOS_LIMIT ->
+            "Giới hạn tốc độ mạng cho ${action.payload.replace("::", " tối đa ")}"
+        RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD ->
+            "Mở cổng chuyển tiếp (Port Forward) ${action.payload}"
+        RouterCommandTarget.MIKROTIK_WIFI_CONFIG ->
+            "Tối ưu cấu hình Wi-Fi trên Router (${action.payload.replace("::", " • ")})"
+        RouterCommandTarget.MIKROTIK_DHCP_STATIC ->
+            "Cố định địa chỉ IP cho thiết bị (${action.payload.substringBefore("::")})"
         RouterCommandTarget.LOCAL_DPI_RULE ->
             "Chặn kết nối đáng ngờ (${action.payload}) ngay trên máy"
         RouterCommandTarget.MIKROTIK_REST, RouterCommandTarget.SSH_CLI ->
@@ -235,19 +245,27 @@ object AiUserReportParser {
     }
 
     fun stripAllControlTags(text: String): String = text
-        .replace(Regex("""\[(?:STATUS|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD):[^\]]+\]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\[(?:STATUS|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|WEB_ACTION):[^\]]+\]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
 
-    fun extractAllSafeAutoActions(aiText: String): Pair<List<AiRouterAction>, List<AiRouterAction>> {
+    fun splitActionsByAuthority(
+        aiText: String,
+        authority: AiAuthorityLevel
+    ): Pair<List<AiRouterAction>, List<AiRouterAction>> {
         val all = RouterAutomationEngine.extractRouterActions(aiText)
-        val safeAuto = all.filter {
-            it.riskLevel == CommandRiskLevel.SAFE &&
-                (it.target == RouterCommandTarget.LOCAL_DPI_RULE ||
-                    it.target == RouterCommandTarget.MIKROTIK_DISABLE_SERVICE ||
-                    it.target == RouterCommandTarget.MIKROTIK_BLOCK_IP)
+        val nonBlocked = all.filter { it.riskLevel != CommandRiskLevel.BLOCKED }
+        return when (authority) {
+            AiAuthorityLevel.ADVISORY_ONLY -> emptyList<AiRouterAction>() to nonBlocked
+            AiAuthorityLevel.SAFE_AUTO -> {
+                val auto = nonBlocked.filter { it.riskLevel == CommandRiskLevel.SAFE }
+                val confirm = nonBlocked.filter { it !in auto }
+                auto to confirm
+            }
+            AiAuthorityLevel.FULL_AUTOPILOT -> nonBlocked to emptyList()
         }
-        val needsConfirm = all.filter { it !in safeAuto && it.riskLevel != CommandRiskLevel.BLOCKED }
-        return safeAuto to needsConfirm
     }
+
+    fun extractAllSafeAutoActions(aiText: String): Pair<List<AiRouterAction>, List<AiRouterAction>> =
+        splitActionsByAuthority(aiText, AiAuthorityLevel.SAFE_AUTO)
 }

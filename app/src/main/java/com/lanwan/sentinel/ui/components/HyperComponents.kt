@@ -645,9 +645,9 @@ fun HyperSegmentedTabs(
 
 enum class MainNavTab(val label: String, val icon: ImageVector) {
     AI_SOC("Trợ lý AI", Icons.Rounded.AutoAwesome),
-    DASHBOARD("Tổng quan", Icons.Rounded.Dashboard),
+    BROWSER("Trình duyệt", Icons.Rounded.Language),
     DEVICES("Thiết bị", Icons.Rounded.Devices),
-    PACKETS("Bảo vệ", Icons.Rounded.Shield),
+    DASHBOARD("Giám sát", Icons.Rounded.Shield),
     WAN_TOOLS("Cài đặt", Icons.Rounded.Tune)
 }
 
@@ -701,7 +701,7 @@ fun HyperCapsuleBottomBar(
                                     tint = if (selected) HyperColors.HyperBlue else p.textMuted,
                                     modifier = Modifier.size(22.dp)
                                 )
-                                if (tab == MainNavTab.PACKETS && unackedAlerts > 0) {
+                                if (tab == MainNavTab.DASHBOARD && unackedAlerts > 0) {
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)

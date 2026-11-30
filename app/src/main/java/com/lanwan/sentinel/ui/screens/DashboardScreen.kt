@@ -52,7 +52,8 @@ fun DashboardScreen(
     onNavigateTab: (MainNavTab) -> Unit,
     onSelectDevice: (String) -> Unit,
     onInstallApk: (java.io.File) -> Unit,
-    onAnalyzeAlertWithAi: (SecurityAlert) -> Unit
+    onAnalyzeAlertWithAi: (SecurityAlert) -> Unit,
+    onOpenPacketsSubTab: () -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
     val clipboard = LocalClipboardManager.current
@@ -882,7 +883,7 @@ fun DashboardScreen(
             HyperSectionTitle(
                 title = "Cảnh báo An ninh mới nhất (${alerts.size})",
                 actionText = "Xem tất cả",
-                onAction = { onNavigateTab(MainNavTab.PACKETS) }
+                onAction = onOpenPacketsSubTab
             )
         }
 

@@ -195,6 +195,90 @@ object MikroTikApiClient {
         }
     }
 
+    suspend fun isolateHostFromWan(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        srcAddress: String,
+        comment: String
+    ): Result<String> = executeRawApiCommand(
+        host, port, username, password, useTls,
+        listOf(
+            "/ip/firewall/filter/add",
+            "=chain=forward",
+            "=src-address=${srcAddress.trim()}",
+            "=dst-address-type=!local",
+            "=action=drop",
+            "=comment=${comment.ifBlank { "NetSentinel-AI Isolate WAN" }}"
+        )
+    ).map { "Đã cô lập chiều ra WAN cho $srcAddress trên MikroTik $host" }
+
+    suspend fun setSimpleQueueLimit(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        targetIp: String,
+        maxLimit: String,
+        comment: String
+    ): Result<String> = executeRawApiCommand(
+        host, port, username, password, useTls,
+        listOf(
+            "/queue/simple/add",
+            "=name=NetSentinel_QoS_${targetIp.replace(".", "_").replace("/", "_")}",
+            "=target=${targetIp.trim()}",
+            "=max-limit=${maxLimit.trim()}",
+            "=comment=${comment.ifBlank { "NetSentinel-AI QoS" }}"
+        )
+    ).map { "Đã giới hạn băng thông $targetIp = $maxLimit trên MikroTik $host" }
+
+    suspend fun addNatPortForward(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        protocol: String,
+        wanPort: String,
+        lanIp: String,
+        lanPort: String,
+        comment: String
+    ): Result<String> = executeRawApiCommand(
+        host, port, username, password, useTls,
+        listOf(
+            "/ip/firewall/nat/add",
+            "=chain=dstnat",
+            "=protocol=${protocol.lowercase()}",
+            "=dst-port=${wanPort.trim()}",
+            "=action=dst-nat",
+            "=to-addresses=${lanIp.trim()}",
+            "=to-ports=${lanPort.trim()}",
+            "=comment=${comment.ifBlank { "NetSentinel-AI NAT" }}"
+        )
+    ).map { "Đã mở Port Forward $protocol:$wanPort -> $lanIp:$lanPort trên MikroTik $host" }
+
+    suspend fun addStaticDhcpLease(
+        host: String,
+        port: Int = 8728,
+        username: String,
+        password: String,
+        useTls: Boolean = false,
+        ip: String,
+        mac: String,
+        comment: String
+    ): Result<String> = executeRawApiCommand(
+        host, port, username, password, useTls,
+        listOf(
+            "/ip/dhcp-server/lease/add",
+            "=address=${ip.trim()}",
+            "=mac-address=${mac.trim().uppercase()}",
+            "=comment=${comment.ifBlank { "NetSentinel-AI Static Lease" }}"
+        )
+    ).map { "Đã cố định IP $ip cho MAC $mac trên MikroTik $host" }
+
     suspend fun executeRawApiCommand(
         host: String,
         port: Int = 8728,

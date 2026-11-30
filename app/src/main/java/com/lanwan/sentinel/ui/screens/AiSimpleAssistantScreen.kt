@@ -47,7 +47,8 @@ fun AiSimpleAssistantScreen(
     onSelectModeTab: (Int) -> Unit,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onInstallApk: (File) -> Unit,
-    onOpenSettingsTab: () -> Unit
+    onOpenSettingsTab: () -> Unit,
+    onOpenBrowserTab: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
@@ -63,7 +64,8 @@ fun AiSimpleAssistantScreen(
                 vm = vm,
                 onRequestBiometricGate = onRequestBiometricGate,
                 onInstallApk = onInstallApk,
-                onOpenSettingsTab = onOpenSettingsTab
+                onOpenSettingsTab = onOpenSettingsTab,
+                onOpenBrowserTab = onOpenBrowserTab
             )
         } else {
             AiAdvisorScreen(
@@ -80,11 +82,13 @@ private fun SimpleAiAutopilotContent(
     vm: MainViewModel,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onInstallApk: (File) -> Unit,
-    onOpenSettingsTab: () -> Unit
+    onOpenSettingsTab: () -> Unit,
+    onOpenBrowserTab: () -> Unit
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsState()
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
     val finalReport by vm.repo.lastFinalUserReport.collectAsState()
     val devices by vm.repo.devices.collectAsState()
     val wifiScan by vm.repo.wifiScan.collectAsState()
@@ -228,10 +232,10 @@ private fun SimpleAiAutopilotContent(
 
                     Spacer(Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        HyperBadge("$onlineCount thiết bị đang dùng", Color.White, onDarkSurface = true)
-                        HyperBadge("${wifiScan.accessPoints.size} Wi-Fi quanh đây", Color.White, onDarkSurface = true)
+                        HyperBadge("$onlineCount thiết bị", Color.White, onDarkSurface = true)
+                        HyperBadge("${wifiScan.accessPoints.size} Wi-Fi", Color.White, onDarkSurface = true)
                         HyperBadge(
-                            if (aiConfig.isConfigured) "AI sẵn sàng" else "Chưa cài Key",
+                            if (aiConfig.isConfigured) advSettings.authorityLevel.labelVi else "Chưa cài Key",
                             Color.White,
                             onDarkSurface = true
                         )
@@ -372,14 +376,22 @@ private fun SimpleAiAutopilotContent(
                     )
                 }
 
-                if (!aiConfig.isConfigured) {
-                    Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HyperTonalButton(
+                        text = "Trình duyệt Router AI",
+                        icon = Icons.Rounded.Language,
+                        accentColor = HyperColors.HyperBlue,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenBrowserTab
+                    )
                     HyperOutlineButton(
-                        text = "Nhập API Key AI để bật AI thông minh (9r.nobihome.vn)",
-                        icon = Icons.Rounded.Key,
+                        text = if (aiConfig.isConfigured) "Tùy chỉnh AI" else "Cài API Key",
+                        icon = Icons.Rounded.Tune,
                         accentColor = HyperColors.HyperIndigo,
                         compact = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.weight(0.9f),
                         onClick = onOpenSettingsTab
                     )
                 }

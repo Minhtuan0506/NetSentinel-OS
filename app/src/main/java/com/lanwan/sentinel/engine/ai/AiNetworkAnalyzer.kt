@@ -2,6 +2,7 @@ package com.lanwan.sentinel.engine.ai
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
+import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -33,6 +34,7 @@ object AiNetworkAnalyzer {
         val latencyMs: Long = 0L,
         val suggestedRules: List<AiSuggestedRule> = emptyList(),
         val suggestedRouterActions: List<AiRouterAction> = emptyList(),
+        val suggestedWebActions: List<WebDomAction> = emptyList(),
         val error: String? = null
     )
 
@@ -127,39 +129,130 @@ object AiNetworkAnalyzer {
         mode: AiAnalysisMode,
         snapshotText: String,
         history: List<AiMessage> = emptyList(),
-        customQuestion: String = ""
+        customQuestion: String = "",
+        advanced: AiAdvancedSettings = AiAdvancedSettings()
     ): AiCallResult = withContext(Dispatchers.IO) {
         val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
         if (!validation.ok) return@withContext AiCallResult(false, "", error = validation.error)
-        if (config.apiKey.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key trong tab AI SOC -> Cấu hình")
+        if (config.apiKey.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key trong tab Cài đặt -> Tùy chỉnh AI")
         val model = config.selectedModel.ifBlank { config.availableModels.firstOrNull().orEmpty() }
         if (model.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
 
-        val systemPrompt = buildSystemPrompt(mode)
+        val systemPrompt = buildSystemPrompt(mode, advanced)
         val userPrompt = buildString {
             appendLine("=== SNAPSHOT TƯƠNG QUAN LAN / WAN / WI-FI / DPI (ĐÃ ẨN MẬT KHẨU & KEY) ===")
-            appendLine(snapshotText.take(30_000))
+            appendLine(snapshotText.take(32_000))
             if (customQuestion.isNotBlank()) {
                 appendLine()
-                appendLine("=== YÊU CẦU CỤ THỂ CỦA QUẢN TRỊ VIÊN IT ===")
+                appendLine("=== YÊU CẦU CỤ THỂ CỦA NGƯỜI DÙNG / QUẢN TRỊ VIÊN ===")
                 appendLine(customQuestion.trim())
             }
         }
 
-        // Pass recent 4 turns for genuine multi-turn contextual memory
-        val recentTurns = history
-            .filter { it.role == "user" || it.role == "assistant" }
-            .takeLast(4)
-            .map { it.role to it.content.take(1600) }
+        val turnLimit = advanced.historyTurns.coerceIn(0, 16)
+        val recentTurns = if (turnLimit > 0) {
+            history
+                .filter { it.role == "user" || it.role == "assistant" }
+                .takeLast(turnLimit)
+                .map { it.role to it.content.take(1800) }
+        } else emptyList()
 
-        val res = sendChatCompletion(config.baseUrl, config.apiKey, model, systemPrompt, recentTurns, userPrompt)
+        val res = sendChatCompletion(
+            baseUrl = config.baseUrl,
+            apiKey = config.apiKey,
+            model = model,
+            systemPrompt = systemPrompt,
+            history = recentTurns,
+            userPrompt = userPrompt,
+            temperature = advanced.temperature.toDouble().coerceIn(0.0, 1.0),
+            maxTokens = advanced.maxTokens.coerceIn(512, 16384)
+        )
         if (res.success) {
             val rules = extractSuggestedRules(res.content)
             val routerActions = RouterAutomationEngine.extractRouterActions(res.content)
-            res.copy(suggestedRules = rules, suggestedRouterActions = routerActions)
+            val webActions = WebViewAiBridge.extractWebActions(res.content)
+            res.copy(
+                suggestedRules = rules,
+                suggestedRouterActions = routerActions,
+                suggestedWebActions = webActions
+            )
         } else {
             res
         }
+    }
+
+    /**
+     * Live AI Co-Pilot for the Built-in Enterprise Router/Modem/Camera Admin Browser.
+     * Inspects the password-redacted DOM of the open web page + network telemetry and returns
+     * clear instructions plus executable [WEB_ACTION:...] & [ROUTER_CMD:...] directives.
+     */
+    suspend fun analyzeWebAdminPage(
+        config: AiProviderConfig,
+        page: WebPageSnapshot,
+        networkContext: String,
+        userGoal: String,
+        advanced: AiAdvancedSettings = AiAdvancedSettings()
+    ): AiCallResult = withContext(Dispatchers.IO) {
+        val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
+        if (!validation.ok) return@withContext AiCallResult(false, "", error = validation.error)
+        if (config.apiKey.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key AI trong tab Cài đặt")
+        val model = config.selectedModel.ifBlank { config.availableModels.firstOrNull().orEmpty() }
+        if (model.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
+
+        val sysPrompt = buildString {
+            appendLine("Bạn là Trợ lý AI Chuyên gia Cấu hình Giao diện Web Router / Modem / Switch / Camera / NAS (VNPT iGate, Viettel ZTE/Huawei, MikroTik WebFig, TP-Link, DrayTek, UniFi, OpenWrt LuCI, Hikvision, Dahua, Synology, Proxmox) tích hợp trực tiếp trong Trình duyệt nội bộ NetSentinel OS.")
+            appendLine("Trả lời bằng tiếng Việt RÕ RÀNG, DỄ HIỂU, giải thích ngắn gọn trang hiện tại là thiết bị/mục nào, các thông số đang thấy có lỗi/rủi ro gì, và hướng dẫn cách chỉnh tốt nhất.")
+            appendLine("ĐỂ TỰ ĐỘNG ĐIỀN / CHỌN / BẤM TRỰC TIẾP TRÊN TRANG WEB ĐANG MỞ, hãy xuất các thẻ ĐÚNG ĐỊNH DẠNG sau (dùng chính xác selector trong danh sách INPUTS/BUTTONS đã đọc được):")
+            appendLine("  [WEB_ACTION:FILL|<css_selector_hoac_name>|<gia_tri>|<mô tả tiếng Việt dễ hiểu>]")
+            appendLine("  [WEB_ACTION:SELECT|<css_selector_hoac_name>|<gia_tri_hoac_nhan>|<mô tả>]")
+            appendLine("  [WEB_ACTION:TOGGLE|<css_selector_hoac_name>|<true|false>|<mô tả>]")
+            appendLine("  [WEB_ACTION:CLICK|<css_selector_hoac_chu_tren_nut>||<mô tả>]")
+            appendLine("  [WEB_ACTION:NAVIGATE|<url_day_du>||<mô tả>]")
+            appendLine("Nếu tác vụ làm trực tiếp qua API Router tốt hơn, có thể kèm [ROUTER_CMD:...]. TUYỆT ĐỐI không xuất lệnh reset mặc định hay tắt nguồn thiết bị.")
+            if (advanced.customSystemPrompt.isNotBlank()) {
+                appendLine("\nQUY TẮC RIÊNG CỦA NGƯỜI DÙNG: ${advanced.customSystemPrompt.trim()}")
+            }
+        }
+
+        val usrPrompt = buildString {
+            appendLine("=== TRANG WEB ĐANG MỞ TRONG TRÌNH DUYỆT QUẢN TRỊ (ĐÃ ẨN MẬT KHẨU) ===")
+            appendLine("URL: ${page.url}")
+            appendLine("Tiêu đề: ${page.title}")
+            if (page.headings.isNotEmpty()) appendLine("Tiêu đề / Menu: ${page.headings.joinToString(" | ")}")
+            if (page.inputs.isNotEmpty()) {
+                appendLine("Các ô nhập / tùy chọn (INPUTS):")
+                page.inputs.forEach { appendLine("  - $it") }
+            }
+            if (page.buttons.isNotEmpty()) {
+                appendLine("Các nút bấm / liên kết (BUTTONS):")
+                page.buttons.forEach { appendLine("  - $it") }
+            }
+            if (page.visibleText.isNotBlank()) {
+                appendLine("Nội dung hiển thị: ${page.visibleText.take(3000)}")
+            }
+            appendLine("\n=== BỐI CẢNH MẠNG LAN / WI-FI / WAN ===")
+            appendLine(networkContext.take(6000))
+            appendLine("\n=== YÊU CẦU CỦA NGƯỜI DÙNG TRÊN TRANG NÀY ===")
+            appendLine(userGoal.ifBlank { "Đọc trang quản trị hiện tại, nhận diện model thiết bị, chỉ ra các lỗi cấu hình kém an toàn/tối ưu và đề xuất thao tác chỉnh sửa trực tiếp." })
+        }
+
+        val res = sendChatCompletion(
+            baseUrl = config.baseUrl,
+            apiKey = config.apiKey,
+            model = model,
+            systemPrompt = sysPrompt,
+            history = emptyList(),
+            userPrompt = usrPrompt,
+            temperature = advanced.temperature.toDouble().coerceIn(0.0, 1.0),
+            maxTokens = advanced.maxTokens.coerceIn(512, 16384)
+        )
+        if (res.success) {
+            res.copy(
+                suggestedWebActions = WebViewAiBridge.extractWebActions(res.content),
+                suggestedRouterActions = RouterAutomationEngine.extractRouterActions(res.content),
+                suggestedRules = extractSuggestedRules(res.content)
+            )
+        } else res
     }
 
     private fun sendChatCompletion(
@@ -168,14 +261,17 @@ object AiNetworkAnalyzer {
         model: String,
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        userPrompt: String
+        userPrompt: String,
+        temperature: Double = 0.15,
+        maxTokens: Int = 4096
     ): AiCallResult {
         val endpoint = "${SecurityConfigValidator.normalizeBaseUrl(baseUrl)}/chat/completions"
         val t0 = System.nanoTime()
         return try {
             val payload = buildJsonObject {
                 put("model", model)
-                put("temperature", 0.15)
+                put("temperature", temperature)
+                put("max_tokens", maxTokens)
                 putJsonArray("messages") {
                     addJsonObject {
                         put("role", "system")
@@ -294,27 +390,59 @@ object AiNetworkAnalyzer {
         }
     }
 
-    private fun buildSystemPrompt(mode: AiAnalysisMode): String {
+    private fun buildSystemPrompt(
+        mode: AiAnalysisMode,
+        advanced: AiAdvancedSettings = AiAdvancedSettings()
+    ): String {
+        val customPolicyBlock = if (advanced.customSystemPrompt.isNotBlank()) {
+            "\n\nQUY TẮC & CHÍNH SÁCH RIÊNG CỦA CHỦ HỆ THỐNG (ƯU TIÊN TUÂN THỦ):\n${advanced.customSystemPrompt.trim()}"
+        } else ""
+        val depthHint = when (advanced.reasoningDepth) {
+            AiReasoningDepth.FAST -> "Độ sâu: Trả lời gọn súc tích, tập trung đúng điểm chính."
+            AiReasoningDepth.DEEP -> "Độ sâu: Phân tích kỹ nguyên nhân gốc, đối chiếu mọi lớp LAN/Wi-Fi/Router/WAN."
+            AiReasoningDepth.ARCHITECT -> "Độ sâu TỐI ĐA (Principal Architect): Phân tích cực kỳ thấu đáo, đối chiếu chéo mọi tín hiệu, đưa ra phương án cấu hình tối ưu nhất kèm kiểm tra sau triển khai và Rollback chi tiết."
+        }
+        val authorityHint = "Quyền thực thi AI hiện tại: ${advanced.authorityLevel.labelVi} (${advanced.authorityLevel.subtitleVi})."
+
         if (mode == AiAnalysisMode.USER_FRIENDLY_AUTOPILOT) {
-            return AiUserReportParser.buildPlainAutopilotSystemPrompt()
+            return buildString {
+                appendLine(AiUserReportParser.buildPlainAutopilotSystemPrompt())
+                appendLine()
+                appendLine(depthHint)
+                appendLine(authorityHint)
+                appendLine("Ngoài các lệnh Router cơ bản, bạn CŨNG có thể xuất các thẻ nâng cao sau khi cần thiết:")
+                appendLine("  [ROUTER_CMD:MIKROTIK_ISOLATE_WAN|ADD|<ip_camera_hoac_iot>|<mô tả dễ hiểu>|<rollback>]")
+                appendLine("  [ROUTER_CMD:MIKROTIK_QOS_LIMIT|ADD|<ip>::<10M/10M>|<mô tả dễ hiểu>|<rollback>]")
+                appendLine("  [ROUTER_CMD:MIKROTIK_NAT_PORT_FORWARD|ADD|<tcp|udp>:<wanPort>:<lanIp>:<lanPort>|<mô tả>|<rollback>]")
+                appendLine("  [ROUTER_CMD:MIKROTIK_WIFI_CONFIG|SET|<wlan1>::<SSID>::<freq_or_auto>|<mô tả>|<rollback>]")
+                appendLine("  [ROUTER_CMD:MIKROTIK_DHCP_STATIC|ADD|<ip>::<mac>::<ten>|<mô tả>|<rollback>]")
+                append(customPolicyBlock)
+            }
         }
         val baseRules = """
-            Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v1.6.
+            Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v1.8.
+            $depthHint
+            $authorityHint
             Trình bày bằng tiếng Việt kỹ thuật chuẩn xác, sắc bén, có cấu trúc rõ ràng dùng tiêu đề ###, in đậm **...**, gạch đầu dòng và khối lệnh ```...```.
             NGUYÊN TẮC CỐT LÕI:
             - Chỉ kết luận dựa trên bằng chứng đo được thực tế trong Snapshot (IP, MAC, Model, OS, Banner cổng, mDNS/UPnP/ONVIF/SNMP/TLS, RouterOS log, Wi-Fi RF, DPI/DLP). TUYỆT ĐỐI không bịa IP/MAC/Model/lỗ hổng.
             - Luôn nêu rõ: (1) Thiết bị chính xác bị ảnh hưởng (Tên/Model + IP), (2) Bằng chứng lỗi thực tế, (3) Nguyên nhân gốc, (4) Khuyến nghị tốt nhất theo chuẩn doanh nghiệp (Best Practice), (5) Cách Fix từng bước chính xác nhất + lệnh kiểm tra sau khi fix + lệnh Rollback nếu sai.
-            - Để IT Admin bấm DUYỆT 1 CHẠM chặn trên DPI Firewall cục bộ, xuất dòng theo đúng định dạng:
+            - Để áp dụng chặn trên DPI Firewall cục bộ:
               [RULE:BLOCK_IP|<ip_hoac_cidr>|<lý_do>]
               [RULE:BLOCK_DOMAIN|<domain_hoac_wildcard>|<lý_do>]
               [RULE:BLOCK_PORT|<port>|<lý_do>]
-            - Để IT Admin bấm DUYỆT 1 CHẠM CẤU HÌNH TRỰC TIẾP LÊN ROUTER (MikroTik REST/API/SSH hoặc OpenWrt/Linux SSH), xuất dòng theo ĐÚNG định dạng sau (CHỈ xuất lệnh an toàn, KHÔNG xuất lệnh reset/reboot/xóa toàn bộ):
+            - Để AI CẤU HÌNH TRỰC TIẾP LÊN ROUTER (MikroTik REST/API/SSH hoặc OpenWrt/Cisco/Linux SSH — KHÔNG xuất lệnh reset/reboot/xóa toàn bộ):
               [ROUTER_CMD:MIKROTIK_DISABLE_SERVICE|DISABLE|<telnet|ftp|www|api>|<mô_tả>|<lệnh_rollback>]
               [ROUTER_CMD:MIKROTIK_BLOCK_IP|ADD|<ip_hoac_cidr>|<mô_tả>|<lệnh_rollback>]
               [ROUTER_CMD:MIKROTIK_DNS_HARDEN|SET|<1.1.1.1,8.8.8.8>|<mô_tả>|<lệnh_rollback>]
               [ROUTER_CMD:MIKROTIK_FIREWALL_DROP_PORT|ADD|<tcp|udp>:<port>:<input|forward>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_ISOLATE_WAN|ADD|<ip_hoac_subnet>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_QOS_LIMIT|ADD|<ip>::<upload/download VD: 10M/20M>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_NAT_PORT_FORWARD|ADD|<tcp|udp>:<wanPort>:<lanIp>:<lanPort>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_WIFI_CONFIG|SET|<iface>::<ssid>::<freq_or_auto>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:MIKROTIK_DHCP_STATIC|ADD|<ip>::<mac>::<ten>|<mô_tả>|<lệnh_rollback>]
               [ROUTER_CMD:MIKROTIK_REST|<POST|PUT|PATCH>|</rest/...>::<json_body>|<mô_tả>|<lệnh_rollback>]
-              [ROUTER_CMD:SSH_CLI|EXEC|<lệnh_cli_an_toàn>|<mô_tả>|<lệnh_rollback>]
+              [ROUTER_CMD:SSH_CLI|EXEC|<lệnh_cli_an_toàn>|<mô_tả>|<lệnh_rollback>]$customPolicyBlock
         """.trimIndent()
 
         val specific = when (mode) {

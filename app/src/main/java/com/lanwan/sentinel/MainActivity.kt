@@ -243,6 +243,11 @@ private fun NetSentinelRoot(
                 selectedDeviceIp = null
                 aiModeTab = 1
                 currentTab = MainNavTab.AI_SOC
+            },
+            onOpenInAiBrowser = { url ->
+                vm.openInAdminBrowser(url)
+                selectedDeviceIp = null
+                currentTab = MainNavTab.BROWSER
             }
         )
         return
@@ -265,17 +270,17 @@ private fun NetSentinelRoot(
                 HyperIslandHeader(
                     title = when (currentTab) {
                         MainNavTab.AI_SOC -> "NetSentinel AI"
-                        MainNavTab.DASHBOARD -> "Tổng quan Mạng"
+                        MainNavTab.BROWSER -> "Trình duyệt Quản trị AI"
                         MainNavTab.DEVICES -> "Thiết bị & Router"
-                        MainNavTab.PACKETS -> "Bảo vệ & Cảnh báo"
-                        MainNavTab.WAN_TOOLS -> "Cài đặt & Công cụ"
+                        MainNavTab.DASHBOARD -> "Giám sát & Bảo vệ"
+                        MainNavTab.WAN_TOOLS -> "Tùy chỉnh & Công cụ"
                     },
                     subtitle = when (currentTab) {
-                        MainNavTab.AI_SOC -> "AI tự kiểm tra, tìm lỗi & xử lý mạng giúp bạn"
-                        MainNavTab.DASHBOARD -> "Trung tâm giám sát LAN / WAN trực tiếp"
-                        MainNavTab.DEVICES -> "Thiết bị trong mạng • Router • Sóng Wi-Fi"
-                        MainNavTab.PACKETS -> "Tường lửa • Chặn kết nối xấu • Cảnh báo"
-                        MainNavTab.WAN_TOOLS -> "API Key • Cập nhật OTA • Đo mạng • Công cụ IT"
+                        MainNavTab.AI_SOC -> "AI toàn quyền tự kiểm tra, cấu hình & xử lý mạng"
+                        MainNavTab.BROWSER -> "Cấu hình Router • Modem • Camera với Trợ lý AI"
+                        MainNavTab.DEVICES -> "Thiết bị LAN • Router Vault • Sóng Wi-Fi"
+                        MainNavTab.DASHBOARD -> "Tổng quan NOC • Gói tin DPI • Tường lửa & IDS"
+                        MainNavTab.WAN_TOOLS -> "Tùy chỉnh AI • Model • OTA • WAN • Công cụ IT"
                     },
                     vpnActive = vpnRunning,
                     collectorActive = collectorRunning,
@@ -294,29 +299,24 @@ private fun NetSentinelRoot(
                             onSelectModeTab = { aiModeTab = it },
                             onRequestBiometricGate = onRequestBiometric,
                             onInstallApk = { apk -> installDownloadedApk(apk) },
-                            onOpenSettingsTab = { currentTab = MainNavTab.WAN_TOOLS }
+                            onOpenSettingsTab = { currentTab = MainNavTab.WAN_TOOLS },
+                            onOpenBrowserTab = { currentTab = MainNavTab.BROWSER }
                         )
-                        MainNavTab.DASHBOARD -> DashboardScreen(
+                        MainNavTab.BROWSER -> AdminBrowserScreen(
+                            vm = vm,
+                            onRequestBiometricGate = onRequestBiometric
+                        )
+                        MainNavTab.DEVICES -> DevicesScreen(
+                            vm = vm,
+                            onSelectDevice = { ip -> selectedDeviceIp = ip }
+                        )
+                        MainNavTab.DASHBOARD -> MonitorCenterContainer(
                             vm = vm,
                             onToggleVpnRequest = { toggleVpnWithConsent() },
                             onShareFile = { shareExportFile(it) },
                             onNavigateTab = { currentTab = it },
                             onSelectDevice = { ip -> selectedDeviceIp = ip },
                             onInstallApk = { apk -> installDownloadedApk(apk) },
-                            onAnalyzeAlertWithAi = { alert ->
-                                vm.analyzeSpecificAlertWithAi(alert)
-                                aiModeTab = 1
-                                currentTab = MainNavTab.AI_SOC
-                            }
-                        )
-                        MainNavTab.DEVICES -> DevicesScreen(
-                            vm = vm,
-                            onSelectDevice = { ip -> selectedDeviceIp = ip }
-                        )
-                        MainNavTab.PACKETS -> PacketDpiScreen(
-                            vm = vm,
-                            onToggleVpnRequest = { toggleVpnWithConsent() },
-                            onShareFile = { shareExportFile(it) },
                             onAnalyzeAlertWithAi = { alert ->
                                 vm.analyzeSpecificAlertWithAi(alert)
                                 aiModeTab = 1
@@ -345,6 +345,49 @@ private fun NetSentinelRoot(
 }
 
 @Composable
+private fun MonitorCenterContainer(
+    vm: MainViewModel,
+    onToggleVpnRequest: () -> Unit,
+    onShareFile: (String) -> Unit,
+    onNavigateTab: (MainNavTab) -> Unit,
+    onSelectDevice: (String) -> Unit,
+    onInstallApk: (File) -> Unit,
+    onAnalyzeAlertWithAi: (com.lanwan.sentinel.model.SecurityAlert) -> Unit
+) {
+    var subTab by remember { mutableIntStateOf(0) }
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+            HyperSegmentedTabs(
+                tabs = listOf("Tổng quan NOC", "Gói tin • Firewall • IDS"),
+                selectedIndex = subTab,
+                onSelect = { subTab = it }
+            )
+        }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (subTab == 0) {
+                DashboardScreen(
+                    vm = vm,
+                    onToggleVpnRequest = onToggleVpnRequest,
+                    onShareFile = onShareFile,
+                    onNavigateTab = onNavigateTab,
+                    onSelectDevice = onSelectDevice,
+                    onInstallApk = onInstallApk,
+                    onAnalyzeAlertWithAi = onAnalyzeAlertWithAi,
+                    onOpenPacketsSubTab = { subTab = 1 }
+                )
+            } else {
+                PacketDpiScreen(
+                    vm = vm,
+                    onToggleVpnRequest = onToggleVpnRequest,
+                    onShareFile = onShareFile,
+                    onAnalyzeAlertWithAi = onAnalyzeAlertWithAi
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingsAndToolsContainer(
     vm: MainViewModel,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
@@ -355,7 +398,7 @@ private fun SettingsAndToolsContainer(
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
             HyperSegmentedTabs(
-                tabs = listOf("Cài đặt AI • OTA", "WAN / Tốc độ", "Công cụ IT"),
+                tabs = listOf("Tùy chỉnh AI & App", "WAN / Tốc độ", "Công cụ IT"),
                 selectedIndex = subTab,
                 onSelect = { subTab = it }
             )

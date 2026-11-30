@@ -244,6 +244,108 @@ object MikroTikRestClient {
             .map { "Đã thêm rule DROP $safeProto/$dstPort (chain=$safeChain) trên MikroTik Firewall!" }
     }
 
+    suspend fun isolateHostFromWan(
+        baseUrl: String,
+        username: String,
+        password: String,
+        srcAddress: String,
+        comment: String,
+        allowSelfSignedLan: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("chain", "forward")
+            put("src-address", srcAddress.trim())
+            put("dst-address-type", "!local")
+            put("action", "drop")
+            put("comment", comment.ifBlank { "NetSentinel-AI Isolate WAN $srcAddress" })
+        }.toString()
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan)
+            .map { "Đã cô lập chiều ra Internet cho $srcAddress trên MikroTik (vẫn truy cập LAN bình thường)!" }
+    }
+
+    suspend fun setSimpleQueueLimit(
+        baseUrl: String,
+        username: String,
+        password: String,
+        targetIp: String,
+        maxLimit: String,
+        comment: String,
+        allowSelfSignedLan: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("name", "NetSentinel_QoS_${targetIp.replace(".", "_").replace("/", "_")}")
+            put("target", targetIp.trim())
+            put("max-limit", maxLimit.trim())
+            put("comment", comment.ifBlank { "NetSentinel-AI QoS Limit" })
+        }.toString()
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/queue/simple", body, allowSelfSignedLan)
+            .map { "Đã giới hạn băng thông $targetIp ở mức $maxLimit trên MikroTik!" }
+    }
+
+    suspend fun addNatPortForward(
+        baseUrl: String,
+        username: String,
+        password: String,
+        protocol: String,
+        wanPort: String,
+        lanIp: String,
+        lanPort: String,
+        comment: String,
+        allowSelfSignedLan: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
+        val body = JSONObject().apply {
+            put("chain", "dstnat")
+            put("protocol", safeProto)
+            put("dst-port", wanPort.trim())
+            put("action", "dst-nat")
+            put("to-addresses", lanIp.trim())
+            put("to-ports", lanPort.trim())
+            put("comment", comment.ifBlank { "NetSentinel-AI PortForward $safeProto/$wanPort -> $lanIp:$lanPort" })
+        }.toString()
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/nat", body, allowSelfSignedLan)
+            .map { "Đã mở NAT Port Forward $safeProto:$wanPort -> $lanIp:$lanPort trên MikroTik!" }
+    }
+
+    suspend fun addStaticDhcpLease(
+        baseUrl: String,
+        username: String,
+        password: String,
+        ip: String,
+        mac: String,
+        comment: String,
+        allowSelfSignedLan: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("address", ip.trim())
+            put("mac-address", mac.trim().uppercase())
+            put("comment", comment.ifBlank { "NetSentinel-AI Static Lease" })
+        }.toString()
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/dhcp-server/lease", body, allowSelfSignedLan)
+            .map { "Đã cố định IP $ip cho MAC $mac trên DHCP Server MikroTik!" }
+    }
+
+    suspend fun configureWifiBasic(
+        baseUrl: String,
+        username: String,
+        password: String,
+        ifaceName: String,
+        ssid: String,
+        channelFreq: String,
+        allowSelfSignedLan: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val patch = JSONObject().apply {
+            if (ssid.isNotBlank()) put("ssid", ssid.trim())
+            if (channelFreq.isNotBlank() && !channelFreq.equals("auto", true)) put("frequency", channelFreq.trim())
+        }.toString()
+        val path = "/rest/interface/wireless/${ifaceName.trim()}"
+        executeRestWrite(baseUrl, username, password, "PATCH", path, patch, allowSelfSignedLan)
+            .recoverCatching {
+                executeRestWrite(baseUrl, username, password, "PATCH", "/rest/interface/wifi/${ifaceName.trim()}", patch, allowSelfSignedLan).getOrThrow()
+            }
+            .map { "Đã cập nhật Wi-Fi '$ifaceName' (SSID=${ssid.ifBlank { "giữ nguyên" }}, kênh/tần số=${channelFreq.ifBlank { "auto" }}) trên MikroTik!" }
+    }
+
     suspend fun executeRestWrite(
         baseUrl: String,
         username: String,

@@ -20,12 +20,15 @@ import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
 import com.lanwan.sentinel.engine.mgmt.TelemetryParsers
 import com.lanwan.sentinel.engine.mgmt.WakeOnLanSender
+import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
 import com.lanwan.sentinel.engine.vps.OtaUpdater
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
+import com.lanwan.sentinel.model.AiAuthorityLevel
 import com.lanwan.sentinel.model.AiAutoObserverConfig
 import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.WebDomActionType
 import com.lanwan.sentinel.model.AlertCategory
 import com.lanwan.sentinel.model.AlertSeverity
 import com.lanwan.sentinel.model.CommandRiskLevel
@@ -830,5 +833,71 @@ class ProtocolAndSecurityEnginesTest {
         assertFalse(report.technicalReport.contains("[STATUS:"))
         assertFalse(report.technicalReport.contains("[ISSUE:"))
         assertFalse(report.technicalReport.contains("[ROUTER_CMD:"))
+    }
+
+    @Test
+    fun webViewAiBridgeDomParsingActionsAndJsSafety() {
+        // 1. Double-encoded WebView.evaluateJavascript JSON parsing (including password redaction check)
+        val innerJson = """{"url":"http://192.168.1.1/wlan.htm","title":"VNPT iGate GW040","headings":["Wireless 2.4G","Security"],"inputs":["#ssid | type=text | label=SSID | val=CorpWiFi","#pass | type=password | label=Key | val=***REDACTED***"],"buttons":["#btnSave => Apply"],"visibleText":"Wireless settings page"}"""
+        val doubleEncoded = "\"${innerJson.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        val snap = WebViewAiBridge.parseDomSnapshotJson(doubleEncoded)
+        assertEquals("http://192.168.1.1/wlan.htm", snap.url)
+        assertEquals("VNPT iGate GW040", snap.title)
+        assertEquals(2, snap.inputs.size)
+        assertTrue(snap.inputs[1].contains("***REDACTED***"))
+        assertEquals(1, snap.buttons.size)
+
+        // 2. [WEB_ACTION:...] directive extraction & JS generation
+        val aiText = """
+            Trang hiện tại là VNPT iGate GW040.
+            [WEB_ACTION:FILL|#dns1|1.1.1.1|Điền DNS Cloudflare 1.1.1.1]
+            [WEB_ACTION:SELECT|#wifi_ch|11|Chọn kênh Wi-Fi 11 ít nhiễu]
+            [WEB_ACTION:TOGGLE|#wps_en|false|Tắt WPS bảo mật]
+            [WEB_ACTION:CLICK|#btnSave||Bấm nút Apply lưu cấu hình]
+        """.trimIndent()
+        val webActs = WebViewAiBridge.extractWebActions(aiText)
+        assertEquals(4, webActs.size)
+        assertEquals(WebDomActionType.FILL, webActs[0].type)
+        assertEquals("1.1.1.1", webActs[0].value)
+        assertEquals(WebDomActionType.TOGGLE, webActs[2].type)
+        assertEquals("false", webActs[2].value)
+        assertEquals(WebDomActionType.CLICK, webActs[3].type)
+
+        val jsFill = WebViewAiBridge.buildActionExecutionJs(webActs[0])
+        assertTrue(jsFill.contains("#dns1"))
+        assertTrue(jsFill.contains("1.1.1.1"))
+        assertFalse(AiUserReportParser.stripAllControlTags(aiText).contains("[WEB_ACTION:"))
+    }
+
+    @Test
+    fun fullAuthorityRouterConfigActionsQosIsolateNatWifiDhcp() {
+        val aiCmds = """
+            [ROUTER_CMD:MIKROTIK_ISOLATE_WAN|ADD|192.168.1.64|Cô lập Camera kho không cho ra Internet|/ip firewall filter remove [find comment~"Isolate"]]
+            [ROUTER_CMD:MIKROTIK_QOS_LIMIT|ADD|192.168.1.88::5M/10M|Giới hạn băng thông máy tải nặng|/queue simple remove [find comment~"QoS"]]
+            [ROUTER_CMD:MIKROTIK_NAT_PORT_FORWARD|ADD|tcp:8443:192.168.1.10:443|Mở cổng HTTPS nội bộ|/ip firewall nat remove [find comment~"NAT"]]
+            [ROUTER_CMD:MIKROTIK_WIFI_CONFIG|SET|wlan1::Corp-5G::5180|Tối ưu kênh 5GHz|/interface wireless set wlan1 frequency=auto]
+            [ROUTER_CMD:MIKROTIK_DHCP_STATIC|ADD|192.168.1.64::44:19:B6:11:22:33::CAM-KHO|Cố định IP Camera|/ip dhcp-server lease remove [find address=192.168.1.64]]
+            [ROUTER_CMD:SSH_CLI|EXEC|/system reset-configuration|Cấm tuyệt đối|Không có]
+        """.trimIndent()
+
+        val parsed = RouterAutomationEngine.extractRouterActions(aiCmds)
+        assertEquals(6, parsed.size)
+        assertEquals(1, parsed.count { it.riskLevel == CommandRiskLevel.BLOCKED })
+
+        // ADVISORY_ONLY: 0 auto, 5 confirm (blocked excluded)
+        val (advAuto, advConfirm) = AiUserReportParser.splitActionsByAuthority(aiCmds, AiAuthorityLevel.ADVISORY_ONLY)
+        assertEquals(0, advAuto.size)
+        assertEquals(5, advConfirm.size)
+
+        // SAFE_AUTO: 3 SAFE (Isolate WAN, QoS, DHCP Static) auto; 2 MODERATE (NAT, Wi-Fi) confirm
+        val (safeAuto, safeConfirm) = AiUserReportParser.splitActionsByAuthority(aiCmds, AiAuthorityLevel.SAFE_AUTO)
+        assertEquals(3, safeAuto.size)
+        assertEquals(2, safeConfirm.size)
+
+        // FULL_AUTOPILOT: all 5 non-blocked auto; destructive reset STILL strictly blocked!
+        val (fullAuto, fullConfirm) = AiUserReportParser.splitActionsByAuthority(aiCmds, AiAuthorityLevel.FULL_AUTOPILOT)
+        assertEquals(5, fullAuto.size)
+        assertEquals(0, fullConfirm.size)
+        assertTrue(fullAuto.none { it.riskLevel == CommandRiskLevel.BLOCKED })
     }
 }
