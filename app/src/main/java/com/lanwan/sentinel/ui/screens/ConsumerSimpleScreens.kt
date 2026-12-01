@@ -7,9 +7,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -47,16 +49,31 @@ enum class ConsumerNavTab(val label: String, val icon: ImageVector) {
 }
 
 /**
- * Calm, zero-jargon top header for everyday non-technical users.
- * Offers an instant 1-tap switch to IT Pro Mode whenever an IT engineer wants full 5-tab NOC tools.
+ * Ultra-clean, zero-jargon top header for everyday users.
+ * Shows current Wi-Fi / network name quietly (tappable to switch saved networks if >1 exist)
+ * plus a single subtle pill to enter IT Pro mode.
  */
 @Composable
 fun ConsumerTopHeader(
+    vm: MainViewModel,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onSwitchToItPro: () -> Unit
 ) {
     val p = LocalHyperPalette.current
+    val localNet by vm.repo.localNetwork.collectAsState()
+    val profiles by vm.repo.networkProfiles.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
+    var showNetworkPicker by remember { mutableStateOf(false) }
+
+    val activeProfile = remember(profiles, activeProfileId) { profiles.firstOrNull { it.id == activeProfileId } }
+    val friendlyNetName = when {
+        localNet.wifiSsid.isNotBlank() && !localNet.wifiSsid.equals("<unknown ssid>", true) -> "Wi-Fi: ${localNet.wifiSsid}"
+        activeProfile != null && activeProfile.name.isNotBlank() -> activeProfile.name
+        localNet.isConnected -> if (localNet.transportType.equals("CELLULAR", true)) "Đang dùng 4G / 5G" else "Đã kết nối mạng"
+        else -> "Chưa kết nối Wi-Fi"
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -64,7 +81,13 @@ fun ConsumerTopHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(Modifier.weight(1f)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(enabled = profiles.size > 1) { showNetworkPicker = true }
+                .padding(vertical = 2.dp)
+        ) {
             Text(
                 text = "NetSentinel",
                 color = p.textPrimary,
@@ -72,13 +95,24 @@ fun ConsumerTopHeader(
                 fontSize = 21.sp,
                 maxLines = 1
             )
-            Text(
-                text = "Trợ lý kiểm tra & bảo vệ Wi-Fi đơn giản",
-                color = p.textSecondary,
-                fontSize = 11.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (localNet.isConnected) HyperColors.HyperEmerald else p.textMuted)
+                )
+                Text(
+                    text = friendlyNetName,
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (profiles.size > 1) {
+                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(14.dp))
+                }
+            }
         }
         Spacer(Modifier.width(8.dp))
         Row(
@@ -119,6 +153,50 @@ fun ConsumerTopHeader(
                 )
             }
         }
+    }
+
+    if (showNetworkPicker) {
+        AlertDialog(
+            onDismissRequest = { showNetworkPicker = false },
+            title = { Text("Chọn mạng đã lưu") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    profiles.forEach { prof ->
+                        val active = prof.id == activeProfileId
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (active) HyperColors.HyperBlue.copy(alpha = 0.14f) else p.surfaceSubtle,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    vm.switchNetworkProfile(prof.id)
+                                    showNetworkPicker = false
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = prof.name,
+                                    color = if (active) HyperColors.HyperBlue else p.textPrimary,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 13.5.sp
+                                )
+                                if (active) {
+                                    Icon(Icons.Rounded.Check, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showNetworkPicker = false }) { Text("Đóng") }
+            }
+        )
     }
 }
 
@@ -205,9 +283,11 @@ fun ConsumerBottomBar(
 }
 
 /**
- * TAB 1 (Consumer Simple Mode):
- * 1 traffic-light hero, 4 everyday indicators, 1 big "Kiểm tra & Tối ưu mạng ngay" button,
- * and a crystal-clear plain-Vietnamese AI answer card (technical dossier tucked neatly away).
+ * TAB 1 (Consumer Simple Mode — Ultra-Minimalist v2.4):
+ * Strictly 3 clean, calm everyday blocks — zero clutter, zero tech jargon:
+ *   1) One clear Health Hero + 1 big button "Kiểm tra & Sửa mạng giúp tôi"
+ *   2) One compact 3-column summary row (Wi-Fi / Thiết bị / Tốc độ)
+ *   3) Plain-Vietnamese AI Answer Card (when available) + simple 1-line ask bar
  */
 @Composable
 fun ConsumerHomeScreen(
@@ -223,15 +303,14 @@ fun ConsumerHomeScreen(
     val wan by vm.repo.wanTelemetry.collectAsState()
     val devices by vm.repo.devices.collectAsState()
     val wifiScan by vm.repo.wifiScan.collectAsState()
+    val meshReport by vm.repo.lastMeshReport.collectAsState()
     val correlation by vm.repo.correlationReport.collectAsState()
     val forensics by vm.repo.lastForensicsReport.collectAsState()
     val finalReport by vm.repo.lastFinalUserReport.collectAsState()
     val aiConfig by vm.repo.aiConfig.collectAsState()
-    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
     val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
     val fullSweepBusy by vm.fullSweepBusy.collectAsState()
-    val fullSweepStatus by vm.fullSweepStatus.collectAsState()
     val autopilotProgress by vm.autopilotProgress.collectAsState()
     val routerActionBusy by vm.routerActionBusy.collectAsState()
     val speedTestBusy by vm.speedTestBusy.collectAsState()
@@ -243,102 +322,70 @@ fun ConsumerHomeScreen(
     var showTechDetails by remember { mutableStateOf(false) }
 
     val onlineCount = devices.count { it.isOnline }
-    val strangers = remember(devices) { devices.filter { it.isOnline && !it.isTrusted } }
-    val strangerCount = strangers.size
+    val strangerCount = devices.count { it.isOnline && !it.isTrusted }
     val healthScore = remember(devices, wifiScan, correlation, finalReport) {
         finalReport?.overallScore ?: minOf(vm.repo.computeSecurityScore(), correlation.healthScore).coerceIn(0, 100)
     }
     val animatedScoreSweep by animateFloatAsState(
         targetValue = 270f * (healthScore / 100f),
-        animationSpec = tween(750),
+        animationSpec = tween(700),
         label = "consumerScoreArc"
     )
-    val hasMatchingRouter = remember(vm.repo.routers.collectAsState().value, localNet, vm.repo.activeProfileId.collectAsState().value) {
+    val routers by vm.repo.routers.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
+    val hasMatchingRouter = remember(routers, localNet, activeProfileId) {
         vm.repo.findMatchingRouterForCurrentNetwork() != null
     }
 
-    // Plain-language 4-pillar health & progress bars (ZERO jargon!)
-    val wifiHealthLabel = when {
+    val wifiShortLabel = when {
         !localNet.isConnected -> "Chưa bật"
-        localNet.transportType.equals("CELLULAR", true) -> "Đang dùng 4G/5G"
-        (forensics?.wifiCongestionScore ?: 0) >= 60 -> "Sóng bị nhiễu"
-        localNet.rssiDbm in -120..-76 -> "Sóng hơi yếu"
+        localNet.transportType.equals("CELLULAR", true) -> "4G / 5G"
+        meshReport?.isMeshDetected == true -> "Mesh ${meshReport!!.nodeCount} cục"
+        (forensics?.wifiCongestionScore ?: 0) >= 60 -> "Hơi nhiễu"
+        localNet.rssiDbm in -120..-76 -> "Sóng yếu"
         else -> "Sóng khỏe"
     }
-    val wifiScoreRatio = when {
-        !localNet.isConnected -> 0.10f
-        localNet.transportType.equals("CELLULAR", true) -> 0.82f
-        (forensics?.wifiCongestionScore ?: 0) > 0 -> (1f - (forensics!!.wifiCongestionScore / 100f)).coerceIn(0.18f, 0.96f)
-        localNet.rssiDbm in -120..-76 -> 0.48f
-        else -> 0.92f
-    }
-    val wifiHealthColor = when (wifiHealthLabel) {
-        "Sóng bị nhiễu", "Sóng hơi yếu" -> HyperColors.HyperAmber
-        "Chưa bật" -> p.textMuted
+    val wifiShortColor = when {
+        !localNet.isConnected -> p.textMuted
+        wifiShortLabel == "Hơi nhiễu" || wifiShortLabel == "Sóng yếu" -> HyperColors.HyperAmber
         else -> HyperColors.HyperEmerald
     }
-
-    val speedHealthLabel = when (forensics?.bottleneckOrigin) {
-        BottleneckOrigin.WAN_OFFLINE -> "Mất Internet"
-        BottleneckOrigin.WIFI_LOCAL_BOTTLENECK -> "Chậm tại Wi-Fi"
-        BottleneckOrigin.ISP_WAN_BOTTLENECK -> "Chậm nhà mạng"
-        BottleneckOrigin.DNS_BOTTLENECK -> "DNS bị chậm"
-        BottleneckOrigin.HEALTHY -> if (forensics?.bufferbloatDeltaMs ?: 0.0 >= 50.0) "Lag khi tải nặng" else "Nhanh & ổn định"
-        null -> if (localNet.isConnected) "Chưa đo sâu" else "Ngoại tuyến"
+    val speedShortLabel = when {
+        speedTestBusy -> "Đang đo..."
+        wan.downloadMbps > 0.0 -> "${String.format(Locale.US, "%.0f", wan.downloadMbps)} Mbps"
+        forensics?.bottleneckOrigin == BottleneckOrigin.WAN_OFFLINE -> "Mất mạng"
+        forensics?.bottleneckOrigin == BottleneckOrigin.HEALTHY -> "Ổn định"
+        else -> "Đo tốc độ"
     }
-    val speedScoreRatio = when (forensics?.bottleneckOrigin) {
-        BottleneckOrigin.WAN_OFFLINE -> 0.08f
-        BottleneckOrigin.WIFI_LOCAL_BOTTLENECK, BottleneckOrigin.ISP_WAN_BOTTLENECK -> 0.42f
-        BottleneckOrigin.DNS_BOTTLENECK -> 0.56f
-        BottleneckOrigin.HEALTHY -> if ((forensics?.bufferbloatDeltaMs ?: 0.0) >= 50.0) 0.65f else 0.94f
-        null -> if (localNet.isConnected) 0.60f else 0.10f
-    }
-    val speedHealthColor = when {
+    val speedShortColor = when {
         forensics?.bottleneckOrigin == BottleneckOrigin.WAN_OFFLINE -> HyperColors.HyperCrimson
-        speedHealthLabel.startsWith("Chậm") || speedHealthLabel.startsWith("DNS") || speedHealthLabel.startsWith("Lag") -> HyperColors.HyperAmber
-        forensics?.bottleneckOrigin == BottleneckOrigin.HEALTHY -> HyperColors.HyperEmerald
-        else -> HyperColors.HyperBlue
-    }
-
-    val secFaultsCount = (forensics?.hiddenFaults?.size ?: 0) + strangerCount
-    val secHealthLabel = when {
-        strangerCount > 0 -> "Có $strangerCount máy lạ"
-        secFaultsCount > 0 -> "$secFaultsCount điểm cần khóa"
-        finalReport != null || forensics != null -> "An toàn"
-        else -> "Chưa kiểm tra"
-    }
-    val secScoreRatio = when {
-        strangerCount > 0 -> 0.30f
-        secFaultsCount > 0 -> (1f - secFaultsCount * 0.14f).coerceIn(0.28f, 0.78f)
-        finalReport != null || forensics != null -> 0.95f
-        else -> 0.62f
-    }
-    val secHealthColor = when {
-        strangerCount > 0 -> HyperColors.HyperCrimson
-        secFaultsCount > 0 -> HyperColors.HyperAmber
-        finalReport != null || forensics != null -> HyperColors.HyperEmerald
+        wan.downloadMbps > 0.0 || forensics?.bottleneckOrigin == BottleneckOrigin.HEALTHY -> HyperColors.HyperEmerald
         else -> HyperColors.HyperBlue
     }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // OTA Update Banner (simple 1-tap)
+        // Optional compact OTA Update strip
         otaUpdate?.let { upd ->
             item {
-                HyperCard(padding = 14.dp) {
+                HyperCard(padding = 12.dp, cornerRadius = 20.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            HyperBadge("Có bản nâng cấp mới v${upd.versionName}", HyperColors.HyperBlue)
-                            Spacer(Modifier.height(4.dp))
-                            Text("Bấm Cập nhật để nhận phiên bản thông minh và ổn định hơn.", color = p.textSecondary, fontSize = 12.sp)
-                        }
+                        Text(
+                            text = "Có bản cập nhật mới v${upd.versionName}",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         Spacer(Modifier.width(8.dp))
                         HyperPrimaryButton(
                             text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật",
@@ -349,9 +396,9 @@ fun ConsumerHomeScreen(
                         )
                     }
                     if (otaBusy) {
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(6.dp))
                         LinearProgressIndicator(
-                            progress = { otaProgress },
+                            progress = { otaProgress.coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50))
                         )
                     }
@@ -359,48 +406,60 @@ fun ConsumerHomeScreen(
             }
         }
 
-        // Plain-language Auto-Profile Switch Notice
+        // Optional 1-line network switch notice
         networkSwitchNotice?.let { sw ->
             item {
-                HyperCard(padding = 14.dp) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+                    border = BorderStroke(1.dp, HyperColors.HyperEmerald.copy(alpha = 0.28f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        HyperBadge("Đã tự chuyển sang mạng mới", HyperColors.HyperEmerald)
+                        Text(
+                            text = "Đã chuyển sang mạng: ${sw.profileName.ifBlank { sw.currentLabel }}",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         TextButton(onClick = { vm.repo.dismissNetworkSwitchNotice() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                            Text("Đóng", fontSize = 11.5.sp)
+                            Text("OK", fontSize = 12.sp)
                         }
                     }
-                    Text(
-                        text = sw.profileName.ifBlank { sw.currentLabel },
-                        color = p.textPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
-                    Text(
-                        text = if (sw.restoredFromCache) {
-                            "Ứng dụng đã tự nhận ra mạng quen này và tách sạch dữ liệu của mạng trước đó."
-                        } else {
-                            "Ứng dụng đã tự tạo hồ sơ mới trắng sạch cho mạng này để không bị lẫn thiết bị cũ."
-                        },
-                        color = p.textSecondary,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
                 }
             }
         }
 
-        // 1. Flagship Animated Score Gauge Hero Card + 1 Big Hero CTA Button + 4-Step Live Checklist
+        // BLOCK 1: ONE CALM HERO CARD + ONE BIG BUTTON
         item {
-            val heroBrush = when (finalReport?.status) {
-                SimpleHealthStatus.NGUY_HIEM -> Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFF991B1B)))
-                SimpleHealthStatus.CAN_CHU_Y -> Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
-                SimpleHealthStatus.AN_TOAN -> Brush.linearGradient(listOf(Color(0xFF059669), Color(0xFF047857)))
-                null -> Brush.linearGradient(listOf(Color(0xFF0A66FF), Color(0xFF1D4ED8), Color(0xFF4338CA)))
+            val heroBrush = when {
+                !localNet.isConnected -> Brush.linearGradient(listOf(Color(0xFF475569), Color(0xFF334155)))
+                finalReport?.status == SimpleHealthStatus.NGUY_HIEM || strangerCount > 0 && healthScore < 60 ->
+                    Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFF991B1B)))
+                finalReport?.status == SimpleHealthStatus.CAN_CHU_Y || strangerCount > 0 ->
+                    Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
+                finalReport?.status == SimpleHealthStatus.AN_TOAN ->
+                    Brush.linearGradient(listOf(Color(0xFF059669), Color(0xFF047857)))
+                else -> Brush.linearGradient(listOf(Color(0xFF0A66FF), Color(0xFF2563EB)))
+            }
+            val heroTitle = when {
+                !localNet.isConnected -> "Chưa kết nối Wi-Fi"
+                finalReport != null -> finalReport!!.status.labelVi
+                strangerCount > 0 -> "Phát hiện $strangerCount thiết bị lạ"
+                else -> "Mạng nhà bạn hôm nay thế nào?"
+            }
+            val heroSub = when {
+                !localNet.isConnected -> "Bật Wi-Fi để AI kiểm tra giúp bạn."
+                finalReport != null -> finalReport!!.headline
+                strangerCount > 0 -> "Bấm nút bên dưới để AI kiểm tra máy lạ và xử lý giúp bạn."
+                else -> "Chỉ cần bấm 1 nút, AI sẽ tự kiểm tra Wi-Fi, TV, Camera và sửa lỗi gọn gàng."
             }
 
             Surface(
@@ -412,87 +471,71 @@ fun ConsumerHomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(heroBrush)
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier.size(82.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                drawArc(
-                                    color = Color.White.copy(alpha = 0.24f),
-                                    startAngle = 135f,
-                                    sweepAngle = 270f,
-                                    useCenter = false,
-                                    style = Stroke(width = 14f, cap = StrokeCap.Round)
-                                )
-                                drawArc(
-                                    color = Color.White,
-                                    startAngle = 135f,
-                                    sweepAngle = animatedScoreSweep,
-                                    useCenter = false,
-                                    style = Stroke(width = 14f, cap = StrokeCap.Round)
-                                )
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = "$healthScore",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 24.sp
-                                )
-                                Text(
-                                    text = "ĐIỂM",
-                                    color = Color.White.copy(alpha = 0.85f),
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 9.5.sp
-                                )
-                            }
+                    Box(modifier = Modifier.size(96.dp), contentAlignment = Alignment.Center) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawArc(
+                                color = Color.White.copy(alpha = 0.24f),
+                                startAngle = 135f,
+                                sweepAngle = 270f,
+                                useCenter = false,
+                                style = Stroke(width = 16f, cap = StrokeCap.Round)
+                            )
+                            drawArc(
+                                color = Color.White,
+                                startAngle = 135f,
+                                sweepAngle = animatedScoreSweep,
+                                useCenter = false,
+                                style = Stroke(width = 16f, cap = StrokeCap.Round)
+                            )
                         }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
-                                text = finalReport?.status?.labelVi ?: "Chào bạn! Mạng hôm nay thế nào?",
+                                text = "$healthScore",
                                 color = Color.White,
                                 fontWeight = FontWeight.ExtraBold,
-                                fontSize = 17.5.sp,
-                                maxLines = 2
+                                fontSize = 30.sp
                             )
                             Text(
-                                text = finalReport?.headline?.ifBlank { null }
-                                    ?: "Bấm 1 nút bên dưới, AI sẽ dò toàn bộ Wi-Fi, đo độ mượt, tìm máy lạ và xử lý gọn cho bạn.",
-                                color = Color.White.copy(alpha = 0.92f),
-                                fontSize = 12.5.sp,
-                                lineHeight = 17.sp,
-                                maxLines = 3
+                                text = "ĐIỂM",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if ((finalReport?.rootCauseConfidencePct ?: 0) > 0) {
-                                    HyperBadge("Độ chắc chắn ${finalReport!!.rootCauseConfidencePct}%", Color.White, onDarkSurface = true)
-                                }
-                                if (forensics?.bufferbloatGrade?.isNotBlank() == true) {
-                                    HyperBadge("Độ mượt ${forensics!!.bufferbloatGrade}", Color.White, onDarkSurface = true)
-                                }
-                            }
                         }
                     }
 
-                    // ONE BIG HERO BUTTON
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = heroTitle,
+                            color = Color.White,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 19.sp,
+                            maxLines = 2
+                        )
+                        Text(
+                            text = heroSub,
+                            color = Color.White.copy(alpha = 0.90f),
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            maxLines = 3
+                        )
+                    }
+
                     Button(
                         onClick = {
-                            vm.runAiAutopilotRequest("Kiểm tra sâu toàn bộ Wi-Fi, tốc độ đường truyền, cục phát và thiết bị lạ, giải thích nguyên nhân thật dễ hiểu và sửa giúp mình")
+                            vm.runAiAutopilotRequest("Kiểm tra toàn bộ Wi-Fi, hệ thống Mesh, Smart TV, Camera, tốc độ mạng và máy lạ; giải thích cực kỳ dễ hiểu và tự sửa lỗi an toàn giúp tôi")
                         },
                         enabled = !fullSweepBusy,
-                        modifier = Modifier.fillMaxWidth().height(54.dp),
+                        modifier = Modifier.fillMaxWidth().height(56.dp),
                         shape = RoundedCornerShape(18.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Color.White,
                             contentColor = Color(0xFF0A3D91),
-                            disabledContainerColor = Color.White.copy(alpha = 0.76f),
+                            disabledContainerColor = Color.White.copy(alpha = 0.78f),
                             disabledContentColor = Color(0xFF0A3D91)
                         ),
                         elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
@@ -500,191 +543,67 @@ fun ConsumerHomeScreen(
                         Icon(
                             imageVector = if (fullSweepBusy) Icons.Rounded.Sync else Icons.Rounded.AutoAwesome,
                             contentDescription = null,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(21.dp)
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (fullSweepBusy) "AI đang điều tra 3 vòng..." else "Kiểm tra & Tối ưu mạng ngay",
+                            text = if (fullSweepBusy) "Đang kiểm tra mạng..." else "Kiểm tra & Sửa mạng giúp tôi",
                             fontWeight = FontWeight.ExtraBold,
-                            fontSize = 14.5.sp
+                            fontSize = 15.sp
                         )
                     }
 
                     if (fullSweepBusy) {
-                        val stepIdx = when {
-                            autopilotProgress < 0.58f -> 0
-                            autopilotProgress < 0.78f -> 1
-                            autopilotProgress < 0.93f -> 2
-                            else -> 3
+                        val stepText = when {
+                            autopilotProgress < 0.65f -> "Bước 1/3: Đang kiểm tra Wi-Fi và tất cả thiết bị trong nhà..."
+                            autopilotProgress < 0.90f -> "Bước 2/3: AI đang tìm nguyên nhân và xử lý giúp bạn..."
+                            else -> "Bước 3/3: Đang kiểm tra lại cho chắc chắn..."
                         }
-                        val steps = listOf(
-                            "1. Tìm thiết bị & quét sóng Wi-Fi",
-                            "2. Đo độ trễ, Bufferbloat, DNS & cục phát",
-                            "3. AI điều tra 8 tầng & kiểm chứng chéo",
-                            "4. Tự xử lý & kiểm chứng lại thực tế"
-                        )
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(Color.Black.copy(alpha = 0.20f))
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Text(
-                                text = fullSweepStatus,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
-                            )
+                        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(stepText, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             LinearProgressIndicator(
-                                progress = { autopilotProgress.coerceIn(0.06f, 1f) },
+                                progress = { autopilotProgress.coerceIn(0.08f, 1f) },
                                 modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)),
                                 color = Color.White,
                                 trackColor = Color.White.copy(alpha = 0.25f)
                             )
-                            Spacer(Modifier.height(2.dp))
-                            steps.forEachIndexed { idx, label ->
-                                val marker = when {
-                                    idx < stepIdx -> "✓"
-                                    idx == stepIdx -> "●"
-                                    else -> "○"
-                                }
-                                Text(
-                                    text = "$marker $label",
-                                    color = if (idx <= stepIdx) Color.White else Color.White.copy(alpha = 0.55f),
-                                    fontSize = 11.sp,
-                                    fontWeight = if (idx == stepIdx) FontWeight.Bold else FontWeight.Normal
-                                )
-                            }
                         }
                     }
                 }
             }
         }
 
-        // 1.5 Instant Stranger Alert Spotlight (only shown when unknown devices are connected!)
-        if (strangers.isNotEmpty()) {
-            item {
-                HyperCard(padding = 14.dp, cornerRadius = 22.dp, onClick = onOpenDevicesTab) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .background(HyperColors.HyperCrimson.copy(alpha = 0.14f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Rounded.PersonSearch, null, tint = HyperColors.HyperCrimson, modifier = Modifier.size(20.dp))
-                            }
-                            Column {
-                                Text(
-                                    text = "Phát hiện $strangerCount thiết bị lạ đang dùng Wi-Fi",
-                                    color = HyperColors.HyperCrimson,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 13.5.sp
-                                )
-                                Text(
-                                    text = strangers.take(2).joinToString(" • ") { it.displayName.ifBlank { it.ip } },
-                                    color = p.textSecondary,
-                                    fontSize = 11.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        HyperBadge("Kiểm tra", HyperColors.HyperCrimson)
-                    }
-                }
-            }
-        }
-
-        // 2. 4 Everyday Visual Health Radar Cards (2x2 Grid with Progress Bars — Zero Jargon!)
+        // BLOCK 2: ONE COMPACT 3-COLUMN STATUS ROW (Wi-Fi / Thiết bị / Tốc độ)
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SimpleStatusTile(
-                        title = "Sóng Wi-Fi",
-                        value = wifiHealthLabel,
-                        icon = Icons.Rounded.Wifi,
-                        color = wifiHealthColor,
-                        progress = wifiScoreRatio,
-                        modifier = Modifier.weight(1f)
-                    )
-                    SimpleStatusTile(
-                        title = "Đường truyền",
-                        value = speedHealthLabel,
-                        icon = Icons.Rounded.Speed,
-                        color = speedHealthColor,
-                        progress = speedScoreRatio,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SimpleStatusTile(
-                        title = "Thiết bị đang dùng",
-                        value = "$onlineCount máy kết nối",
-                        icon = Icons.Rounded.Devices,
-                        color = if (strangerCount > 0) HyperColors.HyperCrimson else HyperColors.HyperBlue,
-                        progress = if (strangerCount > 0) 0.35f else 0.90f,
-                        modifier = Modifier.weight(1f),
-                        onClick = onOpenDevicesTab
-                    )
-                    SimpleStatusTile(
-                        title = "Mức độ an toàn",
-                        value = secHealthLabel,
-                        icon = Icons.Rounded.Shield,
-                        color = secHealthColor,
-                        progress = secScoreRatio,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                CompactEverydayPill(
+                    title = "Wi-Fi",
+                    value = wifiShortLabel,
+                    icon = Icons.Rounded.Wifi,
+                    color = wifiShortColor,
+                    modifier = Modifier.weight(1f),
+                    onClick = { vm.runStandaloneMeshAudit() }
+                )
+                CompactEverydayPill(
+                    title = "Thiết bị",
+                    value = if (strangerCount > 0) "$strangerCount máy lạ!" else "$onlineCount máy",
+                    icon = Icons.Rounded.Devices,
+                    color = if (strangerCount > 0) HyperColors.HyperCrimson else HyperColors.HyperBlue,
+                    modifier = Modifier.weight(1f),
+                    onClick = onOpenDevicesTab
+                )
+                CompactEverydayPill(
+                    title = "Tốc độ",
+                    value = speedShortLabel,
+                    icon = Icons.Rounded.Speed,
+                    color = speedShortColor,
+                    modifier = Modifier.weight(1f),
+                    onClick = { if (!speedTestBusy && localNet.isConnected) vm.runWanSpeedTest() }
+                )
             }
         }
 
-        // 2.5 1-Tap Live Speed Test Strip right on Home
-        item {
-            HyperCard(padding = 14.dp, cornerRadius = 22.dp) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Tốc độ mạng thực tế", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Spacer(Modifier.height(3.dp))
-                        val speedLine = if (wan.downloadMbps > 0.0 || wan.uploadMbps > 0.0) {
-                            "Tải xuống ${String.format(Locale.US, "%.1f", wan.downloadMbps)} Mbps • Tải lên ${String.format(Locale.US, "%.1f", wan.uploadMbps)} Mbps"
-                        } else if (speedTestBusy) {
-                            wan.speedTestStatus.ifBlank { "Đang đo tốc độ thực tế..." }
-                        } else {
-                            "Bấm đo nhanh để biết gói cước nhà mạng có chạy đủ tốc độ không"
-                        }
-                        Text(speedLine, color = p.textSecondary, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    HyperTonalButton(
-                        text = if (speedTestBusy) "Đang đo..." else "Đo tốc độ",
-                        icon = Icons.Rounded.Speed,
-                        accentColor = HyperColors.HyperBlue,
-                        compact = true,
-                        enabled = !speedTestBusy && localNet.isConnected,
-                        onClick = { vm.runWanSpeedTest() }
-                    )
-                }
-            }
-        }
-
-        // 3. Plain-Language Result Card (shows right after hero when available!)
+        // BLOCK 3 (When available): ULTRA-CLEAR PLAIN-VIETNAMESE AI RESULT CARD
         val report = finalReport
         if (report != null) {
             item {
@@ -711,52 +630,30 @@ fun ConsumerHomeScreen(
             }
         }
 
-        // 4. Ask AI in Everyday Language + 4 Instant Presets
+        // BLOCK 4: SIMPLE 1-LINE ASK AI BOX + 3 EVERYDAY QUICK CHIPS
         item {
-            HyperCard {
-                Text("Hỏi AI bằng ngôn ngữ bình thường", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                Spacer(Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HyperTonalButton(
-                            text = "Sao mạng bị lag?",
-                            icon = Icons.Rounded.Speed,
-                            compact = true,
-                            enabled = !fullSweepBusy,
-                            modifier = Modifier.weight(1f),
-                            onClick = { vm.runAiAutopilotRequest("Tại sao mạng nhà mình bị chậm hoặc lag? Do Wi-Fi hay do nhà mạng, chỉ mình cách xử lý dễ nhất") }
-                        )
-                        HyperTonalButton(
-                            text = "Có ai dùng chùa?",
-                            icon = Icons.Rounded.PersonSearch,
-                            accentColor = HyperColors.HyperCrimson,
-                            compact = true,
-                            enabled = !fullSweepBusy,
-                            modifier = Modifier.weight(1f),
-                            onClick = { vm.runAiAutopilotRequest("Kiểm tra xem có máy lạ nào đang dùng ké Wi-Fi nhà mình không, nêu đúng tên thiết bị và chặn giúp mình") }
-                        )
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HyperTonalButton(
-                            text = "Camera có lộ không?",
-                            icon = Icons.Rounded.Videocam,
-                            accentColor = HyperColors.HyperIndigo,
-                            compact = true,
-                            enabled = !fullSweepBusy,
-                            modifier = Modifier.weight(1f),
-                            onClick = { vm.runAiAutopilotRequest("Kiểm tra xem Camera và cục phát Wi-Fi nhà mình có bị hở bảo mật hay lộ hình ảnh ra ngoài không") }
-                        )
-                        HyperTonalButton(
-                            text = "Mở trang Modem",
-                            icon = Icons.Rounded.Language,
-                            accentColor = HyperColors.HyperEmerald,
-                            compact = true,
-                            modifier = Modifier.weight(1f),
-                            onClick = onOpenModemBrowser
-                        )
-                    }
+            HyperCard(padding = 14.dp, cornerRadius = 24.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AssistChip(
+                        onClick = { if (!fullSweepBusy) vm.runAiAutopilotRequest("Tại sao mạng nhà tôi bị chậm hoặc giật? Chỉ cách xử lý đơn giản nhất") },
+                        leadingIcon = { Icon(Icons.Rounded.Speed, null, Modifier.size(15.dp)) },
+                        label = { Text("Mạng chậm", fontSize = 12.sp) }
+                    )
+                    AssistChip(
+                        onClick = { if (!fullSweepBusy) vm.runAiAutopilotRequest("Kiểm tra xem có ai dùng chùa Wi-Fi nhà tôi không và chặn giúp tôi") },
+                        leadingIcon = { Icon(Icons.Rounded.PersonSearch, null, Modifier.size(15.dp)) },
+                        label = { Text("Ai dùng chùa?", fontSize = 12.sp) }
+                    )
+                    AssistChip(
+                        onClick = { if (!fullSweepBusy) vm.runAiAutopilotRequest("Kiểm tra toàn bộ Smart TV, Camera và cục Wi-Fi Mesh trong nhà có ổn định và an toàn không") },
+                        leadingIcon = { Icon(Icons.Rounded.Tv, null, Modifier.size(15.dp)) },
+                        label = { Text("Kiểm tra TV & Wi-Fi", fontSize = 12.sp) }
+                    )
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -766,12 +663,12 @@ fun ConsumerHomeScreen(
                         value = userQuestion,
                         onValueChange = { userQuestion = it },
                         modifier = Modifier.weight(1f),
-                        placeholder = { Text("VD: Wi-Fi phòng ngủ yếu, chỉnh sao?", fontSize = 12.sp) },
+                        placeholder = { Text("Hỏi AI điều bạn muốn...", fontSize = 13.sp) },
                         singleLine = true,
                         shape = RoundedCornerShape(16.dp)
                     )
                     HyperPrimaryButton(
-                        text = "Hỏi",
+                        text = "Gửi",
                         icon = Icons.AutoMirrored.Rounded.Send,
                         compact = true,
                         enabled = !fullSweepBusy && userQuestion.isNotBlank(),
@@ -782,29 +679,15 @@ fun ConsumerHomeScreen(
                         }
                     )
                 }
-
                 if (!aiConfig.isConfigured) {
-                    Spacer(Modifier.height(10.dp))
-                    HyperOutlineButton(
-                        text = "Cài Khóa AI trong Cài đặt để AI phân tích sâu hơn",
-                        icon = Icons.Rounded.Key,
-                        compact = true,
-                        accentColor = HyperColors.HyperBlue,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onOpenSettingsTab
-                    )
-                } else {
                     Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    TextButton(
+                        onClick = onOpenSettingsTab,
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
                     ) {
-                        Text("Tự động sửa lỗi an toàn giúp bạn", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        Switch(
-                            checked = aiAutoObserver.aiAutoFixSafeEnabled,
-                            onCheckedChange = { vm.toggleAiAutoFixSafe(it) }
-                        )
+                        Icon(Icons.Rounded.Key, null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Thêm Khóa AI trong Cài đặt để AI thông minh tối đa", fontSize = 12.sp)
                     }
                 }
             }
@@ -813,41 +696,38 @@ fun ConsumerHomeScreen(
 }
 
 @Composable
-private fun SimpleStatusTile(
+private fun CompactEverydayPill(
     title: String,
     value: String,
     icon: ImageVector,
     color: Color,
-    progress: Float = 0.75f,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null
 ) {
     val p = LocalHyperPalette.current
-    HyperCard(modifier = modifier, padding = 12.dp, cornerRadius = 20.dp, onClick = onClick) {
-        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+    HyperCard(modifier = modifier, padding = 12.dp, cornerRadius = 22.dp, onClick = onClick) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(color.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(color.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(18.dp))
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(title, color = p.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(19.dp))
             }
-            LinearProgressIndicator(
-                progress = { progress.coerceIn(0.05f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(50)),
+            Text(title, color = p.textSecondary, fontSize = 11.sp, maxLines = 1)
+            Text(
+                text = value,
                 color = color,
-                trackColor = color.copy(alpha = 0.16f)
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 12.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -1137,16 +1017,23 @@ fun ConsumerDevicesScreen(
                 HyperCard(padding = 18.dp) {
                     Text("Chưa có thiết bị nào được quét ở mạng này", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     Spacer(Modifier.height(4.dp))
-                    Text("Bấm nút Quét lại danh sách thiết bị ở trên để xem toàn bộ điện thoại, máy tính, TV và Camera đang dùng chung Wi-Fi.", color = p.textSecondary, fontSize = 12.sp)
+                    Text("Bấm nút Quét lại ở trên để xem toàn bộ điện thoại, Smart TV, Wi-Fi Mesh, máy tính và Camera trong nhà.", color = p.textSecondary, fontSize = 12.sp)
                 }
             }
         } else {
-            items(devices, key = { it.uniqueKey }) { dev ->
+            val sortedSimpleDevices = devices.sortedWith(
+                compareByDescending<NetworkDevice> { it.isOnline && !it.isTrusted }
+                    .thenByDescending { it.isOnline }
+                    .thenBy { it.category.ordinal }
+            )
+            items(sortedSimpleDevices, key = { it.uniqueKey }) { dev ->
                 val isStranger = dev.isOnline && !dev.isTrusted
                 val hasIssue = dev.detectedFaults.isNotEmpty() || dev.riskLevel == RiskLevel.HIGH || dev.riskLevel == RiskLevel.CRITICAL
                 val friendlyType = when {
                     dev.isGateway -> "Cục phát Wi-Fi / Modem chính"
                     dev.isLocalDevice -> "Điện thoại này của bạn"
+                    dev.category == DeviceCategory.SMART_TV_MEDIA -> "Smart TV / Đầu thu / Loa"
+                    dev.category == DeviceCategory.MESH_NODE -> "Cục phát Wi-Fi Mesh"
                     else -> dev.category.labelVi
                 }
 

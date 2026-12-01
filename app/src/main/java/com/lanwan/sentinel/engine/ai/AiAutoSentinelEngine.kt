@@ -21,7 +21,8 @@ object AiAutoSentinelEngine {
         wan: WanTelemetry,
         hasRouterData: Boolean,
         forensics: DeepForensicsReport? = null,
-        activeProfileName: String = ""
+        activeProfileName: String = "",
+        meshReport: MeshTopologyReport? = null
     ): List<SensorCoverageItem> = listOf(
         SensorCoverageItem(
             key = "LAN",
@@ -34,6 +35,16 @@ object AiAutoSentinelEngine {
             label = "Wi-Fi RF",
             active = wifiScan.accessPoints.isNotEmpty(),
             detail = if (wifiScan.accessPoints.isNotEmpty()) "${wifiScan.accessPoints.size} AP" else "Chưa quét"
+        ),
+        SensorCoverageItem(
+            key = "MESH",
+            label = "Mesh",
+            active = meshReport != null && meshReport.analyzedAtMs > 0L && meshReport.nodeCount > 0,
+            detail = when {
+                meshReport == null || meshReport.analyzedAtMs == 0L -> "Chưa đo"
+                meshReport.isMeshDetected -> "${meshReport.nodeCount} Node (${meshReport.meshHealthScore}đ)"
+                else -> "${meshReport.nodeCount} AP"
+            }
         ),
         SensorCoverageItem(
             key = "FORENSICS",
@@ -179,7 +190,7 @@ object AiAutoSentinelEngine {
             ?: "Kiểm tra chi tiết phân tích trong tab AI SOC."
 
         val cleanSummary = aiText
-            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD|WEB_ACTION):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
             .trim()
         val rules = AiNetworkAnalyzer.extractSuggestedRules(aiText)
         val routerActions = RouterAutomationEngine.extractRouterActions(aiText)

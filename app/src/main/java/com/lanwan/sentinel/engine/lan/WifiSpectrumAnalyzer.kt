@@ -70,8 +70,28 @@ object WifiSpectrumAnalyzer {
                     ScanResult.CHANNEL_WIDTH_160MHZ, ScanResult.CHANNEL_WIDTH_80MHZ_PLUS_MHZ -> 160
                     else -> 20
                 }
-                val caps = sr.capabilities.orEmpty()
-                val (secSummary, insecure) = classifyWifiSecurity(caps)
+                val rawCaps = sr.capabilities.orEmpty()
+                val stdTag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    when (sr.wifiStandard) {
+                        ScanResult.WIFI_STANDARD_11BE -> "[WI-FI 7/11BE]"
+                        ScanResult.WIFI_STANDARD_11AX -> if (band == "6 GHz") "[WI-FI 6E/11AX]" else "[WI-FI 6/11AX]"
+                        ScanResult.WIFI_STANDARD_11AC -> "[WI-FI 5/11AC]"
+                        ScanResult.WIFI_STANDARD_11N -> "[WI-FI 4/11N]"
+                        else -> ""
+                    }
+                } else ""
+                val ieTags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching {
+                        val ids = sr.informationElements.orEmpty().map { it.id }.toSet()
+                        buildString {
+                            if (54 in ids) append("[802.11R]") // Mobility Domain IE
+                            if (70 in ids) append("[802.11K]") // RM Enabled Capabilities IE
+                            if (127 in ids) append("[802.11V]") // Extended Capabilities (BSS Transition)
+                        }
+                    }.getOrDefault("")
+                } else ""
+                val caps = "$rawCaps$stdTag$ieTags"
+                val (secSummary, insecure) = classifyWifiSecurity(rawCaps)
                 WifiApRecord(
                     ssid = ssid,
                     bssid = bssid,

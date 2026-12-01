@@ -31,7 +31,10 @@ import java.util.concurrent.atomic.AtomicInteger
 object LanDiscoveryEngine {
 
     private val quickDiscoveryPorts = listOf(
-        80, 443, 22, 554, 445, 3389, 8080, 8291, 8728, 8729, 8000, 8443, 5000, 5001, 8006, 9100, 23, 21, 37777, 34567
+        80, 443, 22, 554, 445, 3389, 8080, 8291, 8728, 8729, 8000, 8443, 5000, 5001, 8006, 9100,
+        23, 21, 37777, 34567,
+        // Smart TV, Cast/AirPlay, Streaming Boxes, Mesh & IoT ports (zero blind spots!)
+        8001, 8008, 8009, 3000, 7000, 8060, 5555, 6466, 1883, 1400, 9197, 49152
     )
 
     private data class SsdpDiscoveryRecord(
@@ -173,6 +176,11 @@ object LanDiscoveryEngine {
                                 DeviceFingerprintEngine.probeTextServiceBanner(host.ip, 554)
                             } else ""
 
+                            // Active Smart TV / Streaming Box / Cast / AirPlay identity probe (Samsung, LG, Android TV, Roku, Apple TV)
+                            val smartTvId = if (!isSelf && openPortNumbers.any { it in setOf(8001, 8008, 8060, 7000, 3000, 3001, 6466, 6467) }) {
+                                DeviceFingerprintEngine.probeSmartTvIdentity(host.ip, openPortNumbers)
+                            } else null
+
                             // Fast SNMPv2c identity probe (for gateways, infra, printers, or devices without clear identity)
                             val snmpId = if (!isSelf && (isGw || 9100 in openPortNumbers || 22 in openPortNumbers || 8291 in openPortNumbers || openPortNumbers.isEmpty())) {
                                 DeviceFingerprintEngine.probeSnmpQuickIdentity(host.ip)
@@ -225,7 +233,8 @@ object LanDiscoveryEngine {
                                 rtspBanner = rtspBanner,
                                 snmpIdentity = snmpId,
                                 openPorts = enrichedPorts,
-                                baseServices = baseServices
+                                baseServices = baseServices,
+                                smartTvIdentity = smartTvId
                             )
 
                             val webPort = when {
@@ -316,12 +325,16 @@ object LanDiscoveryEngine {
             bestRtt = ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(1L)
         }
 
-        // Fast TCP connect probe on key infrastructure ports (catches devices blocking ICMP ping!)
+        // Fast TCP connect probe on key infrastructure + Smart TV + Mesh ports (catches devices blocking ICMP ping!)
         val openPorts = mutableListOf<PortFinding>()
-        val probeList = if (isGateway || reachable) quickDiscoveryPorts else listOf(80, 443, 22, 554, 445, 3389, 8080, 8291, 8000, 9100)
+        val probeList = if (isGateway || reachable) {
+            quickDiscoveryPorts
+        } else {
+            listOf(80, 443, 22, 554, 445, 3389, 8080, 8291, 8000, 8001, 8008, 3000, 7000, 8060, 5555, 9100, 49152)
+        }
         for (port in probeList) {
             val t0 = System.nanoTime()
-            val connected = tryTcpConnect(ip, port, if (reachable) 160 else 110)
+            val connected = tryTcpConnect(ip, port, if (reachable) 160 else 100)
             if (connected) {
                 val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                 if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
@@ -330,7 +343,16 @@ object LanDiscoveryEngine {
             }
         }
 
-        if (!reachable) return null
+        if (!reachable) {
+            // Send 1 lightweight UDP wake-up pulse to trigger kernel ARP/NDP neighbor entry for sleeping phones/TVs!
+            runCatching {
+                DatagramSocket().use { ds ->
+                    val b = byteArrayOf(0)
+                    ds.send(DatagramPacket(b, 1, InetAddress.getByName(ip), 5353))
+                }
+            }
+            return null
+        }
         return HostProbeResult(ip, bestRtt, openPorts, "", "")
     }
 
@@ -401,23 +423,33 @@ object LanDiscoveryEngine {
     }
 
     /**
-     * SSDP / UPnP multicast discovery on 239.255.255.250:1900 — captures SERVER + LOCATION XML URL.
+     * Multi-target SSDP / UPnP / DIAL multicast discovery on 239.255.255.250:1900 —
+     * explicitly queries ssdp:all, Smart TV DIAL (YouTube/Netflix/Tizen/webOS/Bravia/Android TV),
+     * DLNA MediaRenderer, and InternetGatewayDevice/Mesh routers.
      */
     private fun probeSsdp(out: ConcurrentHashMap<String, SsdpDiscoveryRecord>) {
         runCatching {
-            val payload = (
-                "M-SEARCH * HTTP/1.1\r\n" +
-                    "HOST: 239.255.255.250:1900\r\n" +
-                    "MAN: \"ssdp:discover\"\r\n" +
-                    "MX: 1\r\n" +
-                    "ST: ssdp:all\r\n\r\n"
-                ).toByteArray(Charsets.US_ASCII)
+            val searchTargets = listOf(
+                "ssdp:all",
+                "urn:dial-multiscreen-org:service:dial:1",
+                "urn:schemas-upnp-org:device:MediaRenderer:1",
+                "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+            )
 
             DatagramSocket().use { sock ->
                 sock.soTimeout = 1100
                 val group = InetAddress.getByName("239.255.255.250")
-                sock.send(DatagramPacket(payload, payload.size, group, 1900))
-                val deadline = System.currentTimeMillis() + 1300L
+                for (st in searchTargets) {
+                    val payload = (
+                        "M-SEARCH * HTTP/1.1\r\n" +
+                            "HOST: 239.255.255.250:1900\r\n" +
+                            "MAN: \"ssdp:discover\"\r\n" +
+                            "MX: 1\r\n" +
+                            "ST: $st\r\n\r\n"
+                        ).toByteArray(Charsets.US_ASCII)
+                    sock.send(DatagramPacket(payload, payload.size, group, 1900))
+                }
+                val deadline = System.currentTimeMillis() + 1500L
                 val buf = ByteArray(2048)
                 while (System.currentTimeMillis() < deadline) {
                     try {

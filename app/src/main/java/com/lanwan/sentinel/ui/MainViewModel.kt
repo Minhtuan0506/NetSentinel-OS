@@ -17,8 +17,10 @@ import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
 import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
+import com.lanwan.sentinel.engine.lan.DeviceFingerprintEngine
 import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
+import com.lanwan.sentinel.engine.lan.MeshNetworkAnalyzer
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
@@ -139,6 +141,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _forensicsBusy = MutableStateFlow(false)
     val forensicsBusy: StateFlow<Boolean> = _forensicsBusy.asStateFlow()
+
+    private val _meshBusy = MutableStateFlow(false)
+    val meshBusy: StateFlow<Boolean> = _meshBusy.asStateFlow()
+
+    private val _liveAiToolEvents = MutableStateFlow<List<AiToolExecutionRecord>>(emptyList())
+    val liveAiToolEvents: StateFlow<List<AiToolExecutionRecord>> = _liveAiToolEvents.asStateFlow()
 
     private val _toolboxGwAudit = MutableStateFlow<GatewayHardwareSignature?>(null)
     val toolboxGwAudit: StateFlow<GatewayHardwareSignature?> = _toolboxGwAudit.asStateFlow()
@@ -816,7 +824,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 savedRouters = repo.routers.value,
                 activeProfileId = repo.activeProfileId.value,
                 activeProfileName = repo.activeProfile()?.name.orEmpty(),
-                forensics = repo.lastForensicsReport.value
+                forensics = repo.lastForensicsReport.value,
+                meshReport = repo.lastMeshReport.value
             )
 
             val priorHistory = repo.aiMessages.value
@@ -966,7 +975,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     savedRouters = repo.routers.value,
                     activeProfileId = repo.activeProfileId.value,
                     activeProfileName = repo.activeProfile()?.name.orEmpty(),
-                    forensics = repo.lastForensicsReport.value
+                    forensics = repo.lastForensicsReport.value,
+                    meshReport = repo.lastMeshReport.value
                 )
                 val adv = repo.aiAdvancedSettings.value
                 val res = AiNetworkAnalyzer.analyzeWebAdminPage(
@@ -1173,7 +1183,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // 5. Cross-layer correlation
+                // 5. Mesh Topology & Cross-layer correlation
+                val meshReport = MeshNetworkAnalyzer.analyzeMeshTopology(
+                    localNet = repo.localNetwork.value,
+                    wifiScan = repo.wifiScan.value,
+                    devices = repo.devices.value,
+                    roamingHistory = repo.roamingHistory.value
+                )
+                repo.updateMeshReport(meshReport, expectedEpoch = epoch)
                 val corr = repo.recomputeCorrelation()
                 val aiCfg = repo.aiConfig.value
                 val autoFixOn = repo.aiAutoObserver.value.aiAutoFixSafeEnabled
@@ -1187,18 +1204,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         devices = repo.devices.value,
                         wifiScan = repo.wifiScan.value,
                         correlation = corr,
-                        forensics = forensicsReport
+                        forensics = forensicsReport,
+                        meshReport = meshReport
                     )
                     repo.updateFinalUserReport(fallback, expectedEpoch = epoch)
-                    _fullSweepStatus.value = "Đã hoàn tất điều tra sâu trên máy (nhập Khóa AI trong Cài đặt để AI suy luận 2 vòng)"
+                    _fullSweepStatus.value = "Đã hoàn tất điều tra sâu trên máy (nhập Khóa AI trong Cài đặt để AI suy luận 3 vòng)"
                     postToast("Đã kiểm tra sâu toàn bộ mạng!")
                     return@launch
                 }
 
-                // 6. 2-Pass Agentic Deep AI Investigation (Pass 1: Under-the-Surface Forensics -> Pass 2: Cross-Audit & Plain Result)
+                // 6. APEX Multi-Stage Agentic Deep AI Investigation (ReAct Live Tool-Calling + Cross-Audit + Plain Result)
                 _aiBusy.value = true
+                _liveAiToolEvents.value = emptyList()
                 _autopilotProgress.value = 0.80f
-                _fullSweepStatus.value = "Vòng 1/2 • AI đang điều tra phần chìm đa tầng & truy tìm nguyên nhân gốc..."
+                _fullSweepStatus.value = "Vòng 1/3 • AI Apex đang điều tra 9 tầng (Mesh • Smart TV • LAN • WAN)..."
                 val riskyPkts = repo.packets.value.filter {
                     it.action != PacketAction.ALLOWED ||
                         it.risk.weight >= RiskLevel.MEDIUM.weight ||
@@ -1222,7 +1241,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     savedRouters = repo.routers.value,
                     activeProfileId = repo.activeProfileId.value,
                     activeProfileName = repo.activeProfile()?.name.orEmpty(),
-                    forensics = forensicsReport
+                    forensics = forensicsReport,
+                    meshReport = meshReport
                 )
 
                 val advSettings = repo.aiAdvancedSettings.value
@@ -1231,7 +1251,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     snapshotText = redacted,
                     userRequest = cleanRequest,
                     autoFixEnabled = autoFixOn,
-                    advanced = advSettings
+                    advanced = advSettings,
+                    onExecuteTool = { call -> executeAiLiveTool(call, epoch) },
+                    onToolRecorded = { rec -> _liveAiToolEvents.value = _liveAiToolEvents.value + rec }
                 ) { stage ->
                     _fullSweepStatus.value = stage
                     if (stage.contains("Vòng 2")) _autopilotProgress.value = 0.89f
@@ -1372,7 +1394,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         deepDossier = aiRes.deepDossier,
                         forensics = forensicsReport,
                         verifiedAfterFixItems = verifiedAfterFix,
-                        overallScore = overallScore
+                        overallScore = overallScore,
+                        aiToolHistory = aiRes.toolHistory
                     )
                     repo.updateFinalUserReport(finalReport, expectedEpoch = epoch)
 
@@ -1596,7 +1619,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         savedRouters = repo.routers.value,
                         activeProfileId = repo.activeProfileId.value,
                         activeProfileName = repo.activeProfile()?.name.orEmpty(),
-                        forensics = sweepForensics
+                        forensics = sweepForensics,
+                        meshReport = repo.lastMeshReport.value
                     )
                     val prompt = AiAutoSentinelEngine.buildAutonomousObserverPrompt("Quét toàn mạng 360° theo lệnh quản trị viên IT")
                     val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
@@ -2320,6 +2344,209 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val ports = parsePortSpec(portsSpec)
             _toolboxPortResults.value = PortVulnerabilityScanner.scanHost(ip.trim(), ports, 350, true)
             _toolBusy.value = false
+        }
+    }
+
+    fun runStandaloneMeshAudit() {
+        if (_meshBusy.value) return
+        viewModelScope.launch {
+            _meshBusy.value = true
+            try {
+                val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
+                val switched = repo.updateLocalNetwork(snap)
+                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
+                val epoch = repo.currentProfileEpoch()
+                val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), snap.wifiBssid)
+                if (epoch != repo.currentProfileEpoch()) return@launch
+                repo.updateWifiScan(wifi, expectedEpoch = epoch)
+                val mesh = MeshNetworkAnalyzer.analyzeMeshTopology(
+                    localNet = snap,
+                    wifiScan = wifi,
+                    devices = repo.devices.value,
+                    roamingHistory = repo.roamingHistory.value
+                )
+                repo.updateMeshReport(mesh, expectedEpoch = epoch)
+                val msg = if (mesh.isMeshDetected) {
+                    "Mesh '${mesh.ssid}': ${mesh.nodeCount} Node (${mesh.meshHealthScore}/100) • ${mesh.issues.size} vấn đề"
+                } else {
+                    "Wi-Fi '${mesh.ssid.ifBlank { "N/A" }}': ${mesh.nodeCount} AP (${mesh.radioCount} radio)"
+                }
+                postToast(msg)
+            } finally {
+                _meshBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Executes a single live ReAct tool call requested by APEX AI, returning (success, observationText).
+     * Strictly enforces network profile epoch, IP/host validation, and authority boundaries.
+     */
+    private suspend fun executeAiLiveTool(call: AiToolCall, epoch: Long): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (epoch != repo.currentProfileEpoch()) return@withContext false to "Đã chuyển sang mạng khác — hủy công cụ"
+        val adv = repo.aiAdvancedSettings.value
+        val canMutate = repo.aiAutoObserver.value.aiAutoFixSafeEnabled && adv.authorityLevel != AiAuthorityLevel.ADVISORY_ONLY
+
+        when (call.toolName.uppercase()) {
+            "SCAN_LAN" -> {
+                val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
+                if (!snap.isConnected || snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+                    return@withContext false to "Không kết nối Wi-Fi/LAN để quét"
+                }
+                val found = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, _ -> _scanProgress.value = pct }
+                if (epoch != repo.currentProfileEpoch()) return@withContext false to "Đổi mạng giữa chừng"
+                repo.upsertDevices(found, markMissingOffline = true, expectedEpoch = epoch)
+                val tvs = found.count { it.category == DeviceCategory.SMART_TV_MEDIA }
+                val meshes = found.count { it.category == DeviceCategory.MESH_NODE }
+                val cams = found.count { it.category == DeviceCategory.CAMERA_NVR }
+                val summary = buildString {
+                    appendLine("Quét LAN xong: ${found.size} thiết bị (Smart TV/Media=$tvs, Mesh=$meshes, Camera=$cams, Máy lạ=${found.count { !it.isTrusted }}).")
+                    found.take(20).forEach { d ->
+                        appendLine("- ${d.ip} | ${d.displayName} | ${d.category.name} | ${d.vendor} | model=${d.modelName.ifBlank { "-" }} | ports=${d.openPorts.map { it.port }.joinToString(",")}")
+                    }
+                }
+                true to summary.trim()
+            }
+            "SCAN_PORTS" -> {
+                val ip = call.arg1.trim()
+                if (!NetworkContextManager.isValidIpv4(ip)) return@withContext false to "IP không hợp lệ: $ip"
+                val prof = PortVulnerabilityScanner.ScanProfile.entries.firstOrNull { it.name.equals(call.arg2.trim(), true) }
+                    ?: PortVulnerabilityScanner.ScanProfile.SMART_TV_IOT_MESH
+                val ports = PortVulnerabilityScanner.scanHost(ip, prof.ports, timeoutMs = 320, grabBanner = true)
+                if (ports.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
+                    val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(ports)
+                    repo.updateSingleDevice(ip) { dev ->
+                        val merged = (dev.openPorts + ports).distinctBy { it.port }.sortedBy { it.port }
+                        dev.copy(openPorts = merged, riskLevel = if (risk.weight > dev.riskLevel.weight) risk else dev.riskLevel, riskReasons = (dev.riskReasons + reasons).distinct())
+                    }
+                }
+                if (ports.isEmpty()) true to "Quét cổng $ip (${prof.name}): không thấy cổng TCP mở nào."
+                else true to "Cổng mở trên $ip (${ports.size}): " + ports.joinToString("; ") { "${it.port}/${it.service}(${it.risk.name})${if (it.banner.isNotBlank()) " [${it.banner.take(45)}]" else ""}" }
+            }
+            "AUDIT_GATEWAY" -> {
+                val ip = call.arg1.trim().ifBlank { repo.localNetwork.value.gatewayIp }
+                if (!NetworkContextManager.isValidIpv4(ip)) return@withContext false to "IP Gateway/Node không hợp lệ: $ip"
+                val sig = DeepNetworkForensicsEngine.auditHostGateway(ip)
+                true to "Audit $ip: vendor=${sig.vendor.ifBlank { "-" }}, model=${sig.modelHint.ifBlank { "-" }}, ports=${sig.openMgmtPorts}, title='${sig.httpTitle}', server='${sig.httpServer}', tlsSha256='${sig.tlsCertThumbprint.take(16)}', ssh='${sig.sshBanner}', snmp='${sig.snmpSysDescr.take(50)}', tr069=${sig.tr069Exposed}, basicAuth=${sig.httpCleartextBasicAuth}, upnp=${sig.upnpExposed}"
+            }
+            "INSPECT_MESH" -> {
+                val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
+                val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), snap.wifiBssid)
+                if (epoch != repo.currentProfileEpoch()) return@withContext false to "Đổi mạng giữa chừng"
+                repo.updateWifiScan(wifi, expectedEpoch = epoch)
+                val mesh = MeshNetworkAnalyzer.analyzeMeshTopology(snap, wifi, repo.devices.value, repo.roamingHistory.value)
+                repo.updateMeshReport(mesh, expectedEpoch = epoch)
+                val txt = buildString {
+                    appendLine("Mesh '${mesh.ssid}': isMesh=${mesh.isMeshDetected}, nodes=${mesh.nodeCount}, radios=${mesh.radioCount}, score=${mesh.meshHealthScore}/100, roaming=${mesh.roamingScore}/100, sticky=${mesh.stickyClientDetected}(+${mesh.stickyClientDeltaDbm}dB), overlap=${mesh.backhaulOverlapCount}, rogue=${mesh.rogueMeshCount}")
+                    mesh.nodes.take(10).forEach { n ->
+                        appendLine("- ${n.role}: ${n.label} | BSSID=${n.primaryBssid} | LAN=${n.matchedLanIp.ifBlank { "-" }} | ${n.bestRssiDbm}dBm | CH=${n.channels.joinToString(",")} | ${n.wifiStandardLabel}")
+                    }
+                    mesh.issues.forEach { appendLine("! $it") }
+                }
+                true to txt.trim()
+            }
+            "INSPECT_DEVICE_HTTP" -> {
+                val ip = call.arg1.trim()
+                val port = call.arg2.trim().toIntOrNull() ?: 80
+                if (!NetworkContextManager.isValidIpv4(ip)) return@withContext false to "IP không hợp lệ: $ip"
+                val tvId = DeviceFingerprintEngine.probeSmartTvIdentity(ip, setOf(port, 8001, 8008, 8060, 7000, 3000))
+                val httpId = DeviceFingerprintEngine.probeHttpIdentity(ip, port)
+                val out = listOfNotNull(
+                    tvId?.let { "SmartTV-API: name='${it.friendlyName}', vendor='${it.vendor}', model='${it.modelName}', os='${it.osHint}' (${it.detailNote})" },
+                    httpId?.let { "HTTP/$port: title='${it.title}', server='${it.serverHeader}', realm='${it.authRealm}', basicAuth=${it.usesCleartextBasicAuth}" }
+                ).joinToString(" | ").ifBlank { "Không có phản hồi HTTP/SmartTV API trên $ip:$port" }
+                true to out
+            }
+            "RUN_FORENSICS" -> {
+                val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
+                val (rep, audited) = DeepNetworkForensicsEngine.runDeepForensics(
+                    localNet = snap,
+                    wan = repo.wanTelemetry.value,
+                    wifiScan = repo.wifiScan.value,
+                    devices = repo.devices.value,
+                    vpnRunning = repo.vpnRunning.value
+                )
+                if (epoch == repo.currentProfileEpoch()) {
+                    if (audited.isNotEmpty()) repo.upsertDevices(audited, markMissingOffline = false, expectedEpoch = epoch)
+                    repo.updateForensicsReport(rep, expectedEpoch = epoch)
+                }
+                true to "Forensics: bottleneck=${rep.bottleneckOrigin.labelVi}, bufferbloat=${rep.bufferbloatGrade}(+${rep.bufferbloatDeltaMs.toInt()}ms), mtuOk=${rep.mtuProbeOk}, doubleNat=${rep.doubleNatDetected}, dnsHijack=${rep.dnsHijackSuspected}, hiddenFaults=${rep.hiddenFaults.size}"
+            }
+            "DNS_DIG" -> {
+                val domain = call.arg1.trim()
+                val type = call.arg2.trim().ifBlank { "A" }.uppercase()
+                val server = call.arg3.trim().ifBlank { "1.1.1.1" }
+                if (domain.isBlank()) return@withContext false to "Thiếu tên miền"
+                val r = DnsWhoisSubnetTools.dnsDig(domain, type, server)
+                true to "DNS $domain ($type @ $server): rcode=${r.rcode}, ${r.rttMs}ms, answers=${r.answers.joinToString(", ") { "${it.type}:${it.value}" }.ifBlank { r.error ?: "empty" }}"
+            }
+            "PING_HOST" -> {
+                val host = call.arg1.trim()
+                if (host.isBlank() || host.startsWith("-")) return@withContext false to "Host ping không hợp lệ"
+                val rtts = (1..4).map { WanMonitorEngine.pingOnce(host, 1200) }
+                val ok = rtts.filter { it >= 0 }
+                val loss = ((4 - ok.size) * 25)
+                true to if (ok.isEmpty()) "Ping $host: 100% packet loss (timeout)" else "Ping $host: avg=${ok.average().toInt()}ms, min=${ok.min()}ms, max=${ok.max()}ms, loss=$loss%"
+            }
+            "TRACEROUTE" -> {
+                val host = call.arg1.trim().ifBlank { "1.1.1.1" }
+                val hops = mutableListOf<WanMonitorEngine.TracerouteHop>()
+                WanMonitorEngine.runTraceroute(host, maxHops = 10) { hop -> hops += hop }
+                true to "Traceroute $host: " + hops.joinToString(" -> ") { "H${it.ttl}:${it.hopIp}(${if (it.rttMs >= 0) "${it.rttMs}ms" else "*"})" }
+            }
+            "RENAME_DEVICE" -> {
+                val ip = call.arg1.trim()
+                val newName = call.arg2.trim().take(48)
+                val dev = repo.devices.value.firstOrNull { it.ip == ip }
+                if (dev == null || newName.isBlank()) return@withContext false to "Không tìm thấy thiết bị $ip hoặc tên rỗng"
+                if (!canMutate && !adv.autoRenameDiscoveredDevices) {
+                    return@withContext false to "Bỏ qua đổi tên '$ip' vì chế độ Chỉ tư vấn đang bật"
+                }
+                repo.setDeviceLabel(ip, newName, dev.category)
+                true to "Đã đặt tên hiển thị cho $ip thành '$newName'"
+            }
+            "TRUST_DEVICE" -> {
+                val ip = call.arg1.trim()
+                val trusted = call.arg2.trim().equals("true", ignoreCase = true)
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự thay đổi trạng thái tin cậy của $ip"
+                val dev = repo.devices.value.firstOrNull { it.ip == ip } ?: return@withContext false to "Không thấy thiết bị $ip"
+                repo.setDeviceTrusted(ip, trusted)
+                true to "Đã đánh dấu ${dev.displayName} ($ip) là ${if (trusted) "Tin cậy" else "Máy lạ cần theo dõi"}"
+            }
+            "WAKE_LAN" -> {
+                val mac = call.arg1.trim()
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự gửi Wake-on-LAN tới $mac"
+                val res = WakeOnLanSender.send(mac)
+                res.fold(onSuccess = { true to "Đã gửi Magic Packet đánh thức $mac ($it)" }, onFailure = { false to (it.message ?: "Lỗi WoL") })
+            }
+            "BLOCK_FIREWALL" -> {
+                val rType = when (call.arg1.trim().uppercase()) {
+                    "BLOCK_IP" -> RuleType.BLOCK_IP
+                    "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
+                    "BLOCK_PORT" -> RuleType.BLOCK_PORT
+                    else -> null
+                }
+                val rVal = call.arg2.trim()
+                val reason = call.arg3.trim().ifBlank { "AI Apex tự động chặn" }
+                if (rType == null || rVal.isBlank()) return@withContext false to "Tham số BLOCK_FIREWALL không hợp lệ"
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: đề xuất chặn $rType=$rVal (chưa tự áp dụng)"
+                repo.addFirewallRule(rType, rVal, "[AI Apex] $reason")
+                true to "Đã bật luật chặn ${rType.labelVi} = $rVal trên tường lửa DPI"
+            }
+            "ROUTER_READ" -> {
+                val rtr = repo.findMatchingRouterForCurrentNetwork()
+                    ?: return@withContext false to "Chưa lưu tài khoản Router khớp mạng hiện tại"
+                val cmd = call.arg1.trim()
+                val blocked = RouterAutomationEngine.classifySafety(RouterCommandTarget.SSH_CLI, "EXEC", cmd).first == CommandRiskLevel.BLOCKED
+                if (cmd.isBlank() || blocked) {
+                    return@withContext false to "Lệnh ROUTER_READ không hợp lệ hoặc bị chặn bảo vệ"
+                }
+                val hostOnly = rtr.urlOrHost.removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+                val port = if (rtr.connectorType == RouterConnectorType.SSH_CLI || rtr.connectorType == RouterConnectorType.OPENWRT_SSH) rtr.port else 22
+                val out = SshClientManager.executeCommand(hostOnly, port, rtr.username, rtr.password, cmd)
+                out.fold(onSuccess = { true to it.take(1200) }, onFailure = { false to (it.message ?: "Lỗi SSH ROUTER_READ") })
+            }
+            else -> false to "Công cụ không được hỗ trợ: ${call.toolName}"
         }
     }
 

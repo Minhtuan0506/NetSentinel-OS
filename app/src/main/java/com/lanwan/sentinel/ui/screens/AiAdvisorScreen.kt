@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.model.AiAnalysisMode
 import com.lanwan.sentinel.model.AiAuthorityLevel
+import com.lanwan.sentinel.model.AiPersona
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.AiReasoningDepth
 import com.lanwan.sentinel.model.AiRouterAction
@@ -85,6 +86,8 @@ private fun AiAnalysisChatTab(
     val routerActionBusy by vm.routerActionBusy.collectAsState()
     val fullSweepBusy by vm.fullSweepBusy.collectAsState()
     val fullSweepStatus by vm.fullSweepStatus.collectAsState()
+    val liveToolEvents by vm.liveAiToolEvents.collectAsState()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
     val statusNote by vm.aiStatusNote.collectAsState()
 
     var selectedMode by remember { mutableStateOf(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX) }
@@ -212,13 +215,13 @@ private fun AiAnalysisChatTab(
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         HyperPrimaryButton(
-                            text = if (fullSweepBusy) "Đang chạy điều tra 3 vòng & kiểm chứng..." else "AI Điều tra Kinh điển (10 cảm biến + 3 vòng)",
+                            text = if (fullSweepBusy) "Đang chạy AI Apex (ReAct Tool-Calling)..." else "AI Apex Toàn diện (Mesh • Smart TV • 10 Cảm biến)",
                             icon = Icons.Rounded.AutoAwesome,
                             accentColor = HyperColors.HyperIndigo,
                             enabled = !fullSweepBusy && !aiBusy,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
-                                vm.runAiAutopilotRequest("Điều tra phần chìm toàn bộ 10 cảm biến (Bufferbloat, MTU, IPv6, Double NAT/CGNAT, DNS Hijack, Wi-Fi RF, Gateway/Router/LAN), tự xử lý lỗi an toàn và kiểm chứng lại kết quả thực tế")
+                                vm.runAiAutopilotRequest("Điều tra phần chìm toàn bộ 9 tầng (Wi-Fi Mesh/Roaming, Smart TV/Box/Camera/IoT, Bufferbloat, MTU, IPv6, Double NAT/CGNAT, DNS Hijack, Gateway/Router/LAN), chủ động gọi công cụ xác minh trực tiếp nếu cần, tự xử lý lỗi an toàn và kiểm chứng lại kết quả thực tế")
                             }
                         )
                         HyperTonalButton(
@@ -230,6 +233,37 @@ private fun AiAnalysisChatTab(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = { vm.runFull360SweepAndAiObserve(triggerAi = true) }
                         )
+                    }
+
+                    // 1-Tap Flexible AI Apex Playbooks
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "Kịch bản AI Apex 1 chạm (${advSettings.persona.labelVi} • Tool-Calling: ${if (advSettings.enableLiveToolCalling) "BẬT" else "TẮT"}):",
+                        color = p.textSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            Triple("Kiểm toán Mesh", Icons.Rounded.WifiTethering, "Gọi INSPECT_MESH và AUDIT_GATEWAY kiểm toán toàn bộ hệ thống Wi-Fi Mesh, bắt Sticky Client, trùng kênh Backhaul, 802.11r/k/v và lập kế hoạch kênh tối ưu."),
+                            Triple("Săn Smart TV & IoT", Icons.Rounded.Tv, "Kiểm tra không bỏ sót mọi Smart TV, TV Box, Camera, Loa thông minh trong LAN; gọi SCAN_PORTS và INSPECT_DEVICE_HTTP kiểm tra ADB 5555, RTSP/ONVIF lộ và khóa lỗ hổng."),
+                            Triple("Chống Lag QoS", Icons.Rounded.Speed, "Chẩn đoán sâu Bufferbloat, Path-MTU, DNS và đề xuất cấu hình QoS/SQM/Simple Queue + DNS tối ưu nhất cho game & họp video."),
+                            Triple("Đặt tên sạch LAN", Icons.Rounded.DriveFileRenameOutline, "Dựa trên bằng chứng OUI, mDNS, SmartTV-API, UPnP và HTTP Banner, gọi RENAME_DEVICE đặt tên tiếng Việt gọn gàng, chuẩn xác cho mọi thiết bị chưa có tên đẹp."),
+                            Triple("Khóa Zero-Trust", Icons.Rounded.Shield, "Rà soát toàn bộ máy lạ, dịch vụ Telnet/FTP/SNMP public/SMB/RDP và sinh lệnh chặn [ROUTER_CMD:...] + [RULE:...] chặt chẽ nhất.")
+                        ).forEach { (label, icon, prompt) ->
+                            AssistChip(
+                                enabled = !fullSweepBusy && !aiBusy,
+                                onClick = { vm.runAiAutopilotRequest(prompt) },
+                                leadingIcon = { Icon(icon, null, modifier = Modifier.size(15.dp)) },
+                                label = { Text(label, fontSize = 11.5.sp, fontWeight = FontWeight.Medium) }
+                            )
+                        }
                     }
                 }
 
@@ -243,6 +277,38 @@ private fun AiAnalysisChatTab(
                             .height(5.dp)
                             .clip(RoundedCornerShape(50))
                     )
+                }
+
+                // Live AI ReAct Tool-Calling Timeline
+                if (liveToolEvents.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(p.surfaceSubtle)
+                            .border(1.dp, HyperColors.HyperIndigo.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            "AI Live Tool-Calling (${liveToolEvents.size} công cụ đã gọi trực tiếp)",
+                            color = HyperColors.HyperIndigo,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.5.sp
+                        )
+                        liveToolEvents.takeLast(6).forEach { ev ->
+                            val badgeCol = if (ev.success) HyperColors.HyperEmerald else HyperColors.HyperAmber
+                            Text(
+                                text = "#${ev.step} [${ev.toolName}${if (ev.target.isNotBlank()) " ${ev.target}" else ""}] (${ev.durationMs}ms): ${ev.summary}",
+                                color = if (ev.success) p.textPrimary else badgeCol,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
 
                 // Latest Executive Verdict Summary
@@ -802,6 +868,61 @@ fun AiSettingsAndVaultTab(
                     fontSize = 11.5.sp,
                     modifier = Modifier.padding(top = 3.dp)
                 )
+
+                Spacer(Modifier.height(10.dp))
+                Text("Vai trò / Phong cách AI (Persona):", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AiPersona.entries.forEach { persona ->
+                        FilterChip(
+                            selected = advSettings.persona == persona,
+                            onClick = { vm.updateAiAdvancedSettings(advSettings.copy(persona = persona)) },
+                            label = { Text(persona.labelVi, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+                        )
+                    }
+                }
+                Text(advSettings.persona.subtitleVi, color = HyperColors.HyperBlue, fontSize = 11.5.sp, modifier = Modifier.padding(top = 3.dp))
+
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("AI Tự chủ gọi công cụ đo sống (ReAct Tool-Calling)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("Cho phép AI tự quét cổng, dò Smart TV/Mesh/Gateway, Ping/DNS/Traceroute trực tiếp trước khi kết luận.", color = p.textSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = advSettings.enableLiveToolCalling,
+                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(enableLiveToolCalling = it)) }
+                    )
+                }
+                if (advSettings.enableLiveToolCalling) {
+                    var roundsSlider by remember(advSettings.maxToolRounds) { mutableFloatStateOf(advSettings.maxToolRounds.toFloat()) }
+                    Text(
+                        "Số vòng gọi công cụ tối đa: ${roundsSlider.toInt()} vòng",
+                        color = p.textSecondary,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    Slider(
+                        value = roundsSlider,
+                        onValueChange = { roundsSlider = it },
+                        onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxToolRounds = roundsSlider.toInt().coerceIn(1, 5))) },
+                        valueRange = 1f..5f,
+                        steps = 3
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Cho phép AI tự đặt tên gọn thiết bị mới nhận diện", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("Tự gắn nhãn đẹp cho Smart TV, Mesh Node, Camera khi chạy kịch bản AI.", color = p.textSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = advSettings.autoRenameDiscoveredDevices,
+                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(autoRenameDiscoveredDevices = it)) }
+                    )
+                }
 
                 Spacer(Modifier.height(10.dp))
                 Text("Mức độ Quyền hạn AI:", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)

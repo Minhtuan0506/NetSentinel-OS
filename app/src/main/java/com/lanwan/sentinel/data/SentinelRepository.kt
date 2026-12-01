@@ -153,6 +153,9 @@ class SentinelRepository(private val context: Context) {
     private val _lastForensicsReport = MutableStateFlow<DeepForensicsReport?>(null)
     val lastForensicsReport: StateFlow<DeepForensicsReport?> = _lastForensicsReport.asStateFlow()
 
+    private val _lastMeshReport = MutableStateFlow<MeshTopologyReport?>(null)
+    val lastMeshReport: StateFlow<MeshTopologyReport?> = _lastMeshReport.asStateFlow()
+
     private val _appMode = MutableStateFlow(AppExperienceMode.SIMPLE)
     val appMode: StateFlow<AppExperienceMode> = _appMode.asStateFlow()
 
@@ -456,6 +459,7 @@ class SentinelRepository(private val context: Context) {
                         aiExecutiveVerdict = _aiExecutiveVerdict.value,
                         lastFinalUserReport = _lastFinalUserReport.value,
                         lastForensicsReport = _lastForensicsReport.value,
+                        lastMeshReport = _lastMeshReport.value,
                         routerExecLogs = _routerExecLogs.value.take(50),
                         configBackups = _configBackups.value.take(80),
                         customBookmarks = _customBookmarks.value.take(30),
@@ -500,6 +504,7 @@ class SentinelRepository(private val context: Context) {
         _aiExecutiveVerdict.value = null
         _lastFinalUserReport.value = null
         _lastForensicsReport.value = null
+        _lastMeshReport.value = null
         _routerExecLogs.value = emptyList()
         _configBackups.value = emptyList()
         _customBookmarks.value = emptyList()
@@ -522,6 +527,7 @@ class SentinelRepository(private val context: Context) {
         _aiExecutiveVerdict.value = profile.aiExecutiveVerdict
         _lastFinalUserReport.value = profile.lastFinalUserReport
         _lastForensicsReport.value = profile.lastForensicsReport
+        _lastMeshReport.value = profile.lastMeshReport
         _routerExecLogs.value = profile.routerExecLogs.take(50)
         _configBackups.value = profile.configBackups.take(80)
         _customBookmarks.value = profile.customBookmarks.take(30)
@@ -666,6 +672,13 @@ class SentinelRepository(private val context: Context) {
         refreshSensorCoverage()
     }
 
+    fun updateMeshReport(report: MeshTopologyReport?, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+        _lastMeshReport.value = report
+        savePersistedState()
+        refreshSensorCoverage()
+    }
+
     // --- AI Provider & Per-Profile History ---
     fun updateAiConfig(config: AiProviderConfig) {
         _aiConfig.value = config
@@ -780,7 +793,8 @@ class SentinelRepository(private val context: Context) {
             wan = _wanTelemetry.value,
             hasRouterData = hasRouterSnapshot || lastFusedFromRouterCount > 0,
             forensics = _lastForensicsReport.value,
-            activeProfileName = activeProfile()?.name.orEmpty()
+            activeProfileName = activeProfile()?.name.orEmpty(),
+            meshReport = _lastMeshReport.value
         )
     }
 
@@ -857,10 +871,19 @@ class SentinelRepository(private val context: Context) {
         _vpsConfig.value = VpsSyncConfig()
     }
 
-    // --- Wi-Fi Spectrum ---
+    // --- Wi-Fi Spectrum & Live Mesh Correlation ---
     fun updateWifiScan(scan: WifiScanSnapshot, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _wifiScan.value = scan
+        if (scan.accessPoints.isNotEmpty()) {
+            val mesh = com.lanwan.sentinel.engine.lan.MeshNetworkAnalyzer.analyzeMeshTopology(
+                localNet = _localNetwork.value,
+                wifiScan = scan,
+                devices = _devices.value,
+                roamingHistory = _roamingHistory.value
+            )
+            _lastMeshReport.value = mesh
+        }
         recomputeCorrelation()
     }
 

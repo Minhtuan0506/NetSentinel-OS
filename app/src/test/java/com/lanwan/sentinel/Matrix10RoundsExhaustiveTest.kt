@@ -248,6 +248,14 @@ class Matrix10RoundsExhaustiveTest {
                 activeSite = null,
                 mikrotikRest = null
             )
+            val meshRep = MeshTopologyReport(
+                analyzedAtMs = 1_700_000_000_000L + round,
+                ssid = "CorpWiFi-$round",
+                isMeshDetected = true,
+                nodeCount = 2,
+                radioCount = 4,
+                meshHealthScore = 90
+            )
             val cov = AiAutoSentinelEngine.computeSensorCoverage(
                 localNet = localSnap,
                 devices = listOf(dev),
@@ -257,10 +265,11 @@ class Matrix10RoundsExhaustiveTest {
                 wan = wan,
                 hasRouterData = true,
                 forensics = forensics,
-                activeProfileName = "Office-R$round"
+                activeProfileName = "Office-R$round",
+                meshReport = meshRep
             )
-            assertEquals("Round $round: 8 omniscient sensors required", 8, cov.size)
-            assertEquals("Round $round: All 8 sensors must be active", 8, cov.count { it.active })
+            assertEquals("Round $round: 9 omniscient sensors required", 9, cov.size)
+            assertEquals("Round $round: All 9 sensors must be active", 9, cov.count { it.active })
 
             val fpClean = AiAutoSentinelEngine.computePostureFingerprint(localSnap, listOf(dev), emptyList(), corr, emptyList(), wan, null)
             val fpWithForensics = AiAutoSentinelEngine.computePostureFingerprint(localSnap, listOf(dev), emptyList(), corr, emptyList(), wan, forensics)

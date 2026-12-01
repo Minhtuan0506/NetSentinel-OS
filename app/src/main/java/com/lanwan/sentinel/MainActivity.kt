@@ -334,6 +334,7 @@ private fun NetSentinelRoot(
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {
                         ConsumerTopHeader(
+                            vm = vm,
                             darkTheme = darkTheme,
                             onToggleTheme = { vm.repo.toggleDarkTheme() },
                             onSwitchToItPro = {
@@ -341,8 +342,6 @@ private fun NetSentinelRoot(
                                 vm.setAppExperienceMode(AppExperienceMode.IT_PRO)
                             }
                         )
-
-                        NetworkProfileStrip(vm = vm, simpleMode = true)
 
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             when (consumerTab) {

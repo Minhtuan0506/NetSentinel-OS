@@ -742,7 +742,9 @@ fun HyperCapsuleBottomBar(
 fun categoryIcon(cat: DeviceCategory): ImageVector = when (cat) {
     DeviceCategory.ROUTER -> Icons.Rounded.Router
     DeviceCategory.MODEM -> Icons.Rounded.SettingsInputAntenna
+    DeviceCategory.MESH_NODE -> Icons.Rounded.WifiTethering
     DeviceCategory.SWITCH_AP -> Icons.Rounded.Hub
+    DeviceCategory.SMART_TV_MEDIA -> Icons.Rounded.Tv
     DeviceCategory.CAMERA_NVR -> Icons.Rounded.Videocam
     DeviceCategory.PC_WORKSTATION -> Icons.Rounded.Computer
     DeviceCategory.SERVER_NAS -> Icons.Rounded.Dns

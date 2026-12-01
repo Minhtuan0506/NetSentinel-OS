@@ -6,7 +6,9 @@ import kotlinx.serialization.Serializable
 enum class DeviceCategory(val labelVi: String) {
     ROUTER("Router / Gateway"),
     MODEM("Modem / ONT"),
+    MESH_NODE("Node Wi-Fi Mesh"),
     SWITCH_AP("Switch / Access Point"),
+    SMART_TV_MEDIA("Smart TV / Box / Loa"),
     CAMERA_NVR("Camera / NVR"),
     PC_WORKSTATION("Máy tính / PC"),
     SERVER_NAS("Server / NAS"),
@@ -387,9 +389,51 @@ enum class AiReasoningDepth(val labelVi: String) {
 }
 
 @Serializable
+enum class AiPersona(val labelVi: String, val subtitleVi: String) {
+    AUTOPILOT_COMMANDER(
+        "Chỉ huy Toàn quyền",
+        "Chủ động gọi công cụ dò sâu Mesh/TV/LAN/WAN, tự sửa lỗi an toàn và kiểm chứng khép kín"
+    ),
+    NOC_ARCHITECT(
+        "Kỹ sư NOC",
+        "Chuyên sâu kiến trúc mạng, Mesh Backhaul, Bufferbloat/QoS, VLAN, MikroTik/OpenWrt/Cisco"
+    ),
+    SOC_HUNTER(
+        "Thợ săn SOC",
+        "Ưu tiên săn Evil Twin, máy lạ, lỗ hổng Camera/TV/ADB, DPI/DLP và khóa cứng tường lửa"
+    ),
+    GUARDIAN_HOME(
+        "Bảo vệ Gia đình",
+        "Giải thích cực kỳ dễ hiểu, ưu tiên Wi-Fi mượt, Smart TV/Camera ổn định và chống dùng chùa"
+    )
+}
+
+@Serializable
+data class AiToolCall(
+    val toolName: String,
+    val arg1: String = "",
+    val arg2: String = "",
+    val arg3: String = ""
+)
+
+@Serializable
+data class AiToolExecutionRecord(
+    val step: Int,
+    val toolName: String,
+    val target: String = "",
+    val summary: String = "",
+    val success: Boolean = true,
+    val durationMs: Long = 0L
+)
+
+@Serializable
 data class AiAdvancedSettings(
     val authorityLevel: AiAuthorityLevel = AiAuthorityLevel.FULL_AUTOPILOT,
     val reasoningDepth: AiReasoningDepth = AiReasoningDepth.ARCHITECT,
+    val persona: AiPersona = AiPersona.AUTOPILOT_COMMANDER,
+    val enableLiveToolCalling: Boolean = true,
+    val maxToolRounds: Int = 4,
+    val autoRenameDiscoveredDevices: Boolean = false,
     val temperature: Float = 0.15f,
     val maxTokens: Int = 4096,
     val historyTurns: Int = 8,
@@ -694,6 +738,7 @@ data class AiFinalUserReport(
     val devicesChecked: Int = 0,
     val wifiApsChecked: Int = 0,
     val verifiedAfterFixItems: List<String> = emptyList(),
+    val aiToolHistory: List<AiToolExecutionRecord> = emptyList(),
     val rootCauseConfidencePct: Int = 0,
     val overallScore: Int = 100
 )
@@ -844,8 +889,52 @@ data class DeepForensicsReport(
     val forensicSummaryLines: List<String> = emptyList()
 )
 
+@Serializable
+data class MeshNodeInfo(
+    val nodeId: String,
+    val label: String,
+    val vendor: String = "",
+    val role: String = "Node Vệ tinh (Satellite)",
+    val primaryBssid: String = "",
+    val radios: List<WifiApRecord> = emptyList(),
+    val matchedLanIp: String = "",
+    val matchedLanMac: String = "",
+    val bestRssiDbm: Int = -100,
+    val bands: List<String> = emptyList(),
+    val channels: List<Int> = emptyList(),
+    val supports80211r: Boolean = false,
+    val supports80211k: Boolean = false,
+    val supports80211v: Boolean = false,
+    val wifiStandardLabel: String = "",
+    val isCurrentConnected: Boolean = false,
+    val suspectedRogue: Boolean = false
+)
+
+@Serializable
+data class MeshTopologyReport(
+    val analyzedAtMs: Long = 0L,
+    val ssid: String = "",
+    val isMeshDetected: Boolean = false,
+    val nodeCount: Int = 0,
+    val radioCount: Int = 0,
+    val nodes: List<MeshNodeInfo> = emptyList(),
+    val connectedNodeId: String = "",
+    val connectedRssiDbm: Int = 0,
+    val strongestNodeId: String = "",
+    val strongestRssiDbm: Int = 0,
+    val stickyClientDetected: Boolean = false,
+    val stickyClientDeltaDbm: Int = 0,
+    val backhaulOverlapCount: Int = 0,
+    val rogueMeshCount: Int = 0,
+    val roamingScore: Int = 100,
+    val meshHealthScore: Int = 100,
+    val fastRoamingSummary: String = "",
+    val issues: List<String> = emptyList(),
+    val recommendations: List<String> = emptyList()
+)
+
 /**
- * First-class isolated Network Profile (v2.1).
+ * First-class isolated Network Profile (v2.1+).
  * Auto-created & auto-recalled via multi-signal hardware/modem/ISP fingerprinting
  * (Wi-Fi SSID/BSSID, Gateway MAC, Router TLS Cert SHA-256, Modem Model/Title/SSH, ISP ASN, DNS & WAN IP).
  */
@@ -880,6 +969,7 @@ data class NetworkProfile(
     val aiExecutiveVerdict: AiExecutiveVerdict? = null,
     val lastFinalUserReport: AiFinalUserReport? = null,
     val lastForensicsReport: DeepForensicsReport? = null,
+    val lastMeshReport: MeshTopologyReport? = null,
     val routerExecLogs: List<RouterExecutionLog> = emptyList(),
     val configBackups: List<ConfigBackupRecord> = emptyList(),
     val customBookmarks: List<String> = emptyList(),

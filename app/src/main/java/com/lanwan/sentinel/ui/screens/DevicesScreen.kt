@@ -34,10 +34,12 @@ private enum class DeviceFilter(val label: String) {
     ALL("Tất cả"),
     ROGUE("Chưa cấp phép"),
     ROUTER("Router / Modem"),
+    MESH("Node Mesh"),
+    SMART_TV("Smart TV / Media"),
     CAMERA("Camera / NVR"),
     PC_SERVER("PC / Server"),
     SWITCH("Switch / AP"),
-    OTHER("Máy in / Khác")
+    OTHER("IoT / Máy in / Khác")
 }
 
 @Composable
@@ -50,7 +52,7 @@ fun DevicesScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
             HyperSegmentedTabs(
-                tabs = listOf("Tài sản LAN", "Router & Site", "Wi-Fi / Kênh"),
+                tabs = listOf("Tài sản LAN", "Router & Site", "Mesh & Wi-Fi"),
                 selectedIndex = subTab,
                 onSelect = { subTab = it }
             )
@@ -59,7 +61,7 @@ fun DevicesScreen(
         when (subTab) {
             0 -> LanAssetsTab(vm = vm, onSelectDevice = onSelectDevice)
             1 -> RoutersAndSitesTab(vm = vm, onOpenDevice = onSelectDevice)
-            2 -> WifiSpectrumTab(vm = vm)
+            2 -> WifiSpectrumTab(vm = vm, onSelectDevice = onSelectDevice)
         }
     }
 }
@@ -86,6 +88,8 @@ private fun LanAssetsTab(
                 DeviceFilter.ALL -> true
                 DeviceFilter.ROGUE -> !d.isTrusted
                 DeviceFilter.ROUTER -> d.category == DeviceCategory.ROUTER || d.category == DeviceCategory.MODEM || d.isGateway
+                DeviceFilter.MESH -> d.category == DeviceCategory.MESH_NODE
+                DeviceFilter.SMART_TV -> d.category == DeviceCategory.SMART_TV_MEDIA
                 DeviceFilter.CAMERA -> d.category == DeviceCategory.CAMERA_NVR
                 DeviceFilter.PC_SERVER -> d.category == DeviceCategory.PC_WORKSTATION || d.category == DeviceCategory.SERVER_NAS
                 DeviceFilter.SWITCH -> d.category == DeviceCategory.SWITCH_AP
@@ -591,10 +595,15 @@ private fun RoutersAndSitesTab(
 }
 
 @Composable
-private fun WifiSpectrumTab(vm: MainViewModel) {
+private fun WifiSpectrumTab(
+    vm: MainViewModel,
+    onSelectDevice: (String) -> Unit
+) {
     val p = LocalHyperPalette.current
     val scan by vm.repo.wifiScan.collectAsState()
     val scanning by vm.wifiScanning.collectAsState()
+    val meshReport by vm.repo.lastMeshReport.collectAsState()
+    val meshBusy by vm.meshBusy.collectAsState()
     val localNet by vm.repo.localNetwork.collectAsState()
     val roamingHistory by vm.repo.roamingHistory.collectAsState()
 
@@ -603,6 +612,117 @@ private fun WifiSpectrumTab(vm: MainViewModel) {
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // 0. Enterprise Wi-Fi Mesh Topology, Backhaul & Roaming Inspector Card
+        item {
+            HyperCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Kiểm toán Hệ thống Wi-Fi Mesh & Roaming", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text(
+                            text = meshReport?.fastRoamingSummary?.ifBlank { null }
+                                ?: "Phát hiện Node Chính/Vệ tinh, tương quan IP LAN, Sticky Client, trùng kênh Backhaul & 802.11r/k/v",
+                            color = p.textSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    HyperPrimaryButton(
+                        text = if (meshBusy || scanning) "Đang dò..." else "Quét Mesh",
+                        icon = Icons.Rounded.WifiTethering,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        enabled = !meshBusy && !scanning,
+                        onClick = { vm.runStandaloneMeshAudit() }
+                    )
+                }
+
+                val mr = meshReport
+                if (mr != null && mr.analyzedAtMs > 0L) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        HyperBadge(
+                            if (mr.isMeshDetected) "MESH ${mr.nodeCount} NODE (${mr.radioCount} Radio)" else "1 AP ĐƠN (${mr.radioCount} Radio)",
+                            if (mr.isMeshDetected) HyperColors.HyperIndigo else HyperColors.HyperBlue
+                        )
+                        HyperBadge(
+                            "Mesh ${mr.meshHealthScore}/100",
+                            if (mr.meshHealthScore >= 80) HyperColors.HyperEmerald else if (mr.meshHealthScore >= 60) HyperColors.HyperAmber else HyperColors.HyperCrimson
+                        )
+                        HyperBadge("Roaming ${mr.roamingScore}/100", HyperColors.HyperBlue)
+                        if (mr.stickyClientDetected) HyperBadge("Sticky Client +${mr.stickyClientDeltaDbm}dB!", HyperColors.HyperAmber)
+                        if (mr.backhaulOverlapCount > 0) HyperBadge("Trùng kênh (${mr.backhaulOverlapCount})", HyperColors.HyperAmber)
+                        if (mr.rogueMeshCount > 0) HyperBadge("Rogue Mesh (${mr.rogueMeshCount})!", HyperColors.HyperCrimson)
+                    }
+
+                    if (mr.nodes.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            mr.nodes.forEach { node ->
+                                val nodeColor = when {
+                                    node.suspectedRogue -> HyperColors.HyperCrimson
+                                    node.isCurrentConnected -> HyperColors.HyperEmerald
+                                    node.role.startsWith("Node Chính") -> HyperColors.HyperBlue
+                                    else -> HyperColors.HyperIndigo
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = p.surfaceSubtle,
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, nodeColor.copy(alpha = 0.30f)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = { if (node.matchedLanIp.isNotBlank()) onSelectDevice(node.matchedLanIp) }
+                                ) {
+                                    Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                                HyperBadge(node.role, nodeColor)
+                                                if (node.isCurrentConnected) HyperBadge("Đang bám", HyperColors.HyperEmerald)
+                                            }
+                                            Text(
+                                                "${node.bestRssiDbm} dBm",
+                                                color = if (node.bestRssiDbm >= -67) HyperColors.HyperEmerald else if (node.bestRssiDbm >= -77) HyperColors.HyperAmber else HyperColors.HyperCrimson,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                        Text(node.label, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        Text(
+                                            text = "BSSID ${node.primaryBssid} • ${if (node.matchedLanIp.isNotBlank()) "LAN ${node.matchedLanIp}" else "Chưa khớp IP LAN"} • ${node.wifiStandardLabel}",
+                                            color = p.textSecondary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.5.sp
+                                        )
+                                        Text(
+                                            text = "Băng tần: ${node.bands.joinToString(", ")} • Kênh: ${node.channels.joinToString(", ")} • " +
+                                                "802.11r=${if (node.supports80211r) "BẬT" else "—"} k=${if (node.supports80211k) "BẬT" else "—"} v=${if (node.supports80211v) "BẬT" else "—"}",
+                                            color = p.textMuted,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (mr.issues.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        mr.issues.forEach { iss ->
+                            Text("⚠ $iss", color = HyperColors.HyperCrimson, fontSize = 11.5.sp, modifier = Modifier.padding(vertical = 2.dp))
+                        }
+                    }
+                    if (mr.recommendations.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        mr.recommendations.take(2).forEach { rec ->
+                            Text("→ $rec", color = HyperColors.HyperBlue, fontSize = 11.5.sp, modifier = Modifier.padding(vertical = 1.dp))
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             HyperCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

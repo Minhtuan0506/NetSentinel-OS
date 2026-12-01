@@ -33,6 +33,7 @@ import com.lanwan.sentinel.model.AiAutoObserverConfig
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.BottleneckOrigin
+import com.lanwan.sentinel.model.MeshTopologyReport
 import com.lanwan.sentinel.model.DeepForensicsReport
 import com.lanwan.sentinel.model.GatewayHardwareSignature
 import com.lanwan.sentinel.model.LayerLatencyMetric
@@ -606,7 +607,7 @@ class ProtocolAndSecurityEnginesTest {
             )
         )
 
-        // 1. 8-sensor omniscient coverage matrix accuracy
+        // 1. 9-sensor omniscient coverage matrix accuracy (including MESH)
         val cov = AiAutoSentinelEngine.computeSensorCoverage(
             localNet = local,
             devices = listOf(dev),
@@ -616,11 +617,13 @@ class ProtocolAndSecurityEnginesTest {
             wan = wan,
             hasRouterData = true,
             forensics = DeepForensicsReport(capturedAtMs = 1_700_000_000_000L),
-            activeProfileName = "Corp-VNPT"
+            activeProfileName = "Corp-VNPT",
+            meshReport = MeshTopologyReport(analyzedAtMs = 1_700_000_000_000L, ssid = "Corp", nodeCount = 2, radioCount = 4)
         )
-        assertEquals(8, cov.size)
-        assertEquals(7, cov.count { it.active })
+        assertEquals(9, cov.size)
+        assertEquals(8, cov.count { it.active })
         assertFalse(cov.first { it.key == "SOC" }.active)
+        assertTrue(cov.first { it.key == "MESH" }.active)
         assertTrue(cov.first { it.key == "ROUTER" }.active)
         assertTrue(cov.first { it.key == "FORENSICS" }.active)
         assertTrue(cov.first { it.key == "PROFILE" }.active)

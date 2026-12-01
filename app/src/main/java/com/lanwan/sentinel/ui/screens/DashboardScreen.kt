@@ -76,6 +76,8 @@ fun DashboardScreen(
     val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsState()
     val forensics by vm.repo.lastForensicsReport.collectAsState()
     val forensicsBusy by vm.forensicsBusy.collectAsState()
+    val meshReport by vm.repo.lastMeshReport.collectAsState()
+    val meshBusy by vm.meshBusy.collectAsState()
     val sensorCoverage by vm.repo.sensorCoverage.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
     val correlation by vm.repo.correlationReport.collectAsState()
@@ -112,7 +114,9 @@ fun DashboardScreen(
     val onlineCount = devices.count { it.isOnline }
     val rogueCount = devices.count { it.isOnline && !it.isTrusted }
     val cameraCount = devices.count { it.category == DeviceCategory.CAMERA_NVR }
-    val infraCount = devices.count { it.category in setOf(DeviceCategory.ROUTER, DeviceCategory.MODEM, DeviceCategory.SWITCH_AP) }
+    val tvCount = devices.count { it.category == DeviceCategory.SMART_TV_MEDIA }
+    val meshDeviceCount = devices.count { it.category == DeviceCategory.MESH_NODE }
+    val infraCount = devices.count { it.category in setOf(DeviceCategory.ROUTER, DeviceCategory.MODEM, DeviceCategory.SWITCH_AP, DeviceCategory.MESH_NODE) }
     val riskyCount = devices.count { it.riskLevel == RiskLevel.HIGH || it.riskLevel == RiskLevel.CRITICAL }
     val activeSensors = sensorCoverage.count { it.active }
 
@@ -440,7 +444,7 @@ fun DashboardScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "Phủ cảm biến: $activeSensors/${sensorCoverage.size.coerceAtLeast(8)} tầng" +
+                                text = "Phủ cảm biến: $activeSensors/${sensorCoverage.size.coerceAtLeast(9)} tầng" +
                                     if (aiAutoObserver.enabled) " • Tự động ${aiAutoObserver.cooldownMinutes}p" else " • Thủ công",
                                 color = p.textSecondary,
                                 fontSize = 11.sp,
@@ -750,6 +754,73 @@ fun DashboardScreen(
                                 Text("• $hf", color = p.textPrimary, fontSize = 11.sp, lineHeight = 15.sp)
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // 2.7 Wi-Fi Mesh Topology & Zero-Blindspot Asset Inventory Card (Mesh • Smart TV • Camera • IoT)
+        item {
+            HyperCard(padding = 15.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Kiểm toán Mesh & Phủ Tài sản Toàn mạng",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp
+                        )
+                        Text(
+                            text = meshReport?.fastRoamingSummary?.ifBlank { null }
+                                ?: "Theo dõi Node Wi-Fi Mesh, Smart TV, Camera, NAS & mọi thiết bị vào mạng",
+                            color = p.textSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    HyperTonalButton(
+                        text = if (meshBusy) "Đang dò..." else "Quét Mesh",
+                        icon = Icons.Rounded.WifiTethering,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        enabled = !meshBusy && !fullSweepBusy,
+                        onClick = { vm.runStandaloneMeshAudit() }
+                    )
+                }
+
+                Spacer(Modifier.height(9.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val m = meshReport
+                    if (m != null && m.analyzedAtMs > 0L) {
+                        HyperBadge(
+                            if (m.isMeshDetected) "Mesh ${m.nodeCount} Node (${m.meshHealthScore}đ)" else "${m.nodeCount} AP (${m.radioCount} Radio)",
+                            if (m.meshHealthScore >= 80) HyperColors.HyperEmerald else HyperColors.HyperAmber
+                        )
+                        if (m.stickyClientDetected) HyperBadge("Sticky Client +${m.stickyClientDeltaDbm}dB!", HyperColors.HyperAmber)
+                        if (m.backhaulOverlapCount > 0) HyperBadge("Trùng kênh Mesh (${m.backhaulOverlapCount})", HyperColors.HyperAmber)
+                        if (m.rogueMeshCount > 0) HyperBadge("Rogue Mesh!", HyperColors.HyperCrimson)
+                    }
+                    HyperBadge("Smart TV: $tvCount", if (tvCount > 0) HyperColors.HyperBlue else p.textMuted)
+                    HyperBadge("Node Mesh LAN: $meshDeviceCount", if (meshDeviceCount > 0) HyperColors.HyperIndigo else p.textMuted)
+                    HyperBadge("Camera: $cameraCount", if (cameraCount > 0) HyperColors.HyperCyan else p.textMuted)
+                    HyperBadge("Hạ tầng: $infraCount", HyperColors.HyperEmerald)
+                    if (rogueCount > 0) HyperBadge("Máy lạ: $rogueCount!", HyperColors.HyperCrimson)
+                }
+
+                val m = meshReport
+                if (m != null && m.issues.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    m.issues.take(2).forEach { iss ->
+                        Text("⚠ $iss", color = HyperColors.HyperCrimson, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(vertical = 1.dp))
                     }
                 }
             }

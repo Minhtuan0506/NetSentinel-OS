@@ -68,6 +68,15 @@ object DeviceFingerprintEngine {
         val sysDescr: String = ""
     )
 
+    data class SmartTvIdentity(
+        val port: Int,
+        val friendlyName: String = "",
+        val vendor: String = "",
+        val modelName: String = "",
+        val osHint: String = "",
+        val detailNote: String = ""
+    )
+
     data class SynthesizedIdentity(
         val hostname: String,
         val vendor: String,
@@ -80,27 +89,38 @@ object DeviceFingerprintEngine {
     )
 
     /**
-     * Broadcasts mDNS / Bonjour PTR queries to 224.0.0.251:5353 to collect real hostnames & service types.
+     * Broadcasts comprehensive mDNS / Bonjour PTR queries to 224.0.0.251:5353 covering
+     * Smart TVs (Google Cast, Android TV Remote, Samsung MSF, AirPlay/RAOP), Apple, IoT/Matter/HomeKit,
+     * Printers, NAS, SSH, Workstations, and Mesh Nodes.
      */
     fun probeMdns(outByIp: ConcurrentHashMap<String, MutableList<String>>) {
         runCatching {
             val queries = listOf(
                 "_services._dns-sd._udp.local",
+                "_googlecast._tcp.local",
+                "_androidtvremote2._tcp.local",
+                "_androidtvremote._tcp.local",
+                "_samsungmsf._tcp.local",
+                "_airplay._tcp.local",
+                "_raop._tcp.local",
                 "_http._tcp.local",
+                "_ssh._tcp.local",
                 "_workstation._tcp.local",
                 "_smb._tcp.local",
+                "_ipp._tcp.local",
                 "_printer._tcp.local",
-                "_airplay._tcp.local",
-                "_googlecast._tcp.local"
+                "_hap._tcp.local",
+                "_matter._tcp.local",
+                "_esphomelib._tcp.local"
             )
             DatagramSocket().use { sock ->
-                sock.soTimeout = 900
+                sock.soTimeout = 1000
                 val group = InetAddress.getByName("224.0.0.251")
                 for (q in queries) {
                     val pkt = buildMdnsPtrQuery(q)
                     sock.send(DatagramPacket(pkt, pkt.size, group, 5353))
                 }
-                val deadline = System.currentTimeMillis() + 1300L
+                val deadline = System.currentTimeMillis() + 1500L
                 val buf = ByteArray(4096)
                 while (System.currentTimeMillis() < deadline) {
                     try {
@@ -194,10 +214,13 @@ object DeviceFingerprintEngine {
                         val lower = kv.lowercase()
                         if (lower.startsWith("model=") || lower.startsWith("md=") ||
                             lower.startsWith("ty=") || lower.startsWith("product=") ||
-                            lower.startsWith("usb_mdl=")
+                            lower.startsWith("usb_mdl=") || lower.startsWith("am=")
                         ) {
                             val v = kv.substringAfter("=").trim()
                             if (v.isNotBlank() && v.length <= 64) names += "MODEL:$v"
+                        } else if (lower.startsWith("fn=")) {
+                            val v = kv.substringAfter("=").trim()
+                            if (v.isNotBlank() && v.length <= 64) names += "HOST:$v"
                         }
                     }
                 }
@@ -463,6 +486,151 @@ object DeviceFingerprintEngine {
     }
 
     /**
+     * Active Smart TV, Streaming Box & AirPlay/DIAL Identity Prober (v2.4):
+     * Reads real local JSON/XML device info from Samsung Tizen (:8001/api/v2/),
+     * Google Cast / Android TV (:8008/setup/eureka_info), Roku (:8060/query/device-info),
+     * Apple AirPlay (:7000/info), and LG webOS (:3000) strictly over LAN.
+     */
+    fun probeSmartTvIdentity(ip: String, openPorts: Set<Int>): SmartTvIdentity? {
+        if (!PacketCodec.isPrivateOrLanIp(ip)) return null
+        if (8001 in openPorts) {
+            fetchLanText("http://$ip:8001/api/v2/")?.let { body ->
+                parseSamsungTvJson(8001, body)?.let { return it }
+            }
+        }
+        if (8008 in openPorts) {
+            fetchLanText("http://$ip:8008/setup/eureka_info?options=detail")?.let { body ->
+                parseGoogleCastJson(8008, body)?.let { return it }
+            }
+        }
+        if (8060 in openPorts) {
+            fetchLanText("http://$ip:8060/query/device-info")?.let { body ->
+                parseRokuXml(8060, body)?.let { return it }
+            }
+        }
+        if (7000 in openPorts) {
+            val h = probeHttpIdentity(ip, 7000, timeoutMs = 450)
+            if (h != null && (h.serverHeader.contains("AirTunes", true) || h.serverHeader.contains("AirPlay", true))) {
+                return SmartTvIdentity(
+                    port = 7000,
+                    friendlyName = "Apple TV / AirPlay",
+                    vendor = "Apple",
+                    modelName = h.serverHeader.take(48),
+                    osHint = "Apple tvOS / AirPlay 2",
+                    detailNote = "AirPlay HTTP/7000 (${h.serverHeader})"
+                )
+            }
+        }
+        if (3000 in openPorts || 3001 in openPorts) {
+            return SmartTvIdentity(
+                port = if (3000 in openPorts) 3000 else 3001,
+                friendlyName = "LG webOS Smart TV",
+                vendor = "LG Electronics",
+                modelName = "LG webOS TV",
+                osHint = "LG webOS Smart TV",
+                detailNote = "webOS Smart TV WebSocket/Control API"
+            )
+        }
+        if (6466 in openPorts || 6467 in openPorts) {
+            return SmartTvIdentity(
+                port = if (6466 in openPorts) 6466 else 6467,
+                friendlyName = "Android TV / Google TV",
+                vendor = "Android TV",
+                modelName = "Android TV / Smart Box",
+                osHint = "Android TV / Google TV",
+                detailNote = "Android TV Remote v2 Service"
+            )
+        }
+        return null
+    }
+
+    private fun fetchLanText(urlStr: String): String? = runCatching {
+        val u = URL(urlStr)
+        if (!PacketCodec.isPrivateOrLanIp(u.host)) return null
+        val conn = (u.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = false
+            connectTimeout = 500
+            readTimeout = 600
+            setRequestProperty("User-Agent", "NetSentinelOS/2.4")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return null
+            conn.inputStream.use { inp ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(2048)
+                var total = 0
+                while (true) {
+                    val r = inp.read(buf)
+                    if (r <= 0) break
+                    total += r
+                    if (total > 16 * 1024) break
+                    out.write(buf, 0, r)
+                }
+                out.toString("UTF-8")
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
+    fun parseSamsungTvJson(port: Int, jsonBody: String): SmartTvIdentity? {
+        if (!jsonBody.contains("\"device\"", ignoreCase = true) && !jsonBody.contains("\"modelName\"", ignoreCase = true)) return null
+        fun jStr(key: String): String =
+            Regex("\"$key\"\\s*:\\s*\"([^\"]{1,80})\"", RegexOption.IGNORE_CASE)
+                .find(jsonBody)?.groupValues?.get(1)?.trim().orEmpty()
+        val name = jStr("name")
+        val model = jStr("modelName").ifBlank { jStr("model") }
+        val os = jStr("OS").ifBlank { "Samsung Tizen TV" }
+        if (name.isBlank() && model.isBlank()) return null
+        return SmartTvIdentity(
+            port = port,
+            friendlyName = name.ifBlank { "Samsung Smart TV" },
+            vendor = "Samsung Smart TV",
+            modelName = model.ifBlank { "Samsung Tizen" },
+            osHint = if (os.contains("tizen", true)) "Samsung $os" else "Samsung Tizen TV",
+            detailNote = "Samsung TV API :$port (${model.ifBlank { name }})"
+        )
+    }
+
+    fun parseGoogleCastJson(port: Int, jsonBody: String): SmartTvIdentity? {
+        if (!jsonBody.contains("\"name\"", ignoreCase = true)) return null
+        fun jStr(key: String): String =
+            Regex("\"$key\"\\s*:\\s*\"([^\"]{1,80})\"", RegexOption.IGNORE_CASE)
+                .find(jsonBody)?.groupValues?.get(1)?.trim().orEmpty()
+        val name = jStr("name")
+        val model = jStr("model_name").ifBlank { jStr("cast_build_revision") }
+        val buildVer = jStr("cast_build_revision")
+        if (name.isBlank() && model.isBlank()) return null
+        return SmartTvIdentity(
+            port = port,
+            friendlyName = name.ifBlank { "Google Cast / Android TV" },
+            vendor = "Google / Android TV",
+            modelName = model.ifBlank { "Chromecast / Android TV" },
+            osHint = "Android TV / Google Cast" + if (buildVer.isNotBlank()) " ($buildVer)" else "",
+            detailNote = "Google Cast API :$port ($name)"
+        )
+    }
+
+    fun parseRokuXml(port: Int, xml: String): SmartTvIdentity? {
+        fun tag(k: String): String =
+            Regex("<$k[^>]*>([^<]{1,80})</$k>", RegexOption.IGNORE_CASE)
+                .find(xml)?.groupValues?.get(1)?.trim().orEmpty()
+        val name = tag("user-device-name").ifBlank { tag("friendly-device-name") }
+        val model = tag("model-name")
+        val vendor = tag("vendor-name").ifBlank { "Roku" }
+        if (name.isBlank() && model.isBlank()) return null
+        return SmartTvIdentity(
+            port = port,
+            friendlyName = name.ifBlank { "$vendor TV" },
+            vendor = vendor,
+            modelName = model.ifBlank { "Roku Smart TV" },
+            osHint = "Roku OS",
+            detailNote = "Roku ECP :$port ($model)"
+        )
+    }
+
+    /**
      * Pure deterministic identity synthesizer: fuses all observed signals into real hostname, vendor,
      * modelName, osHint, category, fingerprintSource, and verifiable security/network faults.
      */
@@ -483,7 +651,8 @@ object DeviceFingerprintEngine {
         rtspBanner: String,
         snmpIdentity: SnmpQuickIdentity?,
         openPorts: List<PortFinding>,
-        baseServices: List<String>
+        baseServices: List<String>,
+        smartTvIdentity: SmartTvIdentity? = null
     ): SynthesizedIdentity {
         val sources = mutableListOf<String>()
         val extraServices = mutableListOf<String>()
@@ -512,6 +681,12 @@ object DeviceFingerprintEngine {
         if (onvifName.isNotBlank() || onvifHardware.isNotBlank()) {
             sources += "ONVIF"
             extraServices += "ONVIF Model: ${listOf(onvifName, onvifHardware).filter { it.isNotBlank() }.joinToString(" / ")}"
+        }
+
+        // Smart TV / Cast / AirPlay direct API
+        if (smartTvIdentity != null) {
+            sources += "SmartTV-API"
+            if (smartTvIdentity.detailNote.isNotBlank()) extraServices += smartTvIdentity.detailNote
         }
 
         // SNMP
@@ -570,6 +745,7 @@ object DeviceFingerprintEngine {
             ?.takeIf { it.isNotBlank() && it != ip && !it.startsWith("*") && !it.equals("localhost", true) && !it.equals("ubnt", true) }
             .orEmpty()
         val hostname = listOf(
+            smartTvIdentity?.friendlyName.orEmpty(),
             snmpIdentity?.sysName.orEmpty(),
             netbiosName,
             mdnsHost,
@@ -588,6 +764,7 @@ object DeviceFingerprintEngine {
             .filter { it.isNotBlank() }.distinct().joinToString(" ")
         val onvifModel = listOf(onvifName, onvifHardware).filter { it.isNotBlank() }.distinct().joinToString(" ")
         val modelName = listOf(
+            smartTvIdentity?.modelName.orEmpty(),
             onvifModel,
             upnpModel,
             mdnsModel,
@@ -598,6 +775,8 @@ object DeviceFingerprintEngine {
 
         // 3. Infer OS / Firmware Hint from observed banners
         val allText = listOf(
+            smartTvIdentity?.osHint.orEmpty(),
+            smartTvIdentity?.vendor.orEmpty(),
             sshBanner,
             httpIdentity?.serverHeader.orEmpty(),
             httpIdentity?.title.orEmpty(),
@@ -610,6 +789,12 @@ object DeviceFingerprintEngine {
         val lowerAll = allText.lowercase()
 
         val osHint = when {
+            smartTvIdentity?.osHint?.isNotBlank() == true -> smartTvIdentity.osHint
+            lowerAll.contains("tizen") -> "Samsung Tizen Smart TV"
+            lowerAll.contains("webos") -> "LG webOS Smart TV"
+            lowerAll.contains("android tv") || lowerAll.contains("googlecast") || lowerAll.contains("chromecast") -> "Android TV / Google Cast"
+            lowerAll.contains("bravia") -> "Sony Bravia Smart TV"
+            lowerAll.contains("roku") -> "Roku OS"
             lowerAll.contains("rosssh") || lowerAll.contains("routeros") || lowerAll.contains("mikrotik") -> "MikroTik RouterOS"
             lowerAll.contains("openwrt") || lowerAll.contains("dropbear") || lowerAll.contains("luci") -> "OpenWrt / Embedded Linux"
             lowerAll.contains("unifi") || lowerAll.contains("ubiquiti") -> "Ubiquiti UniFi OS"
@@ -631,6 +816,7 @@ object DeviceFingerprintEngine {
         val (ouiVendor, ouiCat) = OuiDatabase.lookup(mac)
         val observedVendor = when {
             !ouiVendor.startsWith("Không xác định") -> ouiVendor
+            smartTvIdentity?.vendor?.isNotBlank() == true -> smartTvIdentity.vendor
             upnpMeta?.manufacturer?.isNotBlank() == true -> upnpMeta.manufacturer
             lowerAll.contains("mikrotik") || lowerAll.contains("routeros") || 8291 in openPortNums -> "MikroTik"
             lowerAll.contains("hikvision") || lowerAll.contains("dnvrs-webs") || 8000 in openPortNums -> "Hikvision"

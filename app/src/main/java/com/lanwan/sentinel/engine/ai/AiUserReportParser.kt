@@ -68,7 +68,8 @@ object AiUserReportParser {
         deepDossier: String = "",
         forensics: DeepForensicsReport? = null,
         verifiedAfterFixItems: List<String> = emptyList(),
-        overallScore: Int = 100
+        overallScore: Int = 100,
+        aiToolHistory: List<AiToolExecutionRecord> = emptyList()
     ): AiFinalUserReport {
         val statusTag = Regex("""\[STATUS:(AN_TOAN|CAN_CHU_Y|NGUY_HIEM)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.uppercase()
@@ -153,6 +154,13 @@ object AiUserReportParser {
                 appendLine("### Kiểm chứng khép kín sau xử lý (Vòng 3)")
                 verifiedAfterFixItems.forEach { appendLine("- ✓ $it") }
             }
+            if (aiToolHistory.isNotEmpty()) {
+                if (isNotEmpty()) appendLine()
+                appendLine("### Công cụ AI đã tự chủ gọi trực tiếp (${aiToolHistory.size} bước)")
+                aiToolHistory.forEach { t ->
+                    appendLine("- #${t.step} `${t.toolName}` (${t.target.ifBlank { "toàn mạng" }}, ${t.durationMs}ms): ${t.summary}")
+                }
+            }
             if (baseTech.isNotBlank() && deepDossier.isBlank()) {
                 if (isNotEmpty()) appendLine()
                 append(baseTech)
@@ -175,6 +183,7 @@ object AiUserReportParser {
             devicesChecked = devicesChecked,
             wifiApsChecked = wifiApsChecked,
             verifiedAfterFixItems = verifiedAfterFixItems,
+            aiToolHistory = aiToolHistory,
             rootCauseConfidencePct = confidence,
             overallScore = overallScore.coerceIn(0, 100)
         )
@@ -191,7 +200,8 @@ object AiUserReportParser {
         devices: List<NetworkDevice>,
         wifiScan: WifiScanSnapshot,
         correlation: CorrelationReport,
-        forensics: DeepForensicsReport? = null
+        forensics: DeepForensicsReport? = null,
+        meshReport: MeshTopologyReport? = null
     ): AiFinalUserReport {
         val issues = mutableListOf<SimpleIssueItem>()
         if (forensics != null) {
@@ -270,6 +280,33 @@ object AiUserReportParser {
                     howToFix = "Mở trang quản trị cục phát (hoặc để AI tự tắt), tắt Telnet/FTP/SNMP mặc định và đổi mật khẩu quản trị mạnh."
                 )
             }
+        }
+        if (meshReport != null && meshReport.analyzedAtMs > 0L) {
+            if (meshReport.rogueMeshCount > 0) {
+                issues += SimpleIssueItem(
+                    title = "Phát hiện cục phát Wi-Fi nghi giả mạo cùng tên '${meshReport.ssid}'",
+                    severity = AlertSeverity.CRITICAL,
+                    explanation = "Có thiết bị phát cùng tên Wi-Fi nhưng khác chuẩn mã hóa/hãng với hệ thống Mesh của bạn.",
+                    howToFix = "Kiểm tra lại các cục phát Wi-Fi trong nhà, bật chuẩn bảo mật WPA2/WPA3 đồng nhất và đổi mật khẩu Wi-Fi."
+                )
+            }
+            if (meshReport.stickyClientDetected) {
+                issues += SimpleIssueItem(
+                    title = "Wi-Fi Mesh chưa tự chuyển sang cục phát gần hơn",
+                    severity = AlertSeverity.WARNING,
+                    explanation = "Điện thoại đang bám cục sóng yếu dù ngay cạnh có cục Mesh mạnh hơn +${meshReport.stickyClientDeltaDbm} dB.",
+                    howToFix = "Bật tính năng Fast Roaming (chuyển vùng nhanh) trên ứng dụng quản lý Wi-Fi Mesh hoặc tắt/bật lại Wi-Fi."
+                )
+            }
+        }
+        val adbTvs = devices.filter { it.isOnline && it.openPorts.any { p -> p.port == 5555 } }
+        if (adbTvs.isNotEmpty()) {
+            issues += SimpleIssueItem(
+                title = "Smart TV / Android Box (${adbTvs.first().displayName}) đang mở cổng gỡ lỗi ADB 5555",
+                severity = AlertSeverity.CRITICAL,
+                explanation = "Cổng ADB 5555 cho phép cài ứng dụng hoặc điều khiển ngầm TV qua mạng Wi-Fi mà không cần mật khẩu.",
+                howToFix = "Vào Cài đặt trên TV/Box -> Tùy chọn nhà phát triển -> Tắt ngay 'Gỡ lỗi qua mạng / USB Debugging'."
+            )
         }
         for (f in correlation.findings.take(6)) {
             if (issues.size >= 7) break
@@ -364,7 +401,8 @@ object AiUserReportParser {
     }
 
     fun stripAllControlTags(text: String): String = text
-        .replace(Regex("""\[(?:STATUS|CONFIDENCE|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|WEB_ACTION):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\[(?:STATUS|CONFIDENCE|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\[READY_FOR_SYNTHESIS\]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
 

@@ -13,8 +13,8 @@ android {
         applicationId = "com.lanwan.sentinel"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "2.3.0-ultra-audit-polish"
+        versionCode = 17
+        versionName = "2.4.0-apex-mesh-tv-ai"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

@@ -225,7 +225,85 @@ object OuiDatabase {
         "30:AE:A4" to ("Espressif IoT" to DeviceCategory.IOT),
         "A4:CF:12" to ("Espressif IoT" to DeviceCategory.IOT),
         "DC:4F:22" to ("Espressif IoT" to DeviceCategory.IOT),
-        "50:02:91" to ("Tuya / Espressif IoT" to DeviceCategory.IOT)
+        "50:02:91" to ("Tuya / Espressif IoT" to DeviceCategory.IOT),
+
+        // Wi-Fi Mesh Systems (TP-Link Deco, ASUS ZenWiFi/AiMesh, Netgear Orbi, Linksys Velop, Tenda Nova, Mercusys Halo, Nest WiFi, Viettel/VNPT/FPT Mesh)
+        "1C:61:B4" to ("TP-Link Deco Mesh" to DeviceCategory.MESH_NODE),
+        "34:60:F9" to ("TP-Link Deco Mesh" to DeviceCategory.MESH_NODE),
+        "5C:A6:E6" to ("TP-Link Deco Mesh" to DeviceCategory.MESH_NODE),
+        "68:FF:7B" to ("TP-Link Deco Mesh" to DeviceCategory.MESH_NODE),
+        "74:DA:88" to ("TP-Link Deco Mesh" to DeviceCategory.MESH_NODE),
+        "9C:A2:F4" to ("TP-Link Deco Mesh" to DeviceCategory.MESH_NODE),
+        "B0:A7:B9" to ("TP-Link Deco Mesh" to DeviceCategory.MESH_NODE),
+        "D8:47:32" to ("TP-Link Deco Mesh" to DeviceCategory.MESH_NODE),
+        "10:0C:6B" to ("NETGEAR Orbi Mesh" to DeviceCategory.MESH_NODE),
+        "3C:37:86" to ("NETGEAR Orbi Mesh" to DeviceCategory.MESH_NODE),
+        "9C:3D:CF" to ("NETGEAR Orbi Mesh" to DeviceCategory.MESH_NODE),
+        "B0:39:56" to ("NETGEAR Orbi Mesh" to DeviceCategory.MESH_NODE),
+        "24:F5:A2" to ("Linksys Velop Mesh" to DeviceCategory.MESH_NODE),
+        "30:23:03" to ("Linksys Velop Mesh" to DeviceCategory.MESH_NODE),
+        "60:38:E0" to ("Linksys Velop Mesh" to DeviceCategory.MESH_NODE),
+        "24:4B:FE" to ("ASUS ZenWiFi / AiMesh" to DeviceCategory.MESH_NODE),
+        "7C:10:C9" to ("ASUS ZenWiFi / AiMesh" to DeviceCategory.MESH_NODE),
+        "F0:2F:74" to ("ASUS ZenWiFi / AiMesh" to DeviceCategory.MESH_NODE),
+        "30:FD:38" to ("Google Nest WiFi Mesh" to DeviceCategory.MESH_NODE),
+        "70:3A:CB" to ("Google Nest WiFi Mesh" to DeviceCategory.MESH_NODE),
+        "F4:F5:E8" to ("Google Nest WiFi Mesh" to DeviceCategory.MESH_NODE),
+        "40:A3:6B" to ("Amazon eero Mesh" to DeviceCategory.MESH_NODE),
+        "04:95:E6" to ("Tenda Nova Mesh" to DeviceCategory.MESH_NODE),
+        "B4:EE:B4" to ("Tenda Nova Mesh" to DeviceCategory.MESH_NODE),
+        "2C:AB:00" to ("Mercusys Halo Mesh" to DeviceCategory.MESH_NODE),
+        "8C:68:C8" to ("Viettel Home Wi-Fi Mesh" to DeviceCategory.MESH_NODE),
+        "C4:E9:0A" to ("Viettel Home Wi-Fi Mesh" to DeviceCategory.MESH_NODE),
+        "38:94:ED" to ("VNPT iGate EW12 Mesh" to DeviceCategory.MESH_NODE),
+        "68:D4:82" to ("VNPT iGate EW12 Mesh" to DeviceCategory.MESH_NODE),
+        "84:D8:1B" to ("FPT Access Point Mesh" to DeviceCategory.MESH_NODE),
+        "74:AC:B9" to ("Ubiquiti UniFi Mesh" to DeviceCategory.MESH_NODE),
+
+        // Smart TV, TV Box, Streaming & Smart Speakers (Samsung Tizen, LG webOS, Sony Bravia, TCL, Hisense, Xiaomi TV, Chromecast, Apple TV, Roku, Sonos)
+        "00:12:FB" to ("Samsung Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "00:15:B9" to ("Samsung Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "24:4B:03" to ("Samsung Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "48:44:F7" to ("Samsung Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "64:1C:AE" to ("Samsung Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "84:A4:66" to ("Samsung Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "CC:6E:A4" to ("Samsung Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "D0:66:7B" to ("Samsung Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "00:1C:62" to ("LG Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "00:E0:91" to ("LG Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "10:68:3F" to ("LG Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "34:4D:F7" to ("LG Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "3C:BD:D8" to ("LG Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "64:99:5D" to ("LG Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "A8:23:FE" to ("LG Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "C8:02:10" to ("LG Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "00:01:4A" to ("Sony Bravia TV" to DeviceCategory.SMART_TV_MEDIA),
+        "00:13:A9" to ("Sony Bravia TV" to DeviceCategory.SMART_TV_MEDIA),
+        "04:5D:4B" to ("Sony Bravia TV" to DeviceCategory.SMART_TV_MEDIA),
+        "10:4F:A8" to ("Sony Bravia TV" to DeviceCategory.SMART_TV_MEDIA),
+        "30:F9:ED" to ("Sony Bravia TV" to DeviceCategory.SMART_TV_MEDIA),
+        "54:42:49" to ("Sony Bravia TV" to DeviceCategory.SMART_TV_MEDIA),
+        "AC:9B:0A" to ("Sony Bravia TV" to DeviceCategory.SMART_TV_MEDIA),
+        "28:76:CD" to ("TCL Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "40:8B:F6" to ("TCL / Android TV" to DeviceCategory.SMART_TV_MEDIA),
+        "8C:1D:96" to ("Hisense Smart TV" to DeviceCategory.SMART_TV_MEDIA),
+        "BC:6E:E2" to ("Skyworth / Casper TV" to DeviceCategory.SMART_TV_MEDIA),
+        "58:7E:61" to ("Xiaomi Smart TV / Mi Box" to DeviceCategory.SMART_TV_MEDIA),
+        "7C:49:EB" to ("Xiaomi Smart TV / Mi Box" to DeviceCategory.SMART_TV_MEDIA),
+        "54:60:09" to ("Google Chromecast / TV" to DeviceCategory.SMART_TV_MEDIA),
+        "6C:AD:F8" to ("Google Chromecast / TV" to DeviceCategory.SMART_TV_MEDIA),
+        "A4:77:33" to ("Google Chromecast / Nest" to DeviceCategory.SMART_TV_MEDIA),
+        "D8:EB:46" to ("Google TV / Android TV" to DeviceCategory.SMART_TV_MEDIA),
+        "F4:F5:D8" to ("Google TV / Chromecast" to DeviceCategory.SMART_TV_MEDIA),
+        "28:CF:DA" to ("Apple TV / AirPlay" to DeviceCategory.SMART_TV_MEDIA),
+        "70:56:81" to ("Apple TV / AirPlay" to DeviceCategory.SMART_TV_MEDIA),
+        "C8:69:CD" to ("Apple TV / HomePod" to DeviceCategory.SMART_TV_MEDIA),
+        "00:0D:4B" to ("Roku TV / Box" to DeviceCategory.SMART_TV_MEDIA),
+        "B0:A7:37" to ("Roku TV / Box" to DeviceCategory.SMART_TV_MEDIA),
+        "DC:3A:5E" to ("Roku TV / Box" to DeviceCategory.SMART_TV_MEDIA),
+        "00:0E:58" to ("Sonos Smart Speaker" to DeviceCategory.SMART_TV_MEDIA),
+        "5C:AA:FD" to ("Sonos Smart Speaker" to DeviceCategory.SMART_TV_MEDIA),
+        "94:9F:3E" to ("Sonos Smart Speaker" to DeviceCategory.SMART_TV_MEDIA)
     )
 
     fun lookup(mac: String): Pair<String, DeviceCategory> {
@@ -281,6 +359,41 @@ object OuiDatabase {
             svcJoined.contains("igate") || svcJoined.contains("gateway")
         ) {
             return DeviceCategory.ROUTER
+        }
+
+        if (8001 in openPorts || 8002 in openPorts || 8008 in openPorts || 8009 in openPorts ||
+            3000 in openPorts || 3001 in openPorts || 7000 in openPorts || 8060 in openPorts ||
+            6466 in openPorts || 6467 in openPorts || 9197 in openPorts || 1400 in openPorts ||
+            55000 in openPorts ||
+            svcJoined.contains("smart tv") || svcJoined.contains("smarttv") ||
+            svcJoined.contains("bravia") || svcJoined.contains("webos") ||
+            svcJoined.contains("tizen") || svcJoined.contains("chromecast") ||
+            svcJoined.contains("googlecast") || svcJoined.contains("android tv") ||
+            svcJoined.contains("androidtv") || svcJoined.contains("google tv") ||
+            svcJoined.contains("apple tv") || svcJoined.contains("appletv") ||
+            svcJoined.contains("airplay") || svcJoined.contains("mediarenderer") ||
+            svcJoined.contains("dial-multiscreen") || svcJoined.contains("dlna") ||
+            svcJoined.contains("roku") || svcJoined.contains("firetv") ||
+            svcJoined.contains("mibox") || svcJoined.contains("mitv") ||
+            svcJoined.contains("sonos") || svcJoined.contains("hisense") ||
+            svcJoined.contains("casper") || svcJoined.contains("skyworth") ||
+            svcJoined.contains("fpt play") || svcJoined.contains("tv360") ||
+            svcJoined.contains("nvidia shield") ||
+            Regex("""\btv\b""").containsMatchIn(svcJoined)
+        ) {
+            return DeviceCategory.SMART_TV_MEDIA
+        }
+
+        if (svcJoined.contains("mesh") || svcJoined.contains("deco") ||
+            svcJoined.contains("orbi") || svcJoined.contains("velop") ||
+            svcJoined.contains("zenwifi") || svcJoined.contains("aimesh") ||
+            svcJoined.contains("eero") || svcJoined.contains("nest wifi") ||
+            svcJoined.contains("halo") || svcJoined.contains("tenda nova") ||
+            svcJoined.contains("ew12") || svcJoined.contains("h196a") ||
+            svcJoined.contains("h3601p") || svcJoined.contains("satellite") ||
+            svcJoined.contains("repeater") || svcJoined.contains("extender")
+        ) {
+            return DeviceCategory.MESH_NODE
         }
 
         if (svcJoined.contains("unifi") || svcJoined.contains("omada") ||

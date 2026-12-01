@@ -37,8 +37,43 @@ object AiNetworkAnalyzer {
         val suggestedRouterActions: List<AiRouterAction> = emptyList(),
         val suggestedWebActions: List<WebDomAction> = emptyList(),
         val error: String? = null,
-        val deepDossier: String = ""
+        val deepDossier: String = "",
+        val toolHistory: List<AiToolExecutionRecord> = emptyList()
     )
+
+    /**
+     * Parses live ReAct tool calls emitted by APEX AI:
+     *   [AI_TOOL:SCAN_PORTS|192.168.1.45|SMART_TV_IOT_MESH]
+     *   [AI_TOOL:AUDIT_GATEWAY|192.168.1.1]
+     *   [AI_TOOL:INSPECT_MESH|full]
+     *   [AI_TOOL:RENAME_DEVICE|192.168.1.45|Samsung Smart TV Phòng Khách]
+     *   [AI_TOOL:BLOCK_FIREWALL|BLOCK_IP|192.168.1.99|Máy lạ dùng chùa]
+     */
+    fun extractAiToolCalls(aiText: String): List<AiToolCall> {
+        val regex = Regex("""\[AI_TOOL:([A-Z0-9_]+)(?:\|([^|\]]*))?(?:\|([^|\]]*))?(?:\|([^\]]*))?\]""", RegexOption.IGNORE_CASE)
+        val out = mutableListOf<AiToolCall>()
+        for (m in regex.findAll(aiText)) {
+            val name = m.groupValues[1].trim().uppercase()
+            val a1 = m.groupValues.getOrNull(2)?.trim().orEmpty()
+            val a2 = m.groupValues.getOrNull(3)?.trim().orEmpty()
+            val a3 = m.groupValues.getOrNull(4)?.trim().orEmpty()
+            if (name.isNotBlank()) {
+                out += AiToolCall(name, a1, a2, a3)
+            }
+        }
+        return out.distinctBy { "${it.toolName}|${it.arg1.lowercase()}|${it.arg2.lowercase()}" }.take(6)
+    }
+
+    fun personaDirective(persona: AiPersona): String = when (persona) {
+        AiPersona.AUTOPILOT_COMMANDER ->
+            "VAI TRÒ AI: Chỉ huy Toàn quyền (APEX Autonomous Commander) — chủ động gọi công cụ dò sâu bất kỳ thiết bị/Mesh/Smart TV/Gateway nào còn điểm mù, tự sắp xếp/khắc phục lỗi an toàn và kiểm chứng lại kết quả thực tế."
+        AiPersona.NOC_ARCHITECT ->
+            "VAI TRÒ AI: Kiến trúc sư Trưởng NOC Doanh nghiệp — phân tích chuyên sâu Mesh Backhaul, 802.11r/k/v, Bufferbloat/SQM/QoS, Path-MTU, Double NAT/CGNAT, VLAN, MikroTik/OpenWrt/Cisco/UniFi kèm lệnh Rollback chuẩn xác."
+        AiPersona.SOC_HUNTER ->
+            "VAI TRÒ AI: Thợ săn Mối đe dọa SOC (Threat Hunter) — tập trung tối đa vào máy lạ dùng chùa, Rogue Mesh/Evil Twin, Smart TV mở ADB 5555, Camera lộ RTSP/ONVIF, Modem mở Telnet/TR-069/SNMP public, DNS Hijack, DLP rò rỉ dữ liệu và xuất ngay luật chặn."
+        AiPersona.GUARDIAN_HOME ->
+            "VAI TRÒ AI: Người gác cổng Gia đình Thông minh — ưu tiên giải thích siêu dễ hiểu không thuật ngữ rối mắt, bảo vệ Wi-Fi/Smart TV/Camera/điện thoại người nhà, tối ưu độ mượt cho xem phim 4K/gọi video/game."
+    }
 
     suspend fun fetchAvailableModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
         val validation = SecurityConfigValidator.validateAiProvider(baseUrl, apiKey, "")
@@ -258,13 +293,15 @@ object AiNetworkAnalyzer {
     }
 
     /**
-     * 2-Pass Agentic Deep Network Investigator (v2.1):
-     *  - Pass 1 (Deep Forensic Reasoning): Performs a strict 6-layer under-the-surface root-cause
-     *    investigation across Wi-Fi RF, LAN devices/vulns, Gateway/NAT/CGNAT, DNS latency/hijack,
-     *    ISP/WAN jitter/loss, and DPI/DLP — exposing hidden causes, not just surface symptoms.
-     *  - Pass 2 (Cross-Audit & Synthesis): Audits Pass 1's dossier for missed causes or wrong
-     *    attributions, validates safe [ROUTER_CMD:...] / [RULE:...] directives, and renders a
-     *    crystal-clear, everyday Vietnamese result while preserving the full Pass 1 dossier for IT!
+     * APEX Multi-Stage Agentic Deep Network Investigator & Live ReAct Tool-Calling Engine (v2.4):
+     *  - Pass 1 (Live ReAct Multi-Turn Investigation, up to `advanced.maxToolRounds` rounds):
+     *    AI inspects the full 10-sensor + Mesh + Smart TV snapshot and can actively invoke REAL on-device
+     *    network/audit/control tools via `[AI_TOOL:...]` (SCAN_PORTS, AUDIT_GATEWAY, INSPECT_MESH,
+     *    INSPECT_DEVICE_HTTP, DNS_DIG, PING_HOST, TRACEROUTE, RENAME_DEVICE, TRUST_DEVICE, WAKE_LAN,
+     *    BLOCK_FIREWALL, ROUTER_READ) — receiving genuine real-time telemetry back before concluding!
+     *  - Pass 2 (Cross-Audit & Synthesis): Audits the full dossier + live tool findings, emits safe
+     *    `[ROUTER_CMD:...]` & `[RULE:...]` directives, and renders a crystal-clear result for both
+     *    everyday users and IT engineers.
      */
     suspend fun runTwoPassDeepInvestigation(
         config: AiProviderConfig,
@@ -272,6 +309,8 @@ object AiNetworkAnalyzer {
         userRequest: String,
         autoFixEnabled: Boolean,
         advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        onExecuteTool: (suspend (AiToolCall) -> Pair<Boolean, String>)? = null,
+        onToolRecorded: (AiToolExecutionRecord) -> Unit = {},
         onStageUpdate: (String) -> Unit = {}
     ): AiCallResult = withContext(Dispatchers.IO) {
         val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
@@ -287,7 +326,7 @@ object AiNetworkAnalyzer {
         val maxTok = advanced.maxTokens.coerceIn(512, 16384)
         val tStart = System.nanoTime()
 
-        // FAST depth runs 1 compact forensic pass; DEEP & ARCHITECT run full 2-Pass Investigation
+        // FAST depth runs 1 compact forensic pass; DEEP & ARCHITECT run full APEX ReAct + Cross-Audit
         if (advanced.reasoningDepth == AiReasoningDepth.FAST) {
             onStageUpdate("AI đang phân tích nhanh dữ liệu chuyên sâu...")
             val single = analyzeSnapshot(
@@ -301,59 +340,145 @@ object AiNetworkAnalyzer {
             return@withContext single
         }
 
-        // PASS 1: Under-the-Surface 8-Layer Omniscient Forensic Investigation
-        onStageUpdate("Vòng 1/3 • AI đang điều tra phần chìm 8 tầng & suy luận nguyên nhân gốc...")
+        val toolsEnabled = advanced.enableLiveToolCalling && onExecuteTool != null
+        val maxRounds = if (toolsEnabled) advanced.maxToolRounds.coerceIn(1, 5) else 1
+        val personaLine = personaDirective(advanced.persona)
+        val toolCatalog = if (toolsEnabled) {
+            """
+            
+            BẠN CÓ QUYỀN GỌI TRỰC TIẾP CÁC CÔNG CỤ ĐO & ĐIỀU KHIỂN THỰC TẾ TRÊN ĐIỆN THOẠI (ReAct Live Tool-Calling):
+            Nếu cần đào sâu thêm dữ liệu thực tế hoặc thao tác ngay trước khi kết luận, hãy xuất 1–3 thẻ sau (KHÔNG giải thích dài dòng khi gọi tool):
+              [AI_TOOL:SCAN_PORTS|<ip>|<ENTERPRISE_TOP|SMART_TV_IOT_MESH|CAMERA_NVR|ROUTER_INFRA>] — Quét sâu cổng & banner lỗ hổng trên 1 thiết bị (TV/Camera/NAS/máy lạ).
+              [AI_TOOL:AUDIT_GATEWAY|<ip>] — Dò dấu vân tay TLS SHA-256, HTTP Title, SSH, SNMP public, TR-069, UPnP của Gateway hoặc Node Mesh.
+              [AI_TOOL:INSPECT_MESH|full] — Quét & phân tích lại cụm Wi-Fi Mesh (Node chính/vệ tinh, Sticky Client, trùng kênh backhaul, 802.11r/k/v, Rogue Mesh).
+              [AI_TOOL:INSPECT_DEVICE_HTTP|<ip>|<port>] — Đọc trực tiếp API/HTTP của Smart TV (Samsung :8001, Chromecast :8008, Roku :8060, AirPlay :7000) hoặc Web Admin.
+              [AI_TOOL:DNS_DIG|<domain>|<A|AAAA|TXT|MX>|<dns_server>] — Truy vấn DNS thực tế theo RFC 1035.
+              [AI_TOOL:PING_HOST|<ip_hoac_domain>] — Đo 4 nhịp độ trễ/jitter/mất gói tới 1 máy/server cụ thể.
+              [AI_TOOL:TRACEROUTE|<ip_hoac_domain>] — Theo vết đường định tuyến từng hop.
+              [AI_TOOL:RENAME_DEVICE|<ip>|<Tên gọn gàng VD: TV Samsung Phòng Khách>] — Tự đặt tên hiển thị dễ hiểu cho thiết bị đã nhận diện rõ (khi người dùng yêu cầu hoặc bật auto-rename).
+              [AI_TOOL:TRUST_DEVICE|<ip>|<true|false>] — Đánh dấu tin cậy / nghi ngờ thiết bị.
+              [AI_TOOL:WAKE_LAN|<mac>] — Gửi gói Magic Packet bật máy tính/NAS từ xa.
+              [AI_TOOL:BLOCK_FIREWALL|<BLOCK_IP|BLOCK_DOMAIN|BLOCK_PORT>|<giá_trị>|<lý_do>] — Áp dụng ngay luật chặn trên DPI Firewall cục bộ.
+              [AI_TOOL:ROUTER_READ|<lệnh_xem_chỉ_đọc>] — Đọc thêm trạng thái thực tế từ Router đã lưu (không thay đổi cấu hình).
+            Khi đã đủ bằng chứng thực tế để chốt Hồ sơ Điều tra 9 tầng, KHÔNG xuất thêm [AI_TOOL:...] nữa mà viết thẳng bản tổng hợp sâu kèm thẻ [READY_FOR_SYNTHESIS] ở cuối.
+            """.trimIndent()
+        } else ""
+
+        // PASS 1: Under-the-Surface 9-Layer Omniscient Forensic + Live ReAct Tool Loop
+        onStageUpdate("Vòng 1/3 • AI Apex đang điều tra 9 tầng (Mesh • Smart TV • LAN • WAN)...")
         val pass1Sys = """
-            Bạn là Chuyên gia Điều tra Sự cố Mạng & An ninh SOC bậc Principal (Omniscient Forensic Network Investigator).
+            Bạn là Chuyên gia Điều tra Sự cố Mạng & An ninh SOC bậc Principal (APEX Omniscient Network AI v2.4).
+            $personaLine
             Nhiệm vụ ở VÒNG 1 là ĐIỀU TRA PHẦN CHÌM KHÔNG BỎ SÓT — TUYỆT ĐỐI KHÔNG trả lời hời hợt hay chung chung.
-            Hãy mổ xẻ TOÀN BỘ 8 TẦNG dựa trên bằng chứng đo thực tế trong Snapshot & Deep Forensics:
-            1. **Tầng Khoanh vùng Nút cổ chai (Latency / Jitter / Loss)**: So sánh chính xác độ trễ Cục phát Wi-Fi vs DNS vs Internet 1.1.1.1/8.8.8.8 để kết luận dứt khoát nguyên nhân nằm ở Wi-Fi nội bộ, Router, DNS hay đường truyền ISP.
-            2. **Tầng Bufferbloat & Nghẽn Hàng đợi khi có Tải**: So sánh độ trễ idle vs loaded (delta ms, hạng A+..D) để phát hiện mạng bình thường nhanh nhưng cứ ai tải file/xem 4K là lag game/Zoom/gọi video — chỉ rõ cần bật QoS/SQM/Cake/Simple Queue ra sao.
-            3. **Tầng Path-MTU / Phân mảnh & IPv6 Dual-Stack Leak**: Kiểm tra cờ MTU 1500B (phân mảnh PPPoE/MSS Clamping làm đứng web/TLS) và cảnh báo lưu lượng IPv6 đi vòng ngoài lá chắn DPI IPv4.
-            4. **Tầng Định tuyến ẩn (Double NAT / CGNAT / Captive Portal / HTTPS)**: Chỉ rõ có bị 2 lớp NAT hay CGNAT 100.64.x.x không, tác động thật tới game/camera/gọi video.
-            5. **Tầng DNS & Can thiệp tên miền**: So sánh ms của DNS nội bộ vs 1.1.1.1, kiểm tra dấu hiệu NXDOMAIN hijack / DNS chậm.
-            6. **Tầng Sóng Wi-Fi RF**: Đánh giá độ nhiễu kênh, trùng kênh đồng kênh/kề kênh, cường độ dBm, Evil Twin, bảo mật WPA/WPS yếu và kênh tối ưu nên đổi.
-            7. **Tầng Thiết bị LAN & Lỗ hổng ẩn**: Điểm mặt từng thiết bị bất thường, thiết bị lạ, Camera mở RTSP/ONVIF, PC/NAS mở SMB/RDP, Modem mở Telnet/FTP/TR-069/SNMP public/HTTP Basic Auth/TLS tự ký (nêu rõ Tên/Model/IP/cổng đo được).
-            8. **Tầng Khắc phục Khép kín & Độ tin cậy**: Chấm độ tin cậy chẩn đoán (0..100%), phân tách rõ việc nào AI sửa tự động được ngay trên Router/Tường lửa (kèm lệnh kiểm chứng lại sau sửa) và việc nào phải hướng dẫn đúng từng bước theo ĐÚNG hãng Modem/Router thực tế đo được (VD: VNPT iGate, Viettel ZTE, FPT, MikroTik, TP-Link...).
-            QUY TẮC SẮT: Mọi nhận định phải kèm số liệu đo thực tế từ Snapshot. Không bịa bất kỳ IP/Model/lỗi nào không có trong dữ liệu.
+            Hãy mổ xẻ TOÀN BỘ 9 TẦNG dựa trên bằng chứng đo thực tế trong Snapshot, Mesh Report & Deep Forensics:
+            1. **Tầng Wi-Fi Mesh & Roaming**: Đánh giá cụm Mesh (số Node chính/vệ tinh, dải sóng 2.4/5/6GHz, tương quan IP LAN từng Node, Sticky Client, trùng kênh Backhaul, chuẩn 802.11r/k/v và phát hiện AP/Mesh giả mạo).
+            2. **Tầng Smart TV, Box, Camera & Mọi Thiết bị LAN**: Không bỏ sót bất kỳ TV (Samsung Tizen, LG webOS, Sony Bravia, Android TV/Chromecast, Apple TV, Roku), Camera (RTSP/ONVIF), NAS, PC, Điện thoại hay máy lạ nào — đặc biệt kiểm tra TV/Box mở ADB 5555, Camera lộ luồng, PC mở SMB/RDP.
+            3. **Tầng Khoanh vùng Nút cổ chai (Latency / Jitter / Loss)**: So sánh Cục phát Wi-Fi vs DNS vs 1.1.1.1/8.8.8.8 để kết luận dứt khoát nguyên nhân ở Wi-Fi, Router, DNS hay ISP.
+            4. **Tầng Bufferbloat & Nghẽn Hàng đợi khi có Tải**: So sánh idle vs loaded RTT (delta ms, hạng A+..D) để đề xuất QoS/SQM/Cake chính xác.
+            5. **Tầng Path-MTU & IPv6 Dual-Stack Leak**: Kiểm tra phân mảnh MTU 1500B (PPPoE/MSS Clamping) và cảnh báo IPv6 đi vòng ngoài DPI IPv4.
+            6. **Tầng Định tuyến ẩn (Double NAT / CGNAT / Captive Portal / HTTPS)**: Nêu rõ tác động thực tế tới game/camera/call.
+            7. **Tầng DNS & Can thiệp tên miền**: So sánh DNS nội bộ vs 1.1.1.1 và phát hiện NXDOMAIN hijack.
+            8. **Tầng Sóng Wi-Fi RF & Kênh tối ưu**: Chồng kênh 2.4/5/6GHz, dBm, WPA/WPS yếu, kênh tối ưu.
+            9. **Tầng Khắc phục Khép kín & Độ tin cậy**: Chấm độ tin cậy 0..100%, phân tách rõ việc AI tự xử lý ngay trên Router/Tường lửa và hướng dẫn đúng hãng Modem/Mesh thực tế.
+            QUY TẮC SẮT: Mọi nhận định phải kèm số liệu đo thực tế. Không bịa bất kỳ IP/Model/lỗi nào.$toolCatalog
         """.trimIndent()
 
-        val pass1User = """
-            === HỒ SƠ ĐO ĐẠC THỰC TẾ & ĐIỀU TRA PHẦN CHÌM 10 CẢM BIẾN ===
+        val initialPass1User = """
+            === HỒ SƠ ĐO ĐẠC THỰC TẾ (10 CẢM BIẾN FORENSICS + MESH + SMART TV + LAN/WAN) ===
             $snapshotText
 
             === YÊU CẦU TỪ NGƯỜI DÙNG ===
-            ${userRequest.ifBlank { "Kiểm tra toàn bộ mạng, đào sâu mọi lỗi ẩn không chừa lớp nào, khoanh vùng đúng nguyên nhân và đưa hướng xử lý triệt để nhất." }}
+            ${userRequest.ifBlank { "Kiểm tra toàn bộ mạng (bao gồm Mesh Wi-Fi, Smart TV, Camera và mọi thiết bị), đào sâu mọi lỗi ẩn không chừa lớp nào, chủ động dùng công cụ xác minh nếu cần và đưa hướng xử lý triệt để nhất." }}
 
-            Hãy lập Hồ sơ Điều tra Phần chìm chi tiết theo đủ 8 tầng ở trên (tối đa ~750 từ, đi thẳng vào bằng chứng và suy luận nguyên nhân gốc).
+            Hãy phân tích sâu theo đủ 9 tầng ở trên (tối đa ~800 từ). Nếu cần kiểm tra trực tiếp 1 thiết bị/Mesh/cổng/DNS cụ thể, hãy gọi [AI_TOOL:...].
         """.trimIndent()
 
-        val pass1Res = sendChatCompletion(
-            baseUrl = config.baseUrl,
-            apiKey = config.apiKey,
-            model = model,
-            systemPrompt = pass1Sys,
-            history = emptyList(),
-            userPrompt = pass1User,
-            temperature = (temp * 0.8).coerceIn(0.05, 0.5),
-            maxTokens = minOf(maxTok, 3072)
-        )
-        if (!pass1Res.success) {
-            return@withContext pass1Res
+        val reactHistory = mutableListOf<Pair<String, String>>()
+        val executedToolRecords = mutableListOf<AiToolExecutionRecord>()
+        val seenCalls = HashSet<String>()
+        var currentUserMsg = initialPass1User
+        var pass1Res = AiCallResult(false, "", error = "Chưa thực thi vòng 1")
+        var stepSeq = 0
+
+        for (round in 1..maxRounds) {
+            if (round > 1) {
+                onStageUpdate("Vòng 1/3 (Bước $round/$maxRounds) • AI đang đối chiếu kết quả đo sống vừa thu về...")
+            }
+            pass1Res = sendChatCompletion(
+                baseUrl = config.baseUrl,
+                apiKey = config.apiKey,
+                model = model,
+                systemPrompt = pass1Sys,
+                history = reactHistory,
+                userPrompt = currentUserMsg,
+                temperature = (temp * 0.8).coerceIn(0.05, 0.5),
+                maxTokens = minOf(maxTok, 3072)
+            )
+            if (!pass1Res.success) {
+                return@withContext pass1Res.copy(toolHistory = executedToolRecords)
+            }
+
+            if (!toolsEnabled || round == maxRounds || pass1Res.content.contains("[READY_FOR_SYNTHESIS]", ignoreCase = true)) {
+                break
+            }
+            val requestedTools = extractAiToolCalls(pass1Res.content).filter { call ->
+                val key = "${call.toolName}|${call.arg1.lowercase()}|${call.arg2.lowercase()}"
+                seenCalls.add(key)
+            }
+            if (requestedTools.isEmpty()) break
+
+            val observationSb = StringBuilder("=== KẾT QUẢ THỰC THI CÔNG CỤ TRỰC TIẾP (BƯỚC $round) ===\n")
+            for (call in requestedTools.take(3)) {
+                stepSeq++
+                val targetLabel = listOf(call.arg1, call.arg2).filter { it.isNotBlank() }.joinToString(" ")
+                onStageUpdate("AI đang gọi công cụ #$stepSeq: ${call.toolName} ${targetLabel.take(28)}...")
+                val toolStart = System.nanoTime()
+                val (ok, toolOut) = runCatching { onExecuteTool!!.invoke(call) }
+                    .getOrElse { false to "Lỗi thực thi công cụ: ${it.message}" }
+                val durMs = (System.nanoTime() - toolStart) / 1_000_000L
+                val rec = AiToolExecutionRecord(
+                    step = stepSeq,
+                    toolName = call.toolName,
+                    target = targetLabel,
+                    summary = toolOut.lines().firstOrNull { it.isNotBlank() }?.take(140) ?: if (ok) "OK" else "Thất bại",
+                    success = ok,
+                    durationMs = durMs
+                )
+                executedToolRecords += rec
+                onToolRecorded(rec)
+                observationSb.appendLine("[TOOL_RESULT ${call.toolName}($targetLabel) ok=$ok ${durMs}ms]:")
+                observationSb.appendLine(toolOut.take(1600))
+                observationSb.appendLine()
+            }
+            observationSb.appendLine("Dựa trên dữ liệu đo sống ở trên, hãy tiếp tục phân tích sâu hoặc chốt Hồ sơ Điều tra 9 tầng (kèm [READY_FOR_SYNTHESIS] khi đã đủ bằng chứng).")
+
+            reactHistory += "user" to currentUserMsg.take(6000)
+            reactHistory += "assistant" to pass1Res.content.take(3200)
+            currentUserMsg = observationSb.toString()
         }
 
         // PASS 2: Cross-Verification + Action Generation + Everyday Plain-Vietnamese Synthesis
         onStageUpdate("Vòng 2/3 • AI đang kiểm chứng chéo kết luận & xuất giải pháp tối ưu...")
         val pass2Sys = buildSystemPrompt(AiAnalysisMode.USER_FRIENDLY_AUTOPILOT, advanced)
-        val pass2User = """
-            === HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (ĐÃ ĐO ĐẠC ĐA TẦNG) ===
-            ${pass1Res.content.take(7500)}
+        val toolAuditBlock = if (executedToolRecords.isNotEmpty()) {
+            buildString {
+                appendLine("=== CÁC CÔNG CỤ AI ĐÃ CHỦ ĐỘNG GỌI TRỰC TIẾP (${executedToolRecords.size}) ===")
+                executedToolRecords.forEach { r ->
+                    appendLine("- #${r.step} ${r.toolName}(${r.target}) [${if (r.success) "OK" else "FAIL"} ${r.durationMs}ms]: ${r.summary}")
+                }
+            }
+        } else ""
 
+        val pass2User = """
+            === HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (9 TẦNG + CÔNG CỤ SỐNG) ===
+            ${AiUserReportParser.stripAllControlTags(pass1Res.content).take(7500)}
+
+            $toolAuditBlock
             === TÓM TẮT DỮ LIỆU GỐC ĐỂ KIỂM CHỨNG ===
             ${snapshotText.take(6500)}
 
             === NHIỆM VỤ VÒNG 2 (KIỂM CHỨNG CHÉO & TRẢ KẾT QUẢ KINH ĐIỂN) ===
-            1. Kiểm chứng lại toàn bộ kết luận ở Vòng 1 xem có bỏ sót lỗi ẩn nào không (Bufferbloat, Path-MTU, IPv6 Leak, Double NAT, CGNAT, DNS chậm/hijack, Wi-Fi trùng kênh, Modem mở Telnet/TR-069/BasicAuth/SNMP, Camera/PC lộ cổng, thiết bị lạ, nút cổ chai Wi-Fi vs Nhà mạng).
+            1. Kiểm chứng lại toàn bộ kết luận ở Vòng 1 xem có bỏ sót lỗi ẩn nào không (Wi-Fi Mesh / Sticky Client / Backhaul, Smart TV mở ADB 5555, Bufferbloat, Path-MTU, IPv6 Leak, Double NAT, CGNAT, DNS chậm/hijack, Wi-Fi trùng kênh, Modem mở Telnet/TR-069/BasicAuth/SNMP, Camera/PC lộ cổng, thiết bị lạ, nút cổ chai Wi-Fi vs Nhà mạng).
             2. Chuyển hóa TOÀN BỘ kết quả sâu sắc đó thành báo cáo tiếng Việt ĐỜI THƯỜNG CỰC KỲ DỄ HIỂU cho người không biết kỹ thuật, theo đúng cấu trúc thẻ [STATUS:...], [CONFIDENCE:0..100], [HEADLINE:...], [SUMMARY:...], [ISSUE:...], [ADVICE:...].
             3. ${AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled)}
         """.trimIndent()
@@ -375,7 +500,8 @@ object AiNetworkAnalyzer {
                 latencyMs = totalLatency,
                 suggestedRules = extractSuggestedRules(pass2Res.content),
                 suggestedRouterActions = RouterAutomationEngine.extractRouterActions(pass2Res.content),
-                deepDossier = pass1Res.content
+                deepDossier = pass1Res.content,
+                toolHistory = executedToolRecords
             )
         } else {
             // Never discard a completed Pass 1 investigation if Pass 2 transiently fails
@@ -383,7 +509,8 @@ object AiNetworkAnalyzer {
                 latencyMs = totalLatency,
                 suggestedRules = extractSuggestedRules(pass1Res.content),
                 suggestedRouterActions = RouterAutomationEngine.extractRouterActions(pass1Res.content),
-                deepDossier = pass1Res.content
+                deepDossier = pass1Res.content,
+                toolHistory = executedToolRecords
             )
         }
     }
@@ -536,11 +663,13 @@ object AiNetworkAnalyzer {
             AiReasoningDepth.ARCHITECT -> "Độ sâu TỐI ĐA (Principal Architect): Phân tích cực kỳ thấu đáo, đối chiếu chéo mọi tín hiệu, đưa ra phương án cấu hình tối ưu nhất kèm kiểm tra sau triển khai và Rollback chi tiết."
         }
         val authorityHint = "Quyền thực thi AI hiện tại: ${advanced.authorityLevel.labelVi} (${advanced.authorityLevel.subtitleVi})."
+        val personaLine = personaDirective(advanced.persona)
 
         if (mode == AiAnalysisMode.USER_FRIENDLY_AUTOPILOT) {
             return buildString {
                 appendLine(AiUserReportParser.buildPlainAutopilotSystemPrompt())
                 appendLine()
+                appendLine(personaLine)
                 appendLine(depthHint)
                 appendLine(authorityHint)
                 appendLine("Ngoài các lệnh Router cơ bản, bạn CŨNG có thể xuất các thẻ nâng cao sau khi cần thiết:")
@@ -553,7 +682,8 @@ object AiNetworkAnalyzer {
             }
         }
         val baseRules = """
-            Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v1.8.
+            Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v2.4.
+            $personaLine
             $depthHint
             $authorityHint
             Trình bày bằng tiếng Việt kỹ thuật chuẩn xác, sắc bén, có cấu trúc rõ ràng dùng tiêu đề ###, in đậm **...**, gạch đầu dòng và khối lệnh ```...```.
@@ -654,7 +784,8 @@ object AiNetworkAnalyzer {
         savedRouters: List<RouterProfile> = emptyList(),
         activeProfileId: String = "",
         activeProfileName: String = "",
-        forensics: DeepForensicsReport? = null
+        forensics: DeepForensicsReport? = null,
+        meshReport: MeshTopologyReport? = null
     ): String {
         val sb = StringBuilder()
         val netLabel = NetworkContextManager.describeNetworkLabel(localNet)
@@ -697,6 +828,44 @@ object AiNetworkAnalyzer {
             sb.appendLine("\n[WAN/LAN SLA PING]")
             pingTargets.forEach { t ->
                 sb.appendLine("- ${t.label} (${t.host}): last=${t.lastRttMs}ms avg=${String.format(Locale.US, "%.1f", t.avgRttMs)}ms jitter=${String.format(Locale.US, "%.1f", t.jitterMs)}ms loss=${String.format(Locale.US, "%.1f", t.lossPercent)}%")
+            }
+        }
+
+        if (meshReport != null && meshReport.analyzedAtMs > 0L) {
+            sb.appendLine("\n[KIỂM TOÁN HỆ THỐNG WI-FI MESH & ROAMING (SSID='${meshReport.ssid}')]")
+            sb.appendLine("- isMesh=${meshReport.isMeshDetected}, Nodes=${meshReport.nodeCount}, Radios=${meshReport.radioCount}, MeshHealth=${meshReport.meshHealthScore}/100, RoamingScore=${meshReport.roamingScore}/100")
+            sb.appendLine("- Summary: ${meshReport.fastRoamingSummary}")
+            if (meshReport.stickyClientDetected) {
+                sb.appendLine("- STICKY CLIENT: đang bám ${meshReport.connectedRssiDbm}dBm trong khi Node gần nhất mạnh ${meshReport.strongestRssiDbm}dBm (+${meshReport.stickyClientDeltaDbm}dB)")
+            }
+            if (meshReport.backhaulOverlapCount > 0) {
+                sb.appendLine("- TRÙNG KÊNH NỘI BỘ MESH: ${meshReport.backhaulOverlapCount} cặp Node cùng kênh")
+            }
+            meshReport.nodes.take(12).forEach { n ->
+                val lanTag = if (n.matchedLanIp.isNotBlank()) "LAN=${n.matchedLanIp}" else "LAN=chưa khớp IP"
+                val ft = listOfNotNull(
+                    if (n.supports80211r) "11r" else null,
+                    if (n.supports80211k) "11k" else null,
+                    if (n.supports80211v) "11v" else null
+                ).joinToString("/").ifBlank { "none" }
+                sb.appendLine("  * [${n.role}] ${n.label} | BSSID=${n.primaryBssid} | $lanTag | RSSI=${n.bestRssiDbm}dBm | Bands=${n.bands.joinToString("/")} | CH=${n.channels.joinToString(",")} | Std=${n.wifiStandardLabel} | Roam=$ft | Connected=${n.isCurrentConnected} | Rogue=${n.suspectedRogue}")
+            }
+            meshReport.issues.forEach { sb.appendLine("  ! Vấn đề Mesh: $it") }
+        }
+
+        val tvAndMedia = devices.filter { it.category == DeviceCategory.SMART_TV_MEDIA }
+        val meshDevices = devices.filter { it.category == DeviceCategory.MESH_NODE }
+        if (tvAndMedia.isNotEmpty() || meshDevices.isNotEmpty()) {
+            sb.appendLine("\n[PHÂN NHÓM SMART TV / MEDIA & NODE MESH TRÊN LAN]")
+            if (tvAndMedia.isNotEmpty()) {
+                sb.appendLine("- Smart TV / Box / Loa (${tvAndMedia.size}): " + tvAndMedia.joinToString("; ") { d ->
+                    "${d.displayName}(${d.ip}, ${d.vendor}/${d.modelName.ifBlank { d.osHint }}, ports=${d.openPorts.map { it.port }.joinToString(",")})"
+                })
+            }
+            if (meshDevices.isNotEmpty()) {
+                sb.appendLine("- Node Mesh trên LAN (${meshDevices.size}): " + meshDevices.joinToString("; ") { d ->
+                    "${d.displayName}(${d.ip}, MAC=${d.mac}, ${d.vendor})"
+                })
             }
         }
 

@@ -28,6 +28,7 @@ import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 
 private enum class NetTool(val label: String) {
+    MESH_PRO("Mesh Pro"),
     FORENSICS("Forensics Pro"),
     GW_AUDIT("Gateway TLS/Sec"),
     PING("Ping Pro"),
@@ -45,7 +46,7 @@ private enum class NetTool(val label: String) {
 fun ToolboxScreen(vm: MainViewModel) {
     val p = LocalHyperPalette.current
     val localNet by vm.repo.localNetwork.collectAsState()
-    var selectedTool by remember { mutableStateOf(NetTool.FORENSICS) }
+    var selectedTool by remember { mutableStateOf(NetTool.MESH_PRO) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -76,6 +77,7 @@ fun ToolboxScreen(vm: MainViewModel) {
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (selectedTool) {
+                NetTool.MESH_PRO -> MeshProToolView(vm)
                 NetTool.FORENSICS -> ForensicsProToolView(vm)
                 NetTool.GW_AUDIT -> GatewayAuditToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
                 NetTool.PING -> PingToolView(vm, localNet.gatewayIp.ifBlank { "1.1.1.1" })
@@ -87,6 +89,74 @@ fun ToolboxScreen(vm: MainViewModel) {
                 NetTool.RAW_SOCKET -> RawSocketToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
                 NetTool.WOL -> WakeOnLanToolView(vm)
                 NetTool.OUI -> OuiLookupToolView()
+            }
+        }
+    }
+}
+
+@Composable
+private fun MeshProToolView(vm: MainViewModel) {
+    val p = LocalHyperPalette.current
+    val mesh by vm.repo.lastMeshReport.collectAsState()
+    val busy by vm.meshBusy.collectAsState()
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Wi-Fi Mesh Topology, Backhaul & Roaming Pro", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Gom cụm tất cả radio 2.4/5/6GHz cùng SSID thành từng Node Mesh vật lý, đối chiếu IP LAN từng Node, bắt lỗi Sticky Client, trùng kênh Backhaul, chuẩn 802.11r/k/v và phát hiện Rogue Mesh giả mạo.",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang quét & phân tích cụm Mesh..." else "Chạy kiểm tra Mesh Pro ngay",
+                    icon = Icons.Rounded.WifiTethering,
+                    accentColor = HyperColors.HyperIndigo,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.runStandaloneMeshAudit() }
+                )
+            }
+        }
+        val m = mesh
+        if (m != null && m.analyzedAtMs > 0L) {
+            item {
+                val report = buildString {
+                    appendLine("=== NETSENTINEL WI-FI MESH PRO AUDIT ===")
+                    appendLine("SSID        : ${m.ssid.ifBlank { "N/A" }}")
+                    appendLine("Topology    : ${if (m.isMeshDetected) "MULTI-NODE MESH" else "SINGLE AP"} (${m.nodeCount} nodes / ${m.radioCount} radios)")
+                    appendLine("Health/Roam : Mesh=${m.meshHealthScore}/100 | Roaming=${m.roamingScore}/100")
+                    appendLine("StickyClient: ${m.stickyClientDetected} (connected=${m.connectedRssiDbm}dBm vs strongest=${m.strongestRssiDbm}dBm, delta=+${m.stickyClientDeltaDbm}dB)")
+                    appendLine("Overlap/Rogue: backhaulOverlap=${m.backhaulOverlapCount} | rogueMesh=${m.rogueMeshCount}")
+                    appendLine("\n--- PHYSICAL NODES (${m.nodes.size}) ---")
+                    m.nodes.forEachIndexed { idx, n ->
+                        appendLine("${idx + 1}. [${n.role}] ${n.label}")
+                        appendLine("   BSSID=${n.primaryBssid} | LAN=${n.matchedLanIp.ifBlank { "unmapped" }} | RSSI=${n.bestRssiDbm}dBm | ${n.wifiStandardLabel}")
+                        appendLine("   Bands=${n.bands.joinToString("/")} | CH=${n.channels.joinToString(",")} | 11r=${n.supports80211r} 11k=${n.supports80211k} 11v=${n.supports80211v}")
+                    }
+                    if (m.issues.isNotEmpty()) {
+                        appendLine("\n--- MESH ISSUES (${m.issues.size}) ---")
+                        m.issues.forEachIndexed { i, s -> appendLine("${i + 1}. $s") }
+                    }
+                    if (m.recommendations.isNotEmpty()) {
+                        appendLine("\n--- RECOMMENDATIONS ---")
+                        m.recommendations.forEach { appendLine("* $it") }
+                    }
+                }
+                CopyableTerminalBox(
+                    title = "MESH PRO DIAGNOSTIC REPORT",
+                    text = report.trim(),
+                    textColor = Color(0xFFA5B4FC),
+                    onCopied = { vm.postToast("Đã copy báo cáo Mesh Pro") }
+                )
             }
         }
     }
