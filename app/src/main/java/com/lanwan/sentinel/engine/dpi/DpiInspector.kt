@@ -125,14 +125,17 @@ object DpiInspector {
             }
         }
 
-        // 3. HTTP cleartext inspection & credential leak detection
+        // 3. HTTP cleartext inspection & credential / DLP secret leak detection
         if (ipProto == PacketCodec.PROTO_TCP && slice.size >= 12) {
             val http = extractHttpInfo(slice)
             if (http != null) {
-                val risk = if (http.hasCleartextAuth) RiskLevel.HIGH else RiskLevel.LOW
-                val reason = if (http.hasCleartextAuth) {
-                    "Phát hiện thông tin xác thực/mật khẩu truyền qua HTTP không mã hóa!"
-                } else ""
+                val dlpHit = if (!http.hasCleartextAuth) detectCleartextSensitivePattern(slice) else null
+                val risk = if (http.hasCleartextAuth || dlpHit != null) RiskLevel.HIGH else RiskLevel.LOW
+                val reason = when {
+                    http.hasCleartextAuth -> "Phát hiện thông tin xác thực/mật khẩu truyền qua HTTP không mã hóa!"
+                    dlpHit != null -> dlpHit
+                    else -> ""
+                }
                 return DpiVerdict(
                     protocol = PacketProtocol.HTTP,
                     hostOrSni = http.host,
@@ -385,20 +388,24 @@ object DpiInspector {
         var jumped = false
         var endPos = startOffset
         var guard = 0
+        val visitedPtrs = HashSet<Int>(8)
         while (pos < data.size && guard++ < 64) {
             val len = data[pos].toInt() and 0xFF
             if (len == 0) {
                 if (!jumped) endPos = pos + 1
                 break
             }
-            if ((len and 0xC0) == 0xC0) {
+            val labelType = len and 0xC0
+            if (labelType == 0xC0) {
                 if (pos + 1 >= data.size) return null
                 val ptr = ((len and 0x3F) shl 8) or (data[pos + 1].toInt() and 0xFF)
+                if (ptr >= data.size || !visitedPtrs.add(ptr)) return null
                 if (!jumped) endPos = pos + 2
                 pos = ptr
                 jumped = true
                 continue
             }
+            if (labelType != 0) return null // Reject reserved RFC 1035 label types (01 / 10)
             pos++
             if (pos + len > data.size) return null
             if (sb.isNotEmpty()) sb.append('.')
@@ -423,19 +430,22 @@ object DpiInspector {
     }
 
     private fun detectCleartextSensitivePattern(data: ByteArray): String? {
-        val sample = String(data, 0, minOf(data.size, 512), Charsets.ISO_8859_1)
+        val sample = String(data, 0, minOf(data.size, 1024), Charsets.ISO_8859_1)
         val upper = sample.uppercase()
         return when {
             upper.startsWith("USER ") || upper.startsWith("PASS ") ->
                 "Lộ lệnh đăng nhập cleartext FTP/POP3/Telnet (${sample.lineSequence().firstOrNull()?.take(24)})"
             sample.contains("-----BEGIN RSA PRIVATE KEY-----") ||
-                sample.contains("-----BEGIN OPENSSH PRIVATE KEY-----") ->
+                sample.contains("-----BEGIN OPENSSH PRIVATE KEY-----") ||
+                sample.contains("-----BEGIN PRIVATE KEY-----") ->
                 "Phát hiện Private Key truyền ra ngoài không mã hóa!"
-            sample.contains("AWS_SECRET_ACCESS_KEY") || sample.contains("AKIA") && sample.length > 30 ->
+            sample.contains("AWS_SECRET_ACCESS_KEY") || AWS_ACCESS_KEY_REGEX.containsMatchIn(sample) ->
                 "Phát hiện nghi vấn rò rỉ Cloud Secret / API Key!"
             else -> null
         }
     }
+
+    private val AWS_ACCESS_KEY_REGEX = Regex("""\bAKIA[0-9A-Z]{16}\b""")
 
     fun dnsTypeName(type: Int): String = when (type) {
         1 -> "A"

@@ -286,16 +286,18 @@ object ThreatCorrelationEngine {
                     recommendedAction = "Kiểm tra kết nối bất thường / vòng lặp Layer 2 / FastTrack trên MikroTik."
                 )
             }
-            val bruteCount = mikrotikRest.recentLogs.count {
-                it.contains("login failure", ignoreCase = true) || it.contains("failed", ignoreCase = true)
+            val authFailLogs = mikrotikRest.recentLogs.filter { ln ->
+                val l = ln.lowercase()
+                l.contains("login failure") || l.contains("authentication failed") ||
+                    l.contains("auth fail") || l.contains("invalid user") || l.contains("bad password")
             }
-            if (bruteCount >= 3) {
+            if (authFailLogs.size >= 3) {
                 penalty += 14
                 findings += CorrelatedFinding(
                     id = "corr-router-bruteforce",
                     severity = AlertSeverity.CRITICAL,
-                    title = "RouterOS đang bị dò mật khẩu ($bruteCount log login failure)!",
-                    detail = mikrotikRest.recentLogs.filter { it.contains("login failure", ignoreCase = true) }.take(2).joinToString(" | "),
+                    title = "RouterOS đang bị dò mật khẩu (${authFailLogs.size} log login failure)!",
+                    detail = authFailLogs.take(2).joinToString(" | "),
                     recommendedAction = "Tắt ngay SSH/WinBox từ WAN, giới hạn address-list quản trị nội bộ và chặn IP tấn công."
                 )
             }

@@ -351,10 +351,14 @@ object MikroTikApiClient {
         throw IllegalStateException("MikroTik API lỗi đăng nhập: $msg")
     }
 
+    private const val MAX_API_WORD_BYTES = 1_048_576
+    private const val MAX_WORDS_PER_SENTENCE = 256
+    private const val MAX_ROWS_PER_COMMAND = 2_000
+
     private fun runCommand(input: InputStream, out: OutputStream, words: List<String>): List<Map<String, String>> {
         writeSentence(out, words)
         val rows = mutableListOf<Map<String, String>>()
-        while (true) {
+        while (rows.size < MAX_ROWS_PER_COMMAND) {
             val sentence = readSentence(input)
             if (sentence.isEmpty()) break
             when (sentence[0]) {
@@ -395,9 +399,12 @@ object MikroTikApiClient {
 
     fun readSentence(input: InputStream): List<String> {
         val words = mutableListOf<String>()
-        while (true) {
+        while (words.size < MAX_WORDS_PER_SENTENCE) {
             val len = decodeLength(input)
             if (len <= 0) break
+            if (len > MAX_API_WORD_BYTES) {
+                throw IllegalStateException("RouterOS API word length vượt giới hạn an toàn ($len bytes)")
+            }
             val buf = ByteArray(len)
             var off = 0
             while (off < len) {
@@ -458,6 +465,7 @@ object MikroTikApiClient {
 
     private fun hexToBytes(hex: String): ByteArray {
         val clean = hex.trim()
+        require(clean.length % 2 == 0) { "Challenge hex không hợp lệ (độ dài lẻ)" }
         val out = ByteArray(clean.length / 2)
         for (i in out.indices) {
             out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()

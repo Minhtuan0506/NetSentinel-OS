@@ -169,7 +169,13 @@ class CredentialVault(private val context: Context) {
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, "${file.name}.tmp")
         tmp.writeBytes(blob)
-        tmp.renameTo(file)
+        if (!tmp.renameTo(file)) {
+            file.delete()
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
     }
 
     private fun readAndDecrypt(file: File): String? {

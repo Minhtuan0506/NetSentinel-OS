@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.mgmt
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.DhcpLeaseEntry
 import com.lanwan.sentinel.model.MikroTikRestSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -200,8 +201,16 @@ object MikroTikRestClient {
             }
             val targetId = foundId?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Không tìm thấy dịch vụ '$cleanSvc' trên RouterOS")
-            val patchBody = JSONObject().apply { put("disabled", "true") }.toString()
-            requestJson("PATCH", "$cleanBase/rest/ip/service/$targetId", auth, patchBody, allowSelfSignedLan)
+            val setBody = JSONObject().apply {
+                put(".id", targetId)
+                put("disabled", "true")
+            }.toString()
+            runCatching {
+                requestJson("POST", "$cleanBase/rest/ip/service/set", auth, setBody, allowSelfSignedLan)
+            }.recoverCatching {
+                val patchBody = JSONObject().apply { put("disabled", "true") }.toString()
+                requestJson("PATCH", "$cleanBase/rest/ip/service/$targetId", auth, patchBody, allowSelfSignedLan)
+            }.getOrThrow()
             "Đã tắt dịch vụ '$cleanSvc' (.id=$targetId) thành công trên MikroTik REST!"
         }
     }
@@ -361,11 +370,13 @@ object MikroTikRestClient {
         if (normMethod !in setOf("POST", "PUT", "PATCH", "DELETE")) {
             return@withContext Result.failure(IllegalArgumentException("HTTP Method không được phép: $normMethod"))
         }
-        val cleanPath = if (restPath.startsWith("/")) restPath.trim() else "/${restPath.trim()}"
-        if (!cleanPath.startsWith("/rest/")) {
-            return@withContext Result.failure(IllegalArgumentException("Đường dẫn RouterOS REST phải bắt đầu bằng /rest/"))
+        val rawPath = if (restPath.startsWith("/")) restPath.trim() else "/${restPath.trim()}"
+        val cleanPath = rawPath.replace(Regex("/+"), "/")
+        val lowerPath = cleanPath.lowercase()
+        if (!cleanPath.startsWith("/rest/") || cleanPath.contains("..") || lowerPath.contains("%2e") || lowerPath.contains("%2f")) {
+            return@withContext Result.failure(IllegalArgumentException("Đường dẫn RouterOS REST phải bắt đầu bằng /rest/ và không chứa traversal ('..'/'%2e')"))
         }
-        if (blockedWritePaths.any { cleanPath.lowercase().startsWith(it) }) {
+        if (blockedWritePaths.any { lowerPath.startsWith(it) }) {
             return@withContext Result.failure(SecurityException("Chặn bảo vệ: không cho phép gọi endpoint phá hủy '$cleanPath'"))
         }
         val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
@@ -399,7 +410,8 @@ object MikroTikRestClient {
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
         }
-        if (conn is HttpsURLConnection && allowSelfSignedLan) {
+        val parsedUrl = URL(urlStr)
+        if (conn is HttpsURLConnection && allowSelfSignedLan && PacketCodec.isPrivateOrLanIp(parsedUrl.host)) {
             val tm = arrayOf<TrustManager>(object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
                 override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}

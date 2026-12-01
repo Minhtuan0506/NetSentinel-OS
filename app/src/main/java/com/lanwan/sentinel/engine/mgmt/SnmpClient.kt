@@ -72,8 +72,9 @@ object SnmpClient {
     ): Result<List<SnmpVarBind>> = withContext(Dispatchers.IO) {
         runCatching {
             val results = mutableListOf<SnmpVarBind>()
-            var currentOid = rootOid.trim().removePrefix(".")
-            val prefix = "$currentOid."
+            val cleanRoot = rootOid.trim().removePrefix(".")
+            var currentOid = cleanRoot
+            val prefix = "$cleanRoot."
 
             DatagramSocket().use { sock ->
                 sock.soTimeout = timeoutMs
@@ -89,7 +90,7 @@ object SnmpClient {
                     val binds = decodeSnmpResponse(buf.copyOf(dp.length))
                     val next = binds.firstOrNull() ?: break
                     if (next.type == "EndOfMibView" || next.type == "NoSuchObject") break
-                    if (next.oid != rootOid && !next.oid.startsWith(prefix)) break
+                    if (next.oid != cleanRoot && !next.oid.startsWith(prefix)) break
                     if (next.oid == currentOid) break
                     results += next
                     currentOid = next.oid
@@ -284,7 +285,7 @@ object SnmpClient {
             firstLen
         } else {
             val numBytes = firstLen and 0x7F
-            if (numBytes == 0 || c.pos + numBytes > c.data.size) return null
+            if (numBytes == 0 || numBytes > 4 || c.pos + numBytes > c.data.size) return null
             var len = 0
             repeat(numBytes) {
                 len = (len shl 8) or (c.data[c.pos++].toInt() and 0xFF)

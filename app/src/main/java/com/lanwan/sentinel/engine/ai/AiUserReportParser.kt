@@ -245,7 +245,7 @@ object AiUserReportParser {
     }
 
     fun stripAllControlTags(text: String): String = text
-        .replace(Regex("""\[(?:STATUS|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|WEB_ACTION):[^\]]+\]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\[(?:STATUS|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|WEB_ACTION):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
 

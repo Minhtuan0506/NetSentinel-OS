@@ -17,6 +17,8 @@ import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
@@ -87,30 +89,40 @@ object WanMonitorEngine {
      * Executes a single ping probe (prefers native /system/bin/ping for exact ICMP RTT, falls back to TCP/InetAddress).
      * Returns RTT in ms, or -1L on packet loss / timeout.
      */
+    private val SAFE_HOST_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$")
+
     suspend fun pingOnce(host: String, timeoutSec: Int = 1): Long = withContext(Dispatchers.IO) {
+        val cleanHost = host.trim()
+        if (!SAFE_HOST_REGEX.matches(cleanHost)) return@withContext -1L
+        val safeTimeout = timeoutSec.coerceIn(1, 10)
+        var proc: Process? = null
         try {
-            val proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", timeoutSec.toString(), host)
+            proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", safeTimeout.toString(), cleanHost)
                 .redirectErrorStream(true)
                 .start()
-            val out = BufferedReader(InputStreamReader(proc.inputStream)).readText()
-            val exit = proc.waitFor()
-            if (exit == 0) {
-                val m = Regex("time=([0-9.]+)\\s*ms").find(out)
-                val rtt = m?.groupValues?.get(1)?.toDoubleOrNull()?.toLong()?.coerceAtLeast(1L)
-                return@withContext rtt ?: 1L
+            val finished = proc.waitFor(safeTimeout + 2L, TimeUnit.SECONDS)
+            if (finished) {
+                val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
+                if (proc.exitValue() == 0) {
+                    val m = Regex("time=([0-9.]+)\\s*ms").find(out)
+                    val rtt = m?.groupValues?.get(1)?.toDoubleOrNull()?.toLong()?.coerceAtLeast(1L)
+                    return@withContext rtt ?: 1L
+                }
             }
         } catch (_: Exception) {
+        } finally {
+            runCatching { proc?.destroyForcibly() }
         }
 
         // Fallback TCP/ICMP reachability
         val t0 = System.nanoTime()
         val ok = runCatching {
             Socket().use { s ->
-                s.connect(InetSocketAddress(host, 443), timeoutSec * 1000)
+                s.connect(InetSocketAddress(cleanHost, 443), safeTimeout * 1000)
                 true
             }
         }.getOrElse {
-            runCatching { InetAddress.getByName(host).isReachable(timeoutSec * 1000) }.getOrDefault(false)
+            runCatching { InetAddress.getByName(cleanHost).isReachable(safeTimeout * 1000) }.getOrDefault(false)
         }
         if (ok) ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L) else -1L
     }
@@ -120,21 +132,24 @@ object WanMonitorEngine {
         maxHops: Int = 18,
         onHop: (TracerouteHop) -> Unit
     ): List<TracerouteHop> = withContext(Dispatchers.IO) {
-        val targetIp = runCatching { InetAddress.getByName(host).hostAddress }.getOrNull() ?: host
+        val cleanHost = host.trim()
+        if (!SAFE_HOST_REGEX.matches(cleanHost)) return@withContext emptyList()
+        val targetIp = runCatching { InetAddress.getByName(cleanHost).hostAddress }.getOrNull() ?: cleanHost
         val hops = mutableListOf<TracerouteHop>()
 
-        for (ttl in 1..maxHops) {
+        for (ttl in 1..maxHops.coerceIn(1, 30)) {
             val t0 = System.nanoTime()
             var hopIp = "*"
             var rtt = -1L
             var reached = false
+            var proc: Process? = null
 
             try {
-                val proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-t", ttl.toString(), "-W", "1", targetIp)
+                proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-t", ttl.toString(), "-W", "1", targetIp)
                     .redirectErrorStream(true)
                     .start()
-                val text = BufferedReader(InputStreamReader(proc.inputStream)).readText()
-                proc.waitFor()
+                val finished = proc.waitFor(3L, TimeUnit.SECONDS)
+                val text = if (finished) BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() } else ""
                 val elapsed = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
 
                 val fromMatch = Regex("From\\s+([0-9.]+)", RegexOption.IGNORE_CASE).find(text)
@@ -152,6 +167,8 @@ object WanMonitorEngine {
                     if (rtt < 0) rtt = elapsed
                 }
             } catch (_: Exception) {
+            } finally {
+                runCatching { proc?.destroyForcibly() }
             }
 
             val hop = TracerouteHop(ttl, hopIp, rtt, reached)
@@ -218,7 +235,9 @@ object WanMonitorEngine {
     }
 
     suspend fun inspectSslCertificate(host: String, port: Int = 443): SslCertAuditResult = withContext(Dispatchers.IO) {
-        val cleanHost = host.trim().removePrefix("https://").removePrefix("http://").substringBefore("/")
+        val hostPort = host.trim().removePrefix("https://").removePrefix("http://").substringBefore("/")
+        val cleanHost = hostPort.substringBefore(":").trim()
+        val effectivePort = hostPort.substringAfter(":", "").toIntOrNull()?.takeIf { it in 1..65535 } ?: port
         try {
             val tm = arrayOf<TrustManager>(object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -229,7 +248,15 @@ object WanMonitorEngine {
             ctx.init(null, tm, SecureRandom())
             val sock = ctx.socketFactory.createSocket() as SSLSocket
             sock.use { s ->
-                s.connect(InetSocketAddress(cleanHost, port), 5000)
+                // Send TLS SNI for domain names so virtual hosts (Cloudflare/Caddy/Nginx) return the real leaf cert!
+                if (cleanHost.isNotBlank() && !cleanHost.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$"""))) {
+                    runCatching {
+                        val params = s.sslParameters
+                        params.serverNames = listOf(SNIHostName(cleanHost))
+                        s.sslParameters = params
+                    }
+                }
+                s.connect(InetSocketAddress(cleanHost, effectivePort), 5000)
                 s.soTimeout = 5000
                 s.startHandshake()
                 val session = s.session
@@ -247,7 +274,7 @@ object WanMonitorEngine {
 
                 SslCertAuditResult(
                     host = cleanHost,
-                    port = port,
+                    port = effectivePort,
                     protocol = session.protocol,
                     cipherSuite = session.cipherSuite,
                     subject = subject,

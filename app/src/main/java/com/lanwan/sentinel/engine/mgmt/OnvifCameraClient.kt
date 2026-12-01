@@ -155,7 +155,19 @@ object OnvifCameraClient {
                     if (authHeader != null) setRequestProperty("Authorization", authHeader)
                 }
                 if (conn.responseCode == 200 && (conn.contentType?.contains("image") == true)) {
-                    val bytes = conn.inputStream.use { it.readBytes() }
+                    val baos = java.io.ByteArrayOutputStream()
+                    conn.inputStream.use { inp ->
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val r = inp.read(buf)
+                            if (r <= 0) break
+                            total += r
+                            if (total > MAX_SNAPSHOT_BYTES) break
+                            baos.write(buf, 0, r)
+                        }
+                    }
+                    val bytes = baos.toByteArray()
                     conn.disconnect()
                     if (bytes.size > 1000) {
                         if (pass.isBlank()) {
@@ -171,14 +183,24 @@ object OnvifCameraClient {
         return null
     }
 
+    private const val MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
+
+    private fun escapeXml(raw: String): String = raw
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+
     fun buildGetDeviceInformationSoap(username: String, password: String): String {
         val header = if (username.isNotBlank()) {
             val (nonceB64, created, digest) = createWsSecurityDigest(password)
+            val safeUser = escapeXml(username)
             """
             <s:Header>
               <Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
                 <UsernameToken>
-                  <Username>$username</Username>
+                  <Username>$safeUser</Username>
                   <Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">$digest</Password>
                   <Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">$nonceB64</Nonce>
                   <Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">$created</Created>

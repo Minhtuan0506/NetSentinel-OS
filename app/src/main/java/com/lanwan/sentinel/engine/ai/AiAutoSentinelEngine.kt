@@ -72,6 +72,8 @@ object AiAutoSentinelEngine {
         wan: WanTelemetry
     ): String {
         val raw = buildString {
+            append(localNet.transportType).append('|')
+            append(localNet.wifiSsid).append('|')
             append(localNet.subnetCidr).append('|')
             append(localNet.gatewayIp).append('|')
             append(localNet.gatewayMac).append('|')
@@ -149,7 +151,7 @@ object AiAutoSentinelEngine {
             ?: "Kiểm tra chi tiết phân tích trong tab AI SOC."
 
         val cleanSummary = aiText
-            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD):[^\]]+\]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD|WEB_ACTION):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
             .trim()
         val rules = AiNetworkAnalyzer.extractSuggestedRules(aiText)
         val routerActions = RouterAutomationEngine.extractRouterActions(aiText)

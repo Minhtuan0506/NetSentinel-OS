@@ -171,6 +171,8 @@ object LocalNetworkInfoProvider {
             val proc = ProcessBuilder("ip", "neigh", "show").redirectErrorStream(true).start()
             BufferedReader(InputStreamReader(proc.inputStream)).use { br ->
                 br.lineSequence().forEach { line ->
+                    val upperLine = line.uppercase()
+                    if (upperLine.contains("FAILED") || upperLine.contains("INCOMPLETE")) return@forEach
                     val parts = line.trim().split(Regex("\\s+"))
                     if (parts.isNotEmpty() && parts[0].count { it == '.' } == 3) {
                         val llIdx = parts.indexOf("lladdr")

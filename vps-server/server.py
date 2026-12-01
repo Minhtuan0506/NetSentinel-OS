@@ -13,6 +13,7 @@ Endpoints:
   GET/HEAD  /downloads/NetSentinelOS.apk   -> Direct HTTPS APK distribution + OTA target
 """
 import hashlib
+import html
 import json
 import os
 import secrets
@@ -270,8 +271,10 @@ def web_dashboard() -> str:
     meta = load_release_meta()
     size_mb = f"{APK_PATH.stat().st_size / (1024 * 1024):.2f} MB" if APK_PATH.exists() else "N/A"
     sha_short = meta["sha256"][:24] + "..." if meta.get("sha256") else "N/A"
+    safe_ver = html.escape(str(meta["versionName"]))
+    safe_notes = html.escape(str(meta.get("releaseNotes", "")))
     apk_btn = (
-        f'<a class="btn" href="/downloads/NetSentinelOS.apk">Tải APK v{meta["versionName"]} ({size_mb})</a>'
+        f'<a class="btn" href="/downloads/NetSentinelOS.apk">Tải APK v{safe_ver} ({size_mb})</a>'
         if APK_PATH.exists()
         else '<span class="pill warn">Chưa upload APK vào /data/NetSentinelOS.apk</span>'
     )
@@ -303,10 +306,10 @@ def web_dashboard() -> str:
 <div class="wrap">
   <div class="card">
     <span class="pill">HyperOS 4 SOC</span>
-    <span class="pill">v{meta['versionName']} (Build {meta['versionCode']})</span>
+    <span class="pill">v{safe_ver} (Build {int(meta['versionCode'])})</span>
     <span class="pill">OTA Online Ready</span>
     <h1>NetSentinel OS • Enterprise LAN/WAN SOC</h1>
-    <div class="muted">{meta['releaseNotes']}</div>
+    <div class="muted">{safe_notes}</div>
     <div class="mono" style="margin-top:8px">SHA-256: {sha_short} • Manifest: /api/v1/sentinel/update.json</div>
     {apk_btn}
   </div>
@@ -331,6 +334,7 @@ def web_dashboard() -> str:
 </div>
 <script>
 function tok(){{ return document.getElementById('tok').value.trim(); }}
+function esc(v){{ return String(v ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
 async function loadAll(){{
   const h = {{ 'Authorization': 'Bearer ' + tok() }};
   const r1 = await fetch('/api/v1/sentinel/snapshots', {{ headers: h }});
@@ -338,7 +342,7 @@ async function loadAll(){{
   const d1 = await r1.json();
   let html = d1.snapshots.length ? '<table><tr><th>Site</th><th>Agent</th><th>SOC Score</th><th>WAN IP</th><th>Thiết bị</th><th>Cảnh báo</th><th>Thời gian</th></tr>' : 'Chưa có snapshot nào gửi lên.';
   for(const s of d1.snapshots){{
-    html += `<tr><td><b>${{s.siteName}}</b></td><td>${{s.agentName}}</td><td><span class="pill">${{s.healthScore}}/100</span></td><td class="mono">${{s.publicIp}}</td><td>${{s.deviceCount}}</td><td>${{s.alertCount}}</td><td>${{new Date(s.receivedAt).toLocaleString()}}</td></tr>`;
+    html += `<tr><td><b>${{esc(s.siteName)}}</b></td><td>${{esc(s.agentName)}}</td><td><span class="pill">${{Number(s.healthScore)}}/100</span></td><td class="mono">${{esc(s.publicIp)}}</td><td>${{Number(s.deviceCount)}}</td><td>${{Number(s.alertCount)}}</td><td>${{esc(new Date(s.receivedAt).toLocaleString())}}</td></tr>`;
   }}
   if(d1.snapshots.length) html += '</table>';
   document.getElementById('out').innerHTML = html;
@@ -348,7 +352,7 @@ async function loadAll(){{
     const d2 = await r2.json();
     let phtml = d2.rules.length ? '<table><tr><th>Loại</th><th>Giá trị</th><th>Lý do</th><th></th></tr>' : 'Chưa có luật chặn tập trung nào.';
     for(const r of d2.rules){{
-      phtml += `<tr><td><span class="pill">${{r.type}}</span></td><td class="mono">${{r.value}}</td><td>${{r.reason}}</td><td><button class="btn btn-danger" onclick="delRule(${{r.id}})">Xóa</button></td></tr>`;
+      phtml += `<tr><td><span class="pill">${{esc(r.type)}}</span></td><td class="mono">${{esc(r.value)}}</td><td>${{esc(r.reason)}}</td><td><button class="btn btn-danger" onclick="delRule(${{Number(r.id)}})">Xóa</button></td></tr>`;
     }}
     if(d2.rules.length) phtml += '</table>';
     document.getElementById('polOut').innerHTML = phtml;

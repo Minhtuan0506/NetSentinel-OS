@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.mgmt
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.DhcpLeaseEntry
 import com.lanwan.sentinel.model.EnterpriseConnectorSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -199,7 +200,8 @@ object EnterpriseConnectors {
             readTimeout = 12000
             setRequestProperty("User-Agent", "NetSentinelOS/1.2")
         }
-        if (conn is HttpsURLConnection && allowSelfSigned) {
+        val parsedUrl = URL(urlStr)
+        if (conn is HttpsURLConnection && allowSelfSigned && PacketCodec.isPrivateOrLanIp(parsedUrl.host)) {
             val tm = arrayOf<TrustManager>(object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
                 override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}

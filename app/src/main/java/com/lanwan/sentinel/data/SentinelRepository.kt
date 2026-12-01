@@ -334,7 +334,13 @@ class SentinelRepository(private val context: Context) {
             )
             val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
             tmp.writeText(json.encodeToString(state))
-            tmp.renameTo(stateFile)
+            if (!tmp.renameTo(stateFile)) {
+                stateFile.delete()
+                if (!tmp.renameTo(stateFile)) {
+                    tmp.copyTo(stateFile, overwrite = true)
+                    tmp.delete()
+                }
+            }
         } catch (_: Exception) {
         }
     }

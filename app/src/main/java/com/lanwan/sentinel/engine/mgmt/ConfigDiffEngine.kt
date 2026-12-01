@@ -38,7 +38,7 @@ object ConfigDiffEngine {
         val oldLines = oldConfig.lines()
         val newLines = newConfig.lines()
 
-        if (oldLines.size * newLines.size > 400_000) {
+        if (oldLines.size.toLong() * newLines.size.toLong() > 400_000L) {
             return fastSetDiff(oldLines, newLines)
         }
 

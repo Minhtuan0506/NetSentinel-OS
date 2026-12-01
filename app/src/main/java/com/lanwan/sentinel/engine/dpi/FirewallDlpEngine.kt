@@ -86,7 +86,7 @@ class FirewallDlpEngine {
             stat.packets += 1
             stat.lastSeenMs = now
 
-            val thresholdBytes = thresholdMb.toLong() * 1024L * 1024L
+            val thresholdBytes = thresholdMb.coerceAtLeast(1).toLong() * 1024L * 1024L
             val highOutRatio = stat.bytesOut >= 5L * 1024L * 1024L && stat.bytesOut > (stat.bytesIn + 1024L) * 5L
             if (!stat.alerted && (stat.bytesOut >= thresholdBytes || highOutRatio)) {
                 stat.alerted = true
@@ -146,22 +146,28 @@ class FirewallDlpEngine {
             if (p.isEmpty() || d.isEmpty()) return false
             if (p.startsWith("*.")) {
                 val base = p.substring(2)
+                if (base.isEmpty()) return false
                 return d == base || d.endsWith(".$base")
             }
             return d == p || d.endsWith(".$p")
         }
 
         fun matchesPort(ruleValue: String, port: Int): Boolean {
-            val clean = ruleValue.trim()
-            if (clean.contains("-")) {
-                val parts = clean.split("-")
-                if (parts.size == 2) {
-                    val start = parts[0].trim().toIntOrNull() ?: return false
-                    val end = parts[1].trim().toIntOrNull() ?: return false
-                    return port in start..end
+            if (port !in 1..65535) return false
+            val tokens = ruleValue.split(",", ";", " ").map { it.trim() }.filter { it.isNotEmpty() }
+            for (token in tokens) {
+                if (token.contains("-")) {
+                    val parts = token.split("-")
+                    if (parts.size == 2) {
+                        val a = parts[0].trim().toIntOrNull() ?: continue
+                        val b = parts[1].trim().toIntOrNull() ?: continue
+                        if (port in minOf(a, b)..maxOf(a, b)) return true
+                    }
+                } else if (token.toIntOrNull() == port) {
+                    return true
                 }
             }
-            return clean.toIntOrNull() == port
+            return false
         }
 
         fun matchesIpOrCidr(ruleValue: String, targetIp: String): Boolean {

@@ -39,8 +39,9 @@ object RouterAutomationEngine {
      *   [ROUTER_CMD:SSH_CLI|EXEC|uci set firewall.@defaults[0].input='REJECT' && uci commit|Siết WAN Input OpenWrt|uci set firewall.@defaults[0].input='ACCEPT']
      */
     fun extractRouterActions(aiText: String): List<AiRouterAction> {
+        // Supports nested [...] inside rollback hints such as MikroTik [find address=1.2.3.4]
         val regex = Regex(
-            """\[ROUTER_CMD:([A-Z_]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)(?:\|([^\]]*))?\]""",
+            """\[ROUTER_CMD:([A-Z_]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)(?:\|((?:\[[^\]]*\]|[^\]])*))?\]""",
             RegexOption.IGNORE_CASE
         )
         val out = mutableListOf<AiRouterAction>()
@@ -141,6 +142,28 @@ object RouterAutomationEngine {
         else -> "Khôi phục từ bản Backup gần nhất trong tab Thiết bị -> Backup/Diff"
     }
 
+    internal fun sanitizeCliToken(raw: String, fieldName: String): String {
+        val clean = raw.trim()
+        require(
+            clean.isNotEmpty() &&
+                !clean.any { it.isWhitespace() || it in ";|\r\n`$&><\"'\\[]()" }
+        ) {
+            "Tham số '$fieldName' chứa ký tự điều khiển hoặc khoảng trắng không hợp lệ"
+        }
+        return clean
+    }
+
+    internal fun sanitizeQuotedCliValue(raw: String, fieldName: String): String {
+        val clean = raw.trim()
+        require(
+            clean.isNotEmpty() &&
+                !clean.any { it in "\"\\\r\n`$[];|&><" }
+        ) {
+            "Giá trị '$fieldName' chứa ký tự điều khiển không hợp lệ"
+        }
+        return clean
+    }
+
     /**
      * Executes a single human-approved AI Router Action against the selected RouterProfile (or local DPI Firewall).
      */
@@ -149,7 +172,7 @@ object RouterAutomationEngine {
         router: RouterProfile?,
         onApplyLocalDpiRule: (RuleType, String, String) -> Unit
     ): Result<String> {
-        if (cmd.riskLevel == CommandRiskLevel.BLOCKED) {
+        if (cmd.riskLevel == CommandRiskLevel.BLOCKED || classifySafety(cmd.target, cmd.action, cmd.payload).first == CommandRiskLevel.BLOCKED) {
             return Result.failure(SecurityException(cmd.safetyReason.ifBlank { "Lệnh bị chặn bởi lớp bảo vệ an toàn!" }))
         }
 
@@ -198,13 +221,18 @@ object RouterAutomationEngine {
                             comment = "AI-SOC: ${cmd.description.take(48)}"
                         )
                     RouterConnectorType.SSH_CLI ->
-                        SshClientManager.executeCommand(
-                            host = hostOnly,
-                            port = router.port,
-                            username = router.username,
-                            password = router.password,
-                            command = "/ip firewall address-list add list=NetSentinel_Block address=${cmd.payload.trim()} comment=\"NetSentinel-AI\""
-                        ).map { "Đã chạy lệnh chặn ${cmd.payload} qua SSH trên ${router.name}:\n$it" }
+                        runCatching { sanitizeCliToken(cmd.payload, "targetIp") }.fold(
+                            onSuccess = { safeTarget ->
+                                SshClientManager.executeCommand(
+                                    host = hostOnly,
+                                    port = router.port,
+                                    username = router.username,
+                                    password = router.password,
+                                    command = "/ip firewall address-list add list=NetSentinel_Block address=$safeTarget comment=\"NetSentinel-AI\""
+                                ).map { "Đã chạy lệnh chặn $safeTarget qua SSH trên ${router.name}:\n$it" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Router '${router.name}' dùng ${router.connectorType.labelVi}, không hỗ trợ lệnh MikroTik!"))
                 }
             }
@@ -229,13 +257,18 @@ object RouterAutomationEngine {
                             serviceName = cmd.payload
                         )
                     RouterConnectorType.SSH_CLI ->
-                        SshClientManager.executeCommand(
-                            host = hostOnly,
-                            port = router.port,
-                            username = router.username,
-                            password = router.password,
-                            command = "/ip service set ${cmd.payload.trim().lowercase()} disabled=yes"
-                        ).map { "Đã tắt dịch vụ '${cmd.payload}' qua SSH trên ${router.name}" }
+                        runCatching { sanitizeCliToken(cmd.payload.lowercase(), "serviceName") }.fold(
+                            onSuccess = { safeSvc ->
+                                SshClientManager.executeCommand(
+                                    host = hostOnly,
+                                    port = router.port,
+                                    username = router.username,
+                                    password = router.password,
+                                    command = "/ip service set $safeSvc disabled=yes"
+                                ).map { "Đã tắt dịch vụ '$safeSvc' qua SSH trên ${router.name}" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ tắt dịch vụ MikroTik"))
                 }
             }
@@ -260,13 +293,18 @@ object RouterAutomationEngine {
                             serversCsv = cmd.payload
                         )
                     RouterConnectorType.SSH_CLI ->
-                        SshClientManager.executeCommand(
-                            host = hostOnly,
-                            port = router.port,
-                            username = router.username,
-                            password = router.password,
-                            command = "/ip dns set servers=${cmd.payload.trim()} allow-remote-requests=yes"
-                        ).map { "Đã cập nhật DNS (${cmd.payload}) qua SSH trên ${router.name}" }
+                        runCatching { sanitizeCliToken(cmd.payload, "dnsServers") }.fold(
+                            onSuccess = { safeDns ->
+                                SshClientManager.executeCommand(
+                                    host = hostOnly,
+                                    port = router.port,
+                                    username = router.username,
+                                    password = router.password,
+                                    command = "/ip dns set servers=$safeDns allow-remote-requests=yes"
+                                ).map { "Đã cập nhật DNS ($safeDns) qua SSH trên ${router.name}" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ lệnh DNS MikroTik"))
                 }
             }
@@ -301,13 +339,24 @@ object RouterAutomationEngine {
                             comment = "NetSentinel-AI: ${cmd.description.take(40)}"
                         )
                     RouterConnectorType.SSH_CLI ->
-                        SshClientManager.executeCommand(
-                            host = hostOnly,
-                            port = router.port,
-                            username = router.username,
-                            password = router.password,
-                            command = "/ip firewall filter add chain=$chain protocol=$proto dst-port=$portSpec action=drop comment=\"NetSentinel-AI\""
-                        ).map { "Đã thêm rule DROP $proto/$portSpec ($chain) qua SSH trên ${router.name}" }
+                        runCatching {
+                            Triple(
+                                sanitizeCliToken(chain, "chain"),
+                                sanitizeCliToken(proto, "protocol"),
+                                sanitizeCliToken(portSpec, "dstPort")
+                            )
+                        }.fold(
+                            onSuccess = { (safeChain, safeProto, safePort) ->
+                                SshClientManager.executeCommand(
+                                    host = hostOnly,
+                                    port = router.port,
+                                    username = router.username,
+                                    password = router.password,
+                                    command = "/ip firewall filter add chain=$safeChain protocol=$safeProto dst-port=$safePort action=drop comment=\"NetSentinel-AI\""
+                                ).map { "Đã thêm rule DROP $safeProto/$safePort ($safeChain) qua SSH trên ${router.name}" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ firewall MikroTik"))
                 }
             }
@@ -326,10 +375,15 @@ object RouterAutomationEngine {
                             srcAddr, "NetSentinel-AI: ${cmd.description.take(40)}"
                         )
                     RouterConnectorType.SSH_CLI ->
-                        SshClientManager.executeCommand(
-                            hostOnly, router.port, router.username, router.password,
-                            "/ip firewall filter add chain=forward src-address=$srcAddr dst-address-type=!local action=drop comment=\"NetSentinel-AI Isolate\""
-                        ).map { "Đã cô lập Internet cho $srcAddr qua SSH trên ${router.name}" }
+                        runCatching { sanitizeCliToken(srcAddr, "srcAddr") }.fold(
+                            onSuccess = { safeSrc ->
+                                SshClientManager.executeCommand(
+                                    hostOnly, router.port, router.username, router.password,
+                                    "/ip firewall filter add chain=forward src-address=$safeSrc dst-address-type=!local action=drop comment=\"NetSentinel-AI Isolate\""
+                                ).map { "Đã cô lập Internet cho $safeSrc qua SSH trên ${router.name}" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ cô lập WAN kiểu MikroTik"))
                 }
             }
@@ -349,10 +403,18 @@ object RouterAutomationEngine {
                             targetIp, limit, "NetSentinel-AI QoS"
                         )
                     RouterConnectorType.SSH_CLI ->
-                        SshClientManager.executeCommand(
-                            hostOnly, router.port, router.username, router.password,
-                            "/queue simple add name=NetSentinel_QoS_${targetIp.replace(".", "_")} target=$targetIp max-limit=$limit comment=\"NetSentinel-AI QoS\""
-                        ).map { "Đã giới hạn băng thông $targetIp = $limit qua SSH trên ${router.name}" }
+                        runCatching {
+                            sanitizeCliToken(targetIp, "targetIp") to sanitizeCliToken(limit, "maxLimit")
+                        }.fold(
+                            onSuccess = { (safeIp, safeLimit) ->
+                                val qSuffix = safeIp.replace(".", "_").replace("/", "_")
+                                SshClientManager.executeCommand(
+                                    hostOnly, router.port, router.username, router.password,
+                                    "/queue simple add name=NetSentinel_QoS_$qSuffix target=$safeIp max-limit=$safeLimit comment=\"NetSentinel-AI QoS\""
+                                ).map { "Đã giới hạn băng thông $safeIp = $safeLimit qua SSH trên ${router.name}" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ QoS MikroTik"))
                 }
             }
@@ -378,10 +440,22 @@ object RouterAutomationEngine {
                             proto, wanPort, lanIp, lanPort, "NetSentinel-AI NAT"
                         )
                     RouterConnectorType.SSH_CLI ->
-                        SshClientManager.executeCommand(
-                            hostOnly, router.port, router.username, router.password,
-                            "/ip firewall nat add chain=dstnat protocol=$proto dst-port=$wanPort action=dst-nat to-addresses=$lanIp to-ports=$lanPort comment=\"NetSentinel-AI NAT\""
-                        ).map { "Đã mở NAT $proto:$wanPort -> $lanIp:$lanPort qua SSH trên ${router.name}" }
+                        runCatching {
+                            listOf(
+                                sanitizeCliToken(proto, "protocol"),
+                                sanitizeCliToken(wanPort, "wanPort"),
+                                sanitizeCliToken(lanIp, "lanIp"),
+                                sanitizeCliToken(lanPort, "lanPort")
+                            )
+                        }.fold(
+                            onSuccess = { (safeProto, safeWanPort, safeLanIp, safeLanPort) ->
+                                SshClientManager.executeCommand(
+                                    hostOnly, router.port, router.username, router.password,
+                                    "/ip firewall nat add chain=dstnat protocol=$safeProto dst-port=$safeWanPort action=dst-nat to-addresses=$safeLanIp to-ports=$safeLanPort comment=\"NetSentinel-AI NAT\""
+                                ).map { "Đã mở NAT $safeProto:$safeWanPort -> $safeLanIp:$safeLanPort qua SSH trên ${router.name}" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ NAT MikroTik"))
                 }
             }
@@ -396,16 +470,24 @@ object RouterAutomationEngine {
                         MikroTikRestClient.configureWifiBasic(
                             router.urlOrHost, router.username, router.password, iface, ssid, freq, router.allowSelfSignedLan
                         )
-                    RouterConnectorType.SSH_CLI -> {
-                        val args = buildList {
-                            if (ssid.isNotBlank()) add("ssid=\"$ssid\"")
-                            if (freq.isNotBlank() && !freq.equals("auto", true)) add("frequency=$freq")
-                        }.joinToString(" ")
-                        SshClientManager.executeCommand(
-                            hostOnly, router.port, router.username, router.password,
-                            "/interface wireless set [find name=$iface] $args"
-                        ).map { "Đã cập nhật Wi-Fi $iface ($args) qua SSH trên ${router.name}" }
-                    }
+                    RouterConnectorType.SSH_CLI ->
+                        runCatching {
+                            val safeIface = sanitizeCliToken(iface, "interface")
+                            val args = buildList {
+                                if (ssid.isNotBlank()) add("ssid=\"${sanitizeQuotedCliValue(ssid, "ssid")}\"")
+                                if (freq.isNotBlank() && !freq.equals("auto", true)) add("frequency=${sanitizeCliToken(freq, "frequency")}")
+                            }.joinToString(" ")
+                            require(args.isNotBlank()) { "Thiếu SSID hoặc tần số Wi-Fi để cập nhật" }
+                            safeIface to args
+                        }.fold(
+                            onSuccess = { (safeIface, args) ->
+                                SshClientManager.executeCommand(
+                                    hostOnly, router.port, router.username, router.password,
+                                    "/interface wireless set [find name=$safeIface] $args"
+                                ).map { "Đã cập nhật Wi-Fi $safeIface ($args) qua SSH trên ${router.name}" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Hãy dùng MikroTik REST HTTPS, SSH hoặc Trình duyệt AI để cấu hình Wi-Fi trên '${router.name}'"))
                 }
             }
@@ -428,10 +510,21 @@ object RouterAutomationEngine {
                             hostOnly, router.port, router.username, router.password, router.port == 8729, ip, mac, note
                         )
                     RouterConnectorType.SSH_CLI ->
-                        SshClientManager.executeCommand(
-                            hostOnly, router.port, router.username, router.password,
-                            "/ip dhcp-server lease add address=$ip mac-address=$mac comment=\"$note\""
-                        ).map { "Đã cố định IP $ip -> $mac qua SSH trên ${router.name}" }
+                        runCatching {
+                            Triple(
+                                sanitizeCliToken(ip, "ip"),
+                                sanitizeCliToken(mac, "mac"),
+                                sanitizeQuotedCliValue(note, "comment")
+                            )
+                        }.fold(
+                            onSuccess = { (safeIp, safeMac, safeNote) ->
+                                SshClientManager.executeCommand(
+                                    hostOnly, router.port, router.username, router.password,
+                                    "/ip dhcp-server lease add address=$safeIp mac-address=$safeMac comment=\"$safeNote\""
+                                ).map { "Đã cố định IP $safeIp -> $safeMac qua SSH trên ${router.name}" }
+                            },
+                            onFailure = { Result.failure(it) }
+                        )
                     else -> Result.failure(IllegalStateException("Router '${router.name}' không hỗ trợ cố định DHCP kiểu MikroTik"))
                 }
             }

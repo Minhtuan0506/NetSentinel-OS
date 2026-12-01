@@ -15,6 +15,7 @@ import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.mgmt.ConfigDiffEngine
 import com.lanwan.sentinel.engine.mgmt.EnterpriseConnectors
 import com.lanwan.sentinel.engine.mgmt.MikroTikApiClient
+import com.lanwan.sentinel.engine.mgmt.MikroTikRestClient
 import com.lanwan.sentinel.engine.mgmt.OnvifCameraClient
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
@@ -25,9 +26,13 @@ import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
 import com.lanwan.sentinel.engine.vps.OtaUpdater
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
+import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.AiAuthorityLevel
 import com.lanwan.sentinel.model.AiAutoObserverConfig
 import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.AiRouterAction
+import com.lanwan.sentinel.model.MikroTikRestSnapshot
+import kotlinx.coroutines.runBlocking
 import com.lanwan.sentinel.model.WebDomActionType
 import com.lanwan.sentinel.model.AlertCategory
 import com.lanwan.sentinel.model.AlertSeverity
@@ -1000,5 +1005,228 @@ class ProtocolAndSecurityEnginesTest {
         assertTrue(snapText.contains("Wi-Fi Home_FPT (192.168.1.0/24)"))
         assertTrue(snapText.contains("[KHỚP MẠNG HIỆN TẠI] Router='FPT Home'"))
         assertTrue(snapText.contains("[MẠNG KHÁC - KHÔNG CHẠY TỰ ĐỘNG] Router='MikroTik Office'"))
+    }
+
+    @Test
+    fun auditHardeningRouterRollbackNestingSanitizerAndRestGuards() = runBlocking {
+        // 1. Nested [...] in MikroTik rollback hints must be preserved intact AND stripped with zero stray ']'
+        val nestedAiText = """
+            Phân tích hoàn tất.
+            [ROUTER_CMD:MIKROTIK_BLOCK_IP|ADD|192.168.88.99|Chặn máy lạ|/ip firewall address-list remove [find address=192.168.88.99]]
+            [ROUTER_CMD:MIKROTIK_FIREWALL_DROP_PORT|ADD|tcp:23:input|Chặn Telnet|/ip firewall filter remove [find comment~"NetSentinel-AI"]]
+            Kết thúc báo cáo.
+        """.trimIndent()
+        val actions = RouterAutomationEngine.extractRouterActions(nestedAiText)
+        assertEquals(2, actions.size)
+        assertEquals(
+            "/ip firewall address-list remove [find address=192.168.88.99]",
+            actions[0].rollbackHint
+        )
+        assertEquals(
+            "/ip firewall filter remove [find comment~\"NetSentinel-AI\"]",
+            actions[1].rollbackHint
+        )
+
+        val stripped = AiUserReportParser.stripAllControlTags(nestedAiText)
+        assertFalse("Must not leave stray closing bracket", stripped.contains("]"))
+        assertTrue(stripped.contains("Phân tích hoàn tất."))
+        assertTrue(stripped.contains("Kết thúc báo cáo."))
+
+        val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(nestedAiText, "gpt-4o")
+        assertFalse("Verdict summary must not leave stray ']'", verdict.summary.contains("]"))
+        assertEquals(2, verdict.suggestedRouterActions.size)
+
+        // 2. CLI sanitizer rejects injection payloads across unquoted & quoted parameters
+        assertEquals("192.168.88.99", RouterAutomationEngine.sanitizeCliToken(" 192.168.88.99 ", "ip"))
+        assertEquals("1.1.1.1,8.8.8.8", RouterAutomationEngine.sanitizeCliToken("1.1.1.1,8.8.8.8", "dns"))
+        assertEquals("Camera Kho 1", RouterAutomationEngine.sanitizeQuotedCliValue("Camera Kho 1", "note"))
+
+        for (bad in listOf("192.168.1.5; /system reboot", "telnet\$(id)", "wlan1\n/user add", "80`id`", "1.1.1.1 extra")) {
+            assertTrue(runCatching { RouterAutomationEngine.sanitizeCliToken(bad, "f") }.isFailure)
+        }
+        for (badQuoted in listOf("bad\" ; /system reboot", "line1\nline2", "\$(whoami)", "x[find]")) {
+            assertTrue(runCatching { RouterAutomationEngine.sanitizeQuotedCliValue(badQuoted, "q") }.isFailure)
+        }
+
+        // 3. executeAction blocks SSH token injection & programmatic destructive commands before network I/O
+        val sshRouter = RouterProfile(
+            id = "ssh-1",
+            name = "MikroTik SSH",
+            connectorType = RouterConnectorType.SSH_CLI,
+            urlOrHost = "192.168.88.1",
+            port = 22
+        )
+        val injectedSshAction = AiRouterAction(
+            id = "inj-1",
+            target = RouterCommandTarget.MIKROTIK_DISABLE_SERVICE,
+            action = "DISABLE",
+            payload = "telnet; /user remove admin",
+            description = "Injected",
+            riskLevel = CommandRiskLevel.SAFE
+        )
+        val injRes = RouterAutomationEngine.executeAction(injectedSshAction, sshRouter) { _, _, _ -> }
+        assertTrue("Injected SSH command must fail before network", injRes.isFailure)
+
+        val bypassedReset = AiRouterAction(
+            id = "rst-1",
+            target = RouterCommandTarget.SSH_CLI,
+            action = "EXEC",
+            payload = "/system reset-configuration",
+            description = "Bypass attempt",
+            riskLevel = CommandRiskLevel.SAFE
+        )
+        val rstRes = RouterAutomationEngine.executeAction(bypassedReset, sshRouter) { _, _, _ -> }
+        assertTrue(rstRes.exceptionOrNull() is SecurityException)
+
+        // 4. MikroTik REST write guards against path traversal, %2e encoding, double-slash normalization, and non-/rest/
+        for (badPath in listOf(
+            "/rest/ip/../system/reset-configuration",
+            "/rest/ip/%2e%2e/system/reset-configuration",
+            "//rest//system//reset-configuration",
+            "/rest/system/reboot",
+            "/api/system/reboot"
+        )) {
+            val res = MikroTikRestClient.executeRestWrite(
+                baseUrl = "https://192.168.88.1",
+                username = "admin",
+                password = "secret",
+                method = "POST",
+                restPath = badPath,
+                jsonBody = "{}",
+                allowSelfSignedLan = true
+            )
+            assertTrue("Expected rejection for REST path: $badPath", res.isFailure)
+        }
+    }
+
+    @Test
+    fun auditHardeningDpiFirewallSnmpMikroTikApiOnvifDiffCorrelationAndWan() = runBlocking {
+        // 1. FirewallDlpEngine comma-separated & reversed port ranges, empty wildcard "*.", and thresholdMb <= 0 clamping
+        assertTrue(FirewallDlpEngine.matchesPort("80,443", 443))
+        assertTrue(FirewallDlpEngine.matchesPort("22; 8080-8090", 8085))
+        assertTrue(FirewallDlpEngine.matchesPort("8090-8080", 8085))
+        assertFalse(FirewallDlpEngine.matchesPort("80,443", 0))
+        assertFalse(FirewallDlpEngine.matchesPort("80,443", 65536))
+        assertFalse(FirewallDlpEngine.matchesDomain("*.", "google.com"))
+        assertTrue(FirewallDlpEngine.matchesDomain("*.example.org", "sub.example.org"))
+
+        val fw = FirewallDlpEngine()
+        assertNull(
+            "thresholdMb=0 must clamp to >=1MB and not alert on 10KB flow",
+            fw.recordFlowTraffic("45.33.32.156", "api.safe.test", bytesOut = 10_240L, bytesIn = 10_240L, thresholdMb = 0)
+        )
+
+        // 2. DpiInspector DNS cycle detection, RFC 1035 reserved label rejection, and strict AWS AKIA DLP regex
+        val dns2HopLoop = ByteArray(20)
+        PacketCodec.writeU16(dns2HopLoop, 0, 0x1122)
+        PacketCodec.writeU16(dns2HopLoop, 4, 1)
+        dns2HopLoop[12] = 0xC0.toByte(); dns2HopLoop[13] = 0x0E.toByte() // 12 -> 14
+        dns2HopLoop[14] = 0xC0.toByte(); dns2HopLoop[15] = 0x0C.toByte() // 14 -> 12
+        assertNull("2-hop DNS pointer cycle must return null", DpiInspector.parseDnsPacket(dns2HopLoop))
+
+        val dnsReservedLabel = ByteArray(20)
+        PacketCodec.writeU16(dnsReservedLabel, 0, 0x3344)
+        PacketCodec.writeU16(dnsReservedLabel, 4, 1)
+        dnsReservedLabel[12] = 0x40.toByte() // RFC 1035 reserved label type 01
+        assertNull("Reserved RFC 1035 label bits must return null", DpiInspector.parseDnsPacket(dnsReservedLabel))
+
+        val benignText = "GET /status HTTP/1.1\r\nHost: app.local\r\nX-Note: AKIA_NOT_A_KEY\r\n\r\n".toByteArray()
+        val benignVerdict = DpiInspector.inspect(PacketCodec.PROTO_TCP, "192.168.1.10", 50001, "192.168.1.1", 80, benignText)
+        assertNotEquals(RiskLevel.HIGH, benignVerdict.risk)
+
+        val leakedAws = "POST /upload HTTP/1.1\r\nHost: drop.example\r\n\r\nkey=AKIAIOSFODNN7EXAMPLE".toByteArray()
+        val leakedVerdict = DpiInspector.inspect(PacketCodec.PROTO_TCP, "192.168.1.10", 50002, "45.33.32.156", 80, leakedAws)
+        assertEquals(RiskLevel.HIGH, leakedVerdict.risk)
+
+        // 3. MikroTikApiClient bounded readSentence rejects >1MB length prefix without OOM
+        val oversizedLenBytes = MikroTikApiClient.encodeLength(2_000_000)
+        val apiErr = runCatching { MikroTikApiClient.readSentence(ByteArrayInputStream(oversizedLenBytes)) }
+        assertTrue("Oversized MikroTik API word length must throw", apiErr.isFailure)
+
+        // 4. SnmpClient BER length cap (>4 bytes rejected cleanly)
+        val craftedSnmp = byteArrayOf(0x30, 0x86.toByte(), 0x00, 0x00, 0x00, 0x01, 0x00, 0x00)
+        assertTrue(SnmpClient.decodeSnmpResponse(craftedSnmp).isEmpty())
+
+        // 5. OnvifCameraClient XML-escapes special characters in SOAP Username
+        val soap = OnvifCameraClient.buildGetDeviceInformationSoap("admin<x>&\"'cam", "pass123")
+        assertTrue(soap.contains("<Username>admin&lt;x&gt;&amp;&quot;&apos;cam</Username>"))
+
+        // 6. ConfigDiffEngine handles large configs safely via Long overflow-safe guard
+        val largeOld = (1..700).joinToString("\n") { "line-$it" }
+        val largeNew = (2..701).joinToString("\n") { "line-$it" }
+        val largeDiff = ConfigDiffEngine.computeDiff(largeOld, largeNew)
+        assertEquals(1, largeDiff.addedCount)
+        assertEquals(1, largeDiff.removedCount)
+        assertEquals(699, largeDiff.unchangedCount)
+
+        // 7. ThreatCorrelationEngine does NOT false-positive on generic "failed" logs, DOES flag genuine auth failures
+        val genericFailSnap = MikroTikRestSnapshot(
+            url = "https://192.168.1.1",
+            identity = "MK-1",
+            recentLogs = listOf(
+                "dhcp-client on ether1 failed to renew lease",
+                "ntp sync failed: timeout",
+                "script backup failed to resolve host",
+                "fetch failed: connection reset",
+                "dns lookup failed for update.local"
+            )
+        )
+        val cleanCorr = ThreatCorrelationEngine.correlate(
+            localNet = LocalNetworkSnapshot(isConnected = true, localIp = "192.168.1.5", gatewayIp = "192.168.1.1"),
+            wan = WanTelemetry(publicIp = "203.0.113.1", dnsIntegrityOk = true),
+            wifiScan = WifiScanSnapshot(),
+            devices = emptyList(),
+            alerts = emptyList(),
+            packets = emptyList(),
+            dlpStats = emptyList(),
+            pingTargets = emptyList(),
+            activeSite = null,
+            mikrotikRest = genericFailSnap
+        )
+        assertTrue(cleanCorr.findings.none { it.id == "corr-router-bruteforce" })
+
+        val realBruteSnap = MikroTikRestSnapshot(
+            url = "https://192.168.1.1",
+            identity = "MK-1",
+            recentLogs = listOf(
+                "system,error,critical login failure for user admin from 45.33.32.1 via ssh",
+                "system,error authentication failed from 45.33.32.1",
+                "sshd invalid user root from 45.33.32.1"
+            )
+        )
+        val bruteCorr = ThreatCorrelationEngine.correlate(
+            localNet = LocalNetworkSnapshot(isConnected = true, localIp = "192.168.1.5", gatewayIp = "192.168.1.1"),
+            wan = WanTelemetry(publicIp = "203.0.113.1", dnsIntegrityOk = true),
+            wifiScan = WifiScanSnapshot(),
+            devices = emptyList(),
+            alerts = emptyList(),
+            packets = emptyList(),
+            dlpStats = emptyList(),
+            pingTargets = emptyList(),
+            activeSite = null,
+            mikrotikRest = realBruteSnap
+        )
+        val bruteFinding = bruteCorr.findings.firstOrNull { it.id == "corr-router-bruteforce" }
+        assertNotNull("Expected brute-force correlation finding", bruteFinding)
+        assertTrue(bruteFinding!!.detail.isNotBlank())
+
+        // 8. AiAutoSentinelEngine posture fingerprint distinguishes two SSIDs sharing 192.168.1.0/24
+        val netA = LocalNetworkSnapshot(isConnected = true, transportType = "WI-FI", wifiSsid = "Home_A", subnetCidr = "192.168.1.0/24", gatewayIp = "192.168.1.1")
+        val netB = netA.copy(wifiSsid = "Cafe_B")
+        val fpA = AiAutoSentinelEngine.computePostureFingerprint(netA, emptyList(), emptyList(), CorrelationReport(), emptyList(), WanTelemetry())
+        val fpB = AiAutoSentinelEngine.computePostureFingerprint(netB, emptyList(), emptyList(), CorrelationReport(), emptyList(), WanTelemetry())
+        assertNotEquals("Different Wi-Fi SSIDs on same /24 must yield different posture fingerprints", fpA, fpB)
+
+        // 9. LanDiscoveryEngine unsigned subnet host enumeration works on high-bit IPv4 (223.255.255.x)
+        val highHosts = LanDiscoveryEngine.computeScanHosts("223.255.255.10", 24)
+        assertEquals(254, highHosts.size)
+        assertEquals("223.255.255.1", highHosts.first())
+        assertEquals("223.255.255.254", highHosts.last())
+
+        // 10. WanMonitorEngine rejects ping/traceroute flag-injection hosts cleanly
+        for (badHost in listOf("-V", "-c 10 1.1.1.1", "8.8.8.8;id", "")) {
+            assertEquals(-1L, WanMonitorEngine.pingOnce(badHost, 1))
+            assertTrue(WanMonitorEngine.runTraceroute(badHost, 2) {}.isEmpty())
+        }
     }
 }
