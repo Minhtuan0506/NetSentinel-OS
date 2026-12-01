@@ -61,9 +61,16 @@ fun AdminBrowserScreen(
     val localNet by vm.repo.localNetwork.collectAsState()
     val devices by vm.repo.devices.collectAsState()
     val routers by vm.repo.routers.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val customBookmarks by vm.repo.customBookmarks.collectAsState()
     val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
+
+    val profileRouters = remember(routers, activeProfileId) {
+        routers
+            .filter { activeProfileId.isBlank() || it.networkProfileId.isBlank() || it.networkProfileId == activeProfileId }
+            .sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
+    }
 
     val aiBusy by vm.browserAiBusy.collectAsState()
     val aiReply by vm.browserAiReply.collectAsState()
@@ -83,7 +90,7 @@ fun AdminBrowserScreen(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
-    val latestRouters by rememberUpdatedState(routers)
+    val latestRouters by rememberUpdatedState(profileRouters)
     val latestUrlInput by rememberUpdatedState(urlInput)
 
     BackHandler(enabled = canGoBack) {
@@ -144,9 +151,9 @@ fun AdminBrowserScreen(
     fun autofillMatchingCredentials() {
         val wv = webViewRef ?: return
         val host = runCatching { URL(urlInput).host }.getOrDefault("")
-        val matchedRouter = routers.firstOrNull {
-            it.urlOrHost.contains(host, ignoreCase = true)
-        } ?: routers.firstOrNull()
+        val matchedRouter = profileRouters.firstOrNull {
+            host.isNotBlank() && it.urlOrHost.contains(host, ignoreCase = true)
+        } ?: profileRouters.firstOrNull { activeProfileId.isNotBlank() && it.networkProfileId == activeProfileId }
         val devCreds = if (host.isNotBlank()) vm.repo.getDeviceCredentials(host) else null
         val user = matchedRouter?.username?.takeIf { it.isNotBlank() }
             ?: devCreds?.mikrotikUser?.takeIf { it.isNotBlank() }
@@ -157,7 +164,7 @@ fun AdminBrowserScreen(
             ?: devCreds?.sshPassword?.takeIf { it.isNotBlank() }
             ?: devCreds?.onvifPassword.orEmpty()
         if (pass.isBlank()) {
-            vm.postToast("Chưa lưu mật khẩu cho '$host' trong Keystore Vault (Thiết bị -> Router & Site)")
+            vm.postToast("Chưa lưu mật khẩu cho '$host' trong Profile hiện tại (Thiết bị -> Router & Site)")
             return
         }
         val doFill = {
@@ -172,13 +179,13 @@ fun AdminBrowserScreen(
         }
     }
 
-    // Build quick-jump chips: Gateway + Saved Routers + LAN Web Devices + Custom Bookmarks
-    val quickTargets = remember(localNet, routers, devices, customBookmarks) {
+    // Build quick-jump chips: Gateway + Active Profile's Saved Routers + LAN Web Devices + Profile Bookmarks
+    val quickTargets = remember(localNet, profileRouters, devices, customBookmarks) {
         val list = mutableListOf<Pair<String, String>>()
-        if (localNet.gatewayIp.isNotBlank()) {
+        if (localNet.gatewayIp.isNotBlank() && !localNet.transportType.equals("CELLULAR", ignoreCase = true)) {
             list += "Router chính (${localNet.gatewayIp})" to "http://${localNet.gatewayIp}"
         }
-        routers.forEach { r ->
+        profileRouters.forEach { r ->
             val u = if (r.urlOrHost.startsWith("http", true)) r.urlOrHost else "https://${r.urlOrHost}"
             list += r.name to u
         }

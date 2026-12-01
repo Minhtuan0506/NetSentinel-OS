@@ -519,12 +519,15 @@ object AiNetworkAnalyzer {
         mikrotikRest: MikroTikRestSnapshot?,
         mikrotikBinary: MikroTikResourceInfo?,
         enterpriseConnector: EnterpriseConnectorSnapshot? = null,
-        savedRouters: List<RouterProfile> = emptyList()
+        savedRouters: List<RouterProfile> = emptyList(),
+        activeProfileId: String = "",
+        activeProfileName: String = ""
     ): String {
         val sb = StringBuilder()
         val netLabel = NetworkContextManager.describeNetworkLabel(localNet)
-        val netKey = NetworkContextManager.computeNetworkKey(localNet).ifBlank { "offline" }
-        sb.appendLine("Ngữ cảnh Mạng Hiện Tại: $netLabel (id=$netKey) | Site/Công ty: ${siteName.ifBlank { "Mặc định" }} | Điểm Tương quan SOC: ${correlation.healthScore}/100 (${correlation.threatLevelLabel})")
+        val netKey = NetworkContextManager.computeNetworkKey(localNet, wan.publicIp).ifBlank { "offline" }
+        val profileTag = if (activeProfileName.isNotBlank()) "Profile='$activeProfileName' | " else ""
+        sb.appendLine("Ngữ cảnh Mạng Hiện Tại: ${profileTag}$netLabel (id=$netKey) | Site/Công ty: ${siteName.ifBlank { "Mặc định" }} | Điểm Tương quan SOC: ${correlation.healthScore}/100 (${correlation.threatLevelLabel})")
         sb.appendLine("LAN: transport=${localNet.transportType}, ip=${localNet.localIp}, cidr=${localNet.subnetCidr}, gw=${localNet.gatewayIp} (mac=${localNet.gatewayMac.ifBlank { "chưa xác định từ Android" }}), dns=${localNet.dnsServers.joinToString()}")
         sb.appendLine("Wi-Fi kết nối: ssid=${localNet.wifiSsid.ifBlank { "N/A" }}, bssid=${localNet.wifiBssid.ifBlank { "N/A" }}, rssi=${localNet.rssiDbm}dBm, speed=${localNet.linkSpeedMbps}Mbps, freq=${localNet.frequencyMhz}MHz")
         sb.appendLine("WAN: publicIp=${wan.publicIp}, isp=${wan.isp} (${wan.asn}), geo=${wan.city}/${wan.country}, dnsIntegrity=${wan.dnsIntegrityOk} (${wan.dnsIntegrityNote}), down=${String.format(Locale.US, "%.1f", wan.downloadMbps)}Mbps, up=${String.format(Locale.US, "%.1f", wan.uploadMbps)}Mbps")
@@ -574,7 +577,7 @@ object AiNetworkAnalyzer {
         }
 
         if (savedRouters.isNotEmpty()) {
-            val matchedRouter = NetworkContextManager.matchRouterForNetwork(savedRouters, localNet)
+            val matchedRouter = NetworkContextManager.matchRouterForNetwork(savedRouters, localNet, activeProfileId)
             sb.appendLine("\n[ROUTER ĐÃ LƯU TRONG KHO QUẢN TRỊ (CHỈ ÁP DỤNG [ROUTER_CMD:...] CHO ROUTER KHỚP MẠNG HIỆN TẠI, KHÔNG KÈM MẬT KHẨU)]")
             savedRouters.forEach { r ->
                 val scopeTag = if (matchedRouter != null && r.id == matchedRouter.id) "KHỚP MẠNG HIỆN TẠI" else "MẠNG KHÁC - KHÔNG CHẠY TỰ ĐỘNG"

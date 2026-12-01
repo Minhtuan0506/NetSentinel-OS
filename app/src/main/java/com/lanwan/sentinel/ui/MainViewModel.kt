@@ -204,6 +204,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var slaJob: Job? = null
     private var pingToolJob: Job? = null
+    private var lanScanJob: Job? = null
+    private var fullSweepJob: Job? = null
+    private var wifiScanJob: Job? = null
     private var networkChangeDebounceJob: Job? = null
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -216,16 +219,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * Real-time OS listener for Wi-Fi switch, subnet/gateway change, Ethernet plug-in,
-     * or Wi-Fi <-> 4G/5G handoff so stale data from an old network is cleared immediately.
+     * or Wi-Fi <-> 4G/5G handoff. Uses FLAG_INCLUDE_LOCATION_INFO on Android 12+ (API 31+)
+     * so real WifiInfo (SSID/BSSID) is captured accurately without stale legacy WifiManager data.
      */
     private fun registerLiveNetworkObserver() {
         val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = scheduleNetworkReconcile()
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleNetworkReconcile()
-            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = scheduleNetworkReconcile()
-            override fun onLost(network: Network) = scheduleNetworkReconcile()
+        val cb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onAvailable(network: Network) = scheduleNetworkReconcile()
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleNetworkReconcile()
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    LocalNetworkInfoProvider.updateLiveTransportInfo(networkCapabilities)
+                    scheduleNetworkReconcile()
+                }
+                override fun onLost(network: Network) {
+                    LocalNetworkInfoProvider.updateLiveTransportInfo(null)
+                    scheduleNetworkReconcile()
+                }
+            }
+        } else {
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = scheduleNetworkReconcile()
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleNetworkReconcile()
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    LocalNetworkInfoProvider.updateLiveTransportInfo(networkCapabilities)
+                    scheduleNetworkReconcile()
+                }
+                override fun onLost(network: Network) {
+                    LocalNetworkInfoProvider.updateLiveTransportInfo(null)
+                    scheduleNetworkReconcile()
+                }
+            }
         }
         runCatching {
             cm.registerDefaultNetworkCallback(cb)
@@ -241,13 +266,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun clearTransientViewModelNetworkState(newSnap: LocalNetworkSnapshot) {
+    /**
+     * Cancels ALL in-flight scans/tools from the previous profile, clears every transient ViewModel state,
+     * resets the VPN service's in-memory FirewallDlpEngine flow map, and updates default browser/SLA targets.
+     */
+    private fun handleProfileTransition(
+        newSnap: LocalNetworkSnapshot,
+        cancelLanScan: Boolean = true,
+        cancelFullSweep: Boolean = true
+    ) {
+        if (cancelLanScan) {
+            lanScanJob?.cancel()
+            lanScanJob = null
+            _isScanningLan.value = false
+        }
+        if (cancelFullSweep) {
+            fullSweepJob?.cancel()
+            fullSweepJob = null
+            _fullSweepBusy.value = false
+            _aiBusy.value = false
+        }
+        wifiScanJob?.cancel()
+        wifiScanJob = null
+        pingToolJob?.cancel()
+        pingToolJob = null
+
+        _wifiScanning.value = false
+        _pingRunning.value = false
+        if (cancelLanScan) _scanProgress.value = 0f
+        if (cancelFullSweep) _autopilotProgress.value = 0f
+        _scanStatus.value = "Sẵn sàng quét toàn bộ LAN"
+        if (cancelFullSweep) _fullSweepStatus.value = "Sẵn sàng để AI kiểm tra & xử lý mạng"
+        _aiStatusNote.value = ""
+
         _mikrotikRestState.value = null
         _mikrotikState.value = null
         _enterpriseConnectorState.value = null
         _onvifResult.value = null
         _snmpResults.value = emptyList()
         _snmpStatus.value = ""
+        _sslAuditResult.value = null
+        _sshOutput.value = "Sẵn sàng kết nối SSHv2 (MikroTik / Cisco / OpenWrt / Linux)..."
+        _pingToolLog.value = emptyList()
+        _pingToolHistory.value = emptyList()
+        _tracerouteHops.value = emptyList()
+        _dnsDigResult.value = null
+        _whoisOutput.value = ""
+        _rawSocketOutput.value = ""
+        _toolboxPortResults.value = emptyList()
+        _lastConfigDiff.value = ""
         _browserAiReply.value = ""
         _browserWebActions.value = emptyList()
         _browserRouterActions.value = emptyList()
@@ -255,6 +322,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (newSnap.isConnected && !newSnap.transportType.equals("CELLULAR", ignoreCase = true) && newSnap.gatewayIp.isNotBlank()) {
             _browserUrl.value = "http://${newSnap.gatewayIp}"
         }
+
+        // Purge VPN service's in-memory FirewallDlpEngine flow stats so old network DLP NEVER writes back!
+        if (repo.vpnRunning.value) {
+            runCatching {
+                val ctx = getApplication<Application>()
+                ctx.startService(
+                    Intent(ctx, NetSentinelVpnService::class.java).apply {
+                        action = NetSentinelVpnService.ACTION_RESET_NETWORK_STATE
+                    }
+                )
+            }
+        }
+    }
+
+    // --- v2.0 Network Profile User Actions ---
+    fun switchNetworkProfile(profileId: String) {
+        viewModelScope.launch {
+            val switched = repo.switchToProfile(profileId) ?: return@launch
+            val snap = withContext(Dispatchers.IO) {
+                LocalNetworkInfoProvider.readSnapshot(getApplication())
+            }
+            handleProfileTransition(snap)
+            initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+            scanWifiSpectrum()
+            postToast("Đã chuyển sang Profile: ${switched.name} (${switched.devices.size} thiết bị)")
+        }
+    }
+
+    fun createFreshNetworkProfile(name: String, bindCurrentNetwork: Boolean = true) {
+        viewModelScope.launch {
+            val snap = withContext(Dispatchers.IO) {
+                LocalNetworkInfoProvider.readSnapshot(getApplication())
+            }
+            val created = repo.createNewProfile(name, bindCurrentNetwork)
+            handleProfileTransition(snap)
+            initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+            scanWifiSpectrum()
+            postToast("Đã tạo Profile mới sạch trắng: ${created.name}")
+        }
+    }
+
+    fun renameNetworkProfile(profileId: String, newName: String) {
+        if (repo.renameProfile(profileId, newName)) {
+            postToast("Đã đổi tên Profile thành '${newName.trim()}'")
+        }
+    }
+
+    fun deleteNetworkProfile(profileId: String) {
+        viewModelScope.launch {
+            val wasActive = repo.activeProfileId.value == profileId
+            if (repo.deleteProfile(profileId)) {
+                if (wasActive) {
+                    val snap = withContext(Dispatchers.IO) {
+                        LocalNetworkInfoProvider.readSnapshot(getApplication())
+                    }
+                    handleProfileTransition(snap)
+                    initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                }
+                postToast("Đã xóa Profile Mạng khỏi bộ nhớ")
+            }
+        }
+    }
+
+    fun bindCurrentNetworkToProfile(profileId: String) {
+        viewModelScope.launch {
+            val bound = repo.bindCurrentNetworkToProfile(profileId)
+            if (bound != null) {
+                val snap = repo.localNetwork.value
+                handleProfileTransition(snap)
+                initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                postToast("Đã gắn mạng hiện tại vào Profile '${bound.name}'")
+            } else {
+                postToast("Cần kết nối mạng trước khi gắn vào Profile")
+            }
+        }
+    }
+
+    fun setAutoProfileSwitch(enabled: Boolean) {
+        repo.setAutoProfileSwitch(enabled)
+        postToast(
+            if (enabled) "Đã bật tự động chuyển Profile khi đổi mạng"
+            else "Đã tắt tự động chuyển — giữ nguyên Profile bạn chọn"
+        )
     }
 
     fun resetCurrentNetworkWorkspace() {
@@ -263,12 +413,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val snap = withContext(Dispatchers.IO) {
                 LocalNetworkInfoProvider.readSnapshot(getApplication())
             }
-            clearTransientViewModelNetworkState(snap)
+            handleProfileTransition(snap)
             repo.updateLocalNetwork(snap)
             initDefaultSlaTargets(snap, forceReplaceDefaults = true)
             scanWifiSpectrum()
             refreshNetworkAndWan(autoScanIfSwitched = false)
-            postToast("Đã làm sạch toàn bộ dữ liệu cũ của mạng hiện tại — sẵn sàng quét mới!")
+            postToast("Đã làm sạch toàn bộ dữ liệu của Profile hiện tại — sẵn sàng quét mới!")
         }
     }
 
@@ -314,21 +464,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Wi-Fi Spectrum & Channel Overlap ---
     fun scanWifiSpectrum() {
         if (_wifiScanning.value) return
-        viewModelScope.launch {
+        wifiScanJob?.cancel()
+        wifiScanJob = viewModelScope.launch {
             _wifiScanning.value = true
-            val bssid = repo.localNetwork.value.wifiBssid
-            val snap = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), bssid)
-            repo.updateWifiScan(snap)
-            val currentInsecure = snap.accessPoints.firstOrNull { it.isCurrentAp && it.isInsecure }
-            if (currentInsecure != null) {
-                repo.addAlert(
-                    severity = AlertSeverity.HIGH,
-                    category = AlertCategory.VULNERABILITY,
-                    title = "Wi-Fi hiện tại dùng bảo mật yếu (${currentInsecure.securitySummary})",
-                    detail = "SSID ${currentInsecure.ssid} (${currentInsecure.bssid}) — nên nâng cấp lên WPA2-AES hoặc WPA3 và tắt WPS."
-                )
+            val epoch = repo.currentProfileEpoch()
+            try {
+                val bssid = repo.localNetwork.value.wifiBssid
+                val snap = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), bssid)
+                if (epoch != repo.currentProfileEpoch()) return@launch
+                repo.updateWifiScan(snap, expectedEpoch = epoch)
+                val currentInsecure = snap.accessPoints.firstOrNull { it.isCurrentAp && it.isInsecure }
+                if (currentInsecure != null) {
+                    repo.addAlert(
+                        severity = AlertSeverity.HIGH,
+                        category = AlertCategory.VULNERABILITY,
+                        title = "Wi-Fi hiện tại dùng bảo mật yếu (${currentInsecure.securitySummary})",
+                        detail = "SSID ${currentInsecure.ssid} (${currentInsecure.bssid}) — nên nâng cấp lên WPA2-AES hoặc WPA3 và tắt WPS."
+                    )
+                }
+            } finally {
+                _wifiScanning.value = false
             }
-            _wifiScanning.value = false
         }
     }
 
@@ -339,27 +495,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postToast(check.error)
             return false
         }
-        repo.saveRouterProfile(profile)
-        postToast("Đã lưu mã hóa Router '${profile.name}' vào Android Keystore")
+        val scoped = profile.copy(networkProfileId = profile.networkProfileId.ifBlank { repo.activeProfileId.value })
+        repo.saveRouterProfile(scoped)
+        val profName = repo.activeProfile()?.name
+        postToast(
+            if (!profName.isNullOrBlank()) "Đã lưu mã hóa Router '${scoped.name}' cho Profile '$profName'"
+            else "Đã lưu mã hóa Router '${scoped.name}' vào Android Keystore"
+        )
         return true
     }
 
     fun fetchMikroTikRest(profile: RouterProfile) {
         viewModelScope.launch {
             _mikrotikRestBusy.value = true
+            val epoch = repo.currentProfileEpoch()
             val snap = MikroTikRestClient.fetchRouterSnapshot(
                 baseUrl = profile.urlOrHost,
                 username = profile.username,
                 password = profile.password,
                 allowSelfSignedLan = profile.allowSelfSignedLan
             )
-            _mikrotikRestState.value = snap
-            if (snap.error != null) {
-                postToast("RouterOS REST: ${snap.error}")
-            } else {
-                repo.updateMikroTikRestSnapshot(snap)
-                val fused = repo.fuseRouterLeases(snap.dhcpLeaseEntries)
-                postToast("Đọc RouterOS ${snap.identity.ifBlank { snap.boardName }} OK • Gộp $fused MAC/Host • ${snap.enabledInsecureServices.size} dịch vụ rủi ro!")
+            if (epoch == repo.currentProfileEpoch()) {
+                _mikrotikRestState.value = snap
+                if (snap.error != null) {
+                    postToast("RouterOS REST: ${snap.error}")
+                } else {
+                    repo.updateMikroTikRestSnapshot(snap, expectedEpoch = epoch)
+                    val fused = repo.fuseRouterLeases(snap.dhcpLeaseEntries, expectedEpoch = epoch)
+                    postToast("Đọc RouterOS ${snap.identity.ifBlank { snap.boardName }} OK • Gộp $fused MAC/Host • ${snap.enabledInsecureServices.size} dịch vụ rủi ro!")
+                }
             }
             _mikrotikRestBusy.value = false
         }
@@ -368,6 +532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun fetchEnterpriseConnector(profile: RouterProfile) {
         viewModelScope.launch {
             _mikrotikRestBusy.value = true
+            val epoch = repo.currentProfileEpoch()
             val (snap, leases) = when (profile.connectorType) {
                 RouterConnectorType.UNIFI_REST_HTTPS -> EnterpriseConnectors.fetchUniFiSnapshot(
                     baseUrl = profile.urlOrHost,
@@ -383,13 +548,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 else -> EnterpriseConnectorSnapshot(profile.vendor, profile.urlOrHost, "", error = "Hãy mở bảng điều khiển thiết bị") to emptyList()
             }
-            _enterpriseConnectorState.value = snap
-            if (snap.error != null) {
-                postToast("${snap.vendorLabel}: ${snap.error}")
-            } else {
-                repo.markRouterDataAvailable(true)
-                val fused = repo.fuseRouterLeases(leases)
-                postToast("${snap.vendorLabel} OK • Gộp $fused thiết bị/MAC vào LAN!")
+            if (epoch == repo.currentProfileEpoch()) {
+                _enterpriseConnectorState.value = snap
+                if (snap.error != null) {
+                    postToast("${snap.vendorLabel}: ${snap.error}")
+                } else {
+                    repo.markRouterDataAvailable(true, expectedEpoch = epoch)
+                    val fused = repo.fuseRouterLeases(leases, expectedEpoch = epoch)
+                    postToast("${snap.vendorLabel} OK • Gộp $fused thiết bị/MAC vào LAN!")
+                }
             }
             _mikrotikRestBusy.value = false
         }
@@ -603,6 +770,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             _aiBusy.value = true
+            val epoch = repo.currentProfileEpoch()
             val siteName = repo.activeSite()?.name.orEmpty()
             val riskyPkts = repo.packets.value.filter {
                 it.action != PacketAction.ALLOWED || it.risk.weight >= RiskLevel.MEDIUM.weight || it.protocol == PacketProtocol.SYSLOG
@@ -623,12 +791,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mikrotikRest = _mikrotikRestState.value,
                 mikrotikBinary = _mikrotikState.value,
                 enterpriseConnector = _enterpriseConnectorState.value,
-                savedRouters = repo.routers.value
+                savedRouters = repo.routers.value,
+                activeProfileId = repo.activeProfileId.value,
+                activeProfileName = repo.activeProfile()?.name.orEmpty()
             )
 
             val priorHistory = repo.aiMessages.value
             val userLabel = if (customQuestion.isNotBlank()) "[${mode.labelVi}] $customQuestion" else "Phân tích toàn mạng chế độ: ${mode.labelVi}"
-            repo.appendAiMessage(role = "user", content = userLabel, modeLabel = mode.labelVi)
+            repo.appendAiMessage(role = "user", content = userLabel, modeLabel = mode.labelVi, expectedEpoch = epoch)
             _aiStatusNote.value = "Đang phân tích sâu bằng ${cfg.selectedModel.ifBlank { "AI" }}..."
 
             val res = AiNetworkAnalyzer.analyzeSnapshot(
@@ -639,28 +809,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 customQuestion = customQuestion,
                 advanced = repo.aiAdvancedSettings.value
             )
-            if (res.success) {
-                repo.appendAiMessage(
-                    role = "assistant",
-                    content = res.content,
-                    modeLabel = "${mode.labelVi} • ${res.latencyMs}ms",
-                    modelUsed = res.modelUsed,
-                    suggestedRules = res.suggestedRules,
-                    suggestedRouterActions = res.suggestedRouterActions
-                )
-                val extras = buildList {
-                    if (res.suggestedRouterActions.isNotEmpty()) add("${res.suggestedRouterActions.size} lệnh Router")
-                    if (res.suggestedRules.isNotEmpty()) add("${res.suggestedRules.size} luật DPI")
-                }.joinToString(", ")
-                _aiStatusNote.value = "Phân tích xong (${res.latencyMs}ms • ${res.modelUsed})" +
-                    if (extras.isNotBlank()) " • Đề xuất $extras!" else ""
-            } else {
-                repo.appendAiMessage(
-                    role = "assistant",
-                    content = "⚠ Không thể phân tích AI: ${res.error}",
-                    modeLabel = "Lỗi API"
-                )
-                _aiStatusNote.value = "Lỗi AI: ${res.error}"
+            if (epoch == repo.currentProfileEpoch()) {
+                if (res.success) {
+                    repo.appendAiMessage(
+                        role = "assistant",
+                        content = res.content,
+                        modeLabel = "${mode.labelVi} • ${res.latencyMs}ms",
+                        modelUsed = res.modelUsed,
+                        suggestedRules = res.suggestedRules,
+                        suggestedRouterActions = res.suggestedRouterActions,
+                        expectedEpoch = epoch
+                    )
+                    val extras = buildList {
+                        if (res.suggestedRouterActions.isNotEmpty()) add("${res.suggestedRouterActions.size} lệnh Router")
+                        if (res.suggestedRules.isNotEmpty()) add("${res.suggestedRules.size} luật DPI")
+                    }.joinToString(", ")
+                    _aiStatusNote.value = "Phân tích xong (${res.latencyMs}ms • ${res.modelUsed})" +
+                        if (extras.isNotBlank()) " • Đề xuất $extras!" else ""
+                } else {
+                    repo.appendAiMessage(
+                        role = "assistant",
+                        content = "⚠ Không thể phân tích AI: ${res.error}",
+                        modeLabel = "Lỗi API",
+                        expectedEpoch = epoch
+                    )
+                    _aiStatusNote.value = "Lỗi AI: ${res.error}"
+                }
             }
             _aiBusy.value = false
         }
@@ -766,7 +940,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     mikrotikRest = _mikrotikRestState.value,
                     mikrotikBinary = _mikrotikState.value,
                     enterpriseConnector = _enterpriseConnectorState.value,
-                    savedRouters = repo.routers.value
+                    savedRouters = repo.routers.value,
+                    activeProfileId = repo.activeProfileId.value,
+                    activeProfileName = repo.activeProfile()?.name.orEmpty()
                 )
                 val adv = repo.aiAdvancedSettings.value
                 val res = AiNetworkAnalyzer.analyzeWebAdminPage(
@@ -813,7 +989,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun runAiAutopilotRequest(userRequest: String) {
         if (_fullSweepBusy.value) return
         val cleanRequest = userRequest.trim().ifBlank { "Kiểm tra toàn bộ mạng, tìm lỗi và xử lý giúp tôi" }
-        viewModelScope.launch {
+        fullSweepJob?.cancel()
+        fullSweepJob = viewModelScope.launch {
             _fullSweepBusy.value = true
             _autopilotProgress.value = 0.08f
             try {
@@ -823,8 +1000,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
                 val switched = repo.updateLocalNetwork(snap)
-                if (switched) clearTransientViewModelNetworkState(snap)
+                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
                 initDefaultSlaTargets(snap, forceReplaceDefaults = switched)
+                var epoch = repo.currentProfileEpoch()
 
                 // 2. Deep LAN discovery & device identification (skip LAN subnet scan on Cellular 4G/5G)
                 _autopilotProgress.value = 0.22f
@@ -835,7 +1013,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _scanProgress.value = pct
                         _autopilotProgress.value = 0.22f + pct * 0.34f
                     }
-                    repo.upsertDevices(found, markMissingOffline = true)
+                    if (epoch != repo.currentProfileEpoch()) return@launch
+                    repo.upsertDevices(found, markMissingOffline = true, expectedEpoch = epoch)
                     _isScanningLan.value = false
                 }
 
@@ -843,15 +1022,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _autopilotProgress.value = 0.60f
                 _fullSweepStatus.value = "AI đang kiểm tra sóng Wi-Fi, độ nhiễu và bảo mật..."
                 val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), snap.wifiBssid)
-                repo.updateWifiScan(wifi)
+                if (epoch != repo.currentProfileEpoch()) return@launch
+                repo.updateWifiScan(wifi, expectedEpoch = epoch)
 
                 // 4. Internet, DNS & quick latency check + Router sync (if saved)
                 _autopilotProgress.value = 0.72f
                 _fullSweepStatus.value = "AI đang kiểm tra tốc độ đường truyền Internet và bộ phát Router..."
                 val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
-                repo.updateWanTelemetry(updatedWan)
+                val wanSwitched = repo.reconcileActiveProfileWithWan(updatedWan, snap, expectedEpoch = epoch)
+                if (wanSwitched) {
+                    handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
+                    repo.updateWanTelemetry(updatedWan)
+                    epoch = repo.currentProfileEpoch()
+                    initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                    if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+                        val refound = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, _ ->
+                            _scanProgress.value = pct
+                        }
+                        repo.upsertDevices(refound, markMissingOffline = true, expectedEpoch = epoch)
+                    }
+                }
                 val (dnsOk, dnsNote) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
-                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = dnsOk, dnsIntegrityNote = dnsNote))
+                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = dnsOk, dnsIntegrityNote = dnsNote), expectedEpoch = epoch)
                 if (!dnsOk) {
                     repo.addAlert(
                         severity = AlertSeverity.HIGH,
@@ -977,7 +1169,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     mikrotikRest = _mikrotikRestState.value,
                     mikrotikBinary = _mikrotikState.value,
                     enterpriseConnector = _enterpriseConnectorState.value,
-                    savedRouters = repo.routers.value
+                    savedRouters = repo.routers.value,
+                    activeProfileId = repo.activeProfileId.value,
+                    activeProfileName = repo.activeProfile()?.name.orEmpty()
                 )
 
                 val plainPrompt = AiUserReportParser.buildPlainUserQuestion(cleanRequest, autoFixOn)
@@ -1139,7 +1333,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runFull360SweepAndAiObserve(triggerAi: Boolean = true) {
         if (_fullSweepBusy.value) return
-        viewModelScope.launch {
+        fullSweepJob?.cancel()
+        fullSweepJob = viewModelScope.launch {
             _fullSweepBusy.value = true
             try {
                 // 1. Local network snapshot
@@ -1148,8 +1343,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
                 val switched = repo.updateLocalNetwork(snap)
-                if (switched) clearTransientViewModelNetworkState(snap)
+                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
                 initDefaultSlaTargets(snap, forceReplaceDefaults = switched)
+                var epoch = repo.currentProfileEpoch()
 
                 // 2. Active LAN subnet discovery (skip on Cellular 4G/5G)
                 if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
@@ -1160,21 +1356,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _scanStatus.value = msg
                         _fullSweepStatus.value = "2/5 • $msg"
                     }
-                    repo.upsertDevices(found, markMissingOffline = true)
+                    if (epoch != repo.currentProfileEpoch()) return@launch
+                    repo.upsertDevices(found, markMissingOffline = true, expectedEpoch = epoch)
                     _isScanningLan.value = false
                 }
 
                 // 3. Wi-Fi RF Spectrum scan
                 _fullSweepStatus.value = "3/5 • Quét phổ Wi-Fi RF, chồng kênh & Evil Twin..."
                 val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), snap.wifiBssid)
-                repo.updateWifiScan(wifi)
+                if (epoch != repo.currentProfileEpoch()) return@launch
+                repo.updateWifiScan(wifi, expectedEpoch = epoch)
 
                 // 4. WAN + DNS integrity + primary Router DHCP lease fusion (if configured)
                 _fullSweepStatus.value = "4/5 • Kiểm tra WAN, DNS Hijack & đồng bộ Router..."
                 val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
-                repo.updateWanTelemetry(updatedWan)
+                val wanSwitched = repo.reconcileActiveProfileWithWan(updatedWan, snap, expectedEpoch = epoch)
+                if (wanSwitched) {
+                    handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
+                    repo.updateWanTelemetry(updatedWan)
+                    epoch = repo.currentProfileEpoch()
+                    initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                    if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+                        val refound = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, msg ->
+                            _scanProgress.value = pct
+                            _scanStatus.value = msg
+                        }
+                        repo.upsertDevices(refound, markMissingOffline = true, expectedEpoch = epoch)
+                    }
+                }
                 val (dnsOk, dnsNote) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
-                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = dnsOk, dnsIntegrityNote = dnsNote))
+                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = dnsOk, dnsIntegrityNote = dnsNote), expectedEpoch = epoch)
                 if (!dnsOk) {
                     repo.addAlert(
                         severity = AlertSeverity.HIGH,
@@ -1259,7 +1470,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         mikrotikRest = _mikrotikRestState.value,
                         mikrotikBinary = _mikrotikState.value,
                         enterpriseConnector = _enterpriseConnectorState.value,
-                        savedRouters = repo.routers.value
+                        savedRouters = repo.routers.value,
+                        activeProfileId = repo.activeProfileId.value,
+                        activeProfileName = repo.activeProfile()?.name.orEmpty()
                     )
                     val prompt = AiAutoSentinelEngine.buildAutonomousObserverPrompt("Quét toàn mạng 360° theo lệnh quản trị viên IT")
                     val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
@@ -1390,7 +1603,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val targetRouter = if (routerId != null) {
                     routers.firstOrNull { it.id == routerId }
                 } else {
-                    repo.findMatchingRouterForCurrentNetwork() ?: routers.firstOrNull()
+                    repo.findMatchingRouterForCurrentNetwork()
+                }
+                if (action.target != RouterCommandTarget.LOCAL_DPI_RULE && targetRouter == null) {
+                    val profName = repo.activeProfile()?.name ?: "mạng hiện tại"
+                    val msg = "Không có Router nào khớp với Profile '$profName' (đã chặn tự chạy nhầm lên Router mạng khác). Hãy thêm hoặc chọn đúng Router của mạng này!"
+                    _aiStatusNote.value = msg
+                    postToast(msg)
+                    return@launch
                 }
                 val routerLabel = if (action.target == RouterCommandTarget.LOCAL_DPI_RULE) {
                     "DPI Firewall cục bộ"
@@ -1476,21 +1696,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val switched = repo.updateLocalNetwork(snap)
             if (switched) {
-                clearTransientViewModelNetworkState(snap)
-                val label = NetworkContextManager.describeNetworkLabel(snap)
-                postToast("Đã chuyển mạng mới: $label — đã tách riêng dữ liệu mạng cũ")
+                handleProfileTransition(snap)
+                val profName = repo.activeProfile()?.name ?: NetworkContextManager.describeNetworkLabel(snap)
+                postToast("Đã chuyển Profile mạng: $profName — tách riêng dữ liệu mạng cũ")
                 scanWifiSpectrum()
             } else if (snap.gatewayIp.isNotBlank() && !snap.transportType.equals("CELLULAR", ignoreCase = true) && _browserUrl.value == "http://192.168.1.1") {
                 _browserUrl.value = "http://${snap.gatewayIp}"
             }
             initDefaultSlaTargets(snap, forceReplaceDefaults = switched)
+            var epoch = repo.currentProfileEpoch()
 
             if (snap.isConnected) {
                 val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
-                repo.updateWanTelemetry(updatedWan)
+                val wanSwitched = repo.reconcileActiveProfileWithWan(updatedWan, snap, expectedEpoch = epoch)
+                if (wanSwitched) {
+                    handleProfileTransition(snap)
+                    repo.updateWanTelemetry(updatedWan)
+                    epoch = repo.currentProfileEpoch()
+                    initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                    val profName = repo.activeProfile()?.name ?: NetworkContextManager.describeNetworkLabel(snap)
+                    postToast("Phát hiện mạng khác qua WAN IP (${updatedWan.publicIp}) → Profile: $profName")
+                    scanWifiSpectrum()
+                }
                 val (ok, note) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
-                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = ok, dnsIntegrityNote = note))
-                if (!ok) {
+                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = ok, dnsIntegrityNote = note), expectedEpoch = epoch)
+                if (!ok && epoch == repo.currentProfileEpoch()) {
                     repo.addAlert(
                         severity = AlertSeverity.HIGH,
                         category = AlertCategory.DNS_TUNNEL,
@@ -1498,7 +1728,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         detail = note
                     )
                 }
-                if (switched && autoScanIfSwitched && !snap.transportType.equals("CELLULAR", ignoreCase = true) && !_isScanningLan.value && !_fullSweepBusy.value) {
+                if ((switched || wanSwitched) && autoScanIfSwitched && !snap.transportType.equals("CELLULAR", ignoreCase = true) && !_isScanningLan.value && !_fullSweepBusy.value) {
                     startLanDiscovery()
                 }
             }
@@ -1508,12 +1738,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun initDefaultSlaTargets(snap: LocalNetworkSnapshot, forceReplaceDefaults: Boolean = false) {
         val current = repo.pingTargets.value
         if (current.isNotEmpty() && !forceReplaceDefaults) return
-        val preservedCustom = if (forceReplaceDefaults) {
-            current.filterNot {
-                it.label == "LAN Gateway" || it.label == "Company/ISP DNS" ||
-                    it.label == "Cloudflare WAN" || it.label == "Google WAN"
-            }
-        } else emptyList()
+        val profileCustom = repo.activeProfile()?.customSlaTargets.orEmpty()
 
         val targets = mutableListOf<PingTargetStats>()
         if (snap.gatewayIp.isNotBlank() && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
@@ -1524,7 +1749,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         targets += PingTargetStats("Cloudflare WAN", "1.1.1.1")
         targets += PingTargetStats("Google WAN", "8.8.8.8")
-        targets += preservedCustom
+        targets += profileCustom
         repo.updatePingTargets(targets.distinctBy { it.host })
     }
 
@@ -1588,30 +1813,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startLanDiscovery() {
         if (_isScanningLan.value) return
-        viewModelScope.launch {
+        lanScanJob?.cancel()
+        lanScanJob = viewModelScope.launch {
             _isScanningLan.value = true
             _scanProgress.value = 0.02f
-            val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
-            val switched = repo.updateLocalNetwork(snap)
-            if (switched) {
-                clearTransientViewModelNetworkState(snap)
-                initDefaultSlaTargets(snap, forceReplaceDefaults = true)
-            }
-            if (!snap.isConnected || snap.transportType.equals("CELLULAR", ignoreCase = true)) {
-                _scanStatus.value = if (snap.transportType.equals("CELLULAR", ignoreCase = true)) {
-                    "Đang dùng mạng di động 4G/5G — không có mạng nội bộ LAN để quét!"
-                } else {
-                    "Chưa kết nối Wi-Fi hoặc Ethernet LAN!"
+            try {
+                val snap = withContext(Dispatchers.IO) {
+                    LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
+                val switched = repo.updateLocalNetwork(snap)
+                if (switched) {
+                    handleProfileTransition(snap, cancelLanScan = false, cancelFullSweep = true)
+                    initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                }
+                val epoch = repo.currentProfileEpoch()
+                if (!snap.isConnected || snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+                    _scanStatus.value = if (snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+                        "Đang dùng mạng di động 4G/5G — không có mạng nội bộ LAN để quét!"
+                    } else {
+                        "Chưa kết nối Wi-Fi hoặc Ethernet LAN!"
+                    }
+                    return@launch
+                }
+                val found = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, msg ->
+                    if (epoch == repo.currentProfileEpoch()) {
+                        _scanProgress.value = pct
+                        _scanStatus.value = msg
+                    }
+                }
+                repo.upsertDevices(found, markMissingOffline = true, expectedEpoch = epoch)
+            } finally {
                 _isScanningLan.value = false
-                return@launch
             }
-            val found = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, msg ->
-                _scanProgress.value = pct
-                _scanStatus.value = msg
-            }
-            repo.upsertDevices(found, markMissingOffline = true)
-            _isScanningLan.value = false
         }
     }
 
@@ -1943,6 +2176,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         slaJob?.cancel()
         pingToolJob?.cancel()
+        lanScanJob?.cancel()
+        fullSweepJob?.cancel()
+        wifiScanJob?.cancel()
         networkChangeDebounceJob?.cancel()
         defaultNetworkCallback?.let { cb ->
             val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

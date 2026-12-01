@@ -96,6 +96,13 @@ class NetSentinelVpnService : VpnService() {
                 togglePcapRecording()
                 return START_STICKY
             }
+            ACTION_RESET_NETWORK_STATE -> {
+                firewallEngine.reset()
+                secBytesIn.set(0L)
+                secBytesOut.set(0L)
+                secPackets.set(0)
+                return START_STICKY
+            }
             else -> {
                 startVpnEngine()
                 return START_STICKY
@@ -894,6 +901,7 @@ class NetSentinelVpnService : VpnService() {
         const val ACTION_START = "com.lanwan.sentinel.VPN_START"
         const val ACTION_STOP = "com.lanwan.sentinel.VPN_STOP"
         const val ACTION_TOGGLE_PCAP = "com.lanwan.sentinel.VPN_TOGGLE_PCAP"
+        const val ACTION_RESET_NETWORK_STATE = "com.lanwan.sentinel.VPN_RESET_NETWORK"
 
         private const val NOTIFICATION_ID = 4101
         private const val VPN_LOCAL_IP = "10.215.0.1"

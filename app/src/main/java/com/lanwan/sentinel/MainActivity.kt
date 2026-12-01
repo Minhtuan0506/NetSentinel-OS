@@ -35,6 +35,7 @@ import com.lanwan.sentinel.ui.components.HyperCapsuleBottomBar
 import com.lanwan.sentinel.ui.components.HyperIslandHeader
 import com.lanwan.sentinel.ui.components.HyperSegmentedTabs
 import com.lanwan.sentinel.ui.components.MainNavTab
+import com.lanwan.sentinel.ui.components.NetworkProfileStrip
 import com.lanwan.sentinel.ui.screens.*
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import com.lanwan.sentinel.ui.theme.NetSentinelTheme
@@ -297,6 +298,8 @@ private fun NetSentinelRoot(
                     darkTheme = darkTheme,
                     onToggleTheme = { vm.repo.toggleDarkTheme() }
                 )
+
+                NetworkProfileStrip(vm = vm)
 
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     when (currentTab) {

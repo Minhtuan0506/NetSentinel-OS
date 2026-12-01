@@ -2,6 +2,7 @@ package com.lanwan.sentinel.data
 
 import android.content.Context
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
 import com.lanwan.sentinel.model.*
@@ -44,7 +45,11 @@ private data class PersistedState(
     val customBookmarks: List<String> = emptyList(),
     val currentNetworkKey: String = "",
     val currentNetworkLabel: String = "",
-    val networkContexts: Map<String, NetworkWorkspaceSnapshot> = emptyMap()
+    val networkContexts: Map<String, NetworkWorkspaceSnapshot> = emptyMap(),
+    // v2.0 First-class Network Profiles
+    val networkProfiles: List<NetworkProfile> = emptyList(),
+    val activeProfileId: String = "",
+    val autoProfileSwitchEnabled: Boolean = true
 )
 
 class SentinelRepository(private val context: Context) {
@@ -61,6 +66,14 @@ class SentinelRepository(private val context: Context) {
         get() = File(context.filesDir, "sentinel_state_v2.json")
 
     private val packetIdSeq = AtomicLong(1L)
+    private val profileEpochSeq = AtomicLong(1L)
+
+    // Global baseline firewall rules (portable across networks); per-profile LAN IP rules live inside NetworkProfile.
+    @Volatile
+    private var globalRules: List<FirewallRule> = defaultRules()
+
+    @Volatile
+    private var profileLocalRules: List<FirewallRule> = emptyList()
 
     private val _devices = MutableStateFlow<List<NetworkDevice>>(emptyList())
     val devices: StateFlow<List<NetworkDevice>> = _devices.asStateFlow()
@@ -134,6 +147,16 @@ class SentinelRepository(private val context: Context) {
     private val _routerExecLogs = MutableStateFlow<List<RouterExecutionLog>>(emptyList())
     val routerExecLogs: StateFlow<List<RouterExecutionLog>> = _routerExecLogs.asStateFlow()
 
+    // --- v2.0 First-Class Network Profiles ---
+    private val _networkProfiles = MutableStateFlow<List<NetworkProfile>>(emptyList())
+    val networkProfiles: StateFlow<List<NetworkProfile>> = _networkProfiles.asStateFlow()
+
+    private val _activeProfileId = MutableStateFlow("")
+    val activeProfileId: StateFlow<String> = _activeProfileId.asStateFlow()
+
+    private val _autoProfileSwitchEnabled = MutableStateFlow(true)
+    val autoProfileSwitchEnabled: StateFlow<Boolean> = _autoProfileSwitchEnabled.asStateFlow()
+
     private val _currentNetworkKey = MutableStateFlow("")
     val currentNetworkKey: StateFlow<String> = _currentNetworkKey.asStateFlow()
 
@@ -143,7 +166,8 @@ class SentinelRepository(private val context: Context) {
     private val _lastNetworkSwitch = MutableStateFlow<NetworkSwitchNotice?>(null)
     val lastNetworkSwitch: StateFlow<NetworkSwitchNotice?> = _lastNetworkSwitch.asStateFlow()
 
-    private val networkContexts = LinkedHashMap<String, NetworkWorkspaceSnapshot>()
+    @Volatile
+    private var lastObservedPhysicalKey: String = ""
 
     @Volatile
     private var lastObservedBssid: String = ""
@@ -223,6 +247,15 @@ class SentinelRepository(private val context: Context) {
         refreshSensorCoverage()
     }
 
+    fun currentProfileEpoch(): Long = profileEpochSeq.get()
+
+    fun activeProfile(): NetworkProfile? =
+        _networkProfiles.value.firstOrNull { it.id == _activeProfileId.value }
+
+    private fun refreshCombinedRulesLocked() {
+        _rules.value = (profileLocalRules + globalRules).distinctBy { it.id }
+    }
+
     private fun defaultRules(): List<FirewallRule> = listOf(
         FirewallRule(
             id = "rule-telnet-23",
@@ -274,44 +307,252 @@ class SentinelRepository(private val context: Context) {
             val text = stateFile.readText()
             if (text.isBlank()) return
             val state = json.decodeFromString<PersistedState>(text)
-            _devices.value = state.devices.map { it.copy(isOnline = false) }
-            if (state.rules.isNotEmpty()) _rules.value = state.rules
-            _alerts.value = state.alerts.take(500)
+
+            // Global app preferences
             _sites.value = state.sites
             _activeSiteId.value = state.activeSiteId
-            _configBackups.value = state.configBackups.take(80)
-            _aiMessages.value = state.aiHistory.takeLast(40)
-            _roamingHistory.value = state.roamingHistory.take(60)
-            knownGatewayMac = state.knownGatewayMac
             _dlpThresholdMb.value = state.dlpThresholdMb.coerceIn(1, 2048)
             _darkTheme.value = state.darkTheme
             _flagSecureEnabled.value = state.flagSecureEnabled
             _biometricLockEnabled.value = state.biometricLockEnabled
             _aiAutoObserver.value = state.aiAutoObserver
             _aiAdvancedSettings.value = state.aiAdvancedSettings
-            _aiExecutiveVerdict.value = state.aiExecutiveVerdict
-            _lastFinalUserReport.value = state.lastFinalUserReport
-            _routerExecLogs.value = state.routerExecLogs.take(50)
-            _customBookmarks.value = state.customBookmarks.take(30)
-            _currentNetworkKey.value = state.currentNetworkKey
-            _currentNetworkLabel.value = state.currentNetworkLabel.ifBlank { "Chưa kết nối mạng" }
-            networkContexts.clear()
-            networkContexts.putAll(state.networkContexts)
+            _autoProfileSwitchEnabled.value = state.autoProfileSwitchEnabled
+
+            val loadedGlobal = state.rules.filter { it.profileId.isBlank() }
+            globalRules = loadedGlobal.ifEmpty { defaultRules() }
+
+            if (state.networkProfiles.isNotEmpty()) {
+                // Native v2.0 Network Profiles state
+                _networkProfiles.value = state.networkProfiles.take(MAX_NETWORK_PROFILES)
+                val active = _networkProfiles.value.firstOrNull { it.id == state.activeProfileId }
+                if (active != null) {
+                    applyProfileToLiveStateLocked(active, bumpEpoch = false)
+                } else {
+                    refreshCombinedRulesLocked()
+                }
+            } else {
+                // Seamless one-time migration from v1.8 / v1.9 state into isolated NetworkProfile objects
+                val migrated = mutableListOf<NetworkProfile>()
+                val seenKeys = HashSet<String>()
+
+                for ((key, ws) in state.networkContexts) {
+                    if (key.isBlank()) continue
+                    seenKeys.add(key)
+                    migrated += NetworkProfile(
+                        id = "prof-${UUID.randomUUID().toString().take(8)}",
+                        name = ws.networkLabel.ifBlank { key },
+                        transportType = inferTransportFromKey(key),
+                        networkKey = key,
+                        lastActiveAtMs = ws.savedAtMs,
+                        createdAtMs = ws.savedAtMs,
+                        devices = ws.devices.map { it.copy(isOnline = false) },
+                        alerts = ws.alerts.take(200),
+                        knownGatewayMac = ws.knownGatewayMac,
+                        roamingHistory = ws.roamingHistory.take(60),
+                        aiExecutiveVerdict = ws.aiExecutiveVerdict,
+                        lastFinalUserReport = ws.lastFinalUserReport
+                    )
+                }
+
+                val hasTopLevelData = state.devices.isNotEmpty() || state.alerts.isNotEmpty() ||
+                    state.aiHistory.isNotEmpty() || state.routerExecLogs.isNotEmpty() ||
+                    state.configBackups.isNotEmpty() || state.lastFinalUserReport != null
+
+                if (state.currentNetworkKey.isNotBlank()) {
+                    val activeKey = state.currentNetworkKey
+                    migrated.removeAll { it.networkKey == activeKey }
+                    val activeMigrated = NetworkProfile(
+                        id = "prof-${UUID.randomUUID().toString().take(8)}",
+                        name = state.currentNetworkLabel.ifBlank { activeKey },
+                        transportType = inferTransportFromKey(activeKey),
+                        networkKey = activeKey,
+                        devices = state.devices.map { it.copy(isOnline = false) },
+                        alerts = state.alerts.take(200),
+                        knownGatewayMac = state.knownGatewayMac,
+                        roamingHistory = state.roamingHistory.take(60),
+                        aiMessages = state.aiHistory.takeLast(40),
+                        aiExecutiveVerdict = state.aiExecutiveVerdict,
+                        lastFinalUserReport = state.lastFinalUserReport,
+                        routerExecLogs = state.routerExecLogs.take(50),
+                        configBackups = state.configBackups.take(80),
+                        customBookmarks = state.customBookmarks.take(30),
+                        localFirewallRules = state.rules.filter { it.profileId.isNotBlank() }
+                    )
+                    migrated.add(0, activeMigrated)
+                    _networkProfiles.value = migrated.take(MAX_NETWORK_PROFILES)
+                    applyProfileToLiveStateLocked(activeMigrated, bumpEpoch = false)
+                } else if (hasTopLevelData) {
+                    // Pre-v1.9 unkeyed legacy data: archive safely under a manual-only legacy profile so it NEVER leaks into the first network!
+                    val legacy = NetworkProfile(
+                        id = "prof-legacy",
+                        name = "Hồ sơ cũ (trước v2.0)",
+                        transportType = "CUSTOM",
+                        networkKey = "",
+                        autoMatched = false,
+                        devices = state.devices.map { it.copy(isOnline = false) },
+                        alerts = state.alerts.take(200),
+                        knownGatewayMac = state.knownGatewayMac,
+                        roamingHistory = state.roamingHistory.take(60),
+                        aiMessages = state.aiHistory.takeLast(40),
+                        aiExecutiveVerdict = state.aiExecutiveVerdict,
+                        lastFinalUserReport = state.lastFinalUserReport,
+                        routerExecLogs = state.routerExecLogs.take(50),
+                        configBackups = state.configBackups.take(80),
+                        customBookmarks = state.customBookmarks.take(30)
+                    )
+                    migrated.add(legacy)
+                    _networkProfiles.value = migrated.take(MAX_NETWORK_PROFILES)
+                    clearLivePerProfileStateLocked(bumpEpoch = false)
+                    refreshCombinedRulesLocked()
+                } else {
+                    _networkProfiles.value = migrated.take(MAX_NETWORK_PROFILES)
+                    refreshCombinedRulesLocked()
+                }
+            }
         } catch (_: Exception) {
+            refreshCombinedRulesLocked()
         }
+    }
+
+    private fun inferTransportFromKey(key: String): String = when {
+        key.startsWith("cellular") -> "CELLULAR"
+        key.startsWith("eth|") -> "ETHERNET"
+        key.startsWith("wifi") -> "WI-FI"
+        else -> "CUSTOM"
+    }
+
+    @Synchronized
+    private fun syncLiveStateIntoActiveProfileLocked() {
+        val activeId = _activeProfileId.value
+        if (activeId.isBlank()) return
+        val now = System.currentTimeMillis()
+        _networkProfiles.update { list ->
+            list.map { p ->
+                if (p.id == activeId) {
+                    p.copy(
+                        lastActiveAtMs = now,
+                        devices = _devices.value.take(256).map { it.copy(isOnline = false) },
+                        alerts = _alerts.value.take(200),
+                        knownGatewayMac = knownGatewayMac,
+                        roamingHistory = _roamingHistory.value.take(60),
+                        aiMessages = _aiMessages.value.takeLast(40),
+                        aiExecutiveVerdict = _aiExecutiveVerdict.value,
+                        lastFinalUserReport = _lastFinalUserReport.value,
+                        routerExecLogs = _routerExecLogs.value.take(50),
+                        configBackups = _configBackups.value.take(80),
+                        customBookmarks = _customBookmarks.value.take(30),
+                        localFirewallRules = profileLocalRules.take(128),
+                        customSlaTargets = _pingTargets.value.filterNot { isDefaultSlaLabel(it.label) }.take(16)
+                    )
+                } else p
+            }
+        }
+    }
+
+    private fun isDefaultSlaLabel(label: String): Boolean =
+        label == "LAN Gateway" || label == "Company/ISP DNS" || label == "Cloudflare WAN" || label == "Google WAN"
+
+    @Synchronized
+    private fun clearTransientSensorsLocked() {
+        _wifiScan.value = WifiScanSnapshot()
+        _wanTelemetry.value = WanTelemetry()
+        _packets.value = emptyList()
+        _dlpStats.value = emptyList()
+        _trafficHistory.value = emptyList()
+        _totalPacketsInspected.value = 0L
+        _totalPacketsBlocked.value = 0L
+        _totalBytesOut.value = 0L
+        _totalBytesIn.value = 0L
+        lastMikroTikRestSnapshot = null
+        hasRouterSnapshot = false
+        lastFusedFromRouterCount = 0
+        lastObservedBssid = ""
+        lastObservedSsid = ""
+        _aiAutoObserver.update { it.copy(lastObservedFingerprint = "") }
+    }
+
+    @Synchronized
+    private fun clearLivePerProfileStateLocked(bumpEpoch: Boolean) {
+        if (bumpEpoch) profileEpochSeq.incrementAndGet()
+        _devices.value = emptyList()
+        _alerts.value = emptyList()
+        knownGatewayMac = ""
+        _roamingHistory.value = emptyList()
+        _aiMessages.value = emptyList()
+        _aiExecutiveVerdict.value = null
+        _lastFinalUserReport.value = null
+        _routerExecLogs.value = emptyList()
+        _configBackups.value = emptyList()
+        _customBookmarks.value = emptyList()
+        profileLocalRules = emptyList()
+        refreshCombinedRulesLocked()
+        clearTransientSensorsLocked()
+    }
+
+    @Synchronized
+    private fun applyProfileToLiveStateLocked(profile: NetworkProfile, bumpEpoch: Boolean) {
+        if (bumpEpoch) profileEpochSeq.incrementAndGet()
+        _activeProfileId.value = profile.id
+        _currentNetworkKey.value = profile.networkKey
+        _currentNetworkLabel.value = profile.name
+        _devices.value = profile.devices.map { it.copy(isOnline = false) }
+        _alerts.value = profile.alerts.take(200)
+        knownGatewayMac = profile.knownGatewayMac
+        _roamingHistory.value = profile.roamingHistory.take(60)
+        _aiMessages.value = profile.aiMessages.takeLast(40)
+        _aiExecutiveVerdict.value = profile.aiExecutiveVerdict
+        _lastFinalUserReport.value = profile.lastFinalUserReport
+        _routerExecLogs.value = profile.routerExecLogs.take(50)
+        _configBackups.value = profile.configBackups.take(80)
+        _customBookmarks.value = profile.customBookmarks.take(30)
+        profileLocalRules = profile.localFirewallRules.take(128)
+        refreshCombinedRulesLocked()
+        clearTransientSensorsLocked()
+    }
+
+    private fun buildFreshProfileForSnapshot(
+        snapshot: LocalNetworkSnapshot,
+        wan: WanTelemetry = WanTelemetry(),
+        customName: String = "",
+        autoMatched: Boolean = true
+    ): NetworkProfile {
+        val validWan = if (NetworkContextManager.isValidPublicWanIp(wan.publicIp)) wan.publicIp.trim() else ""
+        val key = NetworkContextManager.computeNetworkKey(snapshot, validWan)
+        val name = customName.trim().ifBlank { NetworkContextManager.suggestProfileName(snapshot, wan) }
+        return NetworkProfile(
+            id = "prof-${UUID.randomUUID().toString().take(8)}",
+            name = name,
+            transportType = snapshot.transportType.ifBlank { "CUSTOM" }.uppercase(),
+            networkKey = key,
+            ssid = snapshot.wifiSsid.trim(),
+            bssid = snapshot.wifiBssid.trim().uppercase(),
+            subnetCidr = snapshot.subnetCidr.trim(),
+            gatewayIp = snapshot.gatewayIp.trim(),
+            gatewayMac = snapshot.gatewayMac.trim().uppercase(),
+            dnsSignature = NetworkContextManager.buildDnsSignature(snapshot.dnsServers),
+            lastPublicIp = validWan,
+            ispName = wan.isp.takeIf { it.isNotBlank() && it != "—" && !it.equals("Offline", true) }.orEmpty(),
+            autoMatched = autoMatched
+        )
     }
 
     @Synchronized
     fun savePersistedState() {
         try {
-            val trimmedContexts = networkContexts.entries
-                .sortedByDescending { it.value.savedAtMs }
-                .take(MAX_NETWORK_CONTEXTS)
-                .associate { it.key to it.value }
+            syncLiveStateIntoActiveProfileLocked()
+            val orderedProfiles = _networkProfiles.value
+                .sortedWith(
+                    compareByDescending<NetworkProfile> { it.id == _activeProfileId.value }
+                        .thenByDescending { it.lastActiveAtMs }
+                )
+                .take(MAX_NETWORK_PROFILES)
+            _networkProfiles.value = orderedProfiles
+
             val state = PersistedState(
-                devices = _devices.value.take(512),
-                rules = _rules.value.take(256),
-                alerts = _alerts.value.take(300),
+                devices = _devices.value.take(256),
+                rules = globalRules.take(256),
+                alerts = _alerts.value.take(200),
                 sites = _sites.value.take(64),
                 activeSiteId = _activeSiteId.value,
                 configBackups = _configBackups.value.take(80),
@@ -330,7 +571,10 @@ class SentinelRepository(private val context: Context) {
                 customBookmarks = _customBookmarks.value.take(30),
                 currentNetworkKey = _currentNetworkKey.value,
                 currentNetworkLabel = _currentNetworkLabel.value,
-                networkContexts = trimmedContexts
+                networkContexts = emptyMap(),
+                networkProfiles = orderedProfiles,
+                activeProfileId = _activeProfileId.value,
+                autoProfileSwitchEnabled = _autoProfileSwitchEnabled.value
             )
             val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
             tmp.writeText(json.encodeToString(state))
@@ -362,7 +606,12 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
-    // --- AI Provider & History ---
+    fun setAutoProfileSwitch(enabled: Boolean) {
+        _autoProfileSwitchEnabled.value = enabled
+        savePersistedState()
+    }
+
+    // --- AI Provider & Per-Profile History ---
     fun updateAiConfig(config: AiProviderConfig) {
         _aiConfig.value = config
         vault.saveAiProvider(config)
@@ -374,8 +623,10 @@ class SentinelRepository(private val context: Context) {
         modeLabel: String = "",
         modelUsed: String = "",
         suggestedRules: List<AiSuggestedRule> = emptyList(),
-        suggestedRouterActions: List<AiRouterAction> = emptyList()
+        suggestedRouterActions: List<AiRouterAction> = emptyList(),
+        expectedEpoch: Long? = null
     ) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         val msg = AiMessage(
             id = "ai-${UUID.randomUUID().toString().take(8)}",
             role = role,
@@ -408,7 +659,8 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
-    fun updateMikroTikRestSnapshot(snap: MikroTikRestSnapshot?) {
+    fun updateMikroTikRestSnapshot(snap: MikroTikRestSnapshot?, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         lastMikroTikRestSnapshot = snap
         if (snap != null && snap.error == null) hasRouterSnapshot = true
         recomputeCorrelation()
@@ -445,17 +697,20 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
-    fun updateAiExecutiveVerdict(verdict: AiExecutiveVerdict?) {
+    fun updateAiExecutiveVerdict(verdict: AiExecutiveVerdict?, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _aiExecutiveVerdict.value = verdict
         savePersistedState()
     }
 
-    fun updateFinalUserReport(report: AiFinalUserReport?) {
+    fun updateFinalUserReport(report: AiFinalUserReport?, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _lastFinalUserReport.value = report
         savePersistedState()
     }
 
-    fun markRouterDataAvailable(available: Boolean = true) {
+    fun markRouterDataAvailable(available: Boolean = true, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         hasRouterSnapshot = available
         refreshSensorCoverage()
     }
@@ -472,7 +727,8 @@ class SentinelRepository(private val context: Context) {
         )
     }
 
-    fun fuseRouterLeases(leases: List<DhcpLeaseEntry>): Int {
+    fun fuseRouterLeases(leases: List<DhcpLeaseEntry>, expectedEpoch: Long? = null): Int {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return 0
         if (leases.isEmpty()) return 0
         val (merged, count) = ThreatCorrelationEngine.fuseRouterLeasesIntoDevices(
             existingDevices = _devices.value,
@@ -482,7 +738,7 @@ class SentinelRepository(private val context: Context) {
         lastFusedFromRouterCount = count
         hasRouterSnapshot = true
         if (count > 0) {
-            upsertDevices(merged, markMissingOffline = false)
+            upsertDevices(merged, markMissingOffline = false, expectedEpoch = expectedEpoch)
         }
         recomputeCorrelation()
         return count
@@ -512,12 +768,14 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
-    // --- Encrypted Router Profiles (with MAC deduplication) ---
+    // --- Encrypted Router Profiles (scoped to active NetworkProfile when created) ---
     fun saveRouterProfile(profile: RouterProfile) {
         val normMac = if (profile.mac.isNotBlank()) OuiDatabase.normalizeMac(profile.mac) else ""
+        val boundProfileId = profile.networkProfileId.ifBlank { _activeProfileId.value }
         val cleaned = profile.copy(
             id = profile.id.ifBlank { "rtr-${UUID.randomUUID().toString().take(8)}" },
-            mac = normMac
+            mac = normMac,
+            networkProfileId = boundProfileId
         )
         _routers.update { list ->
             val filtered = list.filterNot { existing ->
@@ -543,7 +801,8 @@ class SentinelRepository(private val context: Context) {
     }
 
     // --- Wi-Fi Spectrum ---
-    fun updateWifiScan(scan: WifiScanSnapshot) {
+    fun updateWifiScan(scan: WifiScanSnapshot, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _wifiScan.value = scan
         recomputeCorrelation()
     }
@@ -572,10 +831,7 @@ class SentinelRepository(private val context: Context) {
     fun activeSite(): CompanySiteProfile? = _sites.value.firstOrNull { it.id == _activeSiteId.value }
 
     private fun autoMatchCompanySite(snapshot: LocalNetworkSnapshot) {
-        if (!snapshot.isConnected || _sites.value.isEmpty()) {
-            if (_activeSiteId.value.isNotEmpty() && !snapshot.isConnected) return
-            return
-        }
+        if (!snapshot.isConnected || _sites.value.isEmpty()) return
         val matched = _sites.value.firstOrNull { s ->
             (s.expectedBssid.isNotBlank() && s.expectedBssid.equals(snapshot.wifiBssid, ignoreCase = true)) ||
                 (s.expectedSsid.isNotBlank() && s.expectedSsid.equals(snapshot.wifiSsid, ignoreCase = true)) ||
@@ -594,58 +850,212 @@ class SentinelRepository(private val context: Context) {
     }
 
     fun findMatchingRouterForCurrentNetwork(): RouterProfile? =
-        NetworkContextManager.matchRouterForNetwork(_routers.value, _localNetwork.value)
+        NetworkContextManager.matchRouterForNetwork(_routers.value, _localNetwork.value, _activeProfileId.value)
+
+    // ==================== v2.0 NETWORK PROFILE MANAGEMENT API ====================
 
     /**
-     * Manually clears ALL operational data belonging ONLY to the current network
-     * (keeps AI Key, Router Vault, Company Sites, Firewall Rules, and App Settings intact).
-     * Useful when two distinct locations share identical SSID and 192.168.1.0/24 subnet.
+     * Switches cleanly to an existing [NetworkProfile], archiving current profile state first
+     * and zeroing all live transient sensors & counters.
+     */
+    @Synchronized
+    fun switchToProfile(profileId: String): NetworkProfile? {
+        val target = _networkProfiles.value.firstOrNull { it.id == profileId } ?: return null
+        if (target.id == _activeProfileId.value) return target
+
+        val prevLabel = activeProfile()?.name ?: _currentNetworkLabel.value
+        syncLiveStateIntoActiveProfileLocked()
+        val refreshedTarget = _networkProfiles.value.firstOrNull { it.id == profileId } ?: target
+        applyProfileToLiveStateLocked(refreshedTarget, bumpEpoch = true)
+
+        val liveKey = NetworkContextManager.computeNetworkKey(_localNetwork.value)
+        if (liveKey.isNotBlank()) lastObservedPhysicalKey = liveKey
+
+        _lastNetworkSwitch.value = NetworkSwitchNotice(
+            previousLabel = prevLabel,
+            currentLabel = refreshedTarget.name,
+            currentKey = refreshedTarget.networkKey,
+            restoredFromCache = true,
+            restoredDeviceCount = refreshedTarget.devices.size,
+            profileId = refreshedTarget.id,
+            profileName = refreshedTarget.name,
+            isManualSwitch = true
+        )
+        recomputeCorrelation()
+        savePersistedState()
+        return refreshedTarget
+    }
+
+    /**
+     * Creates a brand-new 100% EMPTY [NetworkProfile] and immediately activates it so the user
+     * gets a completely clean slate for the current network (or a custom standalone profile).
+     */
+    @Synchronized
+    fun createNewProfile(name: String, bindCurrentNetwork: Boolean = true): NetworkProfile {
+        val prevLabel = activeProfile()?.name ?: _currentNetworkLabel.value
+        syncLiveStateIntoActiveProfileLocked()
+
+        val snap = _localNetwork.value
+        val wan = _wanTelemetry.value
+        val fresh = if (bindCurrentNetwork && snap.isConnected) {
+            buildFreshProfileForSnapshot(snap, wan, customName = name, autoMatched = true)
+        } else {
+            NetworkProfile(
+                id = "prof-${UUID.randomUUID().toString().take(8)}",
+                name = name.trim().ifBlank { "Profile Mạng mới" },
+                transportType = "CUSTOM",
+                networkKey = "",
+                autoMatched = false
+            )
+        }
+
+        // If binding to the current network, detach conflicting autoMatched networkKey from older identical-key profiles
+        // so returning to this network matches the NEW profile cleanly.
+        val updatedList = _networkProfiles.value.map { existing ->
+            if (bindCurrentNetwork && fresh.networkKey.isNotBlank() && existing.networkKey == fresh.networkKey) {
+                existing.copy(autoMatched = false)
+            } else existing
+        }
+        _networkProfiles.value = (listOf(fresh) + updatedList).take(MAX_NETWORK_PROFILES)
+        applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
+
+        if (snap.isConnected) {
+            val liveKey = NetworkContextManager.computeNetworkKey(snap)
+            if (liveKey.isNotBlank()) lastObservedPhysicalKey = liveKey
+        }
+
+        _lastNetworkSwitch.value = NetworkSwitchNotice(
+            previousLabel = prevLabel,
+            currentLabel = fresh.name,
+            currentKey = fresh.networkKey,
+            restoredFromCache = false,
+            restoredDeviceCount = 0,
+            profileId = fresh.id,
+            profileName = fresh.name,
+            isManualSwitch = true
+        )
+        recomputeCorrelation()
+        savePersistedState()
+        return fresh
+    }
+
+    @Synchronized
+    fun renameProfile(profileId: String, newName: String): Boolean {
+        val clean = newName.trim()
+        if (clean.isBlank()) return false
+        var changed = false
+        _networkProfiles.update { list ->
+            list.map { p ->
+                if (p.id == profileId) {
+                    changed = true
+                    p.copy(name = clean)
+                } else p
+            }
+        }
+        if (changed && _activeProfileId.value == profileId) {
+            _currentNetworkLabel.value = clean
+        }
+        if (changed) savePersistedState()
+        return changed
+    }
+
+    @Synchronized
+    fun bindCurrentNetworkToProfile(profileId: String): NetworkProfile? {
+        val snap = _localNetwork.value
+        if (!snap.isConnected) return null
+        val target = _networkProfiles.value.firstOrNull { it.id == profileId } ?: return null
+        syncLiveStateIntoActiveProfileLocked()
+
+        val wan = _wanTelemetry.value
+        val validWan = if (NetworkContextManager.isValidPublicWanIp(wan.publicIp)) wan.publicIp.trim() else ""
+        val key = NetworkContextManager.computeNetworkKey(snap, validWan)
+        val updatedTarget = target.copy(
+            transportType = snap.transportType.uppercase(),
+            networkKey = key,
+            ssid = snap.wifiSsid.trim(),
+            bssid = snap.wifiBssid.trim().uppercase(),
+            subnetCidr = snap.subnetCidr.trim(),
+            gatewayIp = snap.gatewayIp.trim(),
+            gatewayMac = snap.gatewayMac.trim().uppercase(),
+            dnsSignature = NetworkContextManager.buildDnsSignature(snap.dnsServers),
+            lastPublicIp = validWan.ifBlank { target.lastPublicIp },
+            ispName = wan.isp.takeIf { it.isNotBlank() && it != "—" }.orEmpty().ifBlank { target.ispName },
+            autoMatched = true,
+            lastActiveAtMs = System.currentTimeMillis()
+        )
+        _networkProfiles.update { list ->
+            list.map { p ->
+                when {
+                    p.id == profileId -> updatedTarget
+                    p.networkKey == key && key.isNotBlank() -> p.copy(autoMatched = false)
+                    else -> p
+                }
+            }
+        }
+        if (_activeProfileId.value != profileId) {
+            applyProfileToLiveStateLocked(updatedTarget, bumpEpoch = true)
+        } else {
+            _currentNetworkKey.value = key
+            _currentNetworkLabel.value = updatedTarget.name
+        }
+        lastObservedPhysicalKey = NetworkContextManager.computeNetworkKey(snap)
+        savePersistedState()
+        return updatedTarget
+    }
+
+    @Synchronized
+    fun deleteProfile(profileId: String): Boolean {
+        val exists = _networkProfiles.value.any { it.id == profileId }
+        if (!exists) return false
+
+        val deletingActive = _activeProfileId.value == profileId
+        _networkProfiles.update { it.filterNot { p -> p.id == profileId } }
+
+        // Unbind routers that pointed to the deleted profile (never destroy encrypted credentials silently)
+        val updatedRouters = _routers.value.map { r ->
+            if (r.networkProfileId == profileId) r.copy(networkProfileId = "") else r
+        }
+        if (updatedRouters != _routers.value) {
+            _routers.value = updatedRouters
+            vault.saveRouters(updatedRouters)
+        }
+
+        if (deletingActive) {
+            val snap = _localNetwork.value
+            val fallback = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snap)
+                ?: _networkProfiles.value.firstOrNull()
+            if (fallback != null) {
+                applyProfileToLiveStateLocked(fallback, bumpEpoch = true)
+            } else if (snap.isConnected) {
+                val fresh = buildFreshProfileForSnapshot(snap)
+                _networkProfiles.value = listOf(fresh)
+                applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
+            } else {
+                _activeProfileId.value = ""
+                _currentNetworkKey.value = ""
+                _currentNetworkLabel.value = "Chưa kết nối mạng"
+                clearLivePerProfileStateLocked(bumpEpoch = true)
+            }
+        }
+        recomputeCorrelation()
+        savePersistedState()
+        return true
+    }
+
+    /**
+     * Clears ALL operational data belonging ONLY to the active Network Profile
+     * (keeps Profile slot, AI Key, Router Vault, Global Rules, Company Sites, and App Settings intact).
      */
     @Synchronized
     fun resetCurrentNetworkData() {
-        val curKey = _currentNetworkKey.value
-        if (curKey.isNotBlank()) {
-            networkContexts.remove(curKey)
-        }
-        _devices.value = emptyList()
-        _alerts.value = emptyList()
-        _roamingHistory.value = emptyList()
-        _wifiScan.value = WifiScanSnapshot()
-        _wanTelemetry.value = WanTelemetry()
-        _packets.value = emptyList()
-        _dlpStats.value = emptyList()
-        _trafficHistory.value = emptyList()
-        _aiExecutiveVerdict.value = null
-        _lastFinalUserReport.value = null
-        knownGatewayMac = ""
-        lastObservedBssid = ""
-        lastObservedSsid = ""
-        lastMikroTikRestSnapshot = null
-        hasRouterSnapshot = false
-        lastFusedFromRouterCount = 0
-        _aiAutoObserver.update { it.copy(lastObservedFingerprint = "") }
+        clearLivePerProfileStateLocked(bumpEpoch = true)
         _lastNetworkSwitch.value = null
+        syncLiveStateIntoActiveProfileLocked()
         recomputeCorrelation()
         savePersistedState()
     }
 
-    @Synchronized
-    private fun archiveCurrentNetworkWorkspace(key: String, label: String) {
-        if (key.isBlank()) return
-        networkContexts[key] = NetworkWorkspaceSnapshot(
-            networkKey = key,
-            networkLabel = label,
-            savedAtMs = System.currentTimeMillis(),
-            devices = _devices.value.take(256).map { it.copy(isOnline = false) },
-            alerts = _alerts.value.take(120),
-            knownGatewayMac = knownGatewayMac,
-            roamingHistory = _roamingHistory.value.take(30),
-            aiExecutiveVerdict = _aiExecutiveVerdict.value,
-            lastFinalUserReport = _lastFinalUserReport.value
-        )
-    }
-
-    // --- Config Backups & Diff ---
+    // --- Config Backups & Diff (Per-Profile) ---
     fun addConfigBackup(deviceIp: String, deviceName: String, source: String, content: String) {
         val rec = ConfigBackupRecord(
             id = "cfg-${UUID.randomUUID().toString().take(8)}",
@@ -689,78 +1099,92 @@ class SentinelRepository(private val context: Context) {
     }
 
     /**
-     * Updates active local network telemetry.
-     * Automatically detects switching to a different network (different Wi-Fi SSID, subnet/gateway,
-     * Ethernet LAN, or Wi-Fi <-> 4G/5G): archives the previous network's workspace and isolates
-     * the new network cleanly so stale devices, alerts, gateway MAC, router data and AI reports
-     * NEVER leak across networks.
+     * Updates active local network telemetry and reconciles the active [NetworkProfile].
+     * - Automatically switches to the matching NetworkProfile (or creates a brand-new clean profile)
+     *   whenever the phone moves to a different Wi-Fi SSID, BSSID/Gateway, Subnet, Ethernet, or 4G/5G.
+     * - Archives ALL 12 per-profile datasets of the outgoing network and zeroes every live counter/buffer
+     *   so stale data from an old network NEVER leaks into the new network.
      *
-     * @return true if the device switched to a DIFFERENT network context.
+     * @return true if the active NetworkProfile changed (caller must cancel in-flight scans & reset transient UI/VPN).
      */
     @Synchronized
     fun updateLocalNetwork(snapshot: LocalNetworkSnapshot): Boolean {
         _localNetwork.value = snapshot
 
-        val prevKey = _currentNetworkKey.value
-        val prevLabel = _currentNetworkLabel.value
         val newKey = NetworkContextManager.computeNetworkKey(snapshot)
-        val newLabel = NetworkContextManager.describeNetworkLabel(snapshot)
-        var networkChanged = false
+        var profileChanged = false
 
         if (newKey.isNotBlank()) {
-            if (NetworkContextManager.isNetworkSwitch(prevKey, newKey)) {
-                networkChanged = true
-                // 1. Archive outgoing network state cleanly under its own networkKey
-                archiveCurrentNetworkWorkspace(prevKey, prevLabel)
+            val currentProf = activeProfile()
+            val prevLabel = currentProf?.name ?: _currentNetworkLabel.value
+            val physicalChanged = lastObservedPhysicalKey.isNotBlank() && lastObservedPhysicalKey != newKey
 
-                // 2. Restore cached baseline for incoming network (if visited before) or start fresh
-                val restored = networkContexts[newKey]
-                if (restored != null) {
-                    _devices.value = restored.devices.map { it.copy(isOnline = false) }
-                    _alerts.value = restored.alerts.take(200)
-                    knownGatewayMac = restored.knownGatewayMac
-                    _roamingHistory.value = restored.roamingHistory.take(60)
-                    _aiExecutiveVerdict.value = restored.aiExecutiveVerdict
-                    _lastFinalUserReport.value = restored.lastFinalUserReport
+            if (currentProf == null) {
+                // First connection on fresh install or after migrating unkeyed pre-v2.0 legacy state
+                val matched = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snapshot)
+                val chosen = if (matched != null) {
+                    updateProfileFingerprintLocked(matched.id, snapshot)
+                    _networkProfiles.value.first { it.id == matched.id }
                 } else {
-                    _devices.value = emptyList()
-                    _alerts.value = emptyList()
-                    knownGatewayMac = ""
-                    _roamingHistory.value = emptyList()
-                    _aiExecutiveVerdict.value = null
-                    _lastFinalUserReport.value = null
+                    val fresh = buildFreshProfileForSnapshot(snapshot)
+                    _networkProfiles.value = (listOf(fresh) + _networkProfiles.value).take(MAX_NETWORK_PROFILES)
+                    fresh
                 }
+                applyProfileToLiveStateLocked(chosen, bumpEpoch = true)
+                profileChanged = true
+            } else if (_autoProfileSwitchEnabled.value) {
+                val matched = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snapshot)
+                val shouldReconcile = physicalChanged ||
+                    (lastObservedPhysicalKey.isBlank() && (matched == null || matched.id != currentProf.id))
 
-                // 3. Immediately purge ALL live transient sensors from the old network
-                _wifiScan.value = WifiScanSnapshot()
-                _wanTelemetry.value = WanTelemetry()
-                _packets.value = emptyList()
-                _dlpStats.value = emptyList()
-                _trafficHistory.value = emptyList()
-                lastMikroTikRestSnapshot = null
-                hasRouterSnapshot = false
-                lastFusedFromRouterCount = 0
-                lastObservedBssid = ""
-                lastObservedSsid = ""
-                _aiAutoObserver.update { it.copy(lastObservedFingerprint = "") }
-
-                _lastNetworkSwitch.value = NetworkSwitchNotice(
-                    previousLabel = prevLabel,
-                    currentLabel = newLabel,
-                    currentKey = newKey,
-                    restoredFromCache = restored != null,
-                    restoredDeviceCount = restored?.devices?.size ?: 0
-                )
+                if (shouldReconcile) {
+                    if (matched != null && matched.id != currentProf.id) {
+                        syncLiveStateIntoActiveProfileLocked()
+                        updateProfileFingerprintLocked(matched.id, snapshot)
+                        val refreshed = _networkProfiles.value.first { it.id == matched.id }
+                        applyProfileToLiveStateLocked(refreshed, bumpEpoch = true)
+                        _lastNetworkSwitch.value = NetworkSwitchNotice(
+                            previousLabel = prevLabel,
+                            currentLabel = refreshed.name,
+                            currentKey = refreshed.networkKey,
+                            restoredFromCache = true,
+                            restoredDeviceCount = refreshed.devices.size,
+                            profileId = refreshed.id,
+                            profileName = refreshed.name
+                        )
+                        profileChanged = true
+                    } else if (matched == null && currentProf.networkKey != newKey) {
+                        syncLiveStateIntoActiveProfileLocked()
+                        val fresh = buildFreshProfileForSnapshot(snapshot)
+                        _networkProfiles.value = (listOf(fresh) + _networkProfiles.value).take(MAX_NETWORK_PROFILES)
+                        applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
+                        _lastNetworkSwitch.value = NetworkSwitchNotice(
+                            previousLabel = prevLabel,
+                            currentLabel = fresh.name,
+                            currentKey = fresh.networkKey,
+                            restoredFromCache = false,
+                            restoredDeviceCount = 0,
+                            profileId = fresh.id,
+                            profileName = fresh.name
+                        )
+                        profileChanged = true
+                    } else if (matched != null && matched.id == currentProf.id) {
+                        updateProfileFingerprintLocked(currentProf.id, snapshot)
+                    }
+                } else if (currentProf.autoMatched && currentProf.networkKey == newKey) {
+                    updateProfileFingerprintLocked(currentProf.id, snapshot)
+                }
             }
-            _currentNetworkKey.value = newKey
-            _currentNetworkLabel.value = newLabel
+            lastObservedPhysicalKey = newKey
         } else if (!snapshot.isConnected) {
-            _currentNetworkLabel.value = "Chưa kết nối mạng"
+            if (_activeProfileId.value.isBlank()) {
+                _currentNetworkLabel.value = "Chưa kết nối mạng"
+            }
         }
 
         autoMatchCompanySite(snapshot)
 
-        // Track true Wi-Fi Roaming ONLY within the SAME SSID (never across different networks)
+        // Track true Wi-Fi Roaming ONLY within the SAME SSID inside the active profile
         val curBssid = snapshot.wifiBssid.uppercase()
         val curSsid = snapshot.wifiSsid.trim()
         if (snapshot.transportType.equals("WI-FI", ignoreCase = true) && curBssid.isNotBlank()) {
@@ -782,7 +1206,7 @@ class SentinelRepository(private val context: Context) {
             if (curSsid.isNotBlank()) lastObservedSsid = curSsid
         }
 
-        // ARP Spoof check strictly scoped to the current network's gateway MAC baseline
+        // ARP Spoof check strictly scoped to the active profile's gateway MAC baseline
         if (snapshot.isConnected && !snapshot.transportType.equals("CELLULAR", ignoreCase = true) &&
             snapshot.gatewayMac.isNotBlank() && snapshot.gatewayMac != "00:00:00:00:00:00"
         ) {
@@ -791,7 +1215,7 @@ class SentinelRepository(private val context: Context) {
                     severity = AlertSeverity.CRITICAL,
                     category = AlertCategory.ARP_SPOOF,
                     title = "Phát hiện thay đổi MAC Gateway (Nghi ARP Spoofing!)",
-                    detail = "Gateway ${snapshot.gatewayIp} đổi MAC từ $knownGatewayMac sang ${snapshot.gatewayMac} trong cùng mạng $newLabel. Kiểm tra ngay nguy cơ MITM!",
+                    detail = "Gateway ${snapshot.gatewayIp} đổi MAC từ $knownGatewayMac sang ${snapshot.gatewayMac} trong profile '${_currentNetworkLabel.value}'. Kiểm tra ngay nguy cơ MITM!",
                     sourceIp = snapshot.gatewayIp,
                     targetIp = snapshot.localIp
                 )
@@ -799,14 +1223,139 @@ class SentinelRepository(private val context: Context) {
             knownGatewayMac = snapshot.gatewayMac
         }
 
-        if (networkChanged || snapshot.gatewayMac.isNotBlank()) {
+        if (profileChanged || snapshot.gatewayMac.isNotBlank()) {
             savePersistedState()
         }
         recomputeCorrelation()
-        return networkChanged
+        return profileChanged
     }
 
-    fun updateWanTelemetry(telemetry: WanTelemetry) {
+    @Synchronized
+    private fun updateProfileFingerprintLocked(profileId: String, snapshot: LocalNetworkSnapshot) {
+        val dnsSig = NetworkContextManager.buildDnsSignature(snapshot.dnsServers)
+        _networkProfiles.update { list ->
+            list.map { p ->
+                if (p.id == profileId) {
+                    val upgradedKey = NetworkContextManager.computeNetworkKey(snapshot, p.lastPublicIp)
+                    val upgradedName = if (p.ssid.isBlank() && snapshot.wifiSsid.isNotBlank() && p.name.startsWith("Wi-Fi (")) {
+                        "Wi-Fi ${snapshot.wifiSsid.trim()}"
+                    } else p.name
+                    p.copy(
+                        name = upgradedName,
+                        transportType = snapshot.transportType.uppercase(),
+                        networkKey = upgradedKey.ifBlank { p.networkKey },
+                        ssid = snapshot.wifiSsid.trim().ifBlank { p.ssid },
+                        bssid = snapshot.wifiBssid.trim().uppercase().ifBlank { p.bssid },
+                        subnetCidr = snapshot.subnetCidr.trim().ifBlank { p.subnetCidr },
+                        gatewayIp = snapshot.gatewayIp.trim().ifBlank { p.gatewayIp },
+                        gatewayMac = snapshot.gatewayMac.trim().uppercase().ifBlank { p.gatewayMac },
+                        dnsSignature = dnsSig.ifBlank { p.dnsSignature },
+                        lastActiveAtMs = System.currentTimeMillis()
+                    )
+                } else p
+            }
+        }
+        val active = activeProfile()
+        if (active != null && active.id == profileId) {
+            _currentNetworkKey.value = active.networkKey
+            _currentNetworkLabel.value = active.name
+        }
+    }
+
+    /**
+     * Secondary WAN Public IP disambiguation for Android 10–16 devices where GPS/Location is OFF
+     * and two distinct physical locations share identical 192.168.1.0/24 subnet + gateway 192.168.1.1.
+     *
+     * @return true if a hidden physical network switch was detected via WAN Public IP and profile was switched.
+     */
+    @Synchronized
+    fun reconcileActiveProfileWithWan(
+        wan: WanTelemetry,
+        snapshot: LocalNetworkSnapshot = _localNetwork.value,
+        expectedEpoch: Long? = null
+    ): Boolean {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return false
+        _wanTelemetry.value = wan
+
+        if (!NetworkContextManager.isValidPublicWanIp(wan.publicIp)) {
+            refreshSensorCoverage()
+            return false
+        }
+        val currentProf = activeProfile() ?: run {
+            refreshSensorCoverage()
+            return false
+        }
+        val cleanWanIp = wan.publicIp.trim()
+        val cleanIsp = wan.isp.takeIf { it.isNotBlank() && it != "—" && !it.equals("Offline", true) }.orEmpty()
+
+        // If Android hid SSID/BSSID/Gateway MAC AND this anonymous profile previously belonged to a DIFFERENT WAN IP,
+        // we physically moved to a DIFFERENT router/ISP sharing 192.168.1.0/24 -> switch/create profile immediately!
+        if (_autoProfileSwitchEnabled.value &&
+            currentProf.autoMatched &&
+            NetworkContextManager.isAnonymousWifiSnapshot(snapshot) &&
+            NetworkContextManager.isValidPublicWanIp(currentProf.lastPublicIp) &&
+            currentProf.lastPublicIp != cleanWanIp
+        ) {
+            val prevLabel = currentProf.name
+            syncLiveStateIntoActiveProfileLocked()
+
+            val candidates = _networkProfiles.value.filterNot { it.id == currentProf.id }
+            val matched = NetworkContextManager.findBestProfileForNetwork(candidates, snapshot, cleanWanIp)
+            val chosen = if (matched != null) {
+                matched
+            } else {
+                val fresh = buildFreshProfileForSnapshot(snapshot, wan)
+                _networkProfiles.value = (listOf(fresh) + _networkProfiles.value).take(MAX_NETWORK_PROFILES)
+                fresh
+            }
+            applyProfileToLiveStateLocked(chosen, bumpEpoch = true)
+            _wanTelemetry.value = wan
+
+            _lastNetworkSwitch.value = NetworkSwitchNotice(
+                previousLabel = prevLabel,
+                currentLabel = chosen.name,
+                currentKey = chosen.networkKey,
+                restoredFromCache = matched != null,
+                restoredDeviceCount = matched?.devices?.size ?: 0,
+                profileId = chosen.id,
+                profileName = chosen.name,
+                disambiguatedByWanIp = true
+            )
+            savePersistedState()
+            recomputeCorrelation()
+            return true
+        }
+
+        // Otherwise record observed WAN IP / ISP onto active profile for future disambiguation
+        val anonKey = if (NetworkContextManager.isAnonymousWifiSnapshot(snapshot)) {
+            NetworkContextManager.computeNetworkKey(snapshot, cleanWanIp)
+        } else currentProf.networkKey
+        _networkProfiles.update { list ->
+            list.map { p ->
+                if (p.id == currentProf.id) {
+                    val upgradedName = if (p.ssid.isBlank() && p.name.startsWith("Wi-Fi (") && cleanIsp.isNotBlank()) {
+                        NetworkContextManager.suggestProfileName(snapshot, wan)
+                    } else p.name
+                    p.copy(
+                        name = upgradedName,
+                        networkKey = anonKey.ifBlank { p.networkKey },
+                        lastPublicIp = cleanWanIp,
+                        ispName = cleanIsp.ifBlank { p.ispName }
+                    )
+                } else p
+            }
+        }
+        activeProfile()?.let {
+            _currentNetworkKey.value = it.networkKey
+            _currentNetworkLabel.value = it.name
+        }
+        savePersistedState()
+        refreshSensorCoverage()
+        return false
+    }
+
+    fun updateWanTelemetry(telemetry: WanTelemetry, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _wanTelemetry.value = telemetry
         refreshSensorCoverage()
     }
@@ -815,7 +1364,12 @@ class SentinelRepository(private val context: Context) {
         _pingTargets.value = targets
     }
 
-    fun upsertDevices(discovered: List<NetworkDevice>, markMissingOffline: Boolean = false) {
+    fun upsertDevices(
+        discovered: List<NetworkDevice>,
+        markMissingOffline: Boolean = false,
+        expectedEpoch: Long? = null
+    ) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         val now = System.currentTimeMillis()
         val newlyDetectedRogues = mutableListOf<NetworkDevice>()
         val existingByKey = _devices.value.associateBy { it.uniqueKey }
@@ -949,34 +1503,59 @@ class SentinelRepository(private val context: Context) {
         _trafficHistory.update { list -> (list + sample).takeLast(45) }
     }
 
-    fun addFirewallRule(type: RuleType, value: String, description: String) {
+    @Synchronized
+    fun addFirewallRule(
+        type: RuleType,
+        value: String,
+        description: String,
+        scopeToCurrentProfile: Boolean? = null
+    ) {
         val clean = value.trim()
         if (clean.isEmpty()) return
         val existing = _rules.value.any { it.type == type && it.value.equals(clean, ignoreCase = true) }
         if (existing) return
+
+        val isLanIpRule = type == RuleType.BLOCK_IP &&
+            PacketCodec.isPrivateOrLanIp(clean.substringBefore("/"))
+        val useProfileScope = (scopeToCurrentProfile ?: isLanIpRule) && _activeProfileId.value.isNotBlank()
         val rule = FirewallRule(
             id = "rule-${UUID.randomUUID().toString().take(8)}",
             type = type,
             value = clean,
             enabled = true,
-            description = description.ifBlank { "${type.labelVi}: $clean" }
+            description = description.ifBlank { "${type.labelVi}: $clean" },
+            profileId = if (useProfileScope) _activeProfileId.value else ""
         )
-        _rules.update { listOf(rule) + it }
+        if (useProfileScope) {
+            profileLocalRules = listOf(rule) + profileLocalRules
+        } else {
+            globalRules = listOf(rule) + globalRules
+        }
+        refreshCombinedRulesLocked()
         savePersistedState()
     }
 
+    @Synchronized
     fun toggleFirewallRule(id: String) {
-        _rules.update { list -> list.map { if (it.id == id) it.copy(enabled = !it.enabled) else it } }
+        profileLocalRules = profileLocalRules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+        globalRules = globalRules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+        refreshCombinedRulesLocked()
         savePersistedState()
     }
 
+    @Synchronized
     fun deleteFirewallRule(id: String) {
-        _rules.update { list -> list.filterNot { it.id == id } }
+        profileLocalRules = profileLocalRules.filterNot { it.id == id }
+        globalRules = globalRules.filterNot { it.id == id }
+        refreshCombinedRulesLocked()
         savePersistedState()
     }
 
+    @Synchronized
     fun incrementRuleHit(id: String) {
-        _rules.update { list -> list.map { if (it.id == id) it.copy(hitCount = it.hitCount + 1) else it } }
+        profileLocalRules = profileLocalRules.map { if (it.id == id) it.copy(hitCount = it.hitCount + 1) else it }
+        globalRules = globalRules.map { if (it.id == id) it.copy(hitCount = it.hitCount + 1) else it }
+        refreshCombinedRulesLocked()
     }
 
     fun addAlert(
@@ -1035,7 +1614,7 @@ class SentinelRepository(private val context: Context) {
 
     companion object {
         private const val MAX_PACKETS = 1500
-        private const val MAX_NETWORK_CONTEXTS = 12
+        private const val MAX_NETWORK_PROFILES = 24
 
         fun ipToLong(ip: String): Long {
             val parts = ip.split(".")

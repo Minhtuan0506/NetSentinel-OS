@@ -72,10 +72,11 @@ class BackgroundWatchdogService : Service() {
                 runCatching {
                     val snap = LocalNetworkInfoProvider.readSnapshot(applicationContext)
                     val switched = repo.updateLocalNetwork(snap)
+                    val epoch = repo.currentProfileEpoch()
 
                     // Check WAN reachability
                     val wanRtt = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1)
-                    if (wanRtt < 0 && snap.isConnected) {
+                    if (wanRtt < 0 && snap.isConnected && epoch == repo.currentProfileEpoch()) {
                         repo.addAlert(
                             severity = AlertSeverity.HIGH,
                             category = AlertCategory.WAN_OUTAGE,
@@ -92,8 +93,9 @@ class BackgroundWatchdogService : Service() {
                     // Immediately refresh Wi-Fi RF on network switch, or every 2 ticks (~2 minutes)
                     if (switched || tick % 2 == 0) {
                         val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(applicationContext, snap.wifiBssid)
-                        repo.updateWifiScan(wifi)
+                        repo.updateWifiScan(wifi, expectedEpoch = epoch)
                     }
+                    if (epoch != repo.currentProfileEpoch()) return@runCatching
 
                     // Recompute cross-layer correlation report
                     val corr = repo.recomputeCorrelation()
@@ -136,7 +138,9 @@ class BackgroundWatchdogService : Service() {
                             mikrotikRest = null,
                             mikrotikBinary = null,
                             enterpriseConnector = null,
-                            savedRouters = repo.routers.value
+                            savedRouters = repo.routers.value,
+                            activeProfileId = repo.activeProfileId.value,
+                            activeProfileName = repo.activeProfile()?.name.orEmpty()
                         )
                         val reason = if (corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.evilTwinCount > 0) {
                             "Phát hiện sự cố CRITICAL / Evil Twin trên mạng"
@@ -163,7 +167,8 @@ class BackgroundWatchdogService : Service() {
                                 modelUsed = aiRes.modelUsed,
                                 fallbackSeverity = fallbackSev
                             )
-                            repo.updateAiExecutiveVerdict(verdict)
+                            if (epoch != repo.currentProfileEpoch()) return@runCatching
+                            repo.updateAiExecutiveVerdict(verdict, expectedEpoch = epoch)
                             repo.updateAiAutoObserver(
                                 observerCfg.copy(
                                     lastObservedFingerprint = fp,
@@ -176,7 +181,8 @@ class BackgroundWatchdogService : Service() {
                                 modeLabel = "AI Auto-Observer • ${aiRes.latencyMs}ms",
                                 modelUsed = aiRes.modelUsed,
                                 suggestedRules = verdict.suggestedRules,
-                                suggestedRouterActions = verdict.suggestedRouterActions
+                                suggestedRouterActions = verdict.suggestedRouterActions,
+                                expectedEpoch = epoch
                             )
                             if (observerCfg.notifyOnHighRisk &&
                                 (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL)

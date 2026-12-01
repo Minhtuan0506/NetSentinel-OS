@@ -3,7 +3,9 @@ package com.lanwan.sentinel.engine.lan
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import com.lanwan.sentinel.model.LocalNetworkSnapshot
 import java.io.BufferedReader
 import java.io.File
@@ -16,6 +18,27 @@ import java.net.NetworkInterface
  * Wi-Fi RF telemetry, and ARP/Neighbor table.
  */
 object LocalNetworkInfoProvider {
+
+    @Volatile
+    private var liveCallbackWifiInfo: WifiInfo? = null
+
+    /**
+     * Captures modern Android 12+ (API 31+) WifiInfo delivered via
+     * NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) where legacy WifiManager.connectionInfo
+     * often returns "<unknown ssid>" or stale BSSID.
+     */
+    fun updateLiveTransportInfo(caps: NetworkCapabilities?) {
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            liveCallbackWifiInfo = null
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val info = caps.transportInfo as? WifiInfo
+            if (info != null) {
+                liveCallbackWifiInfo = info
+            }
+        }
+    }
 
     @Suppress("DEPRECATION")
     fun readSnapshot(context: Context): LocalNetworkSnapshot = runCatching {
@@ -89,10 +112,26 @@ object LocalNetworkInfoProvider {
             if (dhcp.dns2 != 0) dnsServers += intLeToIpv4(dhcp.dns2)
         }
 
-        val wifiInfo = if (isWifiTransport) runCatching { wm?.connectionInfo }.getOrNull() else null
-        val rawSsid = wifiInfo?.ssid.orEmpty().trim('"')
-        val ssid = if (!isWifiTransport || rawSsid == "<unknown ssid>") "" else rawSsid
-        val bssid = if (isWifiTransport) wifiInfo?.bssid.orEmpty().takeIf { it != "02:00:00:00:00:00" }.orEmpty() else ""
+        if (!isWifiTransport) {
+            liveCallbackWifiInfo = null
+        }
+        val modernWifiInfo: WifiInfo? = if (isWifiTransport && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            (caps?.transportInfo as? WifiInfo) ?: liveCallbackWifiInfo
+        } else null
+        val legacyWifiInfo: WifiInfo? = if (isWifiTransport) runCatching { wm?.connectionInfo }.getOrNull() else null
+        val wifiInfo = modernWifiInfo ?: legacyWifiInfo
+
+        fun cleanSsid(info: WifiInfo?): String {
+            val raw = info?.ssid.orEmpty().trim('"').trim()
+            return if (raw.isBlank() || raw.equals("<unknown ssid>", ignoreCase = true)) "" else raw
+        }
+        fun cleanBssid(info: WifiInfo?): String {
+            val raw = info?.bssid.orEmpty().trim().uppercase()
+            return if (raw.isBlank() || raw == "02:00:00:00:00:00" || raw == "00:00:00:00:00:00") "" else raw
+        }
+
+        val ssid = if (isWifiTransport) cleanSsid(modernWifiInfo).ifBlank { cleanSsid(legacyWifiInfo) } else ""
+        val bssid = if (isWifiTransport) cleanBssid(modernWifiInfo).ifBlank { cleanBssid(legacyWifiInfo) } else ""
         val rssi = if (isWifiTransport) (wifiInfo?.rssi ?: 0) else 0
         val speed = if (isWifiTransport) (wifiInfo?.linkSpeed ?: 0) else 0
         val freq = if (isWifiTransport) (wifiInfo?.frequency ?: 0) else 0

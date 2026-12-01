@@ -156,7 +156,7 @@ private fun SimpleAiAutopilotContent(
             }
         }
 
-        // Network Switch Isolation Banner whenever phone switches to a different Wi-Fi / LAN / 4G
+        // Network Profile Switch Banner whenever phone switches network or user switches/creates profile
         networkSwitchNotice?.let { sw ->
             item {
                 HyperCard(padding = 14.dp) {
@@ -165,14 +165,21 @@ private fun SimpleAiAutopilotContent(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        HyperBadge("Đã chuyển mạng mới", HyperColors.HyperCyan)
+                        HyperBadge(
+                            when {
+                                sw.disambiguatedByWanIp -> "Phát hiện mạng khác (WAN IP)"
+                                sw.isManualSwitch -> "Đã chuyển Profile Mạng"
+                                else -> "Đã chuyển sang Profile mới"
+                            },
+                            HyperColors.HyperCyan
+                        )
                         TextButton(
                             onClick = { vm.repo.dismissNetworkSwitchNotice() },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                         ) { Text("Ẩn", fontSize = 11.5.sp) }
                     }
                     Text(
-                        text = sw.currentLabel,
+                        text = sw.profileName.ifBlank { sw.currentLabel },
                         color = p.textPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.5.sp,
@@ -180,9 +187,9 @@ private fun SimpleAiAutopilotContent(
                     )
                     Text(
                         text = if (sw.restoredFromCache) {
-                            "Đã tách riêng dữ liệu mạng cũ (${sw.previousLabel}) và khôi phục ${sw.restoredDeviceCount} thiết bị quen thuộc của mạng này."
+                            "Đã tách riêng hoàn toàn dữ liệu cũ (${sw.previousLabel}) và mở Profile này (${sw.restoredDeviceCount} thiết bị đã lưu)."
                         } else {
-                            "Đã làm sạch toàn bộ dữ liệu cũ của ${sw.previousLabel} để không bị lẫn với mạng mới."
+                            "Đã đóng gói Profile cũ (${sw.previousLabel}) và khởi tạo Profile mới hoàn toàn trắng sạch."
                         },
                         color = p.textSecondary,
                         fontSize = 11.5.sp,

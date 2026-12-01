@@ -228,10 +228,16 @@ private fun RoutersAndSitesTab(
     val routers by vm.repo.routers.collectAsState()
     val sites by vm.repo.sites.collectAsState()
     val activeSiteId by vm.repo.activeSiteId.collectAsState()
+    val networkProfiles by vm.repo.networkProfiles.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val localNet by vm.repo.localNetwork.collectAsState()
     val mtRest by vm.mikrotikRestState.collectAsState()
     val mtRestBusy by vm.mikrotikRestBusy.collectAsState()
     val entSnap by vm.enterpriseConnectorState.collectAsState()
+
+    val sortedRouters = remember(routers, activeProfileId) {
+        routers.sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
+    }
 
     var showAddRouter by remember { mutableStateOf(false) }
     var showAddSite by remember { mutableStateOf(false) }
@@ -320,7 +326,9 @@ private fun RoutersAndSitesTab(
                 }
             }
         } else {
-            items(routers, key = { it.id }) { rtr ->
+            items(sortedRouters, key = { it.id }) { rtr ->
+                val boundProfile = networkProfiles.firstOrNull { it.id == rtr.networkProfileId }
+                val isCurrentProfileRouter = activeProfileId.isNotBlank() && rtr.networkProfileId == activeProfileId
                 HyperCard(padding = 14.dp, cornerRadius = 20.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -328,13 +336,37 @@ private fun RoutersAndSitesTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text(rtr.name, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(rtr.name, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                HyperBadge(
+                                    text = when {
+                                        isCurrentProfileRouter -> "Profile này"
+                                        boundProfile != null -> boundProfile.name
+                                        else -> "Chưa gắn"
+                                    },
+                                    color = when {
+                                        isCurrentProfileRouter -> HyperColors.HyperEmerald
+                                        boundProfile != null -> HyperColors.HyperAmber
+                                        else -> p.textMuted
+                                    }
+                                )
+                            }
                             Text(rtr.urlOrHost, color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
                             Text(
                                 text = "${rtr.connectorType.labelVi} • MAC: ${rtr.mac.ifBlank { "Chưa nhập" }}",
                                 color = p.textSecondary,
                                 fontSize = 11.5.sp
                             )
+                        }
+                        if (!isCurrentProfileRouter && activeProfileId.isNotBlank()) {
+                            IconButton(onClick = {
+                                vm.saveRouterProfileValidated(rtr.copy(networkProfileId = activeProfileId))
+                            }) {
+                                Icon(Icons.Rounded.Link, "Gắn vào Profile này", tint = HyperColors.HyperBlue)
+                            }
                         }
                         IconButton(onClick = { vm.repo.deleteRouterProfile(rtr.id) }) {
                             Icon(Icons.Rounded.DeleteOutline, "Xóa router", tint = p.textMuted)

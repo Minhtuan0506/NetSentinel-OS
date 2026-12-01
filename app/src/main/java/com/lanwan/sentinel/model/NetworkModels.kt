@@ -143,7 +143,8 @@ data class FirewallRule(
     val enabled: Boolean = true,
     val description: String = "",
     val hitCount: Long = 0,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val profileId: String = ""
 )
 
 @Serializable
@@ -535,6 +536,7 @@ data class RouterProfile(
     val password: String = "",
     val allowSelfSignedLan: Boolean = false,
     val siteId: String = "",
+    val networkProfileId: String = "",
     val notes: String = ""
 )
 
@@ -723,9 +725,7 @@ data class EnterpriseConnectorSnapshot(
 )
 
 /**
- * Isolated per-network operational workspace persisted by networkKey so switching Wi-Fi/LAN/4G
- * never contaminates a new network with stale devices, alerts, gateway MAC or AI reports,
- * while returning to a previously visited network cleanly restores its trusted device baseline.
+ * Legacy v1.9 per-network workspace cache (kept for seamless automatic migration into NetworkProfile).
  */
 @Serializable
 data class NetworkWorkspaceSnapshot(
@@ -740,11 +740,52 @@ data class NetworkWorkspaceSnapshot(
     val lastFinalUserReport: AiFinalUserReport? = null
 )
 
+/**
+ * First-class isolated Network Profile (v2.0).
+ * Every physical network (Home, Office, Warehouse, Cafe, 4G/5G...) gets its own completely
+ * separated workspace: devices, alerts, gateway MAC baseline, AI chat history, AI reports,
+ * router execution logs, config backups, bookmarks, local LAN firewall rules & custom SLA targets.
+ */
+@Serializable
+data class NetworkProfile(
+    val id: String,
+    val name: String,
+    val transportType: String = "WI-FI",
+    val networkKey: String = "",
+    val ssid: String = "",
+    val bssid: String = "",
+    val subnetCidr: String = "",
+    val gatewayIp: String = "",
+    val gatewayMac: String = "",
+    val dnsSignature: String = "",
+    val lastPublicIp: String = "",
+    val ispName: String = "",
+    val autoMatched: Boolean = true,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val lastActiveAtMs: Long = System.currentTimeMillis(),
+    val devices: List<NetworkDevice> = emptyList(),
+    val alerts: List<SecurityAlert> = emptyList(),
+    val knownGatewayMac: String = "",
+    val roamingHistory: List<RoamingEvent> = emptyList(),
+    val aiMessages: List<AiMessage> = emptyList(),
+    val aiExecutiveVerdict: AiExecutiveVerdict? = null,
+    val lastFinalUserReport: AiFinalUserReport? = null,
+    val routerExecLogs: List<RouterExecutionLog> = emptyList(),
+    val configBackups: List<ConfigBackupRecord> = emptyList(),
+    val customBookmarks: List<String> = emptyList(),
+    val localFirewallRules: List<FirewallRule> = emptyList(),
+    val customSlaTargets: List<PingTargetStats> = emptyList()
+)
+
 data class NetworkSwitchNotice(
     val previousLabel: String,
     val currentLabel: String,
     val currentKey: String,
     val restoredFromCache: Boolean,
     val restoredDeviceCount: Int,
-    val switchedAtMs: Long = System.currentTimeMillis()
+    val switchedAtMs: Long = System.currentTimeMillis(),
+    val profileId: String = "",
+    val profileName: String = "",
+    val isManualSwitch: Boolean = false,
+    val disambiguatedByWanIp: Boolean = false
 )

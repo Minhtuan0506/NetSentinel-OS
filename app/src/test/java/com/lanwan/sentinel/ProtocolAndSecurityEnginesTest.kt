@@ -32,6 +32,7 @@ import com.lanwan.sentinel.model.AiAutoObserverConfig
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.MikroTikRestSnapshot
+import com.lanwan.sentinel.model.NetworkProfile
 import kotlinx.coroutines.runBlocking
 import com.lanwan.sentinel.model.WebDomActionType
 import com.lanwan.sentinel.model.AlertCategory
@@ -1228,5 +1229,139 @@ class ProtocolAndSecurityEnginesTest {
             assertEquals(-1L, WanMonitorEngine.pingOnce(badHost, 1))
             assertTrue(WanMonitorEngine.runTraceroute(badHost, 2) {}.isEmpty())
         }
+    }
+
+    @Test
+    fun networkProfilesAnonymousWifiWanDisambiguationAndStrictRouterIsolation() {
+        // 1. Two distinct places with GPS OFF (hidden SSID, hidden BSSID, hidden gwMac) BOTH on 192.168.1.0/24!
+        val homeAnon = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "WI-FI",
+            interfaceName = "wlan0",
+            wifiSsid = "",
+            wifiBssid = "",
+            localIp = "192.168.1.45",
+            prefixLength = 24,
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1",
+            gatewayMac = "",
+            dnsServers = listOf("192.168.1.1", "203.162.4.190")
+        )
+        val cafeAnon = homeAnon.copy(
+            localIp = "192.168.1.88",
+            dnsServers = listOf("192.168.1.1", "210.245.24.20")
+        )
+        val cafeSameDns = homeAnon.copy(localIp = "192.168.1.99")
+
+        // DNS signature alone distinguishes homeAnon vs cafeAnon even before WAN IP arrives!
+        val kHomeNoWan = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(homeAnon)
+        val kCafeNoWan = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(cafeAnon)
+        assertNotEquals(kHomeNoWan, kCafeNoWan)
+
+        // WAN Public IP disambiguates even when DNS servers are ALSO identical (192.168.1.1)
+        val kHomeWan = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(homeAnon, "113.161.10.5")
+        val kCafeWan = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(cafeSameDns, "118.70.20.9")
+        assertNotEquals(kHomeWan, kCafeWan)
+
+        val homeProfile = NetworkProfile(
+            id = "prof-home",
+            name = "Nhà riêng (VNPT)",
+            transportType = "WI-FI",
+            networkKey = kHomeNoWan,
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1",
+            dnsSignature = "192.168.1.1,203.162.4.190",
+            lastPublicIp = "113.161.10.5",
+            ispName = "VNPT"
+        )
+        // Visiting Cafe with different WAN IP MUST NOT falsely match Home profile even if keyNoWan collided!
+        assertNull(
+            "Conflicting WAN IP on anonymous Wi-Fi must NOT match Home profile",
+            com.lanwan.sentinel.engine.lan.NetworkContextManager.findBestProfileForNetwork(
+                listOf(homeProfile),
+                cafeSameDns,
+                wanPublicIp = "118.70.20.9"
+            )
+        )
+        // Returning Home with matching WAN IP DOES match Home profile cleanly
+        assertEquals(
+            "prof-home",
+            com.lanwan.sentinel.engine.lan.NetworkContextManager.findBestProfileForNetwork(
+                listOf(homeProfile),
+                cafeSameDns,
+                wanPublicIp = "113.161.10.5"
+            )?.id
+        )
+
+        // 2. Strict RouterProfile.networkProfileId isolation across identical 192.168.1.1 gateways
+        val homeRouter = RouterProfile(
+            id = "rtr-home",
+            name = "Router Nhà",
+            connectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+            urlOrHost = "https://192.168.1.1",
+            networkProfileId = "prof-home"
+        )
+        val officeRouter = RouterProfile(
+            id = "rtr-office",
+            name = "Router Văn phòng",
+            connectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+            urlOrHost = "https://192.168.1.1",
+            networkProfileId = "prof-office"
+        )
+        val routers = listOf(homeRouter, officeRouter)
+
+        assertEquals(
+            "rtr-home",
+            com.lanwan.sentinel.engine.lan.NetworkContextManager.matchRouterForNetwork(routers, homeAnon, activeProfileId = "prof-home")?.id
+        )
+        assertEquals(
+            "rtr-office",
+            com.lanwan.sentinel.engine.lan.NetworkContextManager.matchRouterForNetwork(routers, homeAnon, activeProfileId = "prof-office")?.id
+        )
+        assertNull(
+            "Cafe profile must NOT match Home or Office routers bound to other profiles",
+            com.lanwan.sentinel.engine.lan.NetworkContextManager.matchRouterForNetwork(routers, homeAnon, activeProfileId = "prof-cafe")
+        )
+
+        // 3. Smart Vietnamese default profile name suggestions
+        assertEquals(
+            "Wi-Fi FPT_Home",
+            com.lanwan.sentinel.engine.lan.NetworkContextManager.suggestProfileName(homeAnon.copy(wifiSsid = "FPT_Home"))
+        )
+        assertTrue(
+            com.lanwan.sentinel.engine.lan.NetworkContextManager.suggestProfileName(
+                homeAnon,
+                WanTelemetry(publicIp = "113.161.10.5", isp = "VNPT")
+            ).contains("VNPT")
+        )
+        assertEquals(
+            "Mạng Di động 4G/5G",
+            com.lanwan.sentinel.engine.lan.NetworkContextManager.suggestProfileName(
+                LocalNetworkSnapshot(isConnected = true, transportType = "CELLULAR", localIp = "10.1.2.3")
+            )
+        )
+
+        // 4. Redacted AI Snapshot includes active Profile name & scopes routers strictly to activeProfileId
+        val aiSnap = AiNetworkAnalyzer.buildRedactedSnapshot(
+            siteName = "",
+            localNet = homeAnon,
+            wan = WanTelemetry(publicIp = "118.70.20.9", isp = "FPT"),
+            wifiScan = WifiScanSnapshot(),
+            roamingHistory = emptyList(),
+            correlation = CorrelationReport(),
+            devices = emptyList(),
+            alerts = emptyList(),
+            dlpStats = emptyList(),
+            recentRiskyPackets = emptyList(),
+            pingTargets = emptyList(),
+            mikrotikRest = null,
+            mikrotikBinary = null,
+            savedRouters = routers,
+            activeProfileId = "prof-office",
+            activeProfileName = "Văn phòng Q1"
+        )
+        assertTrue(aiSnap.contains("Profile='Văn phòng Q1'"))
+        assertTrue(aiSnap.contains("[KHỚP MẠNG HIỆN TẠI] Router='Router Văn phòng'"))
+        assertTrue(aiSnap.contains("[MẠNG KHÁC - KHÔNG CHẠY TỰ ĐỘNG] Router='Router Nhà'"))
     }
 }
