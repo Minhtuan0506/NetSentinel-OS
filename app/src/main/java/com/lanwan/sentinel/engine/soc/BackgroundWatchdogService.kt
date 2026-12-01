@@ -15,6 +15,7 @@ import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
+import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
@@ -95,6 +96,27 @@ class BackgroundWatchdogService : Service() {
                         val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(applicationContext, snap.wifiBssid)
                         repo.updateWifiScan(wifi, expectedEpoch = epoch)
                     }
+                    // Silently probe physical router/modem hardware signature on switch or every 5 ticks (~5m)
+                    // so silent router swaps (same 192.168.1.1, GPS OFF) switch profiles and alert 24/7!
+                    if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true) &&
+                        snap.gatewayIp.isNotBlank() && (switched || tick % 5 == 0)
+                    ) {
+                        val gwSig = DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
+                        if (epoch == repo.currentProfileEpoch()) {
+                            repo.reconcileActiveProfileWithHardwareAndWan(
+                                gatewaySig = gwSig,
+                                wan = repo.wanTelemetry.value,
+                                snapshot = snap,
+                                expectedEpoch = epoch
+                            )
+                            if (23 in gwSig.openMgmtPorts) {
+                                postSystemAlertNotification(
+                                    "Cảnh báo bảo mật Router (${gwSig.friendlyRouterLabel.ifBlank { snap.gatewayIp }})",
+                                    "Phát hiện cục phát đang mở cổng Telnet 23 không mã hóa."
+                                )
+                            }
+                        }
+                    }
                     if (epoch != repo.currentProfileEpoch()) return@runCatching
 
                     // Recompute cross-layer correlation report
@@ -109,13 +131,15 @@ class BackgroundWatchdogService : Service() {
                     // Autonomous AI Guardian Whole-Network Observer (triggers only on posture changes or CRITICAL incidents)
                     val observerCfg = repo.aiAutoObserver.value
                     val aiCfg = repo.aiConfig.value
+                    val latestForensics = repo.lastForensicsReport.value
                     val fp = AiAutoSentinelEngine.computePostureFingerprint(
                         localNet = snap,
                         devices = repo.devices.value,
                         alerts = repo.alerts.value,
                         correlation = corr,
                         dlpStats = repo.dlpStats.value,
-                        wan = repo.wanTelemetry.value
+                        wan = repo.wanTelemetry.value,
+                        forensics = latestForensics
                     )
                     if (AiAutoSentinelEngine.shouldTriggerAutoAnalysis(observerCfg, aiCfg, fp, corr)) {
                         val riskyPkts = repo.packets.value.filter {
@@ -140,7 +164,8 @@ class BackgroundWatchdogService : Service() {
                             enterpriseConnector = null,
                             savedRouters = repo.routers.value,
                             activeProfileId = repo.activeProfileId.value,
-                            activeProfileName = repo.activeProfile()?.name.orEmpty()
+                            activeProfileName = repo.activeProfile()?.name.orEmpty(),
+                            forensics = latestForensics
                         )
                         val reason = if (corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.evilTwinCount > 0) {
                             "Phát hiện sự cố CRITICAL / Evil Twin trên mạng"

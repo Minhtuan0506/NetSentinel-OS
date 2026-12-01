@@ -146,6 +146,14 @@ object WebViewAiBridge {
      * Generates safe iframe-aware JavaScript to execute a single WebDomAction inside WebView.
      */
     fun buildActionExecutionJs(action: WebDomAction): String {
+        if (action.type == WebDomActionType.NAVIGATE) {
+            val trimmed = action.selectorOrTarget.trim()
+            val safeScheme = trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            if (!safeScheme) {
+                return "(function(){ return 'BLOCKED: Chỉ cho phép điều hướng URL http:// hoặc https://'; })();"
+            }
+        }
         val targetJs = jsStringLiteral(action.selectorOrTarget)
         val valueJs = jsStringLiteral(action.value)
         val typeName = action.type.name
@@ -284,9 +292,12 @@ object WebViewAiBridge {
             when (ch) {
                 '\\' -> sb.append("\\\\")
                 '"' -> sb.append("\\\"")
+                '<' -> sb.append("\\u003c")
                 '\n' -> sb.append("\\n")
                 '\r' -> sb.append("\\r")
                 '\t' -> sb.append("\\t")
+                '\u2028' -> sb.append("\\u2028")
+                '\u2029' -> sb.append("\\u2029")
                 else -> sb.append(ch)
             }
         }

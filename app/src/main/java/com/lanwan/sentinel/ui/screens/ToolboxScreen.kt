@@ -26,6 +26,8 @@ import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 
 private enum class NetTool(val label: String) {
+    FORENSICS("Forensics Pro"),
+    GW_AUDIT("Gateway TLS/Sec"),
     PING("Ping Pro"),
     TRACEROUTE("Traceroute"),
     PORTS("Port Scan"),
@@ -41,7 +43,7 @@ private enum class NetTool(val label: String) {
 fun ToolboxScreen(vm: MainViewModel) {
     val p = LocalHyperPalette.current
     val localNet by vm.repo.localNetwork.collectAsState()
-    var selectedTool by remember { mutableStateOf(NetTool.PING) }
+    var selectedTool by remember { mutableStateOf(NetTool.FORENSICS) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -72,6 +74,8 @@ fun ToolboxScreen(vm: MainViewModel) {
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (selectedTool) {
+                NetTool.FORENSICS -> ForensicsProToolView(vm)
+                NetTool.GW_AUDIT -> GatewayAuditToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
                 NetTool.PING -> PingToolView(vm, localNet.gatewayIp.ifBlank { "1.1.1.1" })
                 NetTool.TRACEROUTE -> TracerouteToolView(vm)
                 NetTool.PORTS -> PortScannerToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
@@ -81,6 +85,158 @@ fun ToolboxScreen(vm: MainViewModel) {
                 NetTool.RAW_SOCKET -> RawSocketToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
                 NetTool.WOL -> WakeOnLanToolView(vm)
                 NetTool.OUI -> OuiLookupToolView()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ForensicsProToolView(vm: MainViewModel) {
+    val p = LocalHyperPalette.current
+    val forensics by vm.repo.lastForensicsReport.collectAsState()
+    val busy by vm.forensicsBusy.collectAsState()
+    val sweepStatus by vm.fullSweepStatus.collectAsState()
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Deep Forensics Pro (Bufferbloat • Path-MTU • NAT/CGNAT • DNS Hijack • IPv6)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Đo 5 nhịp đa tầng (GW/DNS/1.1.1.1/8.8.8.8), kiểm tra Bufferbloat khi tải nặng, Path-MTU DF 1472B, Double NAT/CGNAT 100.64.0.0/10, bẫy NXDOMAIN Sinkhole & rò rỉ IPv6 Dual-Stack.",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang chạy 10 cảm biến đo sâu..." else "Chạy Deep Forensics Pro ngay",
+                    icon = Icons.Rounded.Science,
+                    accentColor = HyperColors.HyperCyan,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.runStandaloneDeepForensics() }
+                )
+                if (busy && sweepStatus.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(sweepStatus, color = HyperColors.HyperBlue, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+        val rep = forensics
+        if (rep != null && rep.capturedAtMs > 0L) {
+            item {
+                val consoleText = buildString {
+                    appendLine("=== NETSENTINEL DEEP FORENSICS PRO ===")
+                    appendLine("Bottleneck : ${rep.bottleneckOrigin.labelVi}")
+                    appendLine("Detail     : ${rep.bottleneckExplanationVi}")
+                    if (rep.bufferbloatGrade.isNotBlank()) {
+                        appendLine("Bufferbloat: Grade ${rep.bufferbloatGrade} (idle=${rep.bufferbloatIdleMs.toInt()}ms -> loaded=${rep.bufferbloatLoadedMs.toInt()}ms, +${rep.bufferbloatDeltaMs.toInt()}ms)")
+                    }
+                    if (rep.mtuNote.isNotBlank()) appendLine("Path-MTU   : ${if (rep.mtuProbeOk) "OK" else "FRAGMENTED"} — ${rep.mtuNote}")
+                    appendLine("IPv6 Stack : active=${rep.ipv6Active}${if (rep.ipv6LeakWarning.isNotBlank()) " | WARN: ${rep.ipv6LeakWarning}" else ""}")
+                    if (rep.natPathSummary.isNotBlank()) appendLine("NAT Path   : ${rep.natPathSummary}")
+                    appendLine("DNS Bench  : Local=${rep.localDnsLookupMs}ms vs 1.1.1.1=${rep.cloudflareDnsLookupMs}ms | Hijack=${rep.dnsHijackSuspected}")
+                    if (rep.httpsHandshakeMs > 0) appendLine("TLS 443    : ${rep.httpsHandshakeMs}ms | CaptivePortal=${rep.captivePortalDetected}")
+                    if (rep.wifiInterferenceSummary.isNotBlank()) appendLine("Wi-Fi RF   : score=${rep.wifiCongestionScore}/100 — ${rep.wifiInterferenceSummary}")
+                    if (rep.hiddenFaults.isNotEmpty()) {
+                        appendLine("\n--- HIDDEN FAULTS (${rep.hiddenFaults.size}) ---")
+                        rep.hiddenFaults.forEachIndexed { idx, f -> appendLine("${idx + 1}. $f") }
+                    }
+                }
+                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = consoleText.trim(),
+                        color = Color(0xFF6EE7B7),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GatewayAuditToolView(vm: MainViewModel, defaultIp: String) {
+    val p = LocalHyperPalette.current
+    val audit by vm.toolboxGwAudit.collectAsState()
+    val busy by vm.toolBusy.collectAsState()
+    var targetIp by remember(defaultIp) { mutableStateOf(defaultIp) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Gateway / Router Hardware & TLS Security Auditor", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Đọc dấu vân tay phần cứng Modem/Router/Switch: cổng quản trị mở, HTTP Title/Server/BasicAuth, chứng chỉ TLS X.509 SHA-256, SSH Banner, SNMPv2c 'public', TR-069 (7547) & UPnP (1900).",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = targetIp,
+                        onValueChange = { targetIp = it },
+                        label = { Text("IP Gateway / Router") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    HyperPrimaryButton(
+                        text = if (busy) "Đang dò..." else "Audit",
+                        icon = Icons.Rounded.VerifiedUser,
+                        accentColor = HyperColors.HyperIndigo,
+                        enabled = !busy,
+                        modifier = Modifier.height(52.dp),
+                        onClick = { vm.runToolboxGatewayAudit(targetIp) }
+                    )
+                }
+            }
+        }
+        val sig = audit
+        if (sig != null && sig.probedAtMs > 0L) {
+            item {
+                val report = buildString {
+                    appendLine("=== GATEWAY HARDWARE & TLS AUDIT ===")
+                    appendLine("Target IP     : ${sig.gatewayIp}")
+                    appendLine("Vendor / Model: ${sig.vendor.ifBlank { "Unknown" }} / ${sig.modelHint.ifBlank { "Unknown" }}")
+                    appendLine("Open Ports    : ${sig.openMgmtPorts.joinToString(", ").ifBlank { "None" }}")
+                    if (sig.httpTitle.isNotBlank()) appendLine("HTTP Title    : ${sig.httpTitle}")
+                    if (sig.httpServer.isNotBlank()) appendLine("HTTP Server   : ${sig.httpServer}")
+                    appendLine("HTTP BasicAuth: ${if (sig.httpCleartextBasicAuth) "EXPOSED (Cleartext!)" else "No"}")
+                    if (sig.tlsCertThumbprint.isNotBlank()) {
+                        appendLine("TLS Subject CN: ${sig.tlsSubjectCn.ifBlank { "—" }}")
+                        appendLine("TLS SHA-256   : ${sig.tlsCertThumbprint}")
+                        appendLine("TLS SelfSigned: ${sig.tlsSelfSigned}")
+                    }
+                    if (sig.sshBanner.isNotBlank()) appendLine("SSH Banner    : ${sig.sshBanner}")
+                    if (sig.snmpSysDescr.isNotBlank()) appendLine("SNMP 'public' : EXPOSED — ${sig.snmpSysDescr}")
+                    appendLine("TR-069 (7547) : ${if (sig.tr069Exposed) "EXPOSED" else "Closed"}")
+                    appendLine("UPnP (1900)   : ${if (sig.upnpExposed) "EXPOSED" else "Closed"}")
+                }
+                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = report.trim(),
+                        color = Color(0xFF93C5FD),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.5.sp,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
             }
         }
     }

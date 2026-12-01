@@ -19,7 +19,9 @@ object AiAutoSentinelEngine {
         vpnRunning: Boolean,
         collectorRunning: Boolean,
         wan: WanTelemetry,
-        hasRouterData: Boolean
+        hasRouterData: Boolean,
+        forensics: DeepForensicsReport? = null,
+        activeProfileName: String = ""
     ): List<SensorCoverageItem> = listOf(
         SensorCoverageItem(
             key = "LAN",
@@ -32,6 +34,14 @@ object AiAutoSentinelEngine {
             label = "Wi-Fi RF",
             active = wifiScan.accessPoints.isNotEmpty(),
             detail = if (wifiScan.accessPoints.isNotEmpty()) "${wifiScan.accessPoints.size} AP" else "Chưa quét"
+        ),
+        SensorCoverageItem(
+            key = "FORENSICS",
+            label = "Forensics",
+            active = forensics != null && forensics.capturedAtMs > 0L,
+            detail = if (forensics != null && forensics.capturedAtMs > 0L) {
+                if (forensics.hiddenFaults.isEmpty()) "Sạch lỗi ẩn" else "${forensics.hiddenFaults.size} lỗi ẩn"
+            } else "Chưa đo sâu"
         ),
         SensorCoverageItem(
             key = "DPI",
@@ -56,12 +66,19 @@ object AiAutoSentinelEngine {
             label = "Syslog/NF",
             active = collectorRunning,
             detail = if (collectorRunning) "UDP Live" else "Đang tắt"
+        ),
+        SensorCoverageItem(
+            key = "PROFILE",
+            label = "Hồ sơ",
+            active = activeProfileName.isNotBlank(),
+            detail = activeProfileName.take(14).ifBlank { "Chưa gán" }
         )
     )
 
     /**
      * Generates a compact SHA-256 fingerprint of the current security posture.
-     * Prevents redundant AI calls when nothing meaningful changed on the network.
+     * Prevents redundant AI calls when nothing meaningful changed on the network, while immediately
+     * detecting hidden forensic posture shifts (bottleneck, DNS hijack, Bufferbloat, Gateway TLS change).
      */
     fun computePostureFingerprint(
         localNet: LocalNetworkSnapshot,
@@ -69,7 +86,8 @@ object AiAutoSentinelEngine {
         alerts: List<SecurityAlert>,
         correlation: CorrelationReport,
         dlpStats: List<DlpDestinationStat>,
-        wan: WanTelemetry
+        wan: WanTelemetry,
+        forensics: DeepForensicsReport? = null
     ): String {
         val raw = buildString {
             append(localNet.transportType).append('|')
@@ -83,6 +101,16 @@ object AiAutoSentinelEngine {
             append(correlation.exposedOutboundCount).append('|')
             append(devices.count { it.isOnline }).append('|')
             append(devices.count { !it.isTrusted }).append('|')
+            if (forensics != null) {
+                append(forensics.bottleneckOrigin.name).append('|')
+                append(forensics.dnsHijackSuspected).append('|')
+                append(forensics.doubleNatDetected).append('|')
+                append(forensics.bufferbloatGrade).append('|')
+                append(forensics.mtuProbeOk).append('|')
+                append(forensics.ipv6LeakWarning.isNotBlank()).append('|')
+                append(forensics.gatewaySig.tlsCertThumbprint).append('|')
+                append(forensics.hiddenFaults.size).append('|')
+            }
             alerts.take(8).forEach { append(it.category.name).append(':').append(it.sourceIp).append(';') }
             dlpStats.filter { it.flaggedExfil }.take(5).forEach { append(it.ip).append(';') }
         }

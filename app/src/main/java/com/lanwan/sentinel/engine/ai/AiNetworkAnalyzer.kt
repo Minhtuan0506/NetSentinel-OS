@@ -301,29 +301,31 @@ object AiNetworkAnalyzer {
             return@withContext single
         }
 
-        // PASS 1: Under-the-Surface 6-Layer Forensic Investigation
-        onStageUpdate("Vòng 1/2 • AI đang điều tra phần chìm 6 tầng & suy luận nguyên nhân gốc...")
+        // PASS 1: Under-the-Surface 8-Layer Omniscient Forensic Investigation
+        onStageUpdate("Vòng 1/3 • AI đang điều tra phần chìm 8 tầng & suy luận nguyên nhân gốc...")
         val pass1Sys = """
-            Bạn là Chuyên gia Điều tra Sự cố Mạng & An ninh SOC bậc Principal (Forensic Network Investigator).
-            Nhiệm vụ ở VÒNG 1 là ĐIỀU TRA PHẦN CHÌM — TUYỆT ĐỐI KHÔNG trả lời hời hợt hay chung chung.
-            Hãy mổ xẻ TOÀN BỘ 6 TẦNG dựa trên bằng chứng đo thực tế trong Snapshot & Deep Forensics:
+            Bạn là Chuyên gia Điều tra Sự cố Mạng & An ninh SOC bậc Principal (Omniscient Forensic Network Investigator).
+            Nhiệm vụ ở VÒNG 1 là ĐIỀU TRA PHẦN CHÌM KHÔNG BỎ SÓT — TUYỆT ĐỐI KHÔNG trả lời hời hợt hay chung chung.
+            Hãy mổ xẻ TOÀN BỘ 8 TẦNG dựa trên bằng chứng đo thực tế trong Snapshot & Deep Forensics:
             1. **Tầng Khoanh vùng Nút cổ chai (Latency / Jitter / Loss)**: So sánh chính xác độ trễ Cục phát Wi-Fi vs DNS vs Internet 1.1.1.1/8.8.8.8 để kết luận dứt khoát nguyên nhân nằm ở Wi-Fi nội bộ, Router, DNS hay đường truyền ISP.
-            2. **Tầng Định tuyến ẩn (Double NAT / CGNAT / Captive Portal / HTTPS)**: Chỉ rõ có bị 2 lớp NAT hay CGNAT 100.64.x.x không, tác động thật tới game/camera/gọi video.
-            3. **Tầng DNS & Can thiệp tên miền**: So sánh ms của DNS nội bộ vs 1.1.1.1, kiểm tra dấu hiệu NXDOMAIN hijack / DNS chậm.
-            4. **Tầng Sóng Wi-Fi RF**: Đánh giá độ nhiễu kênh, trùng kênh đồng kênh/kề kênh, cường độ dBm, Evil Twin, bảo mật WPA/WPS yếu và kênh tối ưu nên đổi.
-            5. **Tầng Thiết bị LAN & Lỗ hổng ẩn**: Điểm mặt từng thiết bị bất thường, thiết bị lạ, Camera mở RTSP/ONVIF, PC/NAS mở SMB/RDP, Modem mở Telnet/FTP/TR-069/SNMP public/HTTP Basic Auth (nêu rõ Tên/Model/IP/cổng đo được).
-            6. **Tầng Bảo mật & Hành động khắc phục**: Phân tách rõ việc nào AI sửa tự động được ngay trên Router/Tường lửa và việc nào phải hướng dẫn đúng từng bước theo ĐÚNG hãng Modem/Router thực tế đo được (VD: VNPT iGate, Viettel ZTE, FPT, MikroTik, TP-Link...).
+            2. **Tầng Bufferbloat & Nghẽn Hàng đợi khi có Tải**: So sánh độ trễ idle vs loaded (delta ms, hạng A+..D) để phát hiện mạng bình thường nhanh nhưng cứ ai tải file/xem 4K là lag game/Zoom/gọi video — chỉ rõ cần bật QoS/SQM/Cake/Simple Queue ra sao.
+            3. **Tầng Path-MTU / Phân mảnh & IPv6 Dual-Stack Leak**: Kiểm tra cờ MTU 1500B (phân mảnh PPPoE/MSS Clamping làm đứng web/TLS) và cảnh báo lưu lượng IPv6 đi vòng ngoài lá chắn DPI IPv4.
+            4. **Tầng Định tuyến ẩn (Double NAT / CGNAT / Captive Portal / HTTPS)**: Chỉ rõ có bị 2 lớp NAT hay CGNAT 100.64.x.x không, tác động thật tới game/camera/gọi video.
+            5. **Tầng DNS & Can thiệp tên miền**: So sánh ms của DNS nội bộ vs 1.1.1.1, kiểm tra dấu hiệu NXDOMAIN hijack / DNS chậm.
+            6. **Tầng Sóng Wi-Fi RF**: Đánh giá độ nhiễu kênh, trùng kênh đồng kênh/kề kênh, cường độ dBm, Evil Twin, bảo mật WPA/WPS yếu và kênh tối ưu nên đổi.
+            7. **Tầng Thiết bị LAN & Lỗ hổng ẩn**: Điểm mặt từng thiết bị bất thường, thiết bị lạ, Camera mở RTSP/ONVIF, PC/NAS mở SMB/RDP, Modem mở Telnet/FTP/TR-069/SNMP public/HTTP Basic Auth/TLS tự ký (nêu rõ Tên/Model/IP/cổng đo được).
+            8. **Tầng Khắc phục Khép kín & Độ tin cậy**: Chấm độ tin cậy chẩn đoán (0..100%), phân tách rõ việc nào AI sửa tự động được ngay trên Router/Tường lửa (kèm lệnh kiểm chứng lại sau sửa) và việc nào phải hướng dẫn đúng từng bước theo ĐÚNG hãng Modem/Router thực tế đo được (VD: VNPT iGate, Viettel ZTE, FPT, MikroTik, TP-Link...).
             QUY TẮC SẮT: Mọi nhận định phải kèm số liệu đo thực tế từ Snapshot. Không bịa bất kỳ IP/Model/lỗi nào không có trong dữ liệu.
         """.trimIndent()
 
         val pass1User = """
-            === HỒ SƠ ĐO ĐẠC THỰC TẾ & ĐIỀU TRA PHẦN CHÌM ===
+            === HỒ SƠ ĐO ĐẠC THỰC TẾ & ĐIỀU TRA PHẦN CHÌM 10 CẢM BIẾN ===
             $snapshotText
 
             === YÊU CẦU TỪ NGƯỜI DÙNG ===
-            ${userRequest.ifBlank { "Kiểm tra toàn bộ mạng, đào sâu mọi lỗi ẩn, khoanh vùng đúng nguyên nhân và đưa hướng xử lý triệt để nhất." }}
+            ${userRequest.ifBlank { "Kiểm tra toàn bộ mạng, đào sâu mọi lỗi ẩn không chừa lớp nào, khoanh vùng đúng nguyên nhân và đưa hướng xử lý triệt để nhất." }}
 
-            Hãy lập Hồ sơ Điều tra Phần chìm chi tiết theo đủ 6 tầng ở trên (tối đa ~650 từ, đi thẳng vào bằng chứng và suy luận nguyên nhân gốc).
+            Hãy lập Hồ sơ Điều tra Phần chìm chi tiết theo đủ 8 tầng ở trên (tối đa ~750 từ, đi thẳng vào bằng chứng và suy luận nguyên nhân gốc).
         """.trimIndent()
 
         val pass1Res = sendChatCompletion(
@@ -341,18 +343,18 @@ object AiNetworkAnalyzer {
         }
 
         // PASS 2: Cross-Verification + Action Generation + Everyday Plain-Vietnamese Synthesis
-        onStageUpdate("Vòng 2/2 • AI đang kiểm chứng chéo kết luận & tạo giải pháp dễ hiểu...")
+        onStageUpdate("Vòng 2/3 • AI đang kiểm chứng chéo kết luận & xuất giải pháp tối ưu...")
         val pass2Sys = buildSystemPrompt(AiAnalysisMode.USER_FRIENDLY_AUTOPILOT, advanced)
         val pass2User = """
             === HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (ĐÃ ĐO ĐẠC ĐA TẦNG) ===
-            ${pass1Res.content.take(7000)}
+            ${pass1Res.content.take(7500)}
 
             === TÓM TẮT DỮ LIỆU GỐC ĐỂ KIỂM CHỨNG ===
             ${snapshotText.take(6500)}
 
-            === NHIỆM VỤ VÒNG 2 (KIỂM CHỨNG & TRẢ KẾT QUẢ CUỐI) ===
-            1. Kiểm chứng lại toàn bộ kết luận ở Vòng 1 xem có bỏ sót lỗi ẩn nào không (Double NAT, CGNAT, DNS chậm/hijack, Wi-Fi trùng kênh, Modem mở Telnet/TR-069/BasicAuth/SNMP, Camera/PC lộ cổng, thiết bị lạ, nút cổ chai Wi-Fi vs Nhà mạng).
-            2. Chuyển hóa TOÀN BỘ kết quả sâu sắc đó thành báo cáo tiếng Việt ĐỜI THƯỜNG CỰC KỲ DỄ HIỂU cho người không biết kỹ thuật, theo đúng cấu trúc thẻ [STATUS:...], [HEADLINE:...], [SUMMARY:...], [ISSUE:...], [ADVICE:...].
+            === NHIỆM VỤ VÒNG 2 (KIỂM CHỨNG CHÉO & TRẢ KẾT QUẢ KINH ĐIỂN) ===
+            1. Kiểm chứng lại toàn bộ kết luận ở Vòng 1 xem có bỏ sót lỗi ẩn nào không (Bufferbloat, Path-MTU, IPv6 Leak, Double NAT, CGNAT, DNS chậm/hijack, Wi-Fi trùng kênh, Modem mở Telnet/TR-069/BasicAuth/SNMP, Camera/PC lộ cổng, thiết bị lạ, nút cổ chai Wi-Fi vs Nhà mạng).
+            2. Chuyển hóa TOÀN BỘ kết quả sâu sắc đó thành báo cáo tiếng Việt ĐỜI THƯỜNG CỰC KỲ DỄ HIỂU cho người không biết kỹ thuật, theo đúng cấu trúc thẻ [STATUS:...], [CONFIDENCE:0..100], [HEADLINE:...], [SUMMARY:...], [ISSUE:...], [ADVICE:...].
             3. ${AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled)}
         """.trimIndent()
 
@@ -664,12 +666,19 @@ object AiNetworkAnalyzer {
         sb.appendLine("WAN: publicIp=${wan.publicIp}, isp=${wan.isp} (${wan.asn}), geo=${wan.city}/${wan.country}, dnsIntegrity=${wan.dnsIntegrityOk} (${wan.dnsIntegrityNote}), down=${String.format(Locale.US, "%.1f", wan.downloadMbps)}Mbps, up=${String.format(Locale.US, "%.1f", wan.uploadMbps)}Mbps")
 
         if (forensics != null) {
-            sb.appendLine("\n[ĐIỀU TRA PHẦN CHÌM — DEEP FORENSICS (ĐO ĐẠC TRỰC TIẾP ĐA TẦNG)]")
+            sb.appendLine("\n[ĐIỀU TRA PHẦN CHÌM — DEEP FORENSICS 10 CẢM BIẾN (ĐO ĐẠC TRỰC TIẾP ĐA TẦNG)]")
             forensics.forensicSummaryLines.forEach { ln ->
                 sb.appendLine("- $ln")
             }
-            if (forensics.gatewaySig.httpTitle.isNotBlank() || forensics.gatewaySig.sshBanner.isNotBlank() || forensics.gatewaySig.snmpSysDescr.isNotBlank()) {
-                sb.appendLine("- Dấu vân tay Gateway: vendor='${forensics.gatewaySig.vendor}', model='${forensics.gatewaySig.modelHint}', httpTitle='${forensics.gatewaySig.httpTitle}', server='${forensics.gatewaySig.httpServer}', ssh='${forensics.gatewaySig.sshBanner}', snmp='${forensics.gatewaySig.snmpSysDescr.take(60)}', tr069=${forensics.gatewaySig.tr069Exposed}, basicAuth=${forensics.gatewaySig.httpCleartextBasicAuth}, upnp=${forensics.gatewaySig.upnpExposed}")
+            if (forensics.bufferbloatGrade.isNotBlank()) {
+                sb.appendLine("- Bufferbloat: grade=${forensics.bufferbloatGrade}, idle=${String.format(Locale.US, "%.0f", forensics.bufferbloatIdleMs)}ms, loaded=${String.format(Locale.US, "%.0f", forensics.bufferbloatLoadedMs)}ms, delta=+${String.format(Locale.US, "%.0f", forensics.bufferbloatDeltaMs)}ms")
+            }
+            if (forensics.mtuNote.isNotBlank()) {
+                sb.appendLine("- Path-MTU: ok=${forensics.mtuProbeOk} (${forensics.mtuNote})")
+            }
+            sb.appendLine("- IPv6 Dual-Stack: active=${forensics.ipv6Active}, leakWarning='${forensics.ipv6LeakWarning}'")
+            if (forensics.gatewaySig.httpTitle.isNotBlank() || forensics.gatewaySig.sshBanner.isNotBlank() || forensics.gatewaySig.snmpSysDescr.isNotBlank() || forensics.gatewaySig.tlsCertThumbprint.isNotBlank()) {
+                sb.appendLine("- Dấu vân tay Gateway: vendor='${forensics.gatewaySig.vendor}', model='${forensics.gatewaySig.modelHint}', tlsSha256='${forensics.gatewaySig.tlsCertThumbprint.take(16)}', httpTitle='${forensics.gatewaySig.httpTitle}', server='${forensics.gatewaySig.httpServer}', ssh='${forensics.gatewaySig.sshBanner}', snmp='${forensics.gatewaySig.snmpSysDescr.take(60)}', tr069=${forensics.gatewaySig.tr069Exposed}, basicAuth=${forensics.gatewaySig.httpCleartextBasicAuth}, upnp=${forensics.gatewaySig.upnpExposed}")
             }
             if (forensics.hiddenFaults.isNotEmpty()) {
                 sb.appendLine("- Lỗi ẩn đã xác nhận trực tiếp (${forensics.hiddenFaults.size}):")

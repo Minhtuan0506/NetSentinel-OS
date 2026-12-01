@@ -132,6 +132,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _toolBusy = MutableStateFlow(false)
     val toolBusy: StateFlow<Boolean> = _toolBusy.asStateFlow()
 
+    private val _forensicsBusy = MutableStateFlow(false)
+    val forensicsBusy: StateFlow<Boolean> = _forensicsBusy.asStateFlow()
+
+    private val _toolboxGwAudit = MutableStateFlow<GatewayHardwareSignature?>(null)
+    val toolboxGwAudit: StateFlow<GatewayHardwareSignature?> = _toolboxGwAudit.asStateFlow()
+
     // AI & RouterOS REST & Wi-Fi Spectrum states
     private val _aiBusy = MutableStateFlow(false)
     val aiBusy: StateFlow<Boolean> = _aiBusy.asStateFlow()
@@ -1074,14 +1080,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                // Full under-the-surface forensics (5-burst bottleneck isolation, Double NAT/CGNAT, DNS speed/hijack, targeted vuln scan)
+                // Full 10-sensor under-the-surface forensics (5-burst bottleneck isolation, Bufferbloat, Path-MTU, IPv6 Leak, Double NAT/CGNAT, DNS speed/hijack, targeted vuln scan)
                 _autopilotProgress.value = 0.72f
                 val (forensicsReport, auditedDevices) = DeepNetworkForensicsEngine.runDeepForensics(
                     localNet = snap,
                     wan = repo.wanTelemetry.value,
                     wifiScan = repo.wifiScan.value,
                     devices = repo.devices.value,
-                    existingGatewaySig = gwSigQuick
+                    existingGatewaySig = gwSigQuick,
+                    vpnRunning = repo.vpnRunning.value
                 ) { st -> _fullSweepStatus.value = st }
                 if (epoch != repo.currentProfileEpoch()) return@launch
                 if (auditedDevices.isNotEmpty()) {
@@ -1290,9 +1297,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         pendingActionsList.addAll(0, autoExecActions)
                     }
 
+                    // Stage 3: Closed-Loop Post-Fix Verification (re-probe real network/router/firewall after AI fixes!)
+                    val verifiedAfterFix = mutableListOf<String>()
+                    if (autoFixedLog.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
+                        _autopilotProgress.value = 0.96f
+                        _fullSweepStatus.value = "Vòng 3/3 • AI đang kiểm chứng thực tế sau khi xử lý..."
+                        val executedTargets = autoExecActions.map { it.target }.toSet()
+                        if (aiRes.suggestedRules.isNotEmpty() || RouterCommandTarget.LOCAL_DPI_RULE in executedTargets) {
+                            val activeValues = repo.rules.value.filter { it.enabled }.map { it.value.lowercase() }.toSet()
+                            val confirmedRules = aiRes.suggestedRules.count { it.value.lowercase() in activeValues }
+                            if (confirmedRules > 0) {
+                                verifiedAfterFix += "Đã xác nhận $confirmedRules luật chặn đang hoạt động trực tiếp trong bộ lọc tường lửa"
+                            }
+                        }
+                        if (RouterCommandTarget.MIKROTIK_DNS_HARDEN in executedTargets) {
+                            val (reDnsOk, reDnsNote) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
+                            verifiedAfterFix += "Kiểm chứng lại DNS sau tối ưu: ${if (reDnsOk) "Thông suốt ($reDnsNote)" else reDnsNote}"
+                        }
+                        val touchedRouterPorts = executedTargets.any {
+                            it == RouterCommandTarget.MIKROTIK_DISABLE_SERVICE ||
+                                it == RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT ||
+                                it == RouterCommandTarget.MIKROTIK_BLOCK_IP
+                        }
+                        if (touchedRouterPorts && snap.gatewayIp.isNotBlank() && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+                            val reprobed = DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
+                            if (reprobed.probedAtMs > 0L) {
+                                val openStr = reprobed.openMgmtPorts.joinToString().ifBlank { "đã khóa kín" }
+                                verifiedAfterFix += "Kiểm chứng lại cổng quản trị trên cục phát (${snap.gatewayIp}): [$openStr]"
+                            }
+                        }
+                        if (primaryRouter != null && primaryRouter.connectorType == RouterConnectorType.MIKROTIK_REST_HTTPS &&
+                            autoExecActions.any { it.target != RouterCommandTarget.LOCAL_DPI_RULE }
+                        ) {
+                            runCatching {
+                                val postMk = MikroTikRestClient.fetchRouterSnapshot(
+                                    baseUrl = primaryRouter.urlOrHost,
+                                    username = primaryRouter.username,
+                                    password = primaryRouter.password,
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                )
+                                if (postMk.error == null) {
+                                    _mikrotikRestState.value = postMk
+                                    repo.updateMikroTikRestSnapshot(postMk)
+                                    val insecureNow = postMk.enabledInsecureServices.joinToString().ifBlank { "không còn dịch vụ hở" }
+                                    verifiedAfterFix += "Đã đọc lại cấu hình RouterOS thực tế: dịch vụ kém an toàn = $insecureNow"
+                                }
+                            }
+                        }
+                    }
+
+                    val postCorr = repo.recomputeCorrelation()
+                    val overallScore = minOf(repo.computeSecurityScore(), postCorr.healthScore).coerceIn(0, 100)
                     val fallbackStatus = when {
-                        corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.healthScore < 55 -> SimpleHealthStatus.NGUY_HIEM
-                        corr.findings.isNotEmpty() || corr.healthScore < 85 -> SimpleHealthStatus.CAN_CHU_Y
+                        postCorr.findings.any { it.severity == AlertSeverity.CRITICAL } || overallScore < 55 -> SimpleHealthStatus.NGUY_HIEM
+                        postCorr.findings.isNotEmpty() || overallScore < 85 -> SimpleHealthStatus.CAN_CHU_Y
                         else -> SimpleHealthStatus.AN_TOAN
                     }
 
@@ -1307,7 +1365,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         wifiApsChecked = repo.wifiScan.value.accessPoints.size,
                         fallbackStatus = fallbackStatus,
                         deepDossier = aiRes.deepDossier,
-                        forensics = forensicsReport
+                        forensics = forensicsReport,
+                        verifiedAfterFixItems = verifiedAfterFix,
+                        overallScore = overallScore
                     )
                     repo.updateFinalUserReport(finalReport, expectedEpoch = epoch)
 
@@ -1488,12 +1548,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // 4.5 Deep Under-the-Surface Forensics (5-burst latency, Double NAT/CGNAT, DNS speed/hijack, Gateway & target vuln audit)
+                // 4.5 Deep Under-the-Surface 10-Sensor Forensics (5-burst latency, Bufferbloat, Path-MTU, IPv6 Leak, Double NAT/CGNAT, DNS speed/hijack, Gateway & target vuln audit)
                 val (sweepForensics, sweepAudited) = DeepNetworkForensicsEngine.runDeepForensics(
                     localNet = snap,
                     wan = repo.wanTelemetry.value,
                     wifiScan = repo.wifiScan.value,
-                    devices = repo.devices.value
+                    devices = repo.devices.value,
+                    vpnRunning = repo.vpnRunning.value
                 ) { st -> _fullSweepStatus.value = "4/5 • $st" }
                 if (epoch != repo.currentProfileEpoch()) return@launch
                 if (sweepAudited.isNotEmpty()) {
@@ -2207,6 +2268,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val ports = parsePortSpec(portsSpec)
             _toolboxPortResults.value = PortVulnerabilityScanner.scanHost(ip.trim(), ports, 350, true)
             _toolBusy.value = false
+        }
+    }
+
+    fun runStandaloneDeepForensics() {
+        if (_forensicsBusy.value) return
+        viewModelScope.launch {
+            _forensicsBusy.value = true
+            try {
+                val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
+                val switched = repo.updateLocalNetwork(snap)
+                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
+                val epoch = repo.currentProfileEpoch()
+                val (report, audited) = DeepNetworkForensicsEngine.runDeepForensics(
+                    localNet = snap,
+                    wan = repo.wanTelemetry.value,
+                    wifiScan = repo.wifiScan.value,
+                    devices = repo.devices.value,
+                    vpnRunning = repo.vpnRunning.value
+                ) { st -> _fullSweepStatus.value = st }
+                if (epoch == repo.currentProfileEpoch()) {
+                    if (audited.isNotEmpty()) repo.upsertDevices(audited, markMissingOffline = false, expectedEpoch = epoch)
+                    repo.updateForensicsReport(report, expectedEpoch = epoch)
+                    repo.recomputeCorrelation()
+                    postToast("Deep Forensics xong: ${report.bottleneckOrigin.labelVi} • ${report.hiddenFaults.size} lỗi ẩn")
+                }
+            } finally {
+                _forensicsBusy.value = false
+            }
+        }
+    }
+
+    fun runToolboxGatewayAudit(targetIp: String) {
+        val clean = targetIp.trim()
+        if (!NetworkContextManager.isValidIpv4(clean)) {
+            postToast("Địa chỉ IPv4 không hợp lệ (VD: 192.168.1.1)")
+            return
+        }
+        viewModelScope.launch {
+            _toolBusy.value = true
+            try {
+                val sig = DeepNetworkForensicsEngine.auditHostGateway(clean)
+                _toolboxGwAudit.value = sig
+                postToast("Đã audit $clean • ${sig.openMgmtPorts.size} cổng mở")
+            } finally {
+                _toolBusy.value = false
+            }
         }
     }
 

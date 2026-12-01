@@ -606,7 +606,7 @@ class ProtocolAndSecurityEnginesTest {
             )
         )
 
-        // 1. 6-sensor coverage matrix accuracy
+        // 1. 8-sensor omniscient coverage matrix accuracy
         val cov = AiAutoSentinelEngine.computeSensorCoverage(
             localNet = local,
             devices = listOf(dev),
@@ -614,12 +614,16 @@ class ProtocolAndSecurityEnginesTest {
             vpnRunning = true,
             collectorRunning = false,
             wan = wan,
-            hasRouterData = true
+            hasRouterData = true,
+            forensics = DeepForensicsReport(capturedAtMs = 1_700_000_000_000L),
+            activeProfileName = "Corp-VNPT"
         )
-        assertEquals(6, cov.size)
-        assertEquals(5, cov.count { it.active })
+        assertEquals(8, cov.size)
+        assertEquals(7, cov.count { it.active })
         assertFalse(cov.first { it.key == "SOC" }.active)
         assertTrue(cov.first { it.key == "ROUTER" }.active)
+        assertTrue(cov.first { it.key == "FORENSICS" }.active)
+        assertTrue(cov.first { it.key == "PROFILE" }.active)
 
         // 2. Deterministic posture fingerprint & sensitivity
         val corrClean = CorrelationReport(healthScore = 95)

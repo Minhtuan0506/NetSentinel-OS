@@ -10,17 +10,21 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -48,6 +52,17 @@ object DeepNetworkForensicsEngine {
     private val gatewayAuditPorts = listOf(21, 22, 23, 53, 80, 443, 1900, 5000, 7547, 8080, 8291, 8443, 8728, 8729)
 
     /**
+     * Explicit single-host gateway / router security & TLS auditor for IT Pro Toolbox.
+     * Accepts any valid IPv4 host (private LAN or explicit target IP) and probes ports, HTTP/TLS SHA-256,
+     * SSH banner, SNMPv2c 'public', TR-069 and UPnP exposure.
+     */
+    suspend fun auditHostGateway(targetIp: String): GatewayHardwareSignature = withContext(Dispatchers.IO) {
+        val cleanIp = targetIp.trim()
+        if (!NetworkContextManager.isValidIpv4(cleanIp)) return@withContext GatewayHardwareSignature()
+        probeGatewayHardwareSignatureInternal(cleanIp)
+    }
+
+    /**
      * Fast (~350-600ms) hardware & exposure probe against the active LAN gateway/modem.
      * Safe to run automatically on every Wi-Fi/Ethernet connect so Auto-Profile identifies the
      * EXACT physical router/modem (e.g. VNPT iGate GW040 vs MikroTik RB4011 vs TP-Link Archer)
@@ -58,6 +73,10 @@ object DeepNetworkForensicsEngine {
         if (!NetworkContextManager.isValidIpv4(cleanIp) || !PacketCodec.isPrivateOrLanIp(cleanIp)) {
             return@withContext GatewayHardwareSignature()
         }
+        probeGatewayHardwareSignatureInternal(cleanIp)
+    }
+
+    private suspend fun probeGatewayHardwareSignatureInternal(cleanIp: String): GatewayHardwareSignature = withContext(Dispatchers.IO) {
 
         coroutineScope {
             // 1. Concurrent fast TCP check on key management ports
@@ -126,7 +145,7 @@ object DeepNetworkForensicsEngine {
     }
 
     /**
-     * Full multi-layer under-the-surface forensic investigation used by Deep AI Autopilot & 360° Sweep.
+     * Full 10-sensor under-the-surface forensic investigation used by Deep AI Autopilot, 360° Sweep & IT Forensics Pro.
      */
     suspend fun runDeepForensics(
         localNet: LocalNetworkSnapshot,
@@ -134,6 +153,7 @@ object DeepNetworkForensicsEngine {
         wifiScan: WifiScanSnapshot,
         devices: List<NetworkDevice>,
         existingGatewaySig: GatewayHardwareSignature? = null,
+        vpnRunning: Boolean = false,
         onStatus: (String) -> Unit = {}
     ): Pair<DeepForensicsReport, List<NetworkDevice>> = withContext(Dispatchers.IO) {
         if (!localNet.isConnected) {
@@ -217,6 +237,20 @@ object DeepNetworkForensicsEngine {
             updatedDevices += audited
         }
 
+        // Stage B: Under-the-surface Bufferbloat (loaded RTT), Path-MTU & IPv6 Dual-Stack Leak checks
+        onStatus("Đang đo Bufferbloat khi có tải, kiểm tra Path-MTU & rò rỉ IPv6 Dual-Stack...")
+        val (bloatLoadedMs, mtuResult, ipv6Result) = coroutineScope {
+            val bloatJob = async {
+                if (cfLat.avgMs > 0.0 && cfLat.lossPercent < 99.0) probeBufferbloatLoadedRtt() else -1.0
+            }
+            val mtuJob = async {
+                if (cfLat.avgMs > 0.0 && cfLat.lossPercent < 99.0) probePathMtu() else (true to "")
+            }
+            val ipv6Job = async { probeIpv6DualStack(vpnRunning) }
+            Triple(bloatJob.await(), mtuJob.await(), ipv6Job.await())
+        }
+        val (bloatDeltaMs, bloatGrade, bloatExplain) = classifyBufferbloat(cfLat.avgMs, bloatLoadedMs)
+
         val (origin, originExplain) = classifyBottleneck(
             isCellular = isCellular,
             gatewayLatency = gwLat,
@@ -233,6 +267,15 @@ object DeepNetworkForensicsEngine {
         val hiddenFaults = mutableListOf<String>()
         if (origin != BottleneckOrigin.HEALTHY) {
             hiddenFaults += "${origin.labelVi}: $originExplain"
+        }
+        if (bloatDeltaMs >= 50.0 && bloatGrade.isNotBlank()) {
+            hiddenFaults += "Bufferbloat mức $bloatGrade (idle ${fmtMs(cfLat.avgMs)} -> có tải ${fmtMs(bloatLoadedMs)}, +${bloatDeltaMs.toInt()}ms): $bloatExplain"
+        }
+        if (!mtuResult.first && mtuResult.second.isNotBlank()) {
+            hiddenFaults += mtuResult.second
+        }
+        if (ipv6Result.second.isNotBlank()) {
+            hiddenFaults += ipv6Result.second
         }
         if (dnsBench.hijackSuspected) {
             hiddenFaults += "Nghi vấn can thiệp / chuyển hướng DNS (NXDOMAIN Sinkhole): ${dnsBench.hijackDetail}"
@@ -287,6 +330,13 @@ object DeepNetworkForensicsEngine {
             if (captiveHttps.second > 0) {
                 add("HTTPS Handshake Internet: ${captiveHttps.second}ms | CaptivePortal=${captiveHttps.first}")
             }
+            if (bloatGrade.isNotBlank()) {
+                add("Bufferbloat (độ trễ khi tải): hạng $bloatGrade (idle=${fmtMs(cfLat.avgMs)}, loaded=${fmtMs(bloatLoadedMs)}, delta=+${bloatDeltaMs.toInt()}ms) — $bloatExplain")
+            }
+            if (mtuResult.second.isNotBlank()) {
+                add("Path-MTU 1500B: ${if (mtuResult.first) "OK" else "PHÂN MẢNH"} — ${mtuResult.second}")
+            }
+            add("IPv6 Dual-Stack: ${if (ipv6Result.first) "Có IPv6 toàn cục" else "Chỉ IPv4"}${if (ipv6Result.second.isNotBlank()) " | CẢNH BÁO: ${ipv6Result.second}" else ""}")
             if (wifiSummary.isNotBlank()) {
                 add("Phân tích nhiễu sóng Wi-Fi ($wifiScore/100): $wifiSummary")
             }
@@ -314,6 +364,14 @@ object DeepNetworkForensicsEngine {
             wifiCongestionScore = wifiScore,
             wifiInterferenceSummary = wifiSummary,
             deepAuditedHostsCount = updatedDevices.size,
+            bufferbloatIdleMs = cfLat.avgMs,
+            bufferbloatLoadedMs = bloatLoadedMs,
+            bufferbloatDeltaMs = bloatDeltaMs,
+            bufferbloatGrade = bloatGrade,
+            mtuProbeOk = mtuResult.first,
+            mtuNote = mtuResult.second,
+            ipv6Active = ipv6Result.first,
+            ipv6LeakWarning = ipv6Result.second,
             hiddenFaults = hiddenFaults,
             forensicSummaryLines = summaryLines
         )
@@ -321,6 +379,54 @@ object DeepNetworkForensicsEngine {
     }
 
     // ==================== PURE TESTABLE FORENSIC LOGIC ====================
+
+    /**
+     * Classifies Bufferbloat severity from idle vs loaded RTT (in ms).
+     * Returns (deltaMs, grade, Vietnamese explanation).
+     */
+    fun classifyBufferbloat(idleMs: Double, loadedMs: Double): Triple<Double, String, String> {
+        if (!idleMs.isFinite() || !loadedMs.isFinite() || idleMs <= 0.0 || loadedMs <= 0.0) {
+            return Triple(0.0, "", "")
+        }
+        val delta = (loadedMs - idleMs).coerceAtLeast(0.0)
+        return when {
+            delta < 10.0 -> Triple(delta, "A+", "Xuất sắc — giữ độ trễ cực êm ngay cả khi đang tải nặng")
+            delta < 25.0 -> Triple(delta, "A", "Tốt — ổn định cho gọi video & chơi game khi có tải")
+            delta < 50.0 -> Triple(delta, "B", "Khá — hơi tăng độ trễ nhẹ (+${delta.toInt()}ms) khi tải nặng")
+            delta < 100.0 -> Triple(delta, "C", "Bufferbloat vừa (+${delta.toInt()}ms khi tải) — nên bật QoS/SQM/Cake trên Router")
+            else -> Triple(delta, "D/Nghẽn", "Bufferbloat NẶNG (+${delta.toInt()}ms khi có máy tải) — nguyên nhân chính gây giật lag game/họp online!")
+        }
+    }
+
+    /**
+     * Classifies Path-MTU / PPPoE fragmentation health from DF-bit 1472B vs 1300B probe results.
+     */
+    fun classifyPathMtu(mtu1472Ok: Boolean, mtu1300Ok: Boolean): Pair<Boolean, String> = when {
+        mtu1472Ok -> true to "Chuẩn Ethernet 1500B thông suốt (không phân mảnh)"
+        !mtu1472Ok && mtu1300Ok -> false to "Phát hiện nghẽn/phân mảnh gói tin Path-MTU (< 1500B, có thể do PPPoE/VPN thiếu MSS Clamping — dễ đứng trang web hoặc lỗi TLS)"
+        else -> true to "Không thể kiểm tra DF-MTU (ICMP bị chặn dọc đường)"
+    }
+
+    /**
+     * Classifies IPv6 Dual-Stack presence and detects potential IPv6 bypass leak when IPv4-only DPI Shield is ON.
+     */
+    fun classifyIpv6DualStack(globalIpv6Addrs: List<String>, vpnRunning: Boolean): Pair<Boolean, String> {
+        val validGlobal = globalIpv6Addrs
+            .map { it.trim().substringBefore("%").lowercase() }
+            .filter { addr ->
+                addr.contains(":") &&
+                    !addr.startsWith("fe80:") &&
+                    !addr.startsWith("::1") &&
+                    !addr.startsWith("fc") &&
+                    !addr.startsWith("fd") &&
+                    addr != "::"
+            }
+        val active = validGlobal.isNotEmpty()
+        val warning = if (active && vpnRunning) {
+            "Phát hiện địa chỉ IPv6 toàn cục (${validGlobal.first()}) song song khi DPI Shield đang lọc IPv4 — lưu lượng IPv6 có thể đi thẳng không qua bộ lọc IPv4!"
+        } else ""
+        return active to warning
+    }
 
     /**
      * Mathematically isolates whether slowness/drops originate in Local Wi-Fi/Router, ISP WAN, DNS, or Offline.
@@ -595,6 +701,85 @@ object DeepNetworkForensicsEngine {
                 parsed?.answerIps.orEmpty()
             }
         }.getOrDefault(emptyList())
+    }
+
+    private suspend fun probeBufferbloatLoadedRtt(): Double = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(4500L) {
+            coroutineScope {
+                val loadJob = async {
+                    runCatching {
+                        val conn = (URL("https://speed.cloudflare.com/__down?bytes=2000000").openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 2000
+                            readTimeout = 2800
+                            requestMethod = "GET"
+                            setRequestProperty("User-Agent", "NetSentinelOS/2.2")
+                        }
+                        try {
+                            val buf = ByteArray(16 * 1024)
+                            var total = 0
+                            conn.inputStream.use { inp ->
+                                while (total < 1_500_000) {
+                                    val n = inp.read(buf)
+                                    if (n <= 0) break
+                                    total += n
+                                }
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }
+                }
+                // Brief ramp-up so TCP congestion window fills link before sampling loaded RTT
+                kotlinx.coroutines.delay(220L)
+                val samples = mutableListOf<Long>()
+                repeat(3) {
+                    val rtt = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1)
+                    if (rtt >= 0) samples += rtt
+                }
+                loadJob.cancel()
+                if (samples.isEmpty()) -1.0 else samples.average()
+            }
+        } ?: -1.0
+    }
+
+    private fun probePathMtu(): Pair<Boolean, String> {
+        fun pingDf(payloadSize: Int): Boolean = runCatching {
+            val proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-M", "do", "-s", payloadSize.toString(), "-W", "1", "1.1.1.1")
+                .redirectErrorStream(true)
+                .start()
+            val finished = proc.waitFor(1500, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                false
+            } else {
+                proc.exitValue() == 0
+            }
+        }.getOrDefault(false)
+
+        val ok1472 = pingDf(1472)
+        if (ok1472) return classifyPathMtu(mtu1472Ok = true, mtu1300Ok = true)
+        val ok1300 = pingDf(1300)
+        return classifyPathMtu(mtu1472Ok = false, mtu1300Ok = ok1300)
+    }
+
+    private fun probeIpv6DualStack(vpnRunning: Boolean): Pair<Boolean, String> {
+        val addrs = runCatching {
+            val out = mutableListOf<String>()
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching out
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val inetAddrs = iface.inetAddresses
+                while (inetAddrs.hasMoreElements()) {
+                    val addr = inetAddrs.nextElement()
+                    if (addr is Inet6Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isSiteLocalAddress) {
+                        addr.hostAddress?.let { out += it }
+                    }
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
+        return classifyIpv6DualStack(addrs, vpnRunning)
     }
 
     private suspend fun probeNatPathHops(): List<WanMonitorEngine.TracerouteHop> {

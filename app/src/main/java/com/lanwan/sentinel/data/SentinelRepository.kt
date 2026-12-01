@@ -640,6 +640,7 @@ class SentinelRepository(private val context: Context) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _lastForensicsReport.value = report
         savePersistedState()
+        refreshSensorCoverage()
     }
 
     // --- AI Provider & Per-Profile History ---
@@ -754,7 +755,9 @@ class SentinelRepository(private val context: Context) {
             vpnRunning = _vpnRunning.value,
             collectorRunning = _collectorRunning.value,
             wan = _wanTelemetry.value,
-            hasRouterData = hasRouterSnapshot || lastFusedFromRouterCount > 0
+            hasRouterData = hasRouterSnapshot || lastFusedFromRouterCount > 0,
+            forensics = _lastForensicsReport.value,
+            activeProfileName = activeProfile()?.name.orEmpty()
         )
     }
 

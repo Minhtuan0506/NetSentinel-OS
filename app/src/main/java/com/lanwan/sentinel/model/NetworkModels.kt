@@ -692,7 +692,10 @@ data class AiFinalUserReport(
     val technicalReport: String = "",
     val modelUsed: String = "",
     val devicesChecked: Int = 0,
-    val wifiApsChecked: Int = 0
+    val wifiApsChecked: Int = 0,
+    val verifiedAfterFixItems: List<String> = emptyList(),
+    val rootCauseConfidencePct: Int = 0,
+    val overallScore: Int = 100
 )
 
 @Serializable
@@ -829,6 +832,14 @@ data class DeepForensicsReport(
     val wifiCongestionScore: Int = 0, // 0..100 (higher = more congested)
     val wifiInterferenceSummary: String = "",
     val deepAuditedHostsCount: Int = 0,
+    val bufferbloatIdleMs: Double = -1.0,
+    val bufferbloatLoadedMs: Double = -1.0,
+    val bufferbloatDeltaMs: Double = 0.0,
+    val bufferbloatGrade: String = "",
+    val mtuProbeOk: Boolean = true,
+    val mtuNote: String = "",
+    val ipv6Active: Boolean = false,
+    val ipv6LeakWarning: String = "",
     val hiddenFaults: List<String> = emptyList(),
     val forensicSummaryLines: List<String> = emptyList()
 )

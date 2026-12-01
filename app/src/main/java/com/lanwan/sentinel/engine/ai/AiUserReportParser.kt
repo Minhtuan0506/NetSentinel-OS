@@ -26,6 +26,7 @@ object AiUserReportParser {
 
         BẮT BUỘC TRẢ LỜI THEO ĐÚNG CẤU TRÚC THẺ SAU (để ứng dụng hiển thị đẹp cho người dùng):
         [STATUS:AN_TOAN|CAN_CHU_Y|NGUY_HIEM]
+        [CONFIDENCE:<số nguyên 50..100 thể hiện độ chắc chắn dựa trên bằng chứng đo được>]
         [HEADLINE:<1 câu kết luận lớn nhất, tối đa 85 ký tự, cực kỳ dễ hiểu>]
         [SUMMARY:<2-3 câu tóm tắt toàn bộ tình trạng mạng & trả lời thẳng yêu cầu người dùng bằng ngôn ngữ đời thường>]
         [ISSUE:<CRITICAL|HIGH|WARNING|INFO>|<Tên thiết bị & vấn đề ngắn gọn>|<Giải thích 1 câu đơn giản tại sao lại nguy hiểm/lỗi>|<Hướng xử lý dễ làm nhất từng bước ngắn gọn>]
@@ -65,7 +66,9 @@ object AiUserReportParser {
         wifiApsChecked: Int,
         fallbackStatus: SimpleHealthStatus = SimpleHealthStatus.AN_TOAN,
         deepDossier: String = "",
-        forensics: DeepForensicsReport? = null
+        forensics: DeepForensicsReport? = null,
+        verifiedAfterFixItems: List<String> = emptyList(),
+        overallScore: Int = 100
     ): AiFinalUserReport {
         val statusTag = Regex("""\[STATUS:(AN_TOAN|CAN_CHU_Y|NGUY_HIEM)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.uppercase()
@@ -75,6 +78,9 @@ object AiUserReportParser {
             "AN_TOAN" -> SimpleHealthStatus.AN_TOAN
             else -> fallbackStatus
         }
+        val confidence = Regex("""\[CONFIDENCE:(\d{1,3})\]""", RegexOption.IGNORE_CASE)
+            .find(aiText)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 100)
+            ?: if (forensics != null && forensics.capturedAtMs > 0L) 92 else 82
 
         val headline = Regex("""\[HEADLINE:([^\]]+)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.trim()
@@ -134,13 +140,18 @@ object AiUserReportParser {
         }
         val finalTechnicalReport = buildString {
             if (deepDossier.isNotBlank()) {
-                appendLine("### Hồ sơ Điều tra Phần chìm (Vòng 1 — 6 tầng)")
+                appendLine("### Hồ sơ Điều tra Phần chìm (Vòng 1 — 8 tầng)")
                 appendLine(stripAllControlTags(deepDossier))
             }
             if (forensics != null && forensics.forensicSummaryLines.isNotEmpty()) {
                 if (isNotEmpty()) appendLine()
                 appendLine("### Số liệu đo thực tế đa tầng")
                 forensics.forensicSummaryLines.forEach { appendLine("- $it") }
+            }
+            if (verifiedAfterFixItems.isNotEmpty()) {
+                if (isNotEmpty()) appendLine()
+                appendLine("### Kiểm chứng khép kín sau xử lý (Vòng 3)")
+                verifiedAfterFixItems.forEach { appendLine("- ✓ $it") }
             }
             if (baseTech.isNotBlank() && deepDossier.isBlank()) {
                 if (isNotEmpty()) appendLine()
@@ -162,7 +173,10 @@ object AiUserReportParser {
             technicalReport = finalTechnicalReport,
             modelUsed = modelUsed,
             devicesChecked = devicesChecked,
-            wifiApsChecked = wifiApsChecked
+            wifiApsChecked = wifiApsChecked,
+            verifiedAfterFixItems = verifiedAfterFixItems,
+            rootCauseConfidencePct = confidence,
+            overallScore = overallScore.coerceIn(0, 100)
         )
     }
 
@@ -222,6 +236,30 @@ object AiUserReportParser {
                     severity = AlertSeverity.CRITICAL,
                     explanation = forensics.dnsHijackDetail,
                     howToFix = "Đổi ngay DNS trên Router/Modem về 1.1.1.1 và 8.8.8.8 và đổi mật khẩu quản trị cục phát Wi-Fi."
+                )
+            }
+            if (forensics.bufferbloatDeltaMs >= 50.0 && forensics.bufferbloatGrade.isNotBlank()) {
+                issues += SimpleIssueItem(
+                    title = "Mạng bị nghẽn hàng đợi khi có máy tải nặng (Bufferbloat hạng ${forensics.bufferbloatGrade})",
+                    severity = if (forensics.bufferbloatDeltaMs >= 100.0) AlertSeverity.HIGH else AlertSeverity.WARNING,
+                    explanation = "Khi một máy trong nhà tải file/xem 4K, độ trễ mạng tăng vọt thêm +${forensics.bufferbloatDeltaMs.toInt()}ms khiến game và gọi video bị giật.",
+                    howToFix = "Bật tính năng ưu tiên băng thông thông minh (QoS / SQM / Smart Queue) trên cục phát Wi-Fi để chia đều tốc độ cho mọi máy."
+                )
+            }
+            if (!forensics.mtuProbeOk && forensics.mtuNote.isNotBlank()) {
+                issues += SimpleIssueItem(
+                    title = "Gói tin đường truyền bị phân mảnh (lỗi cỡ gói MTU)",
+                    severity = AlertSeverity.WARNING,
+                    explanation = forensics.mtuNote,
+                    howToFix = "Trong trang cài đặt WAN/PPPoE của Modem, chỉnh MTU về 1492 (hoặc bật MSS Clamping) để mở web và ứng dụng không bị đứng."
+                )
+            }
+            if (forensics.ipv6LeakWarning.isNotBlank()) {
+                issues += SimpleIssueItem(
+                    title = "Lưu lượng IPv6 đi song song ngoài lá chắn lọc IPv4",
+                    severity = AlertSeverity.WARNING,
+                    explanation = forensics.ipv6LeakWarning,
+                    howToFix = "Nếu cần kiểm soát chặt toàn bộ lưu lượng trên máy, tắt tạm IPv6 trên cục phát hoặc bổ sung luật chặn trực tiếp trên Router."
                 )
             }
             if (23 in forensics.gatewaySig.openMgmtPorts || forensics.gatewaySig.httpCleartextBasicAuth || forensics.gatewaySig.snmpSysDescr.isNotBlank()) {
@@ -289,9 +327,11 @@ object AiUserReportParser {
             pendingActions = emptyList(),
             pendingRules = emptyList(),
             technicalReport = techLines,
-            modelUsed = "Điều tra sâu trên máy",
+            modelUsed = "Điều tra sâu 10 cảm biến trên máy",
             devicesChecked = devices.size,
-            wifiApsChecked = wifiScan.accessPoints.size
+            wifiApsChecked = wifiScan.accessPoints.size,
+            rootCauseConfidencePct = if (forensics != null && forensics.capturedAtMs > 0L) 88 else 72,
+            overallScore = correlation.healthScore.coerceIn(0, 100)
         )
     }
 
@@ -324,7 +364,7 @@ object AiUserReportParser {
     }
 
     fun stripAllControlTags(text: String): String = text
-        .replace(Regex("""\[(?:STATUS|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|WEB_ACTION):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\[(?:STATUS|CONFIDENCE|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|WEB_ACTION):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
 

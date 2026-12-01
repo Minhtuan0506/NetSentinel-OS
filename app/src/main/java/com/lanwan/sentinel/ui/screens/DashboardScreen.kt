@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.model.AlertSeverity
+import com.lanwan.sentinel.model.BottleneckOrigin
 import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.RiskLevel
@@ -43,6 +44,7 @@ import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import java.util.Locale
 
 @Composable
 fun DashboardScreen(
@@ -70,6 +72,8 @@ fun DashboardScreen(
     val aiConfig by vm.repo.aiConfig.collectAsState()
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
     val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsState()
+    val forensics by vm.repo.lastForensicsReport.collectAsState()
+    val forensicsBusy by vm.forensicsBusy.collectAsState()
     val sensorCoverage by vm.repo.sensorCoverage.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
     val correlation by vm.repo.correlationReport.collectAsState()
@@ -433,7 +437,7 @@ fun DashboardScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "Phủ cảm biến: $activeSensors/${sensorCoverage.size.coerceAtLeast(6)} tầng" +
+                                text = "Phủ cảm biến: $activeSensors/${sensorCoverage.size.coerceAtLeast(8)} tầng" +
                                     if (aiAutoObserver.enabled) " • Tự động ${aiAutoObserver.cooldownMinutes}p" else " • Thủ công",
                                 color = p.textSecondary,
                                 fontSize = 11.sp,
@@ -582,6 +586,161 @@ fun DashboardScreen(
                             else onNavigateTab(MainNavTab.AI_SOC)
                         }
                     )
+                }
+            }
+        }
+
+        // 2.5 Deep Forensics & 10-Sensor IT NOC Telemetry Card
+        item {
+            HyperCard(padding = 15.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Deep Forensics NOC (10 Cảm biến)",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp
+                        )
+                        Text(
+                            text = forensics?.bottleneckOrigin?.labelVi ?: "Bufferbloat • Path-MTU • NAT/CGNAT • DNS • IPv6 • Gateway TLS",
+                            color = p.textSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    HyperTonalButton(
+                        text = if (forensicsBusy) "Đang đo..." else "Đo sâu",
+                        icon = Icons.Rounded.Science,
+                        accentColor = HyperColors.HyperCyan,
+                        compact = true,
+                        enabled = !forensicsBusy && !fullSweepBusy,
+                        onClick = { vm.runStandaloneDeepForensics() }
+                    )
+                }
+
+                val rep = forensics
+                if (rep != null && rep.capturedAtMs > 0L) {
+                    Spacer(Modifier.height(10.dp))
+                    val bnColor = when (rep.bottleneckOrigin) {
+                        BottleneckOrigin.HEALTHY -> HyperColors.HyperEmerald
+                        BottleneckOrigin.WAN_OFFLINE -> HyperColors.HyperCrimson
+                        else -> HyperColors.HyperAmber
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        HyperBadge(rep.bottleneckOrigin.labelVi, bnColor)
+                        if (rep.bufferbloatGrade.isNotBlank()) {
+                            val bbCol = when (rep.bufferbloatGrade) {
+                                "A+", "A" -> HyperColors.HyperEmerald
+                                "B" -> HyperColors.HyperBlue
+                                else -> HyperColors.HyperCrimson
+                            }
+                            HyperBadge("Bufferbloat ${rep.bufferbloatGrade} (+${rep.bufferbloatDeltaMs.toInt()}ms)", bbCol)
+                        }
+                        HyperBadge(
+                            if (rep.mtuProbeOk) "MTU 1500 OK" else "MTU Phân mảnh!",
+                            if (rep.mtuProbeOk) HyperColors.HyperEmerald else HyperColors.HyperAmber
+                        )
+                        if (rep.doubleNatDetected) HyperBadge("Double NAT", HyperColors.HyperAmber)
+                        if (rep.cgnatDetected) HyperBadge("CGNAT 100.64", HyperColors.HyperAmber)
+                        if (rep.dnsHijackSuspected) HyperBadge("DNS HIJACK!", HyperColors.HyperCrimson)
+                        if (rep.ipv6LeakWarning.isNotBlank()) HyperBadge("IPv6 Leak!", HyperColors.HyperAmber)
+                        else if (rep.ipv6Active) HyperBadge("IPv6 Active", HyperColors.HyperBlue)
+                    }
+
+                    // 5-Burst Multi-Layer Latency Matrix
+                    val layers = listOf(rep.gatewayLatency, rep.ispDnsLatency, rep.cloudflareLatency, rep.googleLatency)
+                        .filter { it.sent > 0 }
+                    if (layers.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(p.surfaceSubtle)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            layers.forEach { m ->
+                                val avgText = if (m.avgMs < 0) "timeout" else String.format(Locale.US, "%.0fms", m.avgMs)
+                                val jitText = String.format(Locale.US, "±%.0fms", m.jitterMs)
+                                val lossText = String.format(Locale.US, "%.0f%%", m.lossPercent)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        "${m.label} (${m.host})",
+                                        color = p.textPrimary,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        "$avgText  $jitText  loss $lossText",
+                                        color = if (m.lossPercent >= 10.0 || m.avgMs >= 95.0) HyperColors.HyperCrimson else HyperColors.HyperBlue,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Gateway Hardware & Security Badges
+                    val gw = rep.gatewaySig
+                    if (gw.gatewayIp.isNotBlank() && (gw.friendlyRouterLabel.isNotBlank() || gw.tlsCertThumbprint.isNotBlank() || gw.openMgmtPorts.isNotEmpty())) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "GW ${gw.gatewayIp}: ${gw.friendlyRouterLabel.ifBlank { "Router/Modem" }}" +
+                                if (gw.tlsCertThumbprint.isNotBlank()) " • TLS ${gw.tlsCertThumbprint.take(12)}" else "",
+                            color = p.textPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (gw.openMgmtPorts.isNotEmpty()) {
+                            Text(
+                                text = "Cổng quản trị mở: ${gw.openMgmtPorts.joinToString(", ")}" +
+                                    (if (gw.tr069Exposed) " • TR-069!" else "") +
+                                    (if (gw.upnpExposed) " • UPnP" else "") +
+                                    (if (gw.httpCleartextBasicAuth) " • HTTP BasicAuth!" else ""),
+                                color = if (23 in gw.openMgmtPorts || gw.httpCleartextBasicAuth || gw.snmpSysDescr.isNotBlank()) HyperColors.HyperCrimson else p.textSecondary,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                    }
+
+                    if (rep.hiddenFaults.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(HyperColors.HyperCrimson.copy(alpha = if (p.isDark) 0.16f else 0.08f))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text("Lỗi ẩn phát hiện (${rep.hiddenFaults.size}):", color = HyperColors.HyperCrimson, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
+                            rep.hiddenFaults.take(4).forEach { hf ->
+                                Text("• $hf", color = p.textPrimary, fontSize = 11.sp, lineHeight = 15.sp)
+                            }
+                        }
+                    }
                 }
             }
         }

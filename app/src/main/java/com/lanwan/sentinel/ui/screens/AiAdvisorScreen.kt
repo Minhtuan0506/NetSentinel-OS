@@ -205,14 +205,27 @@ private fun AiAnalysisChatTab(
                         onClick = onGoSettings
                     )
                 } else {
-                    HyperPrimaryButton(
-                        text = if (fullSweepBusy) "Đang quét 360° & AI phân tích..." else "Quét 360° & AI Quan sát toàn mạng",
-                        icon = Icons.Rounded.Radar,
-                        accentColor = HyperColors.HyperIndigo,
-                        enabled = !fullSweepBusy && !aiBusy,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { vm.runFull360SweepAndAiObserve(triggerAi = true) }
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperPrimaryButton(
+                            text = if (fullSweepBusy) "Đang chạy điều tra 3 vòng & kiểm chứng..." else "AI Điều tra Kinh điển (10 cảm biến + 3 vòng)",
+                            icon = Icons.Rounded.AutoAwesome,
+                            accentColor = HyperColors.HyperIndigo,
+                            enabled = !fullSweepBusy && !aiBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                vm.runAiAutopilotRequest("Điều tra phần chìm toàn bộ 10 cảm biến (Bufferbloat, MTU, IPv6, Double NAT/CGNAT, DNS Hijack, Wi-Fi RF, Gateway/Router/LAN), tự xử lý lỗi an toàn và kiểm chứng lại kết quả thực tế")
+                            }
+                        )
+                        HyperTonalButton(
+                            text = if (fullSweepBusy) "Đang quét 360°..." else "Quét 360° & AI SOC Verdict nhanh",
+                            icon = Icons.Rounded.Radar,
+                            accentColor = HyperColors.HyperBlue,
+                            compact = true,
+                            enabled = !fullSweepBusy && !aiBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { vm.runFull360SweepAndAiObserve(triggerAi = true) }
+                        )
+                    }
                 }
 
                 if (fullSweepBusy) {
