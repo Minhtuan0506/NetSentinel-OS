@@ -258,7 +258,14 @@ private fun NetSentinelRoot(
 
     Scaffold(
         containerColor = p.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) }
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .navigationBarsPadding()
+                    .padding(bottom = 92.dp)
+            )
+        }
     ) { innerPadding ->
         Box(
             modifier = Modifier

@@ -182,10 +182,11 @@ object WebViewAiBridge {
               }
               var el = findEl(docs, target);
               if (!el) return 'NOT_FOUND: Không thấy phần tử ' + target;
-              el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
               if ('$typeName' === 'FILL') {
-                var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                if (setter && setter.set && el.tagName === 'INPUT') setter.set.call(el, val); else el.value = val;
+                var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (setter && setter.set && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) setter.set.call(el, val); else el.value = val;
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
                 return 'OK: Đã điền ' + target;
@@ -241,20 +242,34 @@ object WebViewAiBridge {
               }
               var docs = [];
               collectDocs(window, docs);
+              var inputSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+              function setInputVal(el, v) {
+                if (inputSetter && inputSetter.set) inputSetter.set.call(el, v); else el.value = v;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              }
               var filledUser = false, filledPass = false;
               docs.forEach(function(d) {
-                var pw = d.querySelector('input[type="password"]');
-                if (pw && !filledPass) {
-                  pw.value = $pJs;
-                  pw.dispatchEvent(new Event('input', { bubbles: true }));
-                  pw.dispatchEvent(new Event('change', { bubbles: true }));
+                var pws = d.querySelectorAll('input[type="password"]');
+                for (var i = 0; i < pws.length && !filledPass; i++) {
+                  if (!pws[i].disabled && pws[i].offsetParent !== null) {
+                    setInputVal(pws[i], $pJs);
+                    filledPass = true;
+                  }
+                }
+                if (!filledPass && pws.length > 0) {
+                  setInputVal(pws[0], $pJs);
                   filledPass = true;
                 }
-                var usr = d.querySelector('input[name*="user" i],input[id*="user" i],input[name*="login" i],input[name*="account" i],input[type="text"]');
-                if (usr && !filledUser) {
-                  usr.value = $uJs;
-                  usr.dispatchEvent(new Event('input', { bubbles: true }));
-                  usr.dispatchEvent(new Event('change', { bubbles: true }));
+                var usrs = d.querySelectorAll('input[name*="user" i],input[id*="user" i],input[name*="login" i],input[name*="account" i],input[type="text"]');
+                for (var j = 0; j < usrs.length && !filledUser; j++) {
+                  if (!usrs[j].disabled && usrs[j].offsetParent !== null) {
+                    setInputVal(usrs[j], $uJs);
+                    filledUser = true;
+                  }
+                }
+                if (!filledUser && usrs.length > 0) {
+                  setInputVal(usrs[0], $uJs);
                   filledUser = true;
                 }
               });

@@ -866,7 +866,13 @@ class ProtocolAndSecurityEnginesTest {
         val jsFill = WebViewAiBridge.buildActionExecutionJs(webActs[0])
         assertTrue(jsFill.contains("#dns1"))
         assertTrue(jsFill.contains("1.1.1.1"))
+        assertTrue(jsFill.contains("HTMLTextAreaElement.prototype"))
         assertFalse(AiUserReportParser.stripAllControlTags(aiText).contains("[WEB_ACTION:"))
+
+        val jsAutofill = WebViewAiBridge.buildCredentialAutofillJs("admin", "P@ss\"123")
+        assertTrue(jsAutofill.contains("HTMLInputElement.prototype"))
+        assertTrue(jsAutofill.contains("P@ss\\\"123"))
+        assertTrue(jsAutofill.contains("offsetParent !== null"))
     }
 
     @Test

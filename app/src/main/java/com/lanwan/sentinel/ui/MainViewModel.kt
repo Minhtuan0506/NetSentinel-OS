@@ -1198,7 +1198,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         mode = AiAnalysisMode.DEEP_ROOT_CAUSE_FIX,
                         snapshotText = redacted,
                         history = emptyList(),
-                        customQuestion = prompt
+                        customQuestion = prompt,
+                        advanced = repo.aiAdvancedSettings.value
                     )
                     if (aiRes.success) {
                         val fallbackSev = when {

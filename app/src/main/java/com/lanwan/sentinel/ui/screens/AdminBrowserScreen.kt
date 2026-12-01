@@ -3,17 +3,21 @@ package com.lanwan.sentinel.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.http.SslError
+import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -27,6 +31,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,6 +81,32 @@ fun AdminBrowserScreen(
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
+    val latestRouters by rememberUpdatedState(routers)
+    val latestUrlInput by rememberUpdatedState(urlInput)
+
+    BackHandler(enabled = canGoBack) {
+        webViewRef?.goBack()
+    }
+
+    LaunchedEffect(initialUrl) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (initialUrl.isNotBlank() && wv.url != initialUrl) {
+            urlInput = initialUrl
+            wv.loadUrl(initialUrl)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.apply {
+                stopLoading()
+                destroy()
+            }
+            webViewRef = null
+        }
+    }
 
     fun navigateTo(raw: String) {
         val clean = raw.trim()
@@ -166,7 +197,8 @@ fun AdminBrowserScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(bottom = 86.dp)
+            .navigationBarsPadding()
+            .padding(bottom = 96.dp)
     ) {
         // 1. Address Bar + Go + Bookmark
         Row(
@@ -183,6 +215,8 @@ fun AdminBrowserScreen(
                 singleLine = true,
                 placeholder = { Text("http://192.168.1.1 hoặc URL quản trị...", fontSize = 12.sp) },
                 textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { navigateTo(urlInput) }),
                 shape = RoundedCornerShape(14.dp),
                 trailingIcon = {
                     val isBookmarked = customBookmarks.any { it.equals(urlInput.trim(), ignoreCase = true) }
@@ -243,6 +277,19 @@ fun AdminBrowserScreen(
             }
 
             FilterChip(
+                selected = showAiPanel,
+                onClick = { showAiPanel = !showAiPanel },
+                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(15.dp)) },
+                label = { Text(if (showAiPanel) "Ẩn AI" else "Trợ lý AI", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+            )
+
+            AssistChip(
+                onClick = { autofillMatchingCredentials() },
+                leadingIcon = { Icon(Icons.Rounded.Key, null, Modifier.size(15.dp)) },
+                label = { Text("Điền MK", fontSize = 11.sp) }
+            )
+
+            FilterChip(
                 selected = desktopMode,
                 onClick = {
                     desktopMode = !desktopMode
@@ -262,19 +309,6 @@ fun AdminBrowserScreen(
                     vm.updateAiAdvancedSettings(advSettings.copy(browserAllowSelfSignedLan = allowSelfSignedLan))
                 },
                 label = { Text("HTTPS LAN", fontSize = 11.sp) }
-            )
-
-            AssistChip(
-                onClick = { autofillMatchingCredentials() },
-                leadingIcon = { Icon(Icons.Rounded.Key, null, Modifier.size(15.dp)) },
-                label = { Text("Điền MK", fontSize = 11.sp) }
-            )
-
-            FilterChip(
-                selected = showAiPanel,
-                onClick = { showAiPanel = !showAiPanel },
-                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(15.dp)) },
-                label = { Text(if (showAiPanel) "Ẩn AI" else "Trợ lý AI", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
             )
         }
 
@@ -422,12 +456,16 @@ fun AdminBrowserScreen(
                     WebView(ctx).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
-                        settings.databaseEnabled = true
                         settings.builtInZoomControls = true
                         settings.displayZoomControls = false
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
                         settings.setSupportMultipleWindows(false)
+                        val wvInstance = this
+                        CookieManager.getInstance().apply {
+                            setAcceptCookie(true)
+                            setAcceptThirdPartyCookies(wvInstance, true)
+                        }
                         if (desktopMode) {
                             settings.userAgentString = WebViewAiBridge.DESKTOP_USER_AGENT
                         }
@@ -453,8 +491,8 @@ fun AdminBrowserScreen(
                             }
                             @SuppressLint("WebViewClientOnReceivedSslError")
                             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                val host = runCatching { URL(error?.url ?: urlInput).host }.getOrDefault("")
-                                if (allowSelfSignedLan && PacketCodec.isPrivateOrLanIp(host)) {
+                                val host = runCatching { URL(error?.url ?: latestUrlInput).host }.getOrDefault("")
+                                if (latestAllowSelfSigned && PacketCodec.isPrivateOrLanIp(host)) {
                                     handler?.proceed()
                                 } else {
                                     handler?.cancel()
@@ -468,7 +506,7 @@ fun AdminBrowserScreen(
                                 realm: String?
                             ) {
                                 val h = host.orEmpty()
-                                val matched = routers.firstOrNull { it.urlOrHost.contains(h, ignoreCase = true) }
+                                val matched = latestRouters.firstOrNull { it.urlOrHost.contains(h, ignoreCase = true) }
                                 if (matched != null && matched.password.isNotBlank()) {
                                     handler?.proceed(matched.username, matched.password)
                                 } else {

@@ -288,7 +288,7 @@ private fun RoutersAndSitesTab(
         // Saved Encrypted Routers
         item {
             HyperSectionTitle(
-                title = "Router quản trị (Mã hóa Keystore AES-256)",
+                title = "Router quản trị (Keystore)",
                 actionText = "+ Thêm Router",
                 onAction = { showAddRouter = true }
             )
@@ -559,15 +559,30 @@ private fun WifiSpectrumTab(vm: MainViewModel) {
                             else -> HyperColors.HyperEmerald
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("${c.band} • CH ${c.channel}", color = p.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                             Text(
-                                text = "${c.apCount} trùng • ${c.overlappingCount} chồng lấn • Max ${c.strongestRssi}dBm",
+                                text = "${c.band} • CH ${c.channel}",
+                                color = p.textPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "${c.apCount} trùng • ${c.overlappingCount} lấn • ${c.strongestRssi}dBm",
                                 color = loadColor,
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

@@ -148,7 +148,8 @@ class BackgroundWatchdogService : Service() {
                             mode = AiAnalysisMode.SOC_DIAGNOSIS,
                             snapshotText = redacted,
                             history = emptyList(),
-                            customQuestion = AiAutoSentinelEngine.buildAutonomousObserverPrompt(reason)
+                            customQuestion = AiAutoSentinelEngine.buildAutonomousObserverPrompt(reason),
+                            advanced = repo.aiAdvancedSettings.value
                         )
                         if (aiRes.success) {
                             val fallbackSev = when {

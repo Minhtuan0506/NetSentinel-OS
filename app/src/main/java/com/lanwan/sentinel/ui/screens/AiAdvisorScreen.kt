@@ -104,7 +104,7 @@ private fun AiAnalysisChatTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "AI Guardian • Quan sát & Cảnh báo Tự động",
+                            "AI Guardian • Quan sát 24/7",
                             color = p.textPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
@@ -609,6 +609,10 @@ fun AiSettingsAndVaultTab(
     var selectedModel by remember(aiConfig.selectedModel) { mutableStateOf(aiConfig.selectedModel) }
     var revealKey by remember { mutableStateOf(false) }
     var customPromptText by remember(advSettings.customSystemPrompt) { mutableStateOf(advSettings.customSystemPrompt) }
+    var tempSlider by remember(advSettings.temperature) { mutableFloatStateOf(advSettings.temperature) }
+    var maxTokSlider by remember(advSettings.maxTokens) { mutableFloatStateOf(advSettings.maxTokens.toFloat()) }
+    var turnsSlider by remember(advSettings.historyTurns) { mutableFloatStateOf(advSettings.historyTurns.toFloat()) }
+    var dlpSlider by remember(dlpThreshold) { mutableFloatStateOf(dlpThreshold.toFloat()) }
 
     var vpsUrl by remember(vpsConfig.baseUrl) { mutableStateOf(vpsConfig.baseUrl.ifBlank { VpsSyncConfig.DEFAULT_VPS_URL }) }
     var vpsToken by remember(vpsConfig.apiToken) { mutableStateOf(vpsConfig.apiToken) }
@@ -793,38 +797,42 @@ fun AiSettingsAndVaultTab(
 
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "Độ sáng tạo (Temperature): ${String.format(Locale.US, "%.2f", advSettings.temperature)} (0.10–0.20 chuẩn xác nhất cho mạng)",
+                    "Độ sáng tạo (Temperature): ${String.format(Locale.US, "%.2f", tempSlider)} (0.10–0.20 chuẩn xác nhất cho mạng)",
                     color = p.textPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
                 Slider(
-                    value = advSettings.temperature,
-                    onValueChange = { vm.updateAiAdvancedSettings(advSettings.copy(temperature = it)) },
+                    value = tempSlider,
+                    onValueChange = { tempSlider = it },
+                    onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(temperature = tempSlider)) },
                     valueRange = 0.0f..1.0f
                 )
 
+                val snappedMaxTok = ((maxTokSlider.toInt() / 512) * 512).coerceIn(1024, 16384)
                 Text(
-                    "Độ dài câu trả lời tối đa (Max Tokens): ${advSettings.maxTokens}",
+                    "Độ dài câu trả lời tối đa (Max Tokens): $snappedMaxTok",
                     color = p.textPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
                 Slider(
-                    value = advSettings.maxTokens.toFloat(),
-                    onValueChange = { vm.updateAiAdvancedSettings(advSettings.copy(maxTokens = (it.toInt() / 512) * 512)) },
+                    value = maxTokSlider,
+                    onValueChange = { maxTokSlider = it },
+                    onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxTokens = snappedMaxTok)) },
                     valueRange = 1024f..16384f
                 )
 
                 Text(
-                    "Trí nhớ ngữ cảnh hội thoại: ${advSettings.historyTurns} lượt",
+                    "Trí nhớ ngữ cảnh hội thoại: ${turnsSlider.toInt()} lượt",
                     color = p.textPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
                 Slider(
-                    value = advSettings.historyTurns.toFloat(),
-                    onValueChange = { vm.updateAiAdvancedSettings(advSettings.copy(historyTurns = it.toInt())) },
+                    value = turnsSlider,
+                    onValueChange = { turnsSlider = it },
+                    onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(historyTurns = turnsSlider.toInt())) },
                     valueRange = 0f..16f
                 )
 
@@ -898,10 +906,11 @@ fun AiSettingsAndVaultTab(
                         )
                     }
                 }
-                Text("Ngưỡng cảnh báo rò rỉ dữ liệu WAN (DLP): $dlpThreshold MB", color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 6.dp))
+                Text("Ngưỡng cảnh báo rò rỉ dữ liệu WAN (DLP): ${dlpSlider.toInt()} MB", color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 6.dp))
                 Slider(
-                    value = dlpThreshold.toFloat(),
-                    onValueChange = { vm.repo.setDlpThresholdMb(it.toInt()) },
+                    value = dlpSlider,
+                    onValueChange = { dlpSlider = it },
+                    onValueChangeFinished = { vm.repo.setDlpThresholdMb(dlpSlider.toInt()) },
                     valueRange = 5f..500f
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

@@ -425,7 +425,7 @@ fun DashboardScreen(
                         }
                         Column {
                             Text(
-                                "AI Guardian • Quan sát Toàn mạng",
+                                "AI Guardian 24/7",
                                 color = p.textPrimary,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.5.sp,

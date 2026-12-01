@@ -279,7 +279,7 @@ fun HyperControlTile(
 
     Surface(
         modifier = modifier
-            .height(104.dp)
+            .heightIn(min = 114.dp)
             .scale(scale)
             .clip(shape)
             .clickable(interactionSource = interaction, indication = null) {
@@ -293,9 +293,9 @@ fun HyperControlTile(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -304,7 +304,7 @@ fun HyperControlTile(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
                         .background(
                             if (active) Color.White.copy(alpha = 0.22f)
@@ -316,7 +316,7 @@ fun HyperControlTile(
                         imageVector = icon,
                         contentDescription = title,
                         tint = if (active) Color.White else accentColor,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
                 Box(
@@ -662,13 +662,22 @@ fun HyperCapsuleBottomBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        p.background.copy(alpha = 0.88f),
+                        p.background.copy(alpha = 0.98f)
+                    )
+                )
+            )
             .navigationBarsPadding()
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
             shape = RoundedCornerShape(30.dp),
-            color = p.navCapsule,
+            color = p.surface.copy(alpha = 0.98f),
             border = BorderStroke(1.dp, p.border),
             shadowElevation = if (p.isDark) 8.dp else 12.dp
         ) {
