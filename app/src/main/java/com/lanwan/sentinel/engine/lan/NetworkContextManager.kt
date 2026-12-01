@@ -1,24 +1,29 @@
 package com.lanwan.sentinel.engine.lan
 
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.model.GatewayHardwareSignature
 import com.lanwan.sentinel.model.LocalNetworkSnapshot
 import com.lanwan.sentinel.model.NetworkProfile
 import com.lanwan.sentinel.model.RouterProfile
 import com.lanwan.sentinel.model.WanTelemetry
 
 /**
- * Pure, deterministic Network Profile identity, multi-signal fingerprinting & Router scoping helpers (v2.0).
+ * Pure, deterministic Network Profile Auto-Discovery, Weighted Multi-Signal Hardware/ISP Scoring
+ * & Router Scoping Engine (v2.1).
  *
- * Solves real Android 10–16 field edge cases:
- * - Corporate multi-AP roaming (same SSID + same subnet + same gateway, different BSSID) stays in ONE profile.
- * - Switching Wi-Fi SSID, subnet/gateway, Ethernet LAN, or Wi-Fi <-> 4G/5G switches cleanly to its own profile.
- * - When Android hides SSID/BSSID/Gateway MAC (GPS/Location OFF) and two distinct locations share 192.168.1.0/24,
- *   DNS servers + WAN Public IP disambiguate them so old network data NEVER leaks into the new place!
- * - Routers explicitly bound to a NetworkProfile ID NEVER match another profile even on identical 192.168.1.1!
+ * Automatically creates & recalls the exact Network Profile for every physical place WITHOUT manual setup:
+ *  - Layer 2 hardware anchors: Wi-Fi BSSID, Gateway ARP MAC
+ *  - Physical Router/Modem anchors (works on Android 10–16 with GPS OFF!): TLS X.509 Cert SHA-256 thumbprint,
+ *    Modem/Router Model + HTTP Title/Server + SSH Banner + SNMP sysDescr
+ *  - ISP / Network anchors: ISP ASN (AS45899 VNPT / AS18403 FPT / AS7552 Viettel...), WAN Public IP & /16 pool,
+ *    DNS Server signature, Wi-Fi SSID, Subnet CIDR & Gateway IP
+ *  - Hard conflict vetoes guarantee two distinct physical places on 192.168.1.0/24 NEVER merge by accident,
+ *    while returning home tomorrow after a dynamic ISP IP change STILL recalls the exact Home Profile!
  */
 object NetworkContextManager {
 
     const val KEY_CELLULAR = "cellular|mobile"
+    private const val MIN_MATCH_SCORE = 50
 
     fun buildDnsSignature(dnsServers: List<String>): String =
         dnsServers
@@ -32,15 +37,32 @@ object NetworkContextManager {
         val clean = ip.trim()
         if (clean.isBlank()) return false
         if (isValidIpv4(clean)) return !PacketCodec.isPrivateOrLanIp(clean)
-        // Basic IPv6 global unicast check (contains ':' and hex chars only, no spaces/Vietnamese text)
         return clean.contains(":") && clean.length in 6..45 && clean.all { it in "0123456789abcdefABCDEF:" }
+    }
+
+    fun extractWanIpPrefix16(publicIp: String): String {
+        val clean = publicIp.trim()
+        if (!isValidPublicWanIp(clean) || !isValidIpv4(clean)) return ""
+        val parts = clean.split(".")
+        return "${parts[0]}.${parts[1]}.0.0/16"
+    }
+
+    fun normalizeAsn(rawAsn: String): String {
+        val clean = rawAsn.trim().uppercase()
+        if (clean.isBlank() || clean == "—") return ""
+        return Regex("""AS\d+""").find(clean)?.value ?: clean.take(24)
     }
 
     /**
      * Computes a deterministic identity key for the active network.
-     * Passing [publicIp] disambiguates anonymous Wi-Fi networks when Android hides SSID, BSSID, and Gateway MAC.
+     * Incorporates hardware signature & WAN IP whenever Android hides SSID/BSSID/Gateway MAC.
      */
-    fun computeNetworkKey(snapshot: LocalNetworkSnapshot, publicIp: String = ""): String {
+    fun computeNetworkKey(
+        snapshot: LocalNetworkSnapshot,
+        publicIp: String = "",
+        gatewaySig: GatewayHardwareSignature? = null,
+        ispAsn: String = ""
+    ): String {
         if (!snapshot.isConnected) return ""
         val transport = snapshot.transportType.uppercase()
         val ssid = snapshot.wifiSsid.trim().lowercase()
@@ -50,6 +72,9 @@ object NetworkContextManager {
         val gwMac = snapshot.gatewayMac.trim().uppercase()
         val dnsSig = buildDnsSignature(snapshot.dnsServers)
         val validWan = if (isValidPublicWanIp(publicIp)) publicIp.trim() else ""
+        val certfp = gatewaySig?.tlsCertThumbprint.orEmpty().trim().lowercase()
+        val hwSig = gatewaySig?.compositeHardwareId.orEmpty().trim()
+        val asn = normalizeAsn(ispAsn)
 
         return when (transport) {
             "CELLULAR" -> KEY_CELLULAR
@@ -57,21 +82,23 @@ object NetworkContextManager {
                 if (ssid.isNotBlank() && ssid != "<unknown ssid>") {
                     "wifi|$ssid|${cidr.ifBlank { gw }}|$gw"
                 } else {
-                    val anchor = bssid
-                        .ifBlank { gwMac }
-                        .ifBlank { if (validWan.isNotBlank()) "wan=$validWan" else "" }
-                        .ifBlank { if (dnsSig.isNotBlank()) "dns=$dnsSig" else snapshot.interfaceName }
+                    val anchor = certfp.takeIf { it.isNotBlank() }?.let { "tls=$it" }
+                        ?: bssid.takeIf { it.isNotBlank() }
+                        ?: gwMac.takeIf { it.isNotBlank() && it != "00:00:00:00:00:00" }
+                        ?: hwSig.takeIf { it.isNotBlank() }?.let { "hw=${it.take(48)}|$asn" }
+                        ?: validWan.takeIf { it.isNotBlank() }?.let { "wan=$it" }
+                        ?: dnsSig.takeIf { it.isNotBlank() }?.let { "dns=$it" }
+                        ?: snapshot.interfaceName
                     "wifi-anon|$anchor|${cidr.ifBlank { gw }}|$gw"
                 }
             }
-            "ETHERNET" -> "eth|${cidr.ifBlank { gw }}|$gw|$gwMac"
+            "ETHERNET" -> "eth|${cidr.ifBlank { gw }}|$gw|${gwMac.ifBlank { certfp.ifBlank { hwSig.take(32) } }}"
             else -> "${transport.lowercase()}|${cidr.ifBlank { gw }}|$gw"
         }
     }
 
     /**
-     * True when the active Wi-Fi snapshot lacks strong Layer-2 identifiers (SSID, BSSID, Gateway MAC)
-     * because Android Location/SELinux hid them — making WAN Public IP / DNS disambiguation essential.
+     * True when the active Wi-Fi snapshot lacks strong Layer-2 identifiers (SSID, BSSID, Gateway MAC).
      */
     fun isAnonymousWifiSnapshot(snapshot: LocalNetworkSnapshot): Boolean {
         if (!snapshot.isConnected || !snapshot.transportType.equals("WI-FI", ignoreCase = true)) return false
@@ -82,122 +109,166 @@ object NetworkContextManager {
     }
 
     /**
-     * Finds the best existing [NetworkProfile] matching the live connected network.
-     * Returns null when the device is on a brand-new network (so caller creates a fresh clean profile).
+     * Weighted Multi-Signal Profile Matcher:
+     * Scores every candidate [NetworkProfile] across Layer-2 MAC/BSSID, Router TLS Cert SHA-256,
+     * Modem/Router Hardware Signature, Wi-Fi SSID, Subnet/Gateway, DNS, ISP ASN, and WAN IP/Pool.
+     * Applies hard conflict vetoes so two physically different places NEVER collide.
+     * Returns Int.MIN_VALUE on hard conflict veto, otherwise a score >= 0.
      */
-    fun findBestProfileForNetwork(
-        profiles: List<NetworkProfile>,
+    fun scoreProfileMatch(
+        profile: NetworkProfile,
         snapshot: LocalNetworkSnapshot,
-        wanPublicIp: String = ""
-    ): NetworkProfile? {
-        if (!snapshot.isConnected || profiles.isEmpty()) return null
+        wanPublicIp: String = "",
+        ispAsn: String = "",
+        gatewaySig: GatewayHardwareSignature? = null
+    ): Int {
+        if (!snapshot.isConnected || !profile.autoMatched) return Int.MIN_VALUE
         val transport = snapshot.transportType.uppercase()
-        val key = computeNetworkKey(snapshot, wanPublicIp)
-        val keyNoWan = computeNetworkKey(snapshot, "")
+        if (!profile.transportType.equals(transport, ignoreCase = true)) return Int.MIN_VALUE
+
+        if (transport == "CELLULAR") return 100
+
         val ssid = snapshot.wifiSsid.trim()
         val bssid = snapshot.wifiBssid.trim().uppercase()
         val cidr = snapshot.subnetCidr.trim()
         val gw = snapshot.gatewayIp.trim()
-        val gwMac = snapshot.gatewayMac.trim().uppercase()
+        val gwMac = snapshot.gatewayMac.trim().uppercase().takeIf { it != "00:00:00:00:00:00" }.orEmpty()
+        val dnsSig = buildDnsSignature(snapshot.dnsServers)
         val validWan = if (isValidPublicWanIp(wanPublicIp)) wanPublicIp.trim() else ""
+        val wanPrefix = extractWanIpPrefix16(validWan)
+        val normAsn = normalizeAsn(ispAsn)
+        val profAsn = normalizeAsn(profile.ispAsn)
+        val certFp = gatewaySig?.tlsCertThumbprint.orEmpty().trim().lowercase()
+        val profCertFp = profile.gatewayCertThumbprint.trim().lowercase()
+        val hwSig = gatewaySig?.compositeHardwareId.orEmpty().trim()
+        val profHwSig = profile.gatewayHardwareSig.trim()
+        val hwModel = gatewaySig?.modelHint.orEmpty().trim()
+        val profModel = profile.gatewayModel.trim()
 
-        val autoCandidates = profiles.filter { it.autoMatched }
-        if (autoCandidates.isEmpty()) return null
+        // --- HARD CONFLICT VETOES (different physical networks MUST NEVER false-merge!) ---
+        if (ssid.isNotBlank() && !ssid.equals("<unknown ssid>", true) &&
+            profile.ssid.isNotBlank() && !profile.ssid.equals(ssid, ignoreCase = true)
+        ) return Int.MIN_VALUE
 
-        if (transport == "CELLULAR") {
-            return autoCandidates.firstOrNull {
-                it.transportType.equals("CELLULAR", ignoreCase = true) || it.networkKey == KEY_CELLULAR
-            }
+        if (gwMac.isNotBlank() && profile.gatewayMac.isNotBlank() &&
+            !profile.gatewayMac.equals(gwMac, ignoreCase = true)
+        ) return Int.MIN_VALUE
+
+        if (certFp.isNotBlank() && profCertFp.isNotBlank() && certFp != profCertFp) return Int.MIN_VALUE
+
+        if (hwModel.isNotBlank() && profModel.isNotBlank() && !profModel.equals(hwModel, ignoreCase = true)) {
+            return Int.MIN_VALUE
+        }
+        if (hwSig.isNotBlank() && profHwSig.isNotBlank() && hwSig != profHwSig) {
+            return Int.MIN_VALUE
         }
 
-        // 1. Exact key match (respecting WAN IP conflict check for anonymous Wi-Fi!)
-        autoCandidates.firstOrNull { p ->
-            (p.networkKey == key || (validWan.isBlank() && p.networkKey == keyNoWan)) &&
-                !hasConflictingWanOnAnonWifi(p, snapshot, validWan)
-        }?.let { return it }
+        if (normAsn.isNotBlank() && profAsn.isNotBlank() && normAsn != profAsn) return Int.MIN_VALUE
 
-        if (transport == "WI-FI") {
-            // 2. Same real Wi-Fi SSID + same subnet/gateway (multi-AP corporate roaming)
-            if (ssid.isNotBlank() && !ssid.equals("<unknown ssid>", ignoreCase = true)) {
-                autoCandidates.firstOrNull { p ->
-                    p.transportType.equals("WI-FI", ignoreCase = true) &&
-                        p.ssid.equals(ssid, ignoreCase = true) &&
-                        (cidr.isBlank() || p.subnetCidr.isBlank() || p.subnetCidr == cidr) &&
-                        (gw.isBlank() || p.gatewayIp.isBlank() || p.gatewayIp == gw)
-                }?.let { return it }
-            }
-
-            // 3. Exact BSSID match (works even if SSID was hidden on one reading and visible on another)
-            if (bssid.isNotBlank()) {
-                autoCandidates.firstOrNull { p ->
-                    p.bssid.equals(bssid, ignoreCase = true)
-                }?.let { return it }
-            }
-
-            // 4. Exact Gateway MAC + same subnet match
-            if (gwMac.isNotBlank() && gwMac != "00:00:00:00:00:00") {
-                autoCandidates.firstOrNull { p ->
-                    p.gatewayMac.equals(gwMac, ignoreCase = true) &&
-                        (cidr.isBlank() || p.subnetCidr == cidr)
-                }?.let { return it }
-            }
-
-            // 5. Anonymous Wi-Fi matched via WAN Public IP + same subnet/gateway
-            if (validWan.isNotBlank() && isAnonymousWifiSnapshot(snapshot)) {
-                autoCandidates.firstOrNull { p ->
-                    p.transportType.equals("WI-FI", ignoreCase = true) &&
-                        p.lastPublicIp == validWan &&
-                        (cidr.isBlank() || p.subnetCidr == cidr) &&
-                        (gw.isBlank() || p.gatewayIp == gw)
-                }?.let { return it }
-            }
-        } else if (transport == "ETHERNET") {
-            autoCandidates.firstOrNull { p ->
-                p.transportType.equals("ETHERNET", ignoreCase = true) &&
-                    p.subnetCidr == cidr &&
-                    p.gatewayIp == gw &&
-                    (gwMac.isBlank() || p.gatewayMac.isBlank() || p.gatewayMac.equals(gwMac, ignoreCase = true))
-            }?.let { return it }
+        if (cidr.isNotBlank() && profile.subnetCidr.isNotBlank() && profile.subnetCidr != cidr) {
+            return Int.MIN_VALUE
         }
 
-        return null
-    }
+        // Anonymous Wi-Fi with no hardware cert/model/MAC match yet: different WAN IP is a hard conflict!
+        val hasStrongHardwareMatch =
+            (certFp.isNotBlank() && certFp == profCertFp) ||
+                (gwMac.isNotBlank() && gwMac.equals(profile.gatewayMac, ignoreCase = true)) ||
+                (bssid.isNotBlank() && bssid.equals(profile.bssid, ignoreCase = true)) ||
+                (hwSig.isNotBlank() && hwSig == profHwSig)
 
-    private fun hasConflictingWanOnAnonWifi(
-        profile: NetworkProfile,
-        snapshot: LocalNetworkSnapshot,
-        validWan: String
-    ): Boolean {
-        if (!isAnonymousWifiSnapshot(snapshot) || validWan.isBlank()) return false
-        val profileWan = profile.lastPublicIp.trim()
-        return isValidPublicWanIp(profileWan) && profileWan != validWan
+        if (!hasStrongHardwareMatch && isAnonymousWifiSnapshot(snapshot) &&
+            validWan.isNotBlank() && isValidPublicWanIp(profile.lastPublicIp) &&
+            profile.lastPublicIp != validWan
+        ) {
+            return Int.MIN_VALUE
+        }
+
+        // --- POSITIVE WEIGHTED SCORING ---
+        var score = 0
+        if (certFp.isNotBlank() && certFp == profCertFp) score += 95
+        if (bssid.isNotBlank() && bssid.equals(profile.bssid, ignoreCase = true)) score += 90
+        if (gwMac.isNotBlank() && gwMac.equals(profile.gatewayMac, ignoreCase = true)) score += 85
+
+        if (ssid.isNotBlank() && !ssid.equals("<unknown ssid>", true) && profile.ssid.equals(ssid, ignoreCase = true)) {
+            score += 75
+        }
+        if (hwSig.isNotBlank() && hwSig == profHwSig) score += 60
+        else if (hwModel.isNotBlank() && profModel.equals(hwModel, ignoreCase = true)) score += 50
+
+        if (validWan.isNotBlank() && profile.lastPublicIp == validWan) score += 55
+        else if (wanPrefix.isNotBlank() && profile.wanIpPrefix == wanPrefix) score += 20
+
+        if (normAsn.isNotBlank() && normAsn == profAsn) score += 25
+        if (dnsSig.isNotBlank() && profile.dnsSignature == dnsSig) score += 15
+        if (cidr.isNotBlank() && profile.subnetCidr == cidr && gw.isNotBlank() && profile.gatewayIp == gw) {
+            score += 10
+        }
+
+        // Exact key bonus when no conflicts exist
+        val liveKey = computeNetworkKey(snapshot, validWan, gatewaySig, normAsn)
+        if (liveKey.isNotBlank() && profile.networkKey == liveKey) score += 25
+
+        return score
     }
 
     /**
-     * Generates a clean, readable default Vietnamese name for a newly created Network Profile.
+     * Finds the highest-scoring existing [NetworkProfile] matching the live connected network.
+     * Returns null when no profile scores >= MIN_MATCH_SCORE (triggering clean Auto-Profile creation).
      */
-    fun suggestProfileName(snapshot: LocalNetworkSnapshot, wan: WanTelemetry = WanTelemetry()): String {
+    fun findBestProfileForNetwork(
+        profiles: List<NetworkProfile>,
+        snapshot: LocalNetworkSnapshot,
+        wanPublicIp: String = "",
+        ispAsn: String = "",
+        gatewaySig: GatewayHardwareSignature? = null
+    ): NetworkProfile? {
+        if (!snapshot.isConnected || profiles.isEmpty()) return null
+        return profiles
+            .map { p -> p to scoreProfileMatch(p, snapshot, wanPublicIp, ispAsn, gatewaySig) }
+            .filter { (_, score) -> score >= MIN_MATCH_SCORE }
+            .maxByOrNull { (p, score) -> score.toLong() * 10_000_000L + (p.lastActiveAtMs % 10_000_000L) }
+            ?.first
+    }
+
+    /**
+     * Generates a clean, friendly Vietnamese name automatically from observed SSID, Modem/Router Model & ISP.
+     * Examples: "Wi-Fi Home_FPT • MikroTik RB4011", "VNPT iGate GW040 • VNPT", "Mạng Di động 4G/5G".
+     */
+    fun suggestProfileName(
+        snapshot: LocalNetworkSnapshot,
+        wan: WanTelemetry = WanTelemetry(),
+        gatewaySig: GatewayHardwareSignature? = null
+    ): String {
         if (!snapshot.isConnected) return "Hồ sơ Mạng mới"
+        val ispShort = wan.isp.trim()
+            .takeIf { it.isNotBlank() && it != "—" && !it.equals("Offline", true) }
+            ?.split(" ", ",")?.take(2)?.joinToString(" ")?.take(18).orEmpty()
+        val routerLabel = gatewaySig?.friendlyRouterLabel.orEmpty().take(24)
+
         return when (snapshot.transportType.uppercase()) {
-            "CELLULAR" -> "Mạng Di động 4G/5G"
+            "CELLULAR" -> if (ispShort.isNotBlank()) "4G/5G $ispShort" else "Mạng Di động 4G/5G"
             "WI-FI" -> {
-                val ssid = snapshot.wifiSsid.trim()
-                if (ssid.isNotBlank() && !ssid.equals("<unknown ssid>", ignoreCase = true)) {
-                    "Wi-Fi $ssid"
-                } else {
-                    val isp = wan.isp.trim().takeIf { it.isNotBlank() && it != "—" && !it.equals("Offline", true) }
-                    val sub = snapshot.subnetCidr.ifBlank { snapshot.gatewayIp }
-                    when {
-                        isp != null && sub.isNotBlank() -> "Wi-Fi ${isp.take(18)} ($sub)"
-                        isp != null -> "Wi-Fi ${isp.take(22)}"
-                        sub.isNotBlank() -> "Wi-Fi ($sub)"
-                        else -> "Wi-Fi mới"
-                    }
+                val ssid = snapshot.wifiSsid.trim().takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", true) }.orEmpty()
+                val sub = snapshot.subnetCidr.ifBlank { snapshot.gatewayIp }
+                when {
+                    ssid.isNotBlank() && routerLabel.isNotBlank() -> "Wi-Fi $ssid ($routerLabel)"
+                    ssid.isNotBlank() && ispShort.isNotBlank() -> "Wi-Fi $ssid ($ispShort)"
+                    ssid.isNotBlank() -> "Wi-Fi $ssid"
+                    routerLabel.isNotBlank() && ispShort.isNotBlank() -> "$routerLabel • $ispShort"
+                    routerLabel.isNotBlank() -> "Wi-Fi $routerLabel"
+                    ispShort.isNotBlank() && sub.isNotBlank() -> "Wi-Fi $ispShort ($sub)"
+                    ispShort.isNotBlank() -> "Wi-Fi $ispShort"
+                    sub.isNotBlank() -> "Wi-Fi ($sub)"
+                    else -> "Wi-Fi mới"
                 }
             }
             "ETHERNET" -> {
                 val sub = snapshot.subnetCidr.ifBlank { snapshot.gatewayIp }
-                if (sub.isNotBlank()) "LAN Dây ($sub)" else "Mạng LAN Dây"
+                when {
+                    routerLabel.isNotBlank() -> "LAN $routerLabel"
+                    sub.isNotBlank() -> "LAN Dây ($sub)"
+                    else -> "Mạng LAN Dây"
+                }
             }
             else -> {
                 val sub = snapshot.subnetCidr.ifBlank { snapshot.localIp }
@@ -229,10 +300,6 @@ object NetworkContextManager {
         }
     }
 
-    /**
-     * Returns true if switching from [previousKey] to [newKey] represents moving to a genuinely
-     * different network (ignoring initial empty boot and temporary offline transitions).
-     */
     fun isNetworkSwitch(previousKey: String, newKey: String): Boolean {
         if (previousKey.isBlank() || newKey.isBlank()) return false
         return previousKey != newKey
@@ -251,12 +318,10 @@ object NetworkContextManager {
         if (!snapshot.isConnected || routers.isEmpty()) return null
         if (snapshot.transportType.equals("CELLULAR", ignoreCase = true)) return null
 
-        // 0. Strict active profile match first
         if (activeProfileId.isNotBlank()) {
             routers.firstOrNull { it.networkProfileId == activeProfileId }?.let { return it }
         }
 
-        // Exclude routers explicitly bound to another Network Profile
         val eligible = if (activeProfileId.isNotBlank()) {
             routers.filter { it.networkProfileId.isBlank() || it.networkProfileId == activeProfileId }
         } else {
@@ -269,24 +334,18 @@ object NetworkContextManager {
         val localIp = snapshot.localIp.trim()
         val prefix = snapshot.prefixLength.coerceIn(8, 30)
 
-        // 1. Exact Gateway MAC match (strongest hardware proof across same-subnet networks)
         if (gwMac.isNotBlank() && gwMac != "00:00:00:00:00:00") {
             eligible.firstOrNull { it.mac.equals(gwMac, ignoreCase = true) }?.let { return it }
         }
-
-        // 2. Exact Gateway IP match against router URL/host
         if (gwIp.isNotBlank()) {
             eligible.firstOrNull { extractHost(it.urlOrHost).equals(gwIp, ignoreCase = true) }?.let { return it }
         }
-
-        // 3. Same IPv4 LAN subnet CIDR match
         if (localIp.isNotBlank()) {
             eligible.firstOrNull { r ->
                 val host = extractHost(r.urlOrHost)
                 isValidIpv4(host) && isSameSubnet(host, localIp, prefix)
             }?.let { return it }
         }
-
         return null
     }
 

@@ -9,6 +9,7 @@ import com.lanwan.sentinel.engine.dpi.DpiInspector
 import com.lanwan.sentinel.engine.dpi.FirewallDlpEngine
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.dpi.PcapWriter
+import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.DeviceFingerprintEngine
 import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
@@ -31,6 +32,10 @@ import com.lanwan.sentinel.model.AiAuthorityLevel
 import com.lanwan.sentinel.model.AiAutoObserverConfig
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.AiRouterAction
+import com.lanwan.sentinel.model.BottleneckOrigin
+import com.lanwan.sentinel.model.DeepForensicsReport
+import com.lanwan.sentinel.model.GatewayHardwareSignature
+import com.lanwan.sentinel.model.LayerLatencyMetric
 import com.lanwan.sentinel.model.MikroTikRestSnapshot
 import com.lanwan.sentinel.model.NetworkProfile
 import kotlinx.coroutines.runBlocking
@@ -1363,5 +1368,218 @@ class ProtocolAndSecurityEnginesTest {
         assertTrue(aiSnap.contains("Profile='Văn phòng Q1'"))
         assertTrue(aiSnap.contains("[KHỚP MẠNG HIỆN TẠI] Router='Router Văn phòng'"))
         assertTrue(aiSnap.contains("[MẠNG KHÁC - KHÔNG CHẠY TỰ ĐỘNG] Router='Router Nhà'"))
+    }
+
+    @Test
+    fun v21HardwareModemProfileAutoRecallAndDeepForensicsBottleneckClassification() {
+        // 1. Router/Modem Brand & Model inference across Vietnam ISP ONTs & Enterprise Routers
+        val (vnptVendor, vnptModel) = DeepNetworkForensicsEngine.inferRouterBrandAndModel(
+            httpTitle = "VNPT iGate GW040-H",
+            httpServer = "Boa/0.94",
+            authRealm = "",
+            tlsCn = "",
+            tlsOrg = "",
+            sshBanner = "",
+            snmpDescr = "",
+            openPorts = listOf(80, 7547)
+        )
+        assertEquals("VNPT Technology", vnptVendor)
+        assertTrue(vnptModel.contains("GW040-H"))
+
+        val (mkVendor, mkModel) = DeepNetworkForensicsEngine.inferRouterBrandAndModel(
+            httpTitle = "RouterOS router configuration page",
+            httpServer = "MikroTik-HttpBox",
+            authRealm = "",
+            tlsCn = "",
+            tlsOrg = "",
+            sshBanner = "SSH-2.0-ROSSSH",
+            snmpDescr = "RouterOS RB4011iGS+",
+            openPorts = listOf(22, 80, 443, 8291)
+        )
+        assertEquals("MikroTik", mkVendor)
+        assertTrue(mkModel.contains("RB4011iGS+"))
+
+        // 2. Weighted Auto-Profile Recall: returning Home after VNPT rotates dynamic WAN IP STILL recalls Home Profile!
+        val anon192 = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "WI-FI",
+            interfaceName = "wlan0",
+            wifiSsid = "",
+            wifiBssid = "",
+            localIp = "192.168.1.35",
+            prefixLength = 24,
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1",
+            gatewayMac = "",
+            dnsServers = listOf("192.168.1.1")
+        )
+        val homeGwSig = GatewayHardwareSignature(
+            gatewayIp = "192.168.1.1",
+            vendor = vnptVendor,
+            modelHint = vnptModel,
+            httpTitle = "VNPT iGate GW040-H",
+            tlsCertThumbprint = "aa11bb22cc33dd44ee55ff6677889900"
+        )
+        val officeGwSig = GatewayHardwareSignature(
+            gatewayIp = "192.168.1.1",
+            vendor = mkVendor,
+            modelHint = mkModel,
+            httpTitle = "RouterOS router configuration page",
+            tlsCertThumbprint = "99887766554433221100ffeeddccbbaa"
+        )
+        val homeProf = NetworkProfile(
+            id = "prof-home",
+            name = "Nhà riêng (VNPT)",
+            transportType = "WI-FI",
+            networkKey = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(anon192, "113.161.10.5", homeGwSig, "AS45899"),
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1",
+            lastPublicIp = "113.161.10.5",
+            wanIpPrefix = "113.161.0.0/16",
+            ispName = "VNPT",
+            ispAsn = "AS45899",
+            gatewayVendor = homeGwSig.vendor,
+            gatewayModel = homeGwSig.modelHint,
+            gatewayHardwareSig = homeGwSig.compositeHardwareId,
+            gatewayCertThumbprint = homeGwSig.tlsCertThumbprint
+        )
+
+        // Same house tomorrow with NEW dynamic VNPT IP 113.161.88.77 -> MUST recall Home Profile!
+        val recalled = com.lanwan.sentinel.engine.lan.NetworkContextManager.findBestProfileForNetwork(
+            profiles = listOf(homeProf),
+            snapshot = anon192,
+            wanPublicIp = "113.161.88.77",
+            ispAsn = "AS45899",
+            gatewaySig = homeGwSig
+        )
+        assertEquals("prof-home", recalled?.id)
+
+        // Different office on identical 192.168.1.0/24 (MikroTik + Viettel AS7552) -> MUST VETO (return null to auto-create!)
+        val officeMatch = com.lanwan.sentinel.engine.lan.NetworkContextManager.findBestProfileForNetwork(
+            profiles = listOf(homeProf),
+            snapshot = anon192,
+            wanPublicIp = "27.72.10.5",
+            ispAsn = "AS7552",
+            gatewaySig = officeGwSig
+        )
+        assertNull("Different router hardware / ISP ASN on same 192.168.1.0/24 must VETO Home profile", officeMatch)
+
+        val suggestedOfficeName = com.lanwan.sentinel.engine.lan.NetworkContextManager.suggestProfileName(
+            anon192,
+            WanTelemetry(publicIp = "27.72.10.5", isp = "Viettel Group"),
+            officeGwSig
+        )
+        assertTrue(suggestedOfficeName.contains("RB4011iGS+"))
+        assertTrue(suggestedOfficeName.contains("Viettel"))
+
+        // 3. Multi-Layer Bottleneck Attribution (Wi-Fi vs ISP vs DNS vs Offline vs Healthy)
+        val gwGood = LayerLatencyMetric("GW", "192.168.1.1", sent = 5, lost = 0, avgMs = 3.0, minMs = 2, maxMs = 4, jitterMs = 1.0)
+        val gwBad = LayerLatencyMetric("GW", "192.168.1.1", sent = 5, lost = 1, avgMs = 52.0, minMs = 12, maxMs = 95, jitterMs = 28.0)
+        val wanGood = LayerLatencyMetric("CF", "1.1.1.1", sent = 5, lost = 0, avgMs = 18.0, minMs = 15, maxMs = 21, jitterMs = 2.0)
+        val wanBad = LayerLatencyMetric("CF", "1.1.1.1", sent = 5, lost = 1, avgMs = 135.0, minMs = 90, maxMs = 210, jitterMs = 42.0)
+        val wanDead = LayerLatencyMetric("CF", "1.1.1.1", sent = 5, lost = 5, avgMs = -1.0)
+
+        assertEquals(
+            BottleneckOrigin.WIFI_LOCAL_BOTTLENECK,
+            DeepNetworkForensicsEngine.classifyBottleneck(false, gwBad, wanBad, wanBad, 25, 20, false).first
+        )
+        assertEquals(
+            BottleneckOrigin.ISP_WAN_BOTTLENECK,
+            DeepNetworkForensicsEngine.classifyBottleneck(false, gwGood, wanBad, wanBad, 25, 20, false).first
+        )
+        assertEquals(
+            BottleneckOrigin.DNS_BOTTLENECK,
+            DeepNetworkForensicsEngine.classifyBottleneck(false, gwGood, wanGood, wanGood, 360, 22, false).first
+        )
+        assertEquals(
+            BottleneckOrigin.DNS_BOTTLENECK,
+            DeepNetworkForensicsEngine.classifyBottleneck(false, gwGood, wanGood, wanGood, 20, 20, true).first
+        )
+        assertEquals(
+            BottleneckOrigin.WAN_OFFLINE,
+            DeepNetworkForensicsEngine.classifyBottleneck(false, gwGood, wanDead, wanDead, -1, -1, false).first
+        )
+        assertEquals(
+            BottleneckOrigin.HEALTHY,
+            DeepNetworkForensicsEngine.classifyBottleneck(false, gwGood, wanGood, wanGood, 28, 20, false).first
+        )
+
+        // 4. Double NAT & CGNAT Hop Forensics
+        val doubleNatHops = listOf(
+            WanMonitorEngine.TracerouteHop(1, "192.168.1.1", 2, false),
+            WanMonitorEngine.TracerouteHop(2, "192.168.0.1", 5, false),
+            WanMonitorEngine.TracerouteHop(3, "113.161.1.1", 12, false)
+        )
+        val (isDoubleNat, isCgnat1, _) = DeepNetworkForensicsEngine.classifyNatPath(doubleNatHops)
+        assertTrue(isDoubleNat)
+        assertFalse(isCgnat1)
+
+        val cgnatHops = listOf(
+            WanMonitorEngine.TracerouteHop(1, "192.168.1.1", 2, false),
+            WanMonitorEngine.TracerouteHop(2, "100.64.25.1", 8, false),
+            WanMonitorEngine.TracerouteHop(3, "1.1.1.1", 18, true)
+        )
+        val (isDoubleNat2, isCgnat2, _) = DeepNetworkForensicsEngine.classifyNatPath(cgnatHops)
+        assertFalse(isDoubleNat2)
+        assertTrue(isCgnat2)
+
+        // 5. Forensics integrated into Local Fallback Report, AI Snapshot & Pass-1 Deep Dossier preservation
+        val sampleForensics = DeepForensicsReport(
+            gatewaySig = homeGwSig.copy(openMgmtPorts = listOf(23, 80, 7547), tr069Exposed = true),
+            gatewayLatency = gwGood,
+            cloudflareLatency = wanGood,
+            bottleneckOrigin = BottleneckOrigin.DNS_BOTTLENECK,
+            bottleneckExplanationVi = "DNS nội bộ chậm 360ms so với 1.1.1.1 chỉ 22ms",
+            doubleNatDetected = true,
+            natPathSummary = "Double NAT qua 2 lớp router nội bộ",
+            hiddenFaults = listOf("DNS chậm 360ms", "Double NAT"),
+            forensicSummaryLines = listOf("Kết luận khoanh vùng nút cổ chai: Máy chủ DNS chậm / lỗi")
+        )
+        val localRep = AiUserReportParser.buildLocalFallbackUserReport(
+            userRequest = "Sao mạng chậm?",
+            localNet = anon192,
+            wan = WanTelemetry(publicIp = "113.161.88.77", isp = "VNPT"),
+            devices = emptyList(),
+            wifiScan = WifiScanSnapshot(),
+            correlation = CorrelationReport(),
+            forensics = sampleForensics
+        )
+        assertTrue(localRep.foundIssues.any { it.title.contains("DNS") })
+        assertTrue(localRep.foundIssues.any { it.title.contains("Double NAT") })
+        assertTrue(localRep.foundIssues.any { it.title.contains("cổng điều khiển") })
+
+        val aiSnapWithForensics = AiNetworkAnalyzer.buildRedactedSnapshot(
+            siteName = "",
+            localNet = anon192,
+            wan = WanTelemetry(publicIp = "113.161.88.77", isp = "VNPT", asn = "AS45899"),
+            wifiScan = WifiScanSnapshot(),
+            roamingHistory = emptyList(),
+            correlation = CorrelationReport(),
+            devices = emptyList(),
+            alerts = emptyList(),
+            dlpStats = emptyList(),
+            recentRiskyPackets = emptyList(),
+            pingTargets = emptyList(),
+            mikrotikRest = null,
+            mikrotikBinary = null,
+            forensics = sampleForensics
+        )
+        assertTrue(aiSnapWithForensics.contains("[ĐIỀU TRA PHẦN CHÌM — DEEP FORENSICS"))
+        assertTrue(aiSnapWithForensics.contains("VNPT iGate GW040-H"))
+
+        val parsedTwoPass = AiUserReportParser.parseFinalUserReport(
+            aiText = "[STATUS:CAN_CHU_Y]\n[HEADLINE:DNS đang chậm làm mở web lâu]\n[SUMMARY:Wi-Fi và đường truyền vẫn tốt nhưng DNS phản hồi chậm.]",
+            userRequest = "Sao chậm?",
+            modelUsed = "gpt-4o",
+            autoFixedItems = emptyList(),
+            pendingActions = emptyList(),
+            pendingRules = emptyList(),
+            devicesChecked = 5,
+            wifiApsChecked = 6,
+            deepDossier = "Tầng 1: Gateway 3ms, WAN 18ms. Tầng 3: DNS 360ms -> nút cổ chai tại DNS.",
+            forensics = sampleForensics
+        )
+        assertTrue(parsedTwoPass.technicalReport.contains("Hồ sơ Điều tra Phần chìm"))
+        assertTrue(parsedTwoPass.technicalReport.contains("DNS 360ms"))
     }
 }

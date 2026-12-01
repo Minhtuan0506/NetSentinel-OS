@@ -515,7 +515,7 @@ private fun SimpleAiAutopilotContent(
                     showTechDetails = showTechDetails,
                     onToggleTechDetails = { showTechDetails = !showTechDetails },
                     onApproveAction = { act ->
-                        val run = { vm.executeAiRouterAction(act, routers.firstOrNull()?.id) }
+                        val run = { vm.executeAiRouterAction(act) }
                         if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
                             onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
                         } else {

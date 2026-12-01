@@ -740,11 +740,103 @@ data class NetworkWorkspaceSnapshot(
     val lastFinalUserReport: AiFinalUserReport? = null
 )
 
+@Serializable
+enum class AppExperienceMode(val labelVi: String, val subtitleVi: String) {
+    SIMPLE("Phổ thông", "Đơn giản, dễ hiểu, không thuật ngữ kỹ thuật — AI tự làm hết"),
+    IT_PRO("Kỹ sư IT", "Đầy đủ 5 tab NOC/SOC, DPI Firewall, RouterOS/SSH/SNMP & Công cụ mạng")
+}
+
+@Serializable
+data class GatewayHardwareSignature(
+    val gatewayIp: String = "",
+    val vendor: String = "",
+    val modelHint: String = "",
+    val httpTitle: String = "",
+    val httpServer: String = "",
+    val tlsCertThumbprint: String = "",
+    val tlsSubjectCn: String = "",
+    val tlsSelfSigned: Boolean = false,
+    val sshBanner: String = "",
+    val snmpSysDescr: String = "",
+    val openMgmtPorts: List<Int> = emptyList(),
+    val tr069Exposed: Boolean = false,
+    val httpCleartextBasicAuth: Boolean = false,
+    val upnpExposed: Boolean = false,
+    val probedAtMs: Long = 0L
+) {
+    val compositeHardwareId: String
+        get() = listOf(vendor, modelHint, httpTitle, httpServer, sshBanner, snmpSysDescr)
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .joinToString("|")
+            .take(180)
+
+    val friendlyRouterLabel: String
+        get() = modelHint.ifBlank {
+            when {
+                vendor.isNotBlank() && httpTitle.isNotBlank() -> "$vendor (${httpTitle.take(22)})"
+                vendor.isNotBlank() -> vendor
+                httpTitle.isNotBlank() -> httpTitle.take(26)
+                else -> ""
+            }
+        }
+}
+
+@Serializable
+enum class BottleneckOrigin(val labelVi: String, val plainUserVi: String) {
+    HEALTHY("Đường truyền ổn định", "Wi-Fi và đường truyền nhà mạng đều đang ổn định"),
+    WIFI_LOCAL_BOTTLENECK("Nghẽn Wi-Fi / LAN nội bộ", "Mạng chậm do sóng Wi-Fi hoặc cục phát trong nhà bị nhiễu/quá tải"),
+    ISP_WAN_BOTTLENECK("Nghẽn đường truyền nhà mạng (ISP)", "Wi-Fi trong nhà tốt nhưng đường truyền ra ngoài của nhà mạng đang chậm hoặc mất gói"),
+    DNS_BOTTLENECK("Máy chủ DNS chậm / lỗi", "Đường truyền nhanh nhưng khâu tra địa chỉ web (DNS) bị chậm hoặc gặp trục trặc"),
+    WAN_OFFLINE("Mất kết nối Internet", "Đã nối vào cục phát Wi-Fi nhưng không có tín hiệu Internet ra ngoài")
+}
+
+@Serializable
+data class LayerLatencyMetric(
+    val label: String,
+    val host: String,
+    val sent: Int = 0,
+    val lost: Int = 0,
+    val avgMs: Double = -1.0,
+    val minMs: Long = -1L,
+    val maxMs: Long = -1L,
+    val jitterMs: Double = 0.0
+) {
+    val lossPercent: Double
+        get() = if (sent <= 0) 0.0 else (lost.toDouble() / sent.toDouble()) * 100.0
+}
+
+@Serializable
+data class DeepForensicsReport(
+    val capturedAtMs: Long = System.currentTimeMillis(),
+    val gatewaySig: GatewayHardwareSignature = GatewayHardwareSignature(),
+    val gatewayLatency: LayerLatencyMetric = LayerLatencyMetric("Cục phát Wi-Fi", ""),
+    val ispDnsLatency: LayerLatencyMetric = LayerLatencyMetric("DNS Nhà mạng", ""),
+    val cloudflareLatency: LayerLatencyMetric = LayerLatencyMetric("Internet 1.1.1.1", "1.1.1.1"),
+    val googleLatency: LayerLatencyMetric = LayerLatencyMetric("Internet 8.8.8.8", "8.8.8.8"),
+    val bottleneckOrigin: BottleneckOrigin = BottleneckOrigin.HEALTHY,
+    val bottleneckExplanationVi: String = "",
+    val localDnsLookupMs: Long = -1L,
+    val cloudflareDnsLookupMs: Long = -1L,
+    val dnsHijackSuspected: Boolean = false,
+    val dnsHijackDetail: String = "",
+    val doubleNatDetected: Boolean = false,
+    val cgnatDetected: Boolean = false,
+    val natPathSummary: String = "",
+    val captivePortalDetected: Boolean = false,
+    val httpsHandshakeMs: Long = -1L,
+    val wifiCongestionScore: Int = 0, // 0..100 (higher = more congested)
+    val wifiInterferenceSummary: String = "",
+    val deepAuditedHostsCount: Int = 0,
+    val hiddenFaults: List<String> = emptyList(),
+    val forensicSummaryLines: List<String> = emptyList()
+)
+
 /**
- * First-class isolated Network Profile (v2.0).
- * Every physical network (Home, Office, Warehouse, Cafe, 4G/5G...) gets its own completely
- * separated workspace: devices, alerts, gateway MAC baseline, AI chat history, AI reports,
- * router execution logs, config backups, bookmarks, local LAN firewall rules & custom SLA targets.
+ * First-class isolated Network Profile (v2.1).
+ * Auto-created & auto-recalled via multi-signal hardware/modem/ISP fingerprinting
+ * (Wi-Fi SSID/BSSID, Gateway MAC, Router TLS Cert SHA-256, Modem Model/Title/SSH, ISP ASN, DNS & WAN IP).
  */
 @Serializable
 data class NetworkProfile(
@@ -759,7 +851,13 @@ data class NetworkProfile(
     val gatewayMac: String = "",
     val dnsSignature: String = "",
     val lastPublicIp: String = "",
+    val wanIpPrefix: String = "",
     val ispName: String = "",
+    val ispAsn: String = "",
+    val gatewayVendor: String = "",
+    val gatewayModel: String = "",
+    val gatewayHardwareSig: String = "",
+    val gatewayCertThumbprint: String = "",
     val autoMatched: Boolean = true,
     val createdAtMs: Long = System.currentTimeMillis(),
     val lastActiveAtMs: Long = System.currentTimeMillis(),
@@ -770,6 +868,7 @@ data class NetworkProfile(
     val aiMessages: List<AiMessage> = emptyList(),
     val aiExecutiveVerdict: AiExecutiveVerdict? = null,
     val lastFinalUserReport: AiFinalUserReport? = null,
+    val lastForensicsReport: DeepForensicsReport? = null,
     val routerExecLogs: List<RouterExecutionLog> = emptyList(),
     val configBackups: List<ConfigBackupRecord> = emptyList(),
     val customBookmarks: List<String> = emptyList(),

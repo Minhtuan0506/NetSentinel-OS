@@ -63,7 +63,9 @@ object AiUserReportParser {
         pendingRules: List<AiSuggestedRule>,
         devicesChecked: Int,
         wifiApsChecked: Int,
-        fallbackStatus: SimpleHealthStatus = SimpleHealthStatus.AN_TOAN
+        fallbackStatus: SimpleHealthStatus = SimpleHealthStatus.AN_TOAN,
+        deepDossier: String = "",
+        forensics: DeepForensicsReport? = null
     ): AiFinalUserReport {
         val statusTag = Regex("""\[STATUS:(AN_TOAN|CAN_CHU_Y|NGUY_HIEM)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.uppercase()
@@ -111,7 +113,7 @@ object AiUserReportParser {
             .toList()
 
         val cleanTech = stripAllControlTags(aiText)
-        val finalTechnicalReport = cleanTech.ifBlank {
+        val baseTech = cleanTech.ifBlank {
             buildString {
                 appendLine("### Chi tiết tổng hợp kỹ thuật ($modelUsed)")
                 appendLine("- Trạng thái: **${status.labelVi}**")
@@ -130,6 +132,21 @@ object AiUserReportParser {
                 }
             }.trim()
         }
+        val finalTechnicalReport = buildString {
+            if (deepDossier.isNotBlank()) {
+                appendLine("### Hồ sơ Điều tra Phần chìm (Vòng 1 — 6 tầng)")
+                appendLine(stripAllControlTags(deepDossier))
+            }
+            if (forensics != null && forensics.forensicSummaryLines.isNotEmpty()) {
+                if (isNotEmpty()) appendLine()
+                appendLine("### Số liệu đo thực tế đa tầng")
+                forensics.forensicSummaryLines.forEach { appendLine("- $it") }
+            }
+            if (baseTech.isNotBlank() && deepDossier.isBlank()) {
+                if (isNotEmpty()) appendLine()
+                append(baseTech)
+            }
+        }.trim()
 
         return AiFinalUserReport(
             generatedAtMs = System.currentTimeMillis(),
@@ -159,10 +176,65 @@ object AiUserReportParser {
         wan: WanTelemetry,
         devices: List<NetworkDevice>,
         wifiScan: WifiScanSnapshot,
-        correlation: CorrelationReport
+        correlation: CorrelationReport,
+        forensics: DeepForensicsReport? = null
     ): AiFinalUserReport {
         val issues = mutableListOf<SimpleIssueItem>()
+        if (forensics != null) {
+            when (forensics.bottleneckOrigin) {
+                BottleneckOrigin.WAN_OFFLINE -> issues += SimpleIssueItem(
+                    title = "Mất tín hiệu Internet từ nhà mạng",
+                    severity = AlertSeverity.CRITICAL,
+                    explanation = forensics.bottleneckExplanationVi,
+                    howToFix = "1) Kiểm tra đèn PON/LOS trên modem cáp quang (nếu đèn đỏ là đứt/lỏng dây quang). 2) Tắt nguồn modem 30 giây rồi bật lại. 3) Gọi tổng đài nhà mạng kiểm tra đường dây."
+                )
+                BottleneckOrigin.WIFI_LOCAL_BOTTLENECK -> issues += SimpleIssueItem(
+                    title = "Sóng Wi-Fi / cục phát trong nhà bị nghẽn",
+                    severity = AlertSeverity.HIGH,
+                    explanation = forensics.bottleneckExplanationVi,
+                    howToFix = "1) Đổi kênh Wi-Fi sang kênh ${wifiScan.recommended24Channel} (2.4GHz) hoặc ưu tiên dùng sóng 5GHz. 2) Đặt cục phát ở chỗ thoáng, tránh sát tường dày/lò vi sóng và khởi động lại cục phát."
+                )
+                BottleneckOrigin.ISP_WAN_BOTTLENECK -> issues += SimpleIssueItem(
+                    title = "Đường truyền ra ngoài của nhà mạng bị chậm",
+                    severity = AlertSeverity.HIGH,
+                    explanation = forensics.bottleneckExplanationVi,
+                    howToFix = "Wi-Fi trong nhà vẫn tốt. Kiểm tra xem có máy nào đang tải nặng không; nếu không, hãy liên hệ nhà mạng (${wan.isp}) để kiểm tra suy hao quang hoặc định tuyến."
+                )
+                BottleneckOrigin.DNS_BOTTLENECK -> issues += SimpleIssueItem(
+                    title = "Hệ thống tra địa chỉ web (DNS) đang chậm hoặc bất thường",
+                    severity = AlertSeverity.HIGH,
+                    explanation = forensics.bottleneckExplanationVi,
+                    howToFix = "Đổi máy chủ DNS trên cục phát Wi-Fi sang 1.1.1.1 và 8.8.8.8 để mở trang web và ứng dụng nhanh, ổn định hơn."
+                )
+                BottleneckOrigin.HEALTHY -> Unit
+            }
+            if (forensics.doubleNatDetected) {
+                issues += SimpleIssueItem(
+                    title = "Mạng đang bị nối chồng 2 cục phát (Double NAT)",
+                    severity = AlertSeverity.WARNING,
+                    explanation = "Hai cục phát đều tự cấp mạng riêng (${forensics.natPathSummary}), dễ làm gọi video/chơi game chập chờn hoặc khó xem Camera từ xa.",
+                    howToFix = "Chuyển cục phát phụ sang chế độ Access Point (AP Mode) hoặc nhờ nhà mạng bật Bridge trên modem chính."
+                )
+            }
+            if (forensics.dnsHijackSuspected) {
+                issues += SimpleIssueItem(
+                    title = "Phát hiện can thiệp chuyển hướng địa chỉ mạng (DNS)",
+                    severity = AlertSeverity.CRITICAL,
+                    explanation = forensics.dnsHijackDetail,
+                    howToFix = "Đổi ngay DNS trên Router/Modem về 1.1.1.1 và 8.8.8.8 và đổi mật khẩu quản trị cục phát Wi-Fi."
+                )
+            }
+            if (23 in forensics.gatewaySig.openMgmtPorts || forensics.gatewaySig.httpCleartextBasicAuth || forensics.gatewaySig.snmpSysDescr.isNotBlank()) {
+                issues += SimpleIssueItem(
+                    title = "Cục phát ${forensics.gatewaySig.friendlyRouterLabel.ifBlank { "Wi-Fi" }} đang mở cổng điều khiển kém an toàn",
+                    severity = AlertSeverity.HIGH,
+                    explanation = "Cục phát vẫn bật dịch vụ quản trị cũ không mã hóa, kẻ xấu trong mạng có thể dò mật khẩu điều khiển.",
+                    howToFix = "Mở trang quản trị cục phát (hoặc để AI tự tắt), tắt Telnet/FTP/SNMP mặc định và đổi mật khẩu quản trị mạnh."
+                )
+            }
+        }
         for (f in correlation.findings.take(6)) {
+            if (issues.size >= 7) break
             issues += SimpleIssueItem(
                 title = f.title,
                 severity = f.severity,
@@ -179,25 +251,32 @@ object AiUserReportParser {
         val headline = when (status) {
             SimpleHealthStatus.NGUY_HIEM -> "Phát hiện ${issues.size} vấn đề nghiêm trọng cần xử lý ngay"
             SimpleHealthStatus.CAN_CHU_Y -> "Tìm thấy ${issues.size} điểm cần chỉnh trong mạng ($online thiết bị)"
-            SimpleHealthStatus.AN_TOAN -> "Mạng đang hoạt động ổn định ($online thiết bị đang kết nối)"
+            SimpleHealthStatus.AN_TOAN -> "Mạng đang khỏe và ổn định ($online thiết bị đang dùng)"
         }
         val summary = buildString {
             if (!localNet.isConnected) {
                 append("Điện thoại chưa kết nối Wi-Fi hoặc mạng nội bộ. Hãy bật Wi-Fi để kiểm tra.")
             } else {
-                append("Đã tự động quét $online thiết bị đang dùng mạng, ${wifiScan.accessPoints.size} điểm phát Wi-Fi và đường truyền Internet (${wan.isp}). ")
+                append("Đã kiểm tra sâu $online thiết bị đang kết nối, ${wifiScan.accessPoints.size} sóng Wi-Fi xung quanh và đường truyền nhà mạng (${wan.isp}). ")
+                if (forensics != null) {
+                    append("${forensics.bottleneckOrigin.plainUserVi}. ")
+                }
                 if (issues.isEmpty()) {
-                    append("Chưa phát hiện thiết bị lạ hay lỗi bảo mật rõ ràng nào.")
+                    append("Chưa phát hiện thiết bị lạ hay lỗi ẩn nào.")
                 } else {
-                    append("Có ${issues.size} vấn đề được phát hiện bên dưới kèm hướng dẫn cách xử lý.")
+                    append("Xem chi tiết ${issues.size} vấn đề và cách xử lý đơn giản bên dưới.")
                 }
             }
         }
         val advice = listOfNotNull(
-            "Vào mục Cài đặt nhập API Key AI (URL sẵn https://9r.nobihome.vn/v1) để AI phân tích sâu hơn và tự động sửa lỗi trên Router.",
-            if (wifiScan.accessPoints.isNotEmpty()) "Nếu Wi-Fi hay lag, hãy chỉnh kênh 2.4GHz sang kênh ${wifiScan.recommended24Channel} và 5GHz sang kênh ${wifiScan.recommended5Channel}." else null,
-            "Đặt mật khẩu mạnh cho Wi-Fi và tách Camera ra mạng riêng để tránh lộ hình ảnh."
+            "Vào Cài đặt nhập Khóa AI để AI phân tích sâu 2 vòng và tự xử lý trực tiếp lỗi trên cục phát giúp bạn.",
+            if (wifiScan.accessPoints.isNotEmpty()) "Nếu Wi-Fi hay giật, hãy đặt kênh 2.4GHz sang kênh ${wifiScan.recommended24Channel} và ưu tiên kết nối băng tần 5GHz." else null,
+            "Đổi mật khẩu Wi-Fi mạnh và đánh dấu các máy quen thuộc trong mục Thiết bị để dễ phát hiện máy dùng chùa."
         )
+        val techLines = buildString {
+            appendLine("Báo cáo điều tra cục bộ (chưa cài Khóa AI). Điểm sức khỏe: ${correlation.healthScore}/100 • Gateway: ${localNet.gatewayIp} • Public IP: ${wan.publicIp}.")
+            forensics?.forensicSummaryLines?.forEach { appendLine("- $it") }
+        }.trim()
         return AiFinalUserReport(
             generatedAtMs = System.currentTimeMillis(),
             userRequest = userRequest.ifBlank { "Kiểm tra toàn bộ mạng" },
@@ -209,8 +288,8 @@ object AiUserReportParser {
             bestAdvice = advice,
             pendingActions = emptyList(),
             pendingRules = emptyList(),
-            technicalReport = "Báo cáo tự động cục bộ (chưa cài API Key AI). Điểm sức khỏe: ${correlation.healthScore}/100 • Gateway: ${localNet.gatewayIp} • Public IP: ${wan.publicIp}.",
-            modelUsed = "Kiểm tra tự động trên máy",
+            technicalReport = techLines,
+            modelUsed = "Điều tra sâu trên máy",
             devicesChecked = devices.size,
             wifiApsChecked = wifiScan.accessPoints.size
         )

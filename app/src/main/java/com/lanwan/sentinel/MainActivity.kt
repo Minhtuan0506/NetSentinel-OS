@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -17,19 +18,27 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.lanwan.sentinel.model.AppExperienceMode
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.HyperCapsuleBottomBar
 import com.lanwan.sentinel.ui.components.HyperIslandHeader
@@ -130,11 +139,15 @@ private fun NetSentinelRoot(
     val collectorRunning by vm.repo.collectorRunning.collectAsState()
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
     val darkTheme by vm.repo.darkTheme.collectAsState()
+    val appMode by vm.repo.appMode.collectAsState()
+    val devices by vm.repo.devices.collectAsState()
     val trafficHistory by vm.repo.trafficHistory.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
 
     var currentTab by remember { mutableStateOf(MainNavTab.AI_SOC) }
+    var consumerTab by remember { mutableStateOf(ConsumerNavTab.HOME) }
+    var showConsumerBrowser by remember { mutableStateOf(false) }
     var aiModeTab by remember { mutableIntStateOf(0) }
     var selectedDeviceIp by remember { mutableStateOf<String?>(null) }
 
@@ -256,6 +269,7 @@ private fun NetSentinelRoot(
 
     val latestSample = trafficHistory.lastOrNull()
     val unackedAlerts = alerts.count { !it.acknowledged }
+    val unknownOnlineCount = devices.count { it.isOnline && !it.isTrusted }
 
     Scaffold(
         containerColor = p.background,
@@ -274,81 +288,161 @@ private fun NetSentinelRoot(
                 .background(p.background)
                 .padding(top = innerPadding.calculateTopPadding())
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                HyperIslandHeader(
-                    title = when (currentTab) {
-                        MainNavTab.AI_SOC -> "NetSentinel AI"
-                        MainNavTab.BROWSER -> "Trình duyệt Quản trị AI"
-                        MainNavTab.DEVICES -> "Thiết bị & Router"
-                        MainNavTab.DASHBOARD -> "Giám sát & Bảo vệ"
-                        MainNavTab.WAN_TOOLS -> "Tùy chỉnh & Công cụ"
-                    },
-                    subtitle = when (currentTab) {
-                        MainNavTab.AI_SOC -> "AI toàn quyền tự kiểm tra, cấu hình & xử lý mạng"
-                        MainNavTab.BROWSER -> "Cấu hình Router • Modem • Camera với Trợ lý AI"
-                        MainNavTab.DEVICES -> "Thiết bị LAN • Router Vault • Sóng Wi-Fi"
-                        MainNavTab.DASHBOARD -> "Tổng quan NOC • Gói tin DPI • Tường lửa & IDS"
-                        MainNavTab.WAN_TOOLS -> "Tùy chỉnh AI • Model • OTA • WAN • Công cụ IT"
-                    },
-                    vpnActive = vpnRunning,
-                    collectorActive = collectorRunning,
-                    aiAutoActive = aiAutoObserver.enabled,
-                    rxBytesSec = latestSample?.rxBytesPerSec ?: 0L,
-                    txBytesSec = latestSample?.txBytesPerSec ?: 0L,
-                    darkTheme = darkTheme,
-                    onToggleTheme = { vm.repo.toggleDarkTheme() }
-                )
-
-                NetworkProfileStrip(vm = vm)
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    when (currentTab) {
-                        MainNavTab.AI_SOC -> AiSimpleAssistantScreen(
-                            vm = vm,
-                            selectedModeTab = aiModeTab,
-                            onSelectModeTab = { aiModeTab = it },
-                            onRequestBiometricGate = onRequestBiometric,
-                            onInstallApk = { apk -> installDownloadedApk(apk) },
-                            onOpenSettingsTab = { currentTab = MainNavTab.WAN_TOOLS },
-                            onOpenBrowserTab = { currentTab = MainNavTab.BROWSER }
-                        )
-                        MainNavTab.BROWSER -> AdminBrowserScreen(
-                            vm = vm,
-                            onRequestBiometricGate = onRequestBiometric
-                        )
-                        MainNavTab.DEVICES -> DevicesScreen(
-                            vm = vm,
-                            onSelectDevice = { ip -> selectedDeviceIp = ip }
-                        )
-                        MainNavTab.DASHBOARD -> MonitorCenterContainer(
-                            vm = vm,
-                            onToggleVpnRequest = { toggleVpnWithConsent() },
-                            onShareFile = { shareExportFile(it) },
-                            onNavigateTab = { currentTab = it },
-                            onSelectDevice = { ip -> selectedDeviceIp = ip },
-                            onInstallApk = { apk -> installDownloadedApk(apk) },
-                            onAnalyzeAlertWithAi = { alert ->
-                                vm.analyzeSpecificAlertWithAi(alert)
-                                aiModeTab = 1
-                                currentTab = MainNavTab.AI_SOC
+            if (appMode == AppExperienceMode.SIMPLE) {
+                BackHandler(enabled = showConsumerBrowser) {
+                    showConsumerBrowser = false
+                }
+                if (showConsumerBrowser) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(onClick = { showConsumerBrowser = false }) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Quay lại", tint = p.textPrimary)
                             }
+                            Text(
+                                text = "Trang cài đặt Modem / Wi-Fi (Trợ lý AI)",
+                                color = p.textPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            AdminBrowserScreen(
+                                vm = vm,
+                                onRequestBiometricGate = onRequestBiometric
+                            )
+                        }
+                    }
+                } else {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        ConsumerTopHeader(
+                            darkTheme = darkTheme,
+                            onToggleTheme = { vm.repo.toggleDarkTheme() },
+                            onSwitchToItPro = { vm.setAppExperienceMode(AppExperienceMode.IT_PRO) }
                         )
-                        MainNavTab.WAN_TOOLS -> SettingsAndToolsContainer(
-                            vm = vm,
-                            onRequestBiometricGate = onRequestBiometric,
-                            onInstallApk = { apk -> installDownloadedApk(apk) },
-                            onShareFile = { shareExportFile(it) }
+
+                        NetworkProfileStrip(vm = vm, simpleMode = true)
+
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            when (consumerTab) {
+                                ConsumerNavTab.HOME -> ConsumerHomeScreen(
+                                    vm = vm,
+                                    onRequestBiometricGate = onRequestBiometric,
+                                    onInstallApk = { apk -> installDownloadedApk(apk) },
+                                    onOpenDevicesTab = { consumerTab = ConsumerNavTab.DEVICES },
+                                    onOpenSettingsTab = { consumerTab = ConsumerNavTab.SETTINGS },
+                                    onOpenModemBrowser = { showConsumerBrowser = true }
+                                )
+                                ConsumerNavTab.DEVICES -> ConsumerDevicesScreen(
+                                    vm = vm,
+                                    onAskAiCheckDevice = { dev ->
+                                        vm.runAiAutopilotRequest("Kiểm tra thiết bị '${dev.displayName}' (${dev.ip}, hãng ${dev.vendor}): đây là máy gì, có an toàn không hay đang dùng chùa Wi-Fi, nếu nguy hiểm thì chặn giúp mình")
+                                        consumerTab = ConsumerNavTab.HOME
+                                    }
+                                )
+                                ConsumerNavTab.SETTINGS -> ConsumerSettingsScreen(
+                                    vm = vm,
+                                    onSwitchToItPro = { vm.setAppExperienceMode(AppExperienceMode.IT_PRO) },
+                                    onOpenModemBrowser = { showConsumerBrowser = true },
+                                    onInstallApk = { apk -> installDownloadedApk(apk) }
+                                )
+                            }
+                        }
+                    }
+
+                    Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                        ConsumerBottomBar(
+                            selectedTab = consumerTab,
+                            unknownDevicesCount = unknownOnlineCount,
+                            onSelect = { consumerTab = it }
                         )
                     }
                 }
-            }
+            } else {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    HyperIslandHeader(
+                        title = when (currentTab) {
+                            MainNavTab.AI_SOC -> "NetSentinel AI"
+                            MainNavTab.BROWSER -> "Trình duyệt Quản trị AI"
+                            MainNavTab.DEVICES -> "Thiết bị & Router"
+                            MainNavTab.DASHBOARD -> "Giám sát & Bảo vệ"
+                            MainNavTab.WAN_TOOLS -> "Tùy chỉnh & Công cụ"
+                        },
+                        subtitle = when (currentTab) {
+                            MainNavTab.AI_SOC -> "AI toàn quyền tự kiểm tra, cấu hình & xử lý mạng"
+                            MainNavTab.BROWSER -> "Cấu hình Router • Modem • Camera với Trợ lý AI"
+                            MainNavTab.DEVICES -> "Thiết bị LAN • Router Vault • Sóng Wi-Fi"
+                            MainNavTab.DASHBOARD -> "Tổng quan NOC • Gói tin DPI • Tường lửa & IDS"
+                            MainNavTab.WAN_TOOLS -> "Tùy chỉnh AI • Model • OTA • WAN • Công cụ IT"
+                        },
+                        vpnActive = vpnRunning,
+                        collectorActive = collectorRunning,
+                        aiAutoActive = aiAutoObserver.enabled,
+                        rxBytesSec = latestSample?.rxBytesPerSec ?: 0L,
+                        txBytesSec = latestSample?.txBytesPerSec ?: 0L,
+                        darkTheme = darkTheme,
+                        onToggleTheme = { vm.repo.toggleDarkTheme() }
+                    )
 
-            Box(modifier = Modifier.align(Alignment.BottomCenter)) {
-                HyperCapsuleBottomBar(
-                    selectedTab = currentTab,
-                    unackedAlerts = unackedAlerts,
-                    onSelect = { currentTab = it }
-                )
+                    NetworkProfileStrip(
+                        vm = vm,
+                        simpleMode = false,
+                        onSwitchToSimpleMode = { vm.setAppExperienceMode(AppExperienceMode.SIMPLE) }
+                    )
+
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (currentTab) {
+                            MainNavTab.AI_SOC -> AiSimpleAssistantScreen(
+                                vm = vm,
+                                selectedModeTab = aiModeTab,
+                                onSelectModeTab = { aiModeTab = it },
+                                onRequestBiometricGate = onRequestBiometric,
+                                onInstallApk = { apk -> installDownloadedApk(apk) },
+                                onOpenSettingsTab = { currentTab = MainNavTab.WAN_TOOLS },
+                                onOpenBrowserTab = { currentTab = MainNavTab.BROWSER }
+                            )
+                            MainNavTab.BROWSER -> AdminBrowserScreen(
+                                vm = vm,
+                                onRequestBiometricGate = onRequestBiometric
+                            )
+                            MainNavTab.DEVICES -> DevicesScreen(
+                                vm = vm,
+                                onSelectDevice = { ip -> selectedDeviceIp = ip }
+                            )
+                            MainNavTab.DASHBOARD -> MonitorCenterContainer(
+                                vm = vm,
+                                onToggleVpnRequest = { toggleVpnWithConsent() },
+                                onShareFile = { shareExportFile(it) },
+                                onNavigateTab = { currentTab = it },
+                                onSelectDevice = { ip -> selectedDeviceIp = ip },
+                                onInstallApk = { apk -> installDownloadedApk(apk) },
+                                onAnalyzeAlertWithAi = { alert ->
+                                    vm.analyzeSpecificAlertWithAi(alert)
+                                    aiModeTab = 1
+                                    currentTab = MainNavTab.AI_SOC
+                                }
+                            )
+                            MainNavTab.WAN_TOOLS -> SettingsAndToolsContainer(
+                                vm = vm,
+                                onRequestBiometricGate = onRequestBiometric,
+                                onInstallApk = { apk -> installDownloadedApk(apk) },
+                                onShareFile = { shareExportFile(it) }
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                    HyperCapsuleBottomBar(
+                        selectedTab = currentTab,
+                        unackedAlerts = unackedAlerts,
+                        onSelect = { currentTab = it }
+                    )
+                }
             }
         }
     }

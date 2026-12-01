@@ -16,6 +16,7 @@ import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
+import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
@@ -30,6 +31,8 @@ import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -404,6 +407,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         postToast(
             if (enabled) "Đã bật tự động chuyển Profile khi đổi mạng"
             else "Đã tắt tự động chuyển — giữ nguyên Profile bạn chọn"
+        )
+    }
+
+    fun setAppExperienceMode(mode: AppExperienceMode) {
+        repo.setAppMode(mode)
+        postToast(
+            if (mode == AppExperienceMode.SIMPLE) "Đã chuyển sang Giao diện Phổ thông (Đơn giản)"
+            else "Đã mở Chế độ Kỹ sư IT (Đầy đủ 5 tab chuyên sâu)"
         )
     }
 
@@ -793,7 +804,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 enterpriseConnector = _enterpriseConnectorState.value,
                 savedRouters = repo.routers.value,
                 activeProfileId = repo.activeProfileId.value,
-                activeProfileName = repo.activeProfile()?.name.orEmpty()
+                activeProfileName = repo.activeProfile()?.name.orEmpty(),
+                forensics = repo.lastForensicsReport.value
             )
 
             val priorHistory = repo.aiMessages.value
@@ -942,7 +954,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     enterpriseConnector = _enterpriseConnectorState.value,
                     savedRouters = repo.routers.value,
                     activeProfileId = repo.activeProfileId.value,
-                    activeProfileName = repo.activeProfile()?.name.orEmpty()
+                    activeProfileName = repo.activeProfile()?.name.orEmpty(),
+                    forensics = repo.lastForensicsReport.value
                 )
                 val adv = repo.aiAdvancedSettings.value
                 val res = AiNetworkAnalyzer.analyzeWebAdminPage(
@@ -1025,11 +1038,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (epoch != repo.currentProfileEpoch()) return@launch
                 repo.updateWifiScan(wifi, expectedEpoch = epoch)
 
-                // 4. Internet, DNS & quick latency check + Router sync (if saved)
-                _autopilotProgress.value = 0.72f
-                _fullSweepStatus.value = "AI đang kiểm tra tốc độ đường truyền Internet và bộ phát Router..."
-                val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
-                val wanSwitched = repo.reconcileActiveProfileWithWan(updatedWan, snap, expectedEpoch = epoch)
+                // 4. Parallel Deep Under-the-Surface Forensics + Hardware/ISP Auto-Profile Reconciliation
+                _autopilotProgress.value = 0.62f
+                _fullSweepStatus.value = "Đang đo độ trễ đa tầng, kiểm tra Double NAT/DNS & dò phần cứng cục phát..."
+                val (updatedWan, gwSigQuick) = coroutineScope {
+                    val wanJob = async { WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value) }
+                    val gwJob = async {
+                        if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true) && snap.gatewayIp.isNotBlank()) {
+                            DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
+                        } else null
+                    }
+                    wanJob.await() to gwJob.await()
+                }
+                val wanSwitched = repo.reconcileActiveProfileWithHardwareAndWan(gwSigQuick, updatedWan, snap, expectedEpoch = epoch)
                 if (wanSwitched) {
                     handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
                     repo.updateWanTelemetry(updatedWan)
@@ -1044,7 +1065,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val (dnsOk, dnsNote) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
                 repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = dnsOk, dnsIntegrityNote = dnsNote), expectedEpoch = epoch)
-                if (!dnsOk) {
+                if (!dnsOk && epoch == repo.currentProfileEpoch()) {
                     repo.addAlert(
                         severity = AlertSeverity.HIGH,
                         category = AlertCategory.DNS_TUNNEL,
@@ -1053,26 +1074,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                // Quick 1-shot ping check on default SLA targets so AI knows real latency
-                val curTargets = repo.pingTargets.value
-                if (curTargets.isNotEmpty()) {
-                    val probed = curTargets.take(3).map { t ->
-                        val rtt = WanMonitorEngine.pingOnce(t.host, timeoutSec = 1)
-                        val sent = t.sent + 1
-                        val lost = if (rtt < 0) t.lost + 1 else t.lost
-                        val hist = (t.historyMs + rtt).takeLast(24)
-                        val valid = hist.filter { it >= 0 }
-                        t.copy(
-                            lastRttMs = rtt,
-                            minRttMs = valid.minOrNull() ?: -1L,
-                            avgRttMs = if (valid.isEmpty()) -1.0 else valid.average(),
-                            maxRttMs = valid.maxOrNull() ?: -1L,
-                            sent = sent,
-                            lost = lost,
-                            historyMs = hist
-                        )
+                // Full under-the-surface forensics (5-burst bottleneck isolation, Double NAT/CGNAT, DNS speed/hijack, targeted vuln scan)
+                _autopilotProgress.value = 0.72f
+                val (forensicsReport, auditedDevices) = DeepNetworkForensicsEngine.runDeepForensics(
+                    localNet = snap,
+                    wan = repo.wanTelemetry.value,
+                    wifiScan = repo.wifiScan.value,
+                    devices = repo.devices.value,
+                    existingGatewaySig = gwSigQuick
+                ) { st -> _fullSweepStatus.value = st }
+                if (epoch != repo.currentProfileEpoch()) return@launch
+                if (auditedDevices.isNotEmpty()) {
+                    repo.upsertDevices(auditedDevices, markMissingOffline = false, expectedEpoch = epoch)
+                }
+                repo.updateForensicsReport(forensicsReport, expectedEpoch = epoch)
+
+                // Sync multi-burst latency measurements into SLA targets
+                val syncedTargets = buildList {
+                    if (forensicsReport.gatewayLatency.sent > 0) {
+                        val g = forensicsReport.gatewayLatency
+                        add(PingTargetStats("LAN Gateway", g.host, g.avgMs.toLong(), g.minMs, g.avgMs, g.maxMs, g.jitterMs, g.sent, g.lost))
                     }
-                    repo.updatePingTargets(probed + curTargets.drop(3))
+                    if (forensicsReport.ispDnsLatency.sent > 0) {
+                        val d = forensicsReport.ispDnsLatency
+                        add(PingTargetStats("Company/ISP DNS", d.host, d.avgMs.toLong(), d.minMs, d.avgMs, d.maxMs, d.jitterMs, d.sent, d.lost))
+                    }
+                    if (forensicsReport.cloudflareLatency.sent > 0) {
+                        val c = forensicsReport.cloudflareLatency
+                        add(PingTargetStats("Cloudflare WAN", c.host, c.avgMs.toLong(), c.minMs, c.avgMs, c.maxMs, c.jitterMs, c.sent, c.lost))
+                    }
+                    if (forensicsReport.googleLatency.sent > 0) {
+                        val gg = forensicsReport.googleLatency
+                        add(PingTargetStats("Google WAN", gg.host, gg.avgMs.toLong(), gg.minMs, gg.avgMs, gg.maxMs, gg.jitterMs, gg.sent, gg.lost))
+                    }
+                }
+                if (syncedTargets.isNotEmpty()) {
+                    repo.updatePingTargets(syncedTargets)
                 }
 
                 // Auto-sync ONLY the saved Router matching the CURRENT connected LAN subnet/gateway
@@ -1137,18 +1174,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         wan = repo.wanTelemetry.value,
                         devices = repo.devices.value,
                         wifiScan = repo.wifiScan.value,
-                        correlation = corr
+                        correlation = corr,
+                        forensics = forensicsReport
                     )
-                    repo.updateFinalUserReport(fallback)
-                    _fullSweepStatus.value = "Đã hoàn tất kiểm tra mạng (hãy cài API Key AI để AI xử lý sâu hơn)"
-                    postToast("Đã kiểm tra xong toàn bộ mạng!")
+                    repo.updateFinalUserReport(fallback, expectedEpoch = epoch)
+                    _fullSweepStatus.value = "Đã hoàn tất điều tra sâu trên máy (nhập Khóa AI trong Cài đặt để AI suy luận 2 vòng)"
+                    postToast("Đã kiểm tra sâu toàn bộ mạng!")
                     return@launch
                 }
 
-                // 6. AI Plain-Language Deep Analysis
+                // 6. 2-Pass Agentic Deep AI Investigation (Pass 1: Under-the-Surface Forensics -> Pass 2: Cross-Audit & Plain Result)
                 _aiBusy.value = true
-                _autopilotProgress.value = 0.84f
-                _fullSweepStatus.value = "AI đang phân tích lỗi, chuẩn bị cách xử lý dễ hiểu nhất..."
+                _autopilotProgress.value = 0.80f
+                _fullSweepStatus.value = "Vòng 1/2 • AI đang điều tra phần chìm đa tầng & truy tìm nguyên nhân gốc..."
                 val riskyPkts = repo.packets.value.filter {
                     it.action != PacketAction.ALLOWED ||
                         it.risk.weight >= RiskLevel.MEDIUM.weight ||
@@ -1171,19 +1209,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     enterpriseConnector = _enterpriseConnectorState.value,
                     savedRouters = repo.routers.value,
                     activeProfileId = repo.activeProfileId.value,
-                    activeProfileName = repo.activeProfile()?.name.orEmpty()
+                    activeProfileName = repo.activeProfile()?.name.orEmpty(),
+                    forensics = forensicsReport
                 )
 
-                val plainPrompt = AiUserReportParser.buildPlainUserQuestion(cleanRequest, autoFixOn)
                 val advSettings = repo.aiAdvancedSettings.value
-                val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
+                val aiRes = AiNetworkAnalyzer.runTwoPassDeepInvestigation(
                     config = aiCfg,
-                    mode = AiAnalysisMode.USER_FRIENDLY_AUTOPILOT,
                     snapshotText = redacted,
-                    history = emptyList(),
-                    customQuestion = plainPrompt,
+                    userRequest = cleanRequest,
+                    autoFixEnabled = autoFixOn,
                     advanced = advSettings
-                )
+                ) { stage ->
+                    _fullSweepStatus.value = stage
+                    if (stage.contains("Vòng 2")) _autopilotProgress.value = 0.89f
+                }
+                if (epoch != repo.currentProfileEpoch()) return@launch
 
                 if (aiRes.success) {
                     // 7. Authority-aware Autonomous Execution (ADVISORY_ONLY / SAFE_AUTO / FULL_AUTOPILOT!)
@@ -1264,9 +1305,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         pendingRules = pendingRulesList,
                         devicesChecked = repo.devices.value.size,
                         wifiApsChecked = repo.wifiScan.value.accessPoints.size,
-                        fallbackStatus = fallbackStatus
+                        fallbackStatus = fallbackStatus,
+                        deepDossier = aiRes.deepDossier,
+                        forensics = forensicsReport
                     )
-                    repo.updateFinalUserReport(finalReport)
+                    repo.updateFinalUserReport(finalReport, expectedEpoch = epoch)
 
                     // Sync also to Executive Verdict & IT AI history
                     val mappedSev = when (finalReport.status) {
@@ -1315,11 +1358,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         wan = repo.wanTelemetry.value,
                         devices = repo.devices.value,
                         wifiScan = repo.wifiScan.value,
-                        correlation = corr
+                        correlation = corr,
+                        forensics = forensicsReport
                     ).copy(
-                        plainSummary = "Đã quét xong toàn bộ thiết bị trên máy, nhưng không gọi được máy chủ AI (${aiRes.error}). Dưới đây là kết quả kiểm tra trực tiếp:"
+                        plainSummary = "Đã hoàn tất điều tra sâu trên máy, nhưng không gọi được máy chủ AI (${aiRes.error}). Dưới đây là kết quả đo đạc trực tiếp:"
                     )
-                    repo.updateFinalUserReport(fallback)
+                    repo.updateFinalUserReport(fallback, expectedEpoch = epoch)
                     _fullSweepStatus.value = "Không gọi được AI (${aiRes.error}) — đã hiển thị kết quả quét trực tiếp"
                     postToast("AI tạm lỗi: ${aiRes.error}")
                 }
@@ -1444,12 +1488,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                // 4.5 Deep Under-the-Surface Forensics (5-burst latency, Double NAT/CGNAT, DNS speed/hijack, Gateway & target vuln audit)
+                val (sweepForensics, sweepAudited) = DeepNetworkForensicsEngine.runDeepForensics(
+                    localNet = snap,
+                    wan = repo.wanTelemetry.value,
+                    wifiScan = repo.wifiScan.value,
+                    devices = repo.devices.value
+                ) { st -> _fullSweepStatus.value = "4/5 • $st" }
+                if (epoch != repo.currentProfileEpoch()) return@launch
+                if (sweepAudited.isNotEmpty()) {
+                    repo.upsertDevices(sweepAudited, markMissingOffline = false, expectedEpoch = epoch)
+                }
+                repo.updateForensicsReport(sweepForensics, expectedEpoch = epoch)
+
                 // 5. Cross-layer correlation + Autonomous AI Guardian Verdict
                 val corr = repo.recomputeCorrelation()
                 val aiCfg = repo.aiConfig.value
                 if (triggerAi && aiCfg.isConfigured) {
                     _aiBusy.value = true
-                    _fullSweepStatus.value = "5/5 • AI Guardian đang tổng hợp toàn bộ 6 cảm biến..."
+                    _fullSweepStatus.value = "5/5 • AI Guardian đang tổng hợp toàn bộ 6 cảm biến & hồ sơ phần chìm..."
                     val riskyPkts = repo.packets.value.filter {
                         it.action != PacketAction.ALLOWED ||
                             it.risk.weight >= RiskLevel.MEDIUM.weight ||
@@ -1472,7 +1529,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         enterpriseConnector = _enterpriseConnectorState.value,
                         savedRouters = repo.routers.value,
                         activeProfileId = repo.activeProfileId.value,
-                        activeProfileName = repo.activeProfile()?.name.orEmpty()
+                        activeProfileName = repo.activeProfile()?.name.orEmpty(),
+                        forensics = sweepForensics
                     )
                     val prompt = AiAutoSentinelEngine.buildAutonomousObserverPrompt("Quét toàn mạng 360° theo lệnh quản trị viên IT")
                     val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
@@ -1707,15 +1765,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var epoch = repo.currentProfileEpoch()
 
             if (snap.isConnected) {
-                val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
-                val wanSwitched = repo.reconcileActiveProfileWithWan(updatedWan, snap, expectedEpoch = epoch)
-                if (wanSwitched) {
+                val (updatedWan, gwSig) = coroutineScope {
+                    val wanJob = async { WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value) }
+                    val gwJob = async {
+                        if (!snap.transportType.equals("CELLULAR", ignoreCase = true) && snap.gatewayIp.isNotBlank()) {
+                            DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
+                        } else null
+                    }
+                    wanJob.await() to gwJob.await()
+                }
+                val hwWanSwitched = repo.reconcileActiveProfileWithHardwareAndWan(gwSig, updatedWan, snap, expectedEpoch = epoch)
+                if (hwWanSwitched) {
                     handleProfileTransition(snap)
                     repo.updateWanTelemetry(updatedWan)
                     epoch = repo.currentProfileEpoch()
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true)
                     val profName = repo.activeProfile()?.name ?: NetworkContextManager.describeNetworkLabel(snap)
-                    postToast("Phát hiện mạng khác qua WAN IP (${updatedWan.publicIp}) → Profile: $profName")
+                    val hwTag = gwSig?.friendlyRouterLabel?.takeIf { it.isNotBlank() } ?: updatedWan.isp
+                    postToast("Tự nhận diện mạng khác ($hwTag) → Profile: $profName")
                     scanWifiSpectrum()
                 }
                 val (ok, note) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
@@ -1728,7 +1795,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         detail = note
                     )
                 }
-                if ((switched || wanSwitched) && autoScanIfSwitched && !snap.transportType.equals("CELLULAR", ignoreCase = true) && !_isScanningLan.value && !_fullSweepBusy.value) {
+                if ((switched || hwWanSwitched) && autoScanIfSwitched && !snap.transportType.equals("CELLULAR", ignoreCase = true) && !_isScanningLan.value && !_fullSweepBusy.value) {
                     startLanDiscovery()
                 }
             }

@@ -36,7 +36,8 @@ object AiNetworkAnalyzer {
         val suggestedRules: List<AiSuggestedRule> = emptyList(),
         val suggestedRouterActions: List<AiRouterAction> = emptyList(),
         val suggestedWebActions: List<WebDomAction> = emptyList(),
-        val error: String? = null
+        val error: String? = null,
+        val deepDossier: String = ""
     )
 
     suspend fun fetchAvailableModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
@@ -254,6 +255,135 @@ object AiNetworkAnalyzer {
                 suggestedRules = extractSuggestedRules(res.content)
             )
         } else res
+    }
+
+    /**
+     * 2-Pass Agentic Deep Network Investigator (v2.1):
+     *  - Pass 1 (Deep Forensic Reasoning): Performs a strict 6-layer under-the-surface root-cause
+     *    investigation across Wi-Fi RF, LAN devices/vulns, Gateway/NAT/CGNAT, DNS latency/hijack,
+     *    ISP/WAN jitter/loss, and DPI/DLP — exposing hidden causes, not just surface symptoms.
+     *  - Pass 2 (Cross-Audit & Synthesis): Audits Pass 1's dossier for missed causes or wrong
+     *    attributions, validates safe [ROUTER_CMD:...] / [RULE:...] directives, and renders a
+     *    crystal-clear, everyday Vietnamese result while preserving the full Pass 1 dossier for IT!
+     */
+    suspend fun runTwoPassDeepInvestigation(
+        config: AiProviderConfig,
+        snapshotText: String,
+        userRequest: String,
+        autoFixEnabled: Boolean,
+        advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        onStageUpdate: (String) -> Unit = {}
+    ): AiCallResult = withContext(Dispatchers.IO) {
+        val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
+        if (!validation.ok) return@withContext AiCallResult(false, "", error = validation.error)
+        if (config.apiKey.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key AI")
+
+        val model = config.selectedModel.ifBlank { config.availableModels.firstOrNull().orEmpty() }
+        if (model.isBlank()) {
+            return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI — hãy quét danh sách model trước")
+        }
+
+        val temp = advanced.temperature.toDouble().coerceIn(0.0, 1.0)
+        val maxTok = advanced.maxTokens.coerceIn(512, 16384)
+        val tStart = System.nanoTime()
+
+        // FAST depth runs 1 compact forensic pass; DEEP & ARCHITECT run full 2-Pass Investigation
+        if (advanced.reasoningDepth == AiReasoningDepth.FAST) {
+            onStageUpdate("AI đang phân tích nhanh dữ liệu chuyên sâu...")
+            val single = analyzeSnapshot(
+                config = config,
+                mode = AiAnalysisMode.USER_FRIENDLY_AUTOPILOT,
+                snapshotText = snapshotText,
+                history = emptyList(),
+                customQuestion = AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled),
+                advanced = advanced
+            )
+            return@withContext single
+        }
+
+        // PASS 1: Under-the-Surface 6-Layer Forensic Investigation
+        onStageUpdate("Vòng 1/2 • AI đang điều tra phần chìm 6 tầng & suy luận nguyên nhân gốc...")
+        val pass1Sys = """
+            Bạn là Chuyên gia Điều tra Sự cố Mạng & An ninh SOC bậc Principal (Forensic Network Investigator).
+            Nhiệm vụ ở VÒNG 1 là ĐIỀU TRA PHẦN CHÌM — TUYỆT ĐỐI KHÔNG trả lời hời hợt hay chung chung.
+            Hãy mổ xẻ TOÀN BỘ 6 TẦNG dựa trên bằng chứng đo thực tế trong Snapshot & Deep Forensics:
+            1. **Tầng Khoanh vùng Nút cổ chai (Latency / Jitter / Loss)**: So sánh chính xác độ trễ Cục phát Wi-Fi vs DNS vs Internet 1.1.1.1/8.8.8.8 để kết luận dứt khoát nguyên nhân nằm ở Wi-Fi nội bộ, Router, DNS hay đường truyền ISP.
+            2. **Tầng Định tuyến ẩn (Double NAT / CGNAT / Captive Portal / HTTPS)**: Chỉ rõ có bị 2 lớp NAT hay CGNAT 100.64.x.x không, tác động thật tới game/camera/gọi video.
+            3. **Tầng DNS & Can thiệp tên miền**: So sánh ms của DNS nội bộ vs 1.1.1.1, kiểm tra dấu hiệu NXDOMAIN hijack / DNS chậm.
+            4. **Tầng Sóng Wi-Fi RF**: Đánh giá độ nhiễu kênh, trùng kênh đồng kênh/kề kênh, cường độ dBm, Evil Twin, bảo mật WPA/WPS yếu và kênh tối ưu nên đổi.
+            5. **Tầng Thiết bị LAN & Lỗ hổng ẩn**: Điểm mặt từng thiết bị bất thường, thiết bị lạ, Camera mở RTSP/ONVIF, PC/NAS mở SMB/RDP, Modem mở Telnet/FTP/TR-069/SNMP public/HTTP Basic Auth (nêu rõ Tên/Model/IP/cổng đo được).
+            6. **Tầng Bảo mật & Hành động khắc phục**: Phân tách rõ việc nào AI sửa tự động được ngay trên Router/Tường lửa và việc nào phải hướng dẫn đúng từng bước theo ĐÚNG hãng Modem/Router thực tế đo được (VD: VNPT iGate, Viettel ZTE, FPT, MikroTik, TP-Link...).
+            QUY TẮC SẮT: Mọi nhận định phải kèm số liệu đo thực tế từ Snapshot. Không bịa bất kỳ IP/Model/lỗi nào không có trong dữ liệu.
+        """.trimIndent()
+
+        val pass1User = """
+            === HỒ SƠ ĐO ĐẠC THỰC TẾ & ĐIỀU TRA PHẦN CHÌM ===
+            $snapshotText
+
+            === YÊU CẦU TỪ NGƯỜI DÙNG ===
+            ${userRequest.ifBlank { "Kiểm tra toàn bộ mạng, đào sâu mọi lỗi ẩn, khoanh vùng đúng nguyên nhân và đưa hướng xử lý triệt để nhất." }}
+
+            Hãy lập Hồ sơ Điều tra Phần chìm chi tiết theo đủ 6 tầng ở trên (tối đa ~650 từ, đi thẳng vào bằng chứng và suy luận nguyên nhân gốc).
+        """.trimIndent()
+
+        val pass1Res = sendChatCompletion(
+            baseUrl = config.baseUrl,
+            apiKey = config.apiKey,
+            model = model,
+            systemPrompt = pass1Sys,
+            history = emptyList(),
+            userPrompt = pass1User,
+            temperature = (temp * 0.8).coerceIn(0.05, 0.5),
+            maxTokens = minOf(maxTok, 3072)
+        )
+        if (!pass1Res.success) {
+            return@withContext pass1Res
+        }
+
+        // PASS 2: Cross-Verification + Action Generation + Everyday Plain-Vietnamese Synthesis
+        onStageUpdate("Vòng 2/2 • AI đang kiểm chứng chéo kết luận & tạo giải pháp dễ hiểu...")
+        val pass2Sys = buildSystemPrompt(AiAnalysisMode.USER_FRIENDLY_AUTOPILOT, advanced)
+        val pass2User = """
+            === HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (ĐÃ ĐO ĐẠC ĐA TẦNG) ===
+            ${pass1Res.content.take(7000)}
+
+            === TÓM TẮT DỮ LIỆU GỐC ĐỂ KIỂM CHỨNG ===
+            ${snapshotText.take(6500)}
+
+            === NHIỆM VỤ VÒNG 2 (KIỂM CHỨNG & TRẢ KẾT QUẢ CUỐI) ===
+            1. Kiểm chứng lại toàn bộ kết luận ở Vòng 1 xem có bỏ sót lỗi ẩn nào không (Double NAT, CGNAT, DNS chậm/hijack, Wi-Fi trùng kênh, Modem mở Telnet/TR-069/BasicAuth/SNMP, Camera/PC lộ cổng, thiết bị lạ, nút cổ chai Wi-Fi vs Nhà mạng).
+            2. Chuyển hóa TOÀN BỘ kết quả sâu sắc đó thành báo cáo tiếng Việt ĐỜI THƯỜNG CỰC KỲ DỄ HIỂU cho người không biết kỹ thuật, theo đúng cấu trúc thẻ [STATUS:...], [HEADLINE:...], [SUMMARY:...], [ISSUE:...], [ADVICE:...].
+            3. ${AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled)}
+        """.trimIndent()
+
+        val pass2Res = sendChatCompletion(
+            baseUrl = config.baseUrl,
+            apiKey = config.apiKey,
+            model = model,
+            systemPrompt = pass2Sys,
+            history = emptyList(),
+            userPrompt = pass2User,
+            temperature = temp,
+            maxTokens = maxTok
+        )
+
+        val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
+        if (pass2Res.success) {
+            pass2Res.copy(
+                latencyMs = totalLatency,
+                suggestedRules = extractSuggestedRules(pass2Res.content),
+                suggestedRouterActions = RouterAutomationEngine.extractRouterActions(pass2Res.content),
+                deepDossier = pass1Res.content
+            )
+        } else {
+            // Never discard a completed Pass 1 investigation if Pass 2 transiently fails
+            pass1Res.copy(
+                latencyMs = totalLatency,
+                suggestedRules = extractSuggestedRules(pass1Res.content),
+                suggestedRouterActions = RouterAutomationEngine.extractRouterActions(pass1Res.content),
+                deepDossier = pass1Res.content
+            )
+        }
     }
 
     private fun sendChatCompletion(
@@ -521,16 +651,31 @@ object AiNetworkAnalyzer {
         enterpriseConnector: EnterpriseConnectorSnapshot? = null,
         savedRouters: List<RouterProfile> = emptyList(),
         activeProfileId: String = "",
-        activeProfileName: String = ""
+        activeProfileName: String = "",
+        forensics: DeepForensicsReport? = null
     ): String {
         val sb = StringBuilder()
         val netLabel = NetworkContextManager.describeNetworkLabel(localNet)
-        val netKey = NetworkContextManager.computeNetworkKey(localNet, wan.publicIp).ifBlank { "offline" }
+        val netKey = NetworkContextManager.computeNetworkKey(localNet, wan.publicIp, forensics?.gatewaySig, wan.asn).ifBlank { "offline" }
         val profileTag = if (activeProfileName.isNotBlank()) "Profile='$activeProfileName' | " else ""
         sb.appendLine("Ngữ cảnh Mạng Hiện Tại: ${profileTag}$netLabel (id=$netKey) | Site/Công ty: ${siteName.ifBlank { "Mặc định" }} | Điểm Tương quan SOC: ${correlation.healthScore}/100 (${correlation.threatLevelLabel})")
         sb.appendLine("LAN: transport=${localNet.transportType}, ip=${localNet.localIp}, cidr=${localNet.subnetCidr}, gw=${localNet.gatewayIp} (mac=${localNet.gatewayMac.ifBlank { "chưa xác định từ Android" }}), dns=${localNet.dnsServers.joinToString()}")
         sb.appendLine("Wi-Fi kết nối: ssid=${localNet.wifiSsid.ifBlank { "N/A" }}, bssid=${localNet.wifiBssid.ifBlank { "N/A" }}, rssi=${localNet.rssiDbm}dBm, speed=${localNet.linkSpeedMbps}Mbps, freq=${localNet.frequencyMhz}MHz")
         sb.appendLine("WAN: publicIp=${wan.publicIp}, isp=${wan.isp} (${wan.asn}), geo=${wan.city}/${wan.country}, dnsIntegrity=${wan.dnsIntegrityOk} (${wan.dnsIntegrityNote}), down=${String.format(Locale.US, "%.1f", wan.downloadMbps)}Mbps, up=${String.format(Locale.US, "%.1f", wan.uploadMbps)}Mbps")
+
+        if (forensics != null) {
+            sb.appendLine("\n[ĐIỀU TRA PHẦN CHÌM — DEEP FORENSICS (ĐO ĐẠC TRỰC TIẾP ĐA TẦNG)]")
+            forensics.forensicSummaryLines.forEach { ln ->
+                sb.appendLine("- $ln")
+            }
+            if (forensics.gatewaySig.httpTitle.isNotBlank() || forensics.gatewaySig.sshBanner.isNotBlank() || forensics.gatewaySig.snmpSysDescr.isNotBlank()) {
+                sb.appendLine("- Dấu vân tay Gateway: vendor='${forensics.gatewaySig.vendor}', model='${forensics.gatewaySig.modelHint}', httpTitle='${forensics.gatewaySig.httpTitle}', server='${forensics.gatewaySig.httpServer}', ssh='${forensics.gatewaySig.sshBanner}', snmp='${forensics.gatewaySig.snmpSysDescr.take(60)}', tr069=${forensics.gatewaySig.tr069Exposed}, basicAuth=${forensics.gatewaySig.httpCleartextBasicAuth}, upnp=${forensics.gatewaySig.upnpExposed}")
+            }
+            if (forensics.hiddenFaults.isNotEmpty()) {
+                sb.appendLine("- Lỗi ẩn đã xác nhận trực tiếp (${forensics.hiddenFaults.size}):")
+                forensics.hiddenFaults.forEach { hf -> sb.appendLine("  * $hf") }
+            }
+        }
 
         if (correlation.findings.isNotEmpty()) {
             sb.appendLine("\n[KẾT QUẢ TƯƠNG QUAN ĐA TẦNG (CORRELATION ENGINE)]")

@@ -36,7 +36,11 @@ import com.lanwan.sentinel.ui.theme.LocalHyperPalette
  * and can switch, create a clean blank profile, rename, or delete in 1 tap.
  */
 @Composable
-fun NetworkProfileStrip(vm: MainViewModel) {
+fun NetworkProfileStrip(
+    vm: MainViewModel,
+    simpleMode: Boolean = false,
+    onSwitchToSimpleMode: (() -> Unit)? = null
+) {
     val p = LocalHyperPalette.current
     val profiles by vm.repo.networkProfiles.collectAsState()
     val activeProfileId by vm.repo.activeProfileId.collectAsState()
@@ -52,23 +56,42 @@ fun NetworkProfileStrip(vm: MainViewModel) {
     }
     val displayName = activeProfile?.name?.ifBlank { null }
         ?: NetworkContextManager.describeNetworkLabel(localNet)
-    val subLine = buildList {
-        if (localNet.isConnected) {
-            if (localNet.transportType.equals("CELLULAR", ignoreCase = true)) {
-                add("4G/5G")
+    val subLine = if (simpleMode) {
+        buildList {
+            if (!localNet.isConnected) {
+                add("Chưa kết nối mạng")
             } else {
-                if (localNet.subnetCidr.isNotBlank()) add(localNet.subnetCidr)
-                else if (localNet.gatewayIp.isNotBlank()) add("GW ${localNet.gatewayIp}")
+                val modem = activeProfile?.gatewayModel.orEmpty()
+                val isp = activeProfile?.ispName.orEmpty().ifBlank {
+                    wan.isp.takeIf { it.isNotBlank() && it != "—" && !it.equals("Offline", true) }.orEmpty()
+                }
+                if (modem.isNotBlank()) add(modem)
+                else if (isp.isNotBlank()) add(isp.split(" ", ",").take(2).joinToString(" "))
+                add("${devices.count { it.isOnline }} máy đang dùng")
+                if (profiles.size > 1) add("Đã nhớ ${profiles.size} mạng")
             }
-            if (NetworkContextManager.isValidPublicWanIp(wan.publicIp)) {
-                add("WAN ${wan.publicIp}")
+        }.joinToString(" • ")
+    } else {
+        buildList {
+            if (localNet.isConnected) {
+                if (localNet.transportType.equals("CELLULAR", ignoreCase = true)) {
+                    add("4G/5G")
+                } else {
+                    if (localNet.subnetCidr.isNotBlank()) add(localNet.subnetCidr)
+                    else if (localNet.gatewayIp.isNotBlank()) add("GW ${localNet.gatewayIp}")
+                }
+                if (activeProfile?.gatewayModel?.isNotBlank() == true) {
+                    add(activeProfile.gatewayModel.take(18))
+                } else if (NetworkContextManager.isValidPublicWanIp(wan.publicIp)) {
+                    add("WAN ${wan.publicIp}")
+                }
+            } else {
+                add("Ngoại tuyến")
             }
-        } else {
-            add("Ngoại tuyến")
-        }
-        add("${devices.size} máy")
-        if (profiles.size > 1) add("${profiles.size} Profile")
-    }.joinToString(" • ")
+            add("${devices.size} máy")
+            if (profiles.size > 1) add("${profiles.size} Profile")
+        }.joinToString(" • ")
+    }
 
     val transportIcon = profileTransportIcon(activeProfile?.transportType ?: localNet.transportType, localNet.isConnected)
     val accent = when {
@@ -135,6 +158,24 @@ fun NetworkProfileStrip(vm: MainViewModel) {
                 )
             }
 
+            if (!simpleMode && onSwitchToSimpleMode != null) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onSwitchToSimpleMode)
+                ) {
+                    Text(
+                        text = "Phổ thông",
+                        color = HyperColors.HyperEmerald,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                    )
+                }
+            }
+
             Surface(
                 shape = RoundedCornerShape(50),
                 color = HyperColors.HyperBlue.copy(alpha = if (p.isDark) 0.22f else 0.11f),
@@ -148,7 +189,7 @@ fun NetworkProfileStrip(vm: MainViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Icon(Icons.Rounded.SwapHoriz, contentDescription = "Đổi Profile", tint = HyperColors.HyperBlue, modifier = Modifier.size(14.dp))
-                    Text("Profile", color = HyperColors.HyperBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(if (simpleMode) "Mạng" else "Profile", color = HyperColors.HyperBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -388,10 +429,13 @@ private fun NetworkProfileManagerDialog(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             val fpLine = buildList {
+                                                if (prof.gatewayModel.isNotBlank()) add(prof.gatewayModel)
+                                                if (prof.ispName.isNotBlank()) add(prof.ispName.split(" ", ",").take(2).joinToString(" "))
                                                 if (prof.ssid.isNotBlank()) add(prof.ssid)
                                                 if (prof.subnetCidr.isNotBlank()) add(prof.subnetCidr)
                                                 else if (prof.gatewayIp.isNotBlank()) add("GW ${prof.gatewayIp}")
-                                                if (prof.lastPublicIp.isNotBlank()) add("WAN ${prof.lastPublicIp}")
+                                                if (prof.gatewayMac.isNotBlank()) add("MAC ${prof.gatewayMac.takeLast(8)}")
+                                                else if (prof.lastPublicIp.isNotBlank()) add("WAN ${prof.lastPublicIp}")
                                             }.joinToString(" • ").ifBlank { "Hồ sơ thủ công" }
                                             Text(
                                                 text = fpLine,
