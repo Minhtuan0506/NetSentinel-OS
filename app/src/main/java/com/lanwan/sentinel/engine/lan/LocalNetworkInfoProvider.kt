@@ -67,12 +67,13 @@ object LocalNetworkInfoProvider {
             }
         }
 
-        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val dhcp = runCatching { wm?.dhcpInfo }.getOrNull()
+        val isWifiTransport = transport == "WI-FI"
+        val wm = if (isWifiTransport) context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager else null
+        val dhcp = if (isWifiTransport) runCatching { wm?.dhcpInfo }.getOrNull() else null
         if (gatewayIp.isBlank() && dhcp != null && dhcp.gateway != 0) {
             gatewayIp = intLeToIpv4(dhcp.gateway)
         }
-        if (gatewayIp.isBlank() && localIp.contains(".")) {
+        if (gatewayIp.isBlank() && transport != "CELLULAR" && localIp.contains(".")) {
             gatewayIp = localIp.substringBeforeLast(".") + ".1"
         }
 
@@ -88,18 +89,18 @@ object LocalNetworkInfoProvider {
             if (dhcp.dns2 != 0) dnsServers += intLeToIpv4(dhcp.dns2)
         }
 
-        val wifiInfo = runCatching { wm?.connectionInfo }.getOrNull()
+        val wifiInfo = if (isWifiTransport) runCatching { wm?.connectionInfo }.getOrNull() else null
         val rawSsid = wifiInfo?.ssid.orEmpty().trim('"')
-        val ssid = if (rawSsid == "<unknown ssid>") "" else rawSsid
-        val bssid = wifiInfo?.bssid.orEmpty().takeIf { it != "02:00:00:00:00:00" }.orEmpty()
-        val rssi = wifiInfo?.rssi ?: 0
-        val speed = wifiInfo?.linkSpeed ?: 0
-        val freq = wifiInfo?.frequency ?: 0
+        val ssid = if (!isWifiTransport || rawSsid == "<unknown ssid>") "" else rawSsid
+        val bssid = if (isWifiTransport) wifiInfo?.bssid.orEmpty().takeIf { it != "02:00:00:00:00:00" }.orEmpty() else ""
+        val rssi = if (isWifiTransport) (wifiInfo?.rssi ?: 0) else 0
+        val speed = if (isWifiTransport) (wifiInfo?.linkSpeed ?: 0) else 0
+        val freq = if (isWifiTransport) (wifiInfo?.frequency ?: 0) else 0
 
-        val arpMap = readArpTable()
-        val gwMac = arpMap[gatewayIp].orEmpty()
+        val arpMap = if (transport != "CELLULAR") readArpTable() else emptyMap()
+        val gwMac = if (gatewayIp.isNotBlank()) arpMap[gatewayIp].orEmpty() else ""
         val maskStr = prefixToSubnetMask(prefixLen)
-        val cidr = if (localIp.isNotBlank()) "${networkAddress(localIp, prefixLen)}/$prefixLen" else ""
+        val cidr = if (transport != "CELLULAR" && localIp.isNotBlank()) "${networkAddress(localIp, prefixLen)}/$prefixLen" else ""
 
         return LocalNetworkSnapshot(
             isConnected = localIp.isNotBlank(),

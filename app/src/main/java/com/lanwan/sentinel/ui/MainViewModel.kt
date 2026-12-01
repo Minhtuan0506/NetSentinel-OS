@@ -1,7 +1,12 @@
 package com.lanwan.sentinel.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,6 +18,7 @@ import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
 import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
+import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.mgmt.*
@@ -198,11 +204,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var slaJob: Job? = null
     private var pingToolJob: Job? = null
+    private var networkChangeDebounceJob: Job? = null
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
-        refreshNetworkAndWan()
+        registerLiveNetworkObserver()
+        refreshNetworkAndWan(autoScanIfSwitched = true)
         scanWifiSpectrum()
         checkOtaUpdate(silent = true)
+    }
+
+    /**
+     * Real-time OS listener for Wi-Fi switch, subnet/gateway change, Ethernet plug-in,
+     * or Wi-Fi <-> 4G/5G handoff so stale data from an old network is cleared immediately.
+     */
+    private fun registerLiveNetworkObserver() {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = scheduleNetworkReconcile()
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleNetworkReconcile()
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = scheduleNetworkReconcile()
+            override fun onLost(network: Network) = scheduleNetworkReconcile()
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            defaultNetworkCallback = cb
+        }
+    }
+
+    private fun scheduleNetworkReconcile() {
+        networkChangeDebounceJob?.cancel()
+        networkChangeDebounceJob = viewModelScope.launch {
+            delay(1_200L)
+            refreshNetworkAndWan(autoScanIfSwitched = true)
+        }
+    }
+
+    private fun clearTransientViewModelNetworkState(newSnap: LocalNetworkSnapshot) {
+        _mikrotikRestState.value = null
+        _mikrotikState.value = null
+        _enterpriseConnectorState.value = null
+        _onvifResult.value = null
+        _snmpResults.value = emptyList()
+        _snmpStatus.value = ""
+        _browserAiReply.value = ""
+        _browserWebActions.value = emptyList()
+        _browserRouterActions.value = emptyList()
+        _browserLastSnapshot.value = null
+        if (newSnap.isConnected && !newSnap.transportType.equals("CELLULAR", ignoreCase = true) && newSnap.gatewayIp.isNotBlank()) {
+            _browserUrl.value = "http://${newSnap.gatewayIp}"
+        }
+    }
+
+    fun resetCurrentNetworkWorkspace() {
+        viewModelScope.launch {
+            repo.resetCurrentNetworkData()
+            val snap = withContext(Dispatchers.IO) {
+                LocalNetworkInfoProvider.readSnapshot(getApplication())
+            }
+            clearTransientViewModelNetworkState(snap)
+            repo.updateLocalNetwork(snap)
+            initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+            scanWifiSpectrum()
+            refreshNetworkAndWan(autoScanIfSwitched = false)
+            postToast("Đã làm sạch toàn bộ dữ liệu cũ của mạng hiện tại — sẵn sàng quét mới!")
+        }
     }
 
     fun checkOtaUpdate(silent: Boolean = false) {
@@ -755,12 +822,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = withContext(Dispatchers.IO) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
-                repo.updateLocalNetwork(snap)
-                initDefaultSlaTargets(snap)
+                val switched = repo.updateLocalNetwork(snap)
+                if (switched) clearTransientViewModelNetworkState(snap)
+                initDefaultSlaTargets(snap, forceReplaceDefaults = switched)
 
-                // 2. Deep LAN discovery & device identification
+                // 2. Deep LAN discovery & device identification (skip LAN subnet scan on Cellular 4G/5G)
                 _autopilotProgress.value = 0.22f
-                if (snap.isConnected) {
+                if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
                     _isScanningLan.value = true
                     _fullSweepStatus.value = "AI đang tìm toàn bộ thiết bị, máy tính, camera trong mạng..."
                     val found = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, _ ->
@@ -815,8 +883,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     repo.updatePingTargets(probed + curTargets.drop(3))
                 }
 
-                // Auto-sync first saved Router if configured
-                val primaryRouter = repo.routers.value.firstOrNull()
+                // Auto-sync ONLY the saved Router matching the CURRENT connected LAN subnet/gateway
+                val primaryRouter = repo.findMatchingRouterForCurrentNetwork()
                 if (primaryRouter != null) {
                     runCatching {
                         when (primaryRouter.connectorType) {
@@ -1079,11 +1147,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = withContext(Dispatchers.IO) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
-                repo.updateLocalNetwork(snap)
-                initDefaultSlaTargets(snap)
+                val switched = repo.updateLocalNetwork(snap)
+                if (switched) clearTransientViewModelNetworkState(snap)
+                initDefaultSlaTargets(snap, forceReplaceDefaults = switched)
 
-                // 2. Active LAN subnet discovery
-                if (snap.isConnected) {
+                // 2. Active LAN subnet discovery (skip on Cellular 4G/5G)
+                if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
                     _isScanningLan.value = true
                     _fullSweepStatus.value = "2/5 • Quét toàn bộ thiết bị trên subnet ${snap.subnetCidr}..."
                     val found = LanDiscoveryEngine.discoverSubnet(getApplication(), snap) { pct, msg ->
@@ -1115,8 +1184,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                // Auto-pull first saved router profile for MAC/DHCP fusion
-                val primaryRouter = repo.routers.value.firstOrNull()
+                // Auto-pull ONLY the saved router profile matching CURRENT connected LAN subnet/gateway
+                val primaryRouter = repo.findMatchingRouterForCurrentNetwork()
                 if (primaryRouter != null) {
                     runCatching {
                         when (primaryRouter.connectorType) {
@@ -1321,7 +1390,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val targetRouter = if (routerId != null) {
                     routers.firstOrNull { it.id == routerId }
                 } else {
-                    routers.firstOrNull()
+                    repo.findMatchingRouterForCurrentNetwork() ?: routers.firstOrNull()
                 }
                 val routerLabel = if (action.target == RouterCommandTarget.LOCAL_DPI_RULE) {
                     "DPI Firewall cục bộ"
@@ -1400,36 +1469,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = msg
     }
 
-    fun refreshNetworkAndWan() {
+    fun refreshNetworkAndWan(autoScanIfSwitched: Boolean = false) {
         viewModelScope.launch {
             val snap = withContext(Dispatchers.IO) {
                 LocalNetworkInfoProvider.readSnapshot(getApplication())
             }
-            repo.updateLocalNetwork(snap)
-            if (snap.gatewayIp.isNotBlank() && _browserUrl.value == "http://192.168.1.1") {
+            val switched = repo.updateLocalNetwork(snap)
+            if (switched) {
+                clearTransientViewModelNetworkState(snap)
+                val label = NetworkContextManager.describeNetworkLabel(snap)
+                postToast("Đã chuyển mạng mới: $label — đã tách riêng dữ liệu mạng cũ")
+                scanWifiSpectrum()
+            } else if (snap.gatewayIp.isNotBlank() && !snap.transportType.equals("CELLULAR", ignoreCase = true) && _browserUrl.value == "http://192.168.1.1") {
                 _browserUrl.value = "http://${snap.gatewayIp}"
             }
-            initDefaultSlaTargets(snap)
-            val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
-            repo.updateWanTelemetry(updatedWan)
-            val (ok, note) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
-            repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = ok, dnsIntegrityNote = note))
-            if (!ok) {
-                repo.addAlert(
-                    severity = AlertSeverity.HIGH,
-                    category = AlertCategory.DNS_TUNNEL,
-                    title = "Cảnh báo bất thường DNS / DNS Hijack",
-                    detail = note
-                )
+            initDefaultSlaTargets(snap, forceReplaceDefaults = switched)
+
+            if (snap.isConnected) {
+                val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
+                repo.updateWanTelemetry(updatedWan)
+                val (ok, note) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
+                repo.updateWanTelemetry(repo.wanTelemetry.value.copy(dnsIntegrityOk = ok, dnsIntegrityNote = note))
+                if (!ok) {
+                    repo.addAlert(
+                        severity = AlertSeverity.HIGH,
+                        category = AlertCategory.DNS_TUNNEL,
+                        title = "Cảnh báo bất thường DNS / DNS Hijack",
+                        detail = note
+                    )
+                }
+                if (switched && autoScanIfSwitched && !snap.transportType.equals("CELLULAR", ignoreCase = true) && !_isScanningLan.value && !_fullSweepBusy.value) {
+                    startLanDiscovery()
+                }
             }
         }
     }
 
-    private fun initDefaultSlaTargets(snap: LocalNetworkSnapshot) {
+    private fun initDefaultSlaTargets(snap: LocalNetworkSnapshot, forceReplaceDefaults: Boolean = false) {
         val current = repo.pingTargets.value
-        if (current.isNotEmpty()) return
+        if (current.isNotEmpty() && !forceReplaceDefaults) return
+        val preservedCustom = if (forceReplaceDefaults) {
+            current.filterNot {
+                it.label == "LAN Gateway" || it.label == "Company/ISP DNS" ||
+                    it.label == "Cloudflare WAN" || it.label == "Google WAN"
+            }
+        } else emptyList()
+
         val targets = mutableListOf<PingTargetStats>()
-        if (snap.gatewayIp.isNotBlank()) {
+        if (snap.gatewayIp.isNotBlank() && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
             targets += PingTargetStats("LAN Gateway", snap.gatewayIp)
         }
         snap.dnsServers.firstOrNull()?.let { dns ->
@@ -1437,7 +1524,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         targets += PingTargetStats("Cloudflare WAN", "1.1.1.1")
         targets += PingTargetStats("Google WAN", "8.8.8.8")
-        repo.updatePingTargets(targets)
+        targets += preservedCustom
+        repo.updatePingTargets(targets.distinctBy { it.host })
     }
 
     fun addCustomSlaTarget(label: String, host: String) {
@@ -1504,9 +1592,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isScanningLan.value = true
             _scanProgress.value = 0.02f
             val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
-            repo.updateLocalNetwork(snap)
-            if (!snap.isConnected) {
-                _scanStatus.value = "Chưa kết nối Wi-Fi hoặc Ethernet LAN!"
+            val switched = repo.updateLocalNetwork(snap)
+            if (switched) {
+                clearTransientViewModelNetworkState(snap)
+                initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+            }
+            if (!snap.isConnected || snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+                _scanStatus.value = if (snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+                    "Đang dùng mạng di động 4G/5G — không có mạng nội bộ LAN để quét!"
+                } else {
+                    "Chưa kết nối Wi-Fi hoặc Ethernet LAN!"
+                }
                 _isScanningLan.value = false
                 return@launch
             }
@@ -1847,6 +1943,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         slaJob?.cancel()
         pingToolJob?.cancel()
+        networkChangeDebounceJob?.cancel()
+        defaultNetworkCallback?.let { cb ->
+            val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        defaultNetworkCallback = null
         super.onCleared()
     }
 }

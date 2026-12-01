@@ -2,6 +2,7 @@ package com.lanwan.sentinel.data
 
 import android.content.Context
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
+import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,7 +41,10 @@ private data class PersistedState(
     val aiExecutiveVerdict: AiExecutiveVerdict? = null,
     val lastFinalUserReport: AiFinalUserReport? = null,
     val routerExecLogs: List<RouterExecutionLog> = emptyList(),
-    val customBookmarks: List<String> = emptyList()
+    val customBookmarks: List<String> = emptyList(),
+    val currentNetworkKey: String = "",
+    val currentNetworkLabel: String = "",
+    val networkContexts: Map<String, NetworkWorkspaceSnapshot> = emptyMap()
 )
 
 class SentinelRepository(private val context: Context) {
@@ -130,8 +134,22 @@ class SentinelRepository(private val context: Context) {
     private val _routerExecLogs = MutableStateFlow<List<RouterExecutionLog>>(emptyList())
     val routerExecLogs: StateFlow<List<RouterExecutionLog>> = _routerExecLogs.asStateFlow()
 
+    private val _currentNetworkKey = MutableStateFlow("")
+    val currentNetworkKey: StateFlow<String> = _currentNetworkKey.asStateFlow()
+
+    private val _currentNetworkLabel = MutableStateFlow("Chưa kết nối mạng")
+    val currentNetworkLabel: StateFlow<String> = _currentNetworkLabel.asStateFlow()
+
+    private val _lastNetworkSwitch = MutableStateFlow<NetworkSwitchNotice?>(null)
+    val lastNetworkSwitch: StateFlow<NetworkSwitchNotice?> = _lastNetworkSwitch.asStateFlow()
+
+    private val networkContexts = LinkedHashMap<String, NetworkWorkspaceSnapshot>()
+
     @Volatile
     private var lastObservedBssid: String = ""
+
+    @Volatile
+    private var lastObservedSsid: String = ""
 
     @Volatile
     private var lastFusedFromRouterCount: Int = 0
@@ -275,6 +293,10 @@ class SentinelRepository(private val context: Context) {
             _lastFinalUserReport.value = state.lastFinalUserReport
             _routerExecLogs.value = state.routerExecLogs.take(50)
             _customBookmarks.value = state.customBookmarks.take(30)
+            _currentNetworkKey.value = state.currentNetworkKey
+            _currentNetworkLabel.value = state.currentNetworkLabel.ifBlank { "Chưa kết nối mạng" }
+            networkContexts.clear()
+            networkContexts.putAll(state.networkContexts)
         } catch (_: Exception) {
         }
     }
@@ -282,6 +304,10 @@ class SentinelRepository(private val context: Context) {
     @Synchronized
     fun savePersistedState() {
         try {
+            val trimmedContexts = networkContexts.entries
+                .sortedByDescending { it.value.savedAtMs }
+                .take(MAX_NETWORK_CONTEXTS)
+                .associate { it.key to it.value }
             val state = PersistedState(
                 devices = _devices.value.take(512),
                 rules = _rules.value.take(256),
@@ -301,7 +327,10 @@ class SentinelRepository(private val context: Context) {
                 aiExecutiveVerdict = _aiExecutiveVerdict.value,
                 lastFinalUserReport = _lastFinalUserReport.value,
                 routerExecLogs = _routerExecLogs.value.take(50),
-                customBookmarks = _customBookmarks.value.take(30)
+                customBookmarks = _customBookmarks.value.take(30),
+                currentNetworkKey = _currentNetworkKey.value,
+                currentNetworkLabel = _currentNetworkLabel.value,
+                networkContexts = trimmedContexts
             )
             val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
             tmp.writeText(json.encodeToString(state))
@@ -537,17 +566,77 @@ class SentinelRepository(private val context: Context) {
     fun activeSite(): CompanySiteProfile? = _sites.value.firstOrNull { it.id == _activeSiteId.value }
 
     private fun autoMatchCompanySite(snapshot: LocalNetworkSnapshot) {
-        if (!snapshot.isConnected || _sites.value.isEmpty()) return
+        if (!snapshot.isConnected || _sites.value.isEmpty()) {
+            if (_activeSiteId.value.isNotEmpty() && !snapshot.isConnected) return
+            return
+        }
         val matched = _sites.value.firstOrNull { s ->
             (s.expectedBssid.isNotBlank() && s.expectedBssid.equals(snapshot.wifiBssid, ignoreCase = true)) ||
                 (s.expectedSsid.isNotBlank() && s.expectedSsid.equals(snapshot.wifiSsid, ignoreCase = true)) ||
                 (s.expectedGatewayIp.isNotBlank() && s.expectedGatewayIp == snapshot.gatewayIp &&
                     (s.expectedSubnetCidr.isBlank() || s.expectedSubnetCidr == snapshot.subnetCidr))
         }
-        if (matched != null && matched.id != _activeSiteId.value) {
-            _activeSiteId.value = matched.id
+        val nextId = matched?.id.orEmpty()
+        if (nextId != _activeSiteId.value) {
+            _activeSiteId.value = nextId
             savePersistedState()
         }
+    }
+
+    fun dismissNetworkSwitchNotice() {
+        _lastNetworkSwitch.value = null
+    }
+
+    fun findMatchingRouterForCurrentNetwork(): RouterProfile? =
+        NetworkContextManager.matchRouterForNetwork(_routers.value, _localNetwork.value)
+
+    /**
+     * Manually clears ALL operational data belonging ONLY to the current network
+     * (keeps AI Key, Router Vault, Company Sites, Firewall Rules, and App Settings intact).
+     * Useful when two distinct locations share identical SSID and 192.168.1.0/24 subnet.
+     */
+    @Synchronized
+    fun resetCurrentNetworkData() {
+        val curKey = _currentNetworkKey.value
+        if (curKey.isNotBlank()) {
+            networkContexts.remove(curKey)
+        }
+        _devices.value = emptyList()
+        _alerts.value = emptyList()
+        _roamingHistory.value = emptyList()
+        _wifiScan.value = WifiScanSnapshot()
+        _wanTelemetry.value = WanTelemetry()
+        _packets.value = emptyList()
+        _dlpStats.value = emptyList()
+        _trafficHistory.value = emptyList()
+        _aiExecutiveVerdict.value = null
+        _lastFinalUserReport.value = null
+        knownGatewayMac = ""
+        lastObservedBssid = ""
+        lastObservedSsid = ""
+        lastMikroTikRestSnapshot = null
+        hasRouterSnapshot = false
+        lastFusedFromRouterCount = 0
+        _aiAutoObserver.update { it.copy(lastObservedFingerprint = "") }
+        _lastNetworkSwitch.value = null
+        recomputeCorrelation()
+        savePersistedState()
+    }
+
+    @Synchronized
+    private fun archiveCurrentNetworkWorkspace(key: String, label: String) {
+        if (key.isBlank()) return
+        networkContexts[key] = NetworkWorkspaceSnapshot(
+            networkKey = key,
+            networkLabel = label,
+            savedAtMs = System.currentTimeMillis(),
+            devices = _devices.value.take(256).map { it.copy(isOnline = false) },
+            alerts = _alerts.value.take(120),
+            knownGatewayMac = knownGatewayMac,
+            roamingHistory = _roamingHistory.value.take(30),
+            aiExecutiveVerdict = _aiExecutiveVerdict.value,
+            lastFinalUserReport = _lastFinalUserReport.value
+        )
     }
 
     // --- Config Backups & Diff ---
@@ -593,15 +682,87 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
-    fun updateLocalNetwork(snapshot: LocalNetworkSnapshot) {
+    /**
+     * Updates active local network telemetry.
+     * Automatically detects switching to a different network (different Wi-Fi SSID, subnet/gateway,
+     * Ethernet LAN, or Wi-Fi <-> 4G/5G): archives the previous network's workspace and isolates
+     * the new network cleanly so stale devices, alerts, gateway MAC, router data and AI reports
+     * NEVER leak across networks.
+     *
+     * @return true if the device switched to a DIFFERENT network context.
+     */
+    @Synchronized
+    fun updateLocalNetwork(snapshot: LocalNetworkSnapshot): Boolean {
         _localNetwork.value = snapshot
+
+        val prevKey = _currentNetworkKey.value
+        val prevLabel = _currentNetworkLabel.value
+        val newKey = NetworkContextManager.computeNetworkKey(snapshot)
+        val newLabel = NetworkContextManager.describeNetworkLabel(snapshot)
+        var networkChanged = false
+
+        if (newKey.isNotBlank()) {
+            if (NetworkContextManager.isNetworkSwitch(prevKey, newKey)) {
+                networkChanged = true
+                // 1. Archive outgoing network state cleanly under its own networkKey
+                archiveCurrentNetworkWorkspace(prevKey, prevLabel)
+
+                // 2. Restore cached baseline for incoming network (if visited before) or start fresh
+                val restored = networkContexts[newKey]
+                if (restored != null) {
+                    _devices.value = restored.devices.map { it.copy(isOnline = false) }
+                    _alerts.value = restored.alerts.take(200)
+                    knownGatewayMac = restored.knownGatewayMac
+                    _roamingHistory.value = restored.roamingHistory.take(60)
+                    _aiExecutiveVerdict.value = restored.aiExecutiveVerdict
+                    _lastFinalUserReport.value = restored.lastFinalUserReport
+                } else {
+                    _devices.value = emptyList()
+                    _alerts.value = emptyList()
+                    knownGatewayMac = ""
+                    _roamingHistory.value = emptyList()
+                    _aiExecutiveVerdict.value = null
+                    _lastFinalUserReport.value = null
+                }
+
+                // 3. Immediately purge ALL live transient sensors from the old network
+                _wifiScan.value = WifiScanSnapshot()
+                _wanTelemetry.value = WanTelemetry()
+                _packets.value = emptyList()
+                _dlpStats.value = emptyList()
+                _trafficHistory.value = emptyList()
+                lastMikroTikRestSnapshot = null
+                hasRouterSnapshot = false
+                lastFusedFromRouterCount = 0
+                lastObservedBssid = ""
+                lastObservedSsid = ""
+                _aiAutoObserver.update { it.copy(lastObservedFingerprint = "") }
+
+                _lastNetworkSwitch.value = NetworkSwitchNotice(
+                    previousLabel = prevLabel,
+                    currentLabel = newLabel,
+                    currentKey = newKey,
+                    restoredFromCache = restored != null,
+                    restoredDeviceCount = restored?.devices?.size ?: 0
+                )
+            }
+            _currentNetworkKey.value = newKey
+            _currentNetworkLabel.value = newLabel
+        } else if (!snapshot.isConnected) {
+            _currentNetworkLabel.value = "Chưa kết nối mạng"
+        }
+
         autoMatchCompanySite(snapshot)
-        // Track Wi-Fi Roaming transitions cleanly when BSSID changes
+
+        // Track true Wi-Fi Roaming ONLY within the SAME SSID (never across different networks)
         val curBssid = snapshot.wifiBssid.uppercase()
-        if (curBssid.isNotBlank()) {
-            if (lastObservedBssid.isNotBlank() && lastObservedBssid != curBssid) {
+        val curSsid = snapshot.wifiSsid.trim()
+        if (snapshot.transportType.equals("WI-FI", ignoreCase = true) && curBssid.isNotBlank()) {
+            val sameSsid = curSsid.isNotBlank() && lastObservedSsid.isNotBlank() &&
+                curSsid.equals(lastObservedSsid, ignoreCase = true)
+            if (sameSsid && lastObservedBssid.isNotBlank() && lastObservedBssid != curBssid) {
                 val ev = RoamingEvent(
-                    ssid = snapshot.wifiSsid.ifBlank { "<Hidden>" },
+                    ssid = curSsid,
                     fromBssid = lastObservedBssid,
                     toBssid = curBssid,
                     rssiDbm = snapshot.rssiDbm,
@@ -612,22 +773,31 @@ class SentinelRepository(private val context: Context) {
                 savePersistedState()
             }
             lastObservedBssid = curBssid
+            if (curSsid.isNotBlank()) lastObservedSsid = curSsid
         }
-        if (snapshot.gatewayMac.isNotBlank() && snapshot.gatewayMac != "00:00:00:00:00:00") {
+
+        // ARP Spoof check strictly scoped to the current network's gateway MAC baseline
+        if (snapshot.isConnected && !snapshot.transportType.equals("CELLULAR", ignoreCase = true) &&
+            snapshot.gatewayMac.isNotBlank() && snapshot.gatewayMac != "00:00:00:00:00:00"
+        ) {
             if (knownGatewayMac.isNotBlank() && !knownGatewayMac.equals(snapshot.gatewayMac, ignoreCase = true)) {
                 addAlert(
                     severity = AlertSeverity.CRITICAL,
                     category = AlertCategory.ARP_SPOOF,
                     title = "Phát hiện thay đổi MAC Gateway (Nghi ARP Spoofing!)",
-                    detail = "Gateway ${snapshot.gatewayIp} đổi MAC từ $knownGatewayMac sang ${snapshot.gatewayMac}. Kiểm tra ngay nguy cơ MITM trong LAN!",
+                    detail = "Gateway ${snapshot.gatewayIp} đổi MAC từ $knownGatewayMac sang ${snapshot.gatewayMac} trong cùng mạng $newLabel. Kiểm tra ngay nguy cơ MITM!",
                     sourceIp = snapshot.gatewayIp,
                     targetIp = snapshot.localIp
                 )
             }
             knownGatewayMac = snapshot.gatewayMac
+        }
+
+        if (networkChanged || snapshot.gatewayMac.isNotBlank()) {
             savePersistedState()
         }
         recomputeCorrelation()
+        return networkChanged
     }
 
     fun updateWanTelemetry(telemetry: WanTelemetry) {
@@ -859,6 +1029,7 @@ class SentinelRepository(private val context: Context) {
 
     companion object {
         private const val MAX_PACKETS = 1500
+        private const val MAX_NETWORK_CONTEXTS = 12
 
         fun ipToLong(ip: String): Long {
             val parts = ip.split(".")

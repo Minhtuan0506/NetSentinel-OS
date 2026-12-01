@@ -71,7 +71,7 @@ class BackgroundWatchdogService : Service() {
             while (isActive) {
                 runCatching {
                     val snap = LocalNetworkInfoProvider.readSnapshot(applicationContext)
-                    repo.updateLocalNetwork(snap)
+                    val switched = repo.updateLocalNetwork(snap)
 
                     // Check WAN reachability
                     val wanRtt = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1)
@@ -89,8 +89,8 @@ class BackgroundWatchdogService : Service() {
                         )
                     }
 
-                    // Every 2 ticks (~2 minutes) scan Wi-Fi RF for Evil Twin / Roaming changes
-                    if (tick % 2 == 0) {
+                    // Immediately refresh Wi-Fi RF on network switch, or every 2 ticks (~2 minutes)
+                    if (switched || tick % 2 == 0) {
                         val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(applicationContext, snap.wifiBssid)
                         repo.updateWifiScan(wifi)
                     }

@@ -122,15 +122,21 @@ private fun LanAssetsTab(
                 )
                 FilledTonalIconButton(
                     onClick = { vm.startLanDiscovery() },
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier.size(46.dp)
                 ) {
                     Icon(Icons.Rounded.Radar, contentDescription = "Quét LAN", tint = HyperColors.HyperBlue)
                 }
                 FilledTonalIconButton(
                     onClick = { showAddDialog = true },
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier.size(46.dp)
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = "Thêm IP LAN/WAN", tint = HyperColors.HyperEmerald)
+                }
+                FilledTonalIconButton(
+                    onClick = { vm.resetCurrentNetworkWorkspace() },
+                    modifier = Modifier.size(46.dp)
+                ) {
+                    Icon(Icons.Rounded.CleaningServices, contentDescription = "Xóa dữ liệu mạng cũ", tint = HyperColors.HyperAmber)
                 }
             }
         }

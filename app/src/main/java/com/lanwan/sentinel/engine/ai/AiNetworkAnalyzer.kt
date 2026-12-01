@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.ai
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.model.*
@@ -521,7 +522,9 @@ object AiNetworkAnalyzer {
         savedRouters: List<RouterProfile> = emptyList()
     ): String {
         val sb = StringBuilder()
-        sb.appendLine("Site/Công ty: ${siteName.ifBlank { "Mặc định" }} | Điểm Tương quan SOC: ${correlation.healthScore}/100 (${correlation.threatLevelLabel})")
+        val netLabel = NetworkContextManager.describeNetworkLabel(localNet)
+        val netKey = NetworkContextManager.computeNetworkKey(localNet).ifBlank { "offline" }
+        sb.appendLine("Ngữ cảnh Mạng Hiện Tại: $netLabel (id=$netKey) | Site/Công ty: ${siteName.ifBlank { "Mặc định" }} | Điểm Tương quan SOC: ${correlation.healthScore}/100 (${correlation.threatLevelLabel})")
         sb.appendLine("LAN: transport=${localNet.transportType}, ip=${localNet.localIp}, cidr=${localNet.subnetCidr}, gw=${localNet.gatewayIp} (mac=${localNet.gatewayMac.ifBlank { "chưa xác định từ Android" }}), dns=${localNet.dnsServers.joinToString()}")
         sb.appendLine("Wi-Fi kết nối: ssid=${localNet.wifiSsid.ifBlank { "N/A" }}, bssid=${localNet.wifiBssid.ifBlank { "N/A" }}, rssi=${localNet.rssiDbm}dBm, speed=${localNet.linkSpeedMbps}Mbps, freq=${localNet.frequencyMhz}MHz")
         sb.appendLine("WAN: publicIp=${wan.publicIp}, isp=${wan.isp} (${wan.asn}), geo=${wan.city}/${wan.country}, dnsIntegrity=${wan.dnsIntegrityOk} (${wan.dnsIntegrityNote}), down=${String.format(Locale.US, "%.1f", wan.downloadMbps)}Mbps, up=${String.format(Locale.US, "%.1f", wan.uploadMbps)}Mbps")
@@ -571,9 +574,11 @@ object AiNetworkAnalyzer {
         }
 
         if (savedRouters.isNotEmpty()) {
-            sb.appendLine("\n[ROUTER ĐÃ KẾT NỐI TRONG KHO QUẢN TRỊ (CÓ THỂ THỰC THI LỆNH [ROUTER_CMD:...], KHÔNG KÈM MẬT KHẨU)]")
+            val matchedRouter = NetworkContextManager.matchRouterForNetwork(savedRouters, localNet)
+            sb.appendLine("\n[ROUTER ĐÃ LƯU TRONG KHO QUẢN TRỊ (CHỈ ÁP DỤNG [ROUTER_CMD:...] CHO ROUTER KHỚP MẠNG HIỆN TẠI, KHÔNG KÈM MẬT KHẨU)]")
             savedRouters.forEach { r ->
-                sb.appendLine("- Router='${r.name}' | Connector=${r.connectorType.name} | Host=${r.urlOrHost}:${r.port} | Vendor=${r.vendor}")
+                val scopeTag = if (matchedRouter != null && r.id == matchedRouter.id) "KHỚP MẠNG HIỆN TẠI" else "MẠNG KHÁC - KHÔNG CHẠY TỰ ĐỘNG"
+                sb.appendLine("- [$scopeTag] Router='${r.name}' | Connector=${r.connectorType.name} | Host=${r.urlOrHost}:${r.port} | Vendor=${r.vendor}")
             }
         }
 

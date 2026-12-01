@@ -721,3 +721,30 @@ data class EnterpriseConnectorSnapshot(
     val rawOutput: String = "",
     val error: String? = null
 )
+
+/**
+ * Isolated per-network operational workspace persisted by networkKey so switching Wi-Fi/LAN/4G
+ * never contaminates a new network with stale devices, alerts, gateway MAC or AI reports,
+ * while returning to a previously visited network cleanly restores its trusted device baseline.
+ */
+@Serializable
+data class NetworkWorkspaceSnapshot(
+    val networkKey: String,
+    val networkLabel: String = "",
+    val savedAtMs: Long = System.currentTimeMillis(),
+    val devices: List<NetworkDevice> = emptyList(),
+    val alerts: List<SecurityAlert> = emptyList(),
+    val knownGatewayMac: String = "",
+    val roamingHistory: List<RoamingEvent> = emptyList(),
+    val aiExecutiveVerdict: AiExecutiveVerdict? = null,
+    val lastFinalUserReport: AiFinalUserReport? = null
+)
+
+data class NetworkSwitchNotice(
+    val previousLabel: String,
+    val currentLabel: String,
+    val currentKey: String,
+    val restoredFromCache: Boolean,
+    val restoredDeviceCount: Int,
+    val switchedAtMs: Long = System.currentTimeMillis()
+)

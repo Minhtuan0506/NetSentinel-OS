@@ -93,6 +93,8 @@ private fun SimpleAiAutopilotContent(
     val devices by vm.repo.devices.collectAsState()
     val wifiScan by vm.repo.wifiScan.collectAsState()
     val routers by vm.repo.routers.collectAsState()
+    val currentNetLabel by vm.repo.currentNetworkLabel.collectAsState()
+    val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
     val fullSweepBusy by vm.fullSweepBusy.collectAsState()
     val fullSweepStatus by vm.fullSweepStatus.collectAsState()
@@ -148,6 +150,63 @@ private fun SimpleAiAutopilotContent(
                                 .fillMaxWidth()
                                 .height(5.dp)
                                 .clip(RoundedCornerShape(50))
+                        )
+                    }
+                }
+            }
+        }
+
+        // Network Switch Isolation Banner whenever phone switches to a different Wi-Fi / LAN / 4G
+        networkSwitchNotice?.let { sw ->
+            item {
+                HyperCard(padding = 14.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        HyperBadge("Đã chuyển mạng mới", HyperColors.HyperCyan)
+                        TextButton(
+                            onClick = { vm.repo.dismissNetworkSwitchNotice() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) { Text("Ẩn", fontSize = 11.5.sp) }
+                    }
+                    Text(
+                        text = sw.currentLabel,
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.5.sp,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    Text(
+                        text = if (sw.restoredFromCache) {
+                            "Đã tách riêng dữ liệu mạng cũ (${sw.previousLabel}) và khôi phục ${sw.restoredDeviceCount} thiết bị quen thuộc của mạng này."
+                        } else {
+                            "Đã làm sạch toàn bộ dữ liệu cũ của ${sw.previousLabel} để không bị lẫn với mạng mới."
+                        },
+                        color = p.textSecondary,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperPrimaryButton(
+                            text = "Quét mạng mới ngay",
+                            icon = Icons.Rounded.Radar,
+                            compact = true,
+                            enabled = !fullSweepBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                vm.repo.dismissNetworkSwitchNotice()
+                                vm.runAiAutopilotRequest("Kiểm tra toàn bộ mạng mới này, tìm thiết bị và lỗi giúp mình")
+                            }
+                        )
+                        HyperOutlineButton(
+                            text = "Xóa sạch cache",
+                            icon = Icons.Rounded.CleaningServices,
+                            compact = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = { vm.resetCurrentNetworkWorkspace() }
                         )
                     }
                 }
@@ -230,7 +289,47 @@ private fun SimpleAiAutopilotContent(
                         }
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Wifi, contentDescription = null, tint = Color.White.copy(alpha = 0.88f), modifier = Modifier.size(14.dp))
+                            Text(
+                                text = currentNetLabel,
+                                color = Color.White.copy(alpha = 0.92f),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color.White.copy(alpha = 0.18f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { vm.resetCurrentNetworkWorkspace() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Rounded.CleaningServices, contentDescription = "Làm sạch mạng này", tint = Color.White, modifier = Modifier.size(12.dp))
+                                Text("Làm sạch", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         HyperBadge("$onlineCount thiết bị", Color.White, onDarkSurface = true)
                         HyperBadge("${wifiScan.accessPoints.size} Wi-Fi", Color.White, onDarkSurface = true)

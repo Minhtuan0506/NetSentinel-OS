@@ -906,4 +906,99 @@ class ProtocolAndSecurityEnginesTest {
         assertEquals(0, fullConfirm.size)
         assertTrue(fullAuto.none { it.riskLevel == CommandRiskLevel.BLOCKED })
     }
+
+    @Test
+    fun networkContextIsolationAndRouterMatchingAcrossNetworkSwitches() {
+        val officeFloor1 = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "WI-FI",
+            wifiSsid = "Corp_Office",
+            wifiBssid = "AA:BB:CC:11:22:01",
+            localIp = "192.168.88.45",
+            prefixLength = 24,
+            subnetCidr = "192.168.88.0/24",
+            gatewayIp = "192.168.88.1",
+            gatewayMac = "D4:CA:6D:00:11:22"
+        )
+        val officeFloor2 = officeFloor1.copy(wifiBssid = "AA:BB:CC:11:22:02", localIp = "192.168.88.45")
+        val homeWifi = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "WI-FI",
+            wifiSsid = "Home_FPT",
+            wifiBssid = "11:22:33:44:55:66",
+            localIp = "192.168.1.20",
+            prefixLength = 24,
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1",
+            gatewayMac = "CC:2D:E0:AA:BB:CC"
+        )
+        val cellular4g = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "CELLULAR",
+            localIp = "10.120.4.9"
+        )
+        val offline = LocalNetworkSnapshot(isConnected = false)
+
+        val kOffice1 = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(officeFloor1)
+        val kOffice2 = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(officeFloor2)
+        val kHome = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(homeWifi)
+        val kCell = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(cellular4g)
+        val kOffline = com.lanwan.sentinel.engine.lan.NetworkContextManager.computeNetworkKey(offline)
+
+        // Corporate multi-AP roaming keeps SAME workspace key
+        assertEquals(kOffice1, kOffice2)
+        assertFalse(com.lanwan.sentinel.engine.lan.NetworkContextManager.isNetworkSwitch(kOffice1, kOffice2))
+
+        // Switching Office -> Home or Wi-Fi -> 4G triggers clean network switch
+        assertTrue(com.lanwan.sentinel.engine.lan.NetworkContextManager.isNetworkSwitch(kOffice1, kHome))
+        assertTrue(com.lanwan.sentinel.engine.lan.NetworkContextManager.isNetworkSwitch(kHome, kCell))
+
+        // Brief offline drop does NOT trigger wipe
+        assertEquals("", kOffline)
+        assertFalse(com.lanwan.sentinel.engine.lan.NetworkContextManager.isNetworkSwitch(kOffice1, kOffline))
+
+        // Router matching selects ONLY the router belonging to current network!
+        val officeRouter = RouterProfile(
+            id = "rtr-office",
+            name = "MikroTik Office",
+            connectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+            urlOrHost = "https://192.168.88.1",
+            mac = "D4:CA:6D:00:11:22"
+        )
+        val homeRouter = RouterProfile(
+            id = "rtr-home",
+            name = "FPT Home",
+            connectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+            urlOrHost = "https://192.168.1.1"
+        )
+        val routers = listOf(officeRouter, homeRouter)
+
+        assertEquals("rtr-office", com.lanwan.sentinel.engine.lan.NetworkContextManager.matchRouterForNetwork(routers, officeFloor1)?.id)
+        assertEquals("rtr-home", com.lanwan.sentinel.engine.lan.NetworkContextManager.matchRouterForNetwork(routers, homeWifi)?.id)
+        assertNull(com.lanwan.sentinel.engine.lan.NetworkContextManager.matchRouterForNetwork(routers, cellular4g))
+
+        val cafeWifi = homeWifi.copy(wifiSsid = "Highlands_Cafe", subnetCidr = "172.16.50.0/24", localIp = "172.16.50.88", gatewayIp = "172.16.50.1", gatewayMac = "00:11:22:33:44:55")
+        assertNull(com.lanwan.sentinel.engine.lan.NetworkContextManager.matchRouterForNetwork(routers, cafeWifi))
+
+        // Redacted AI snapshot clearly tags active network context & prevents wrong-network router confusion
+        val snapText = AiNetworkAnalyzer.buildRedactedSnapshot(
+            siteName = "",
+            localNet = homeWifi,
+            wan = WanTelemetry(),
+            wifiScan = WifiScanSnapshot(),
+            roamingHistory = emptyList(),
+            correlation = CorrelationReport(),
+            devices = emptyList(),
+            alerts = emptyList(),
+            dlpStats = emptyList(),
+            recentRiskyPackets = emptyList(),
+            pingTargets = emptyList(),
+            mikrotikRest = null,
+            mikrotikBinary = null,
+            savedRouters = routers
+        )
+        assertTrue(snapText.contains("Wi-Fi Home_FPT (192.168.1.0/24)"))
+        assertTrue(snapText.contains("[KHỚP MẠNG HIỆN TẠI] Router='FPT Home'"))
+        assertTrue(snapText.contains("[MẠNG KHÁC - KHÔNG CHẠY TỰ ĐỘNG] Router='MikroTik Office'"))
+    }
 }
