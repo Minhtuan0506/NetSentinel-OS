@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -192,9 +193,12 @@ fun HyperTopologyMapCard(
     }
 }
 
+private val mdBoldRegex = Regex("""\*\*(.+?)\*\*""")
+
 /**
  * Clean HyperOS 4 Markdown & Diff Block Renderer for AI SOC Analysis Reports.
  * Renders headings (###), bullet lists, **bold** emphasis, and ```code / unified diff``` blocks.
+ * Memoizes parsing and strips all AI control tags ([RULE], [ROUTER_CMD], [WEB_ACTION], [CONFIDENCE], etc.).
  */
 @Composable
 fun HyperRichMarkdownView(
@@ -202,9 +206,10 @@ fun HyperRichMarkdownView(
     modifier: Modifier = Modifier
 ) {
     val p = LocalHyperPalette.current
-    // Strip raw [RULE:...] tags from prose since they render as 1-tap buttons below
-    val cleaned = markdown.replace(Regex("""\[RULE:[^\]]+\]"""), "").trim()
-    val blocks = splitMarkdownBlocks(cleaned)
+    val blocks = remember(markdown) {
+        val cleaned = com.lanwan.sentinel.engine.ai.AiUserReportParser.stripAllControlTags(markdown)
+        splitMarkdownBlocks(cleaned)
+    }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (block in blocks) {
@@ -263,19 +268,20 @@ fun HyperRichMarkdownView(
 
 @Composable
 private fun StyledInlineText(text: String, baseColor: Color) {
-    val annotated = buildAnnotatedString {
-        var idx = 0
-        val boldRegex = Regex("""\*\*(.+?)\*\*""")
-        for (m in boldRegex.findAll(text)) {
-            if (m.range.first > idx) {
-                append(text.substring(idx, m.range.first))
+    val annotated = remember(text, baseColor) {
+        buildAnnotatedString {
+            var idx = 0
+            for (m in mdBoldRegex.findAll(text)) {
+                if (m.range.first > idx) {
+                    append(text.substring(idx, m.range.first))
+                }
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = baseColor)) {
+                    append(m.groupValues[1])
+                }
+                idx = m.range.last + 1
             }
-            withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = baseColor)) {
-                append(m.groupValues[1])
-            }
-            idx = m.range.last + 1
+            if (idx < text.length) append(text.substring(idx))
         }
-        if (idx < text.length) append(text.substring(idx))
     }
     Text(
         text = annotated,

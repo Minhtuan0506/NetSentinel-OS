@@ -15,7 +15,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Non-sensitive persistent app state stored in JSON.
@@ -62,6 +64,12 @@ class SentinelRepository(private val context: Context) {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
+
+    // Single-threaded background persistence queue with latest-state coalescing (0ms Main-thread UI jank!)
+    private val persistExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NetSentinel-PersistIO").apply { isDaemon = true }
+    }
+    private val pendingPersistState = AtomicReference<PersistedState?>(null)
 
     private val stateFile: File
         get() = File(context.filesDir, "sentinel_state_v2.json")
@@ -596,16 +604,31 @@ class SentinelRepository(private val context: Context) {
                 autoProfileSwitchEnabled = _autoProfileSwitchEnabled.value,
                 appMode = _appMode.value
             )
-            val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
-            tmp.writeText(json.encodeToString(state))
-            if (!tmp.renameTo(stateFile)) {
-                stateFile.delete()
-                if (!tmp.renameTo(stateFile)) {
-                    tmp.copyTo(stateFile, overwrite = true)
-                    tmp.delete()
-                }
+            // Coalesce rapid state updates and serialize/fsync off the UI thread
+            val wasIdle = pendingPersistState.getAndSet(state) == null
+            if (wasIdle) {
+                persistExecutor.execute { flushPersistedStateQueue() }
             }
         } catch (_: Exception) {
+        }
+    }
+
+    private fun flushPersistedStateQueue() {
+        while (true) {
+            val next = pendingPersistState.getAndSet(null) ?: break
+            try {
+                val encoded = json.encodeToString(next)
+                val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(stateFile)) {
+                    stateFile.delete()
+                    if (!tmp.renameTo(stateFile)) {
+                        tmp.copyTo(stateFile, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+            } catch (_: Exception) {
+            }
         }
     }
 

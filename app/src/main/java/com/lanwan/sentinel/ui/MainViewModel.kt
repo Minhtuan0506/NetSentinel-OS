@@ -80,6 +80,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _snmpStatus = MutableStateFlow("")
     val snmpStatus: StateFlow<String> = _snmpStatus.asStateFlow()
 
+    private val _snmpBusy = MutableStateFlow(false)
+    val snmpBusy: StateFlow<Boolean> = _snmpBusy.asStateFlow()
+
+    private var lastDetailDeviceIp: String = ""
+
     private val _onvifResult = MutableStateFlow<OnvifProbeResult?>(null)
     val onvifResult: StateFlow<OnvifProbeResult?> = _onvifResult.asStateFlow()
 
@@ -1883,10 +1888,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addCustomSlaTarget(label: String, host: String) {
         val cleanHost = host.trim()
-        if (cleanHost.isBlank()) return
+        if (cleanHost.isBlank() || cleanHost.startsWith("-") || cleanHost.any { it.isWhitespace() || it in ";|&`$" }) {
+            postToast("Địa chỉ IP hoặc tên miền SLA không hợp lệ")
+            return
+        }
         val existing = repo.pingTargets.value
-        if (existing.any { it.host.equals(cleanHost, ignoreCase = true) }) return
+        if (existing.any { it.host.equals(cleanHost, ignoreCase = true) }) {
+            postToast("Mục tiêu '$cleanHost' đã có trong danh sách SLA")
+            return
+        }
         repo.updatePingTargets(existing + PingTargetStats(label.ifBlank { cleanHost }, cleanHost))
+        repo.savePersistedState()
+        postToast("Đã thêm mục tiêu SLA: $cleanHost")
+    }
+
+    fun removeCustomSlaTarget(host: String) {
+        val clean = host.trim()
+        val updated = repo.pingTargets.value.filterNot { it.host.equals(clean, ignoreCase = true) }
+        repo.updatePingTargets(updated)
+        repo.savePersistedState()
+        postToast("Đã gỡ mục tiêu SLA: $clean")
+    }
+
+    fun prepareForDeviceDetail(ip: String) {
+        if (lastDetailDeviceIp == ip) return
+        lastDetailDeviceIp = ip
+        _mikrotikState.value = null
+        _sshOutput.value = "Sẵn sàng kết nối SSHv2 tới $ip (MikroTik / Cisco / OpenWrt / Linux)..."
+        _snmpResults.value = emptyList()
+        _snmpStatus.value = ""
+        _lastConfigDiff.value = ""
     }
 
     fun toggleSlaMonitor() {
@@ -2108,34 +2139,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun runSshCommand(ip: String, port: Int, user: String, pass: String, command: String) {
         viewModelScope.launch {
             _sshBusy.value = true
-            val creds = repo.getDeviceCredentials(ip).copy(sshPort = port, sshUser = user, sshPassword = pass)
-            repo.saveDeviceCredentials(creds)
-            _sshOutput.value = "$ user@$ip> $command\nĐang thực thi qua SSHv2..."
-            val res = SshClientManager.executeCommand(ip, port, user, pass, command)
-            _sshOutput.value = res.fold(
-                onSuccess = { "$ $user@$ip> $command\n\n$it" },
-                onFailure = { "Lỗi SSH ($ip:$port): ${it.message}" }
-            )
-            _sshBusy.value = false
+            try {
+                val creds = repo.getDeviceCredentials(ip).copy(sshPort = port, sshUser = user, sshPassword = pass)
+                repo.saveDeviceCredentials(creds)
+                _sshOutput.value = "$ $user@$ip> $command\nĐang thực thi qua SSHv2..."
+                val res = SshClientManager.executeCommand(ip, port, user, pass, command)
+                _sshOutput.value = res.fold(
+                    onSuccess = { "$ $user@$ip> $command\n\n$it" },
+                    onFailure = { "Lỗi SSH ($ip:$port): ${it.message}" }
+                )
+            } finally {
+                _sshBusy.value = false
+            }
         }
     }
 
     fun runSnmpWalk(ip: String, port: Int, community: String, rootOid: String) {
+        if (_snmpBusy.value) return
         viewModelScope.launch {
-            val creds = repo.getDeviceCredentials(ip).copy(snmpPort = port, snmpCommunity = community)
-            repo.saveDeviceCredentials(creds)
-            _snmpStatus.value = "Đang truy vấn SNMPv2c $rootOid..."
-            val res = SnmpClient.snmpWalk(ip, port, community, rootOid)
-            res.fold(
-                onSuccess = { list ->
-                    _snmpResults.value = list
-                    _snmpStatus.value = if (list.isEmpty()) "Không có bản ghi OID trả về (kiểm tra Community/SNMP agent)" else "Thu được ${list.size} giá trị MIB"
-                },
-                onFailure = { err ->
-                    _snmpResults.value = emptyList()
-                    _snmpStatus.value = "Lỗi SNMP: ${err.message}"
-                }
-            )
+            _snmpBusy.value = true
+            try {
+                val creds = repo.getDeviceCredentials(ip).copy(snmpPort = port, snmpCommunity = community)
+                repo.saveDeviceCredentials(creds)
+                _snmpStatus.value = "Đang truy vấn SNMPv2c $rootOid..."
+                val res = SnmpClient.snmpWalk(ip, port, community, rootOid)
+                res.fold(
+                    onSuccess = { list ->
+                        _snmpResults.value = list
+                        _snmpStatus.value = if (list.isEmpty()) "Không có bản ghi OID trả về (kiểm tra Community/SNMP agent)" else "Thu được ${list.size} giá trị MIB"
+                    },
+                    onFailure = { err ->
+                        _snmpResults.value = emptyList()
+                        _snmpStatus.value = "Lỗi SNMP: ${err.message}"
+                    }
+                )
+            } finally {
+                _snmpBusy.value = false
+            }
         }
     }
 
@@ -2201,6 +2241,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             devices = repo.devices.value,
             alerts = repo.alerts.value
         )
+
+    fun exportAuditReportAsync(onReady: (File) -> Unit) {
+        viewModelScope.launch {
+            val file = withContext(Dispatchers.IO) { exportAuditReportFile() }
+            onReady(file)
+        }
+    }
+
+    fun clearPingToolLog() {
+        _pingToolLog.value = emptyList()
+        _pingToolHistory.value = emptyList()
+    }
 
     // --- IT Pro Toolbox ---
     fun togglePingTool(host: String) {

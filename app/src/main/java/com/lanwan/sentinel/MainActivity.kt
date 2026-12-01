@@ -141,15 +141,19 @@ private fun NetSentinelRoot(
     val darkTheme by vm.repo.darkTheme.collectAsState()
     val appMode by vm.repo.appMode.collectAsState()
     val devices by vm.repo.devices.collectAsState()
-    val trafficHistory by vm.repo.trafficHistory.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
 
-    var currentTab by remember { mutableStateOf(MainNavTab.AI_SOC) }
+    var currentTab by remember { mutableStateOf(MainNavTab.DASHBOARD) }
     var consumerTab by remember { mutableStateOf(ConsumerNavTab.HOME) }
     var showConsumerBrowser by remember { mutableStateOf(false) }
     var aiModeTab by remember { mutableIntStateOf(0) }
     var selectedDeviceIp by remember { mutableStateOf<String?>(null) }
+
+    fun openDeviceDetail(ip: String) {
+        vm.prepareForDeviceDetail(ip)
+        selectedDeviceIp = ip
+    }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -247,6 +251,9 @@ private fun NetSentinelRoot(
     }
 
     val activeDeviceIp = selectedDeviceIp
+    BackHandler(enabled = activeDeviceIp != null) {
+        selectedDeviceIp = null
+    }
     if (activeDeviceIp != null) {
         DeviceDetailScreen(
             deviceIp = activeDeviceIp,
@@ -267,9 +274,15 @@ private fun NetSentinelRoot(
         return
     }
 
-    val latestSample = trafficHistory.lastOrNull()
     val unackedAlerts = alerts.count { !it.acknowledged }
     val unknownOnlineCount = devices.count { it.isOnline && !it.isTrusted }
+
+    BackHandler(enabled = appMode == AppExperienceMode.SIMPLE && !showConsumerBrowser && consumerTab != ConsumerNavTab.HOME) {
+        consumerTab = ConsumerNavTab.HOME
+    }
+    BackHandler(enabled = appMode == AppExperienceMode.IT_PRO && currentTab != MainNavTab.DASHBOARD) {
+        currentTab = MainNavTab.DASHBOARD
+    }
 
     Scaffold(
         containerColor = p.background,
@@ -313,7 +326,8 @@ private fun NetSentinelRoot(
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             AdminBrowserScreen(
                                 vm = vm,
-                                onRequestBiometricGate = onRequestBiometric
+                                onRequestBiometricGate = onRequestBiometric,
+                                hasBottomBar = false
                             )
                         }
                     }
@@ -322,7 +336,10 @@ private fun NetSentinelRoot(
                         ConsumerTopHeader(
                             darkTheme = darkTheme,
                             onToggleTheme = { vm.repo.toggleDarkTheme() },
-                            onSwitchToItPro = { vm.setAppExperienceMode(AppExperienceMode.IT_PRO) }
+                            onSwitchToItPro = {
+                                currentTab = MainNavTab.DASHBOARD
+                                vm.setAppExperienceMode(AppExperienceMode.IT_PRO)
+                            }
                         )
 
                         NetworkProfileStrip(vm = vm, simpleMode = true)
@@ -346,7 +363,10 @@ private fun NetSentinelRoot(
                                 )
                                 ConsumerNavTab.SETTINGS -> ConsumerSettingsScreen(
                                     vm = vm,
-                                    onSwitchToItPro = { vm.setAppExperienceMode(AppExperienceMode.IT_PRO) },
+                                    onSwitchToItPro = {
+                                        currentTab = MainNavTab.DASHBOARD
+                                        vm.setAppExperienceMode(AppExperienceMode.IT_PRO)
+                                    },
                                     onOpenModemBrowser = { showConsumerBrowser = true },
                                     onInstallApk = { apk -> installDownloadedApk(apk) }
                                 )
@@ -364,26 +384,12 @@ private fun NetSentinelRoot(
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    HyperIslandHeader(
-                        title = when (currentTab) {
-                            MainNavTab.AI_SOC -> "NetSentinel AI"
-                            MainNavTab.BROWSER -> "Trình duyệt Quản trị AI"
-                            MainNavTab.DEVICES -> "Thiết bị & Router"
-                            MainNavTab.DASHBOARD -> "Giám sát & Bảo vệ"
-                            MainNavTab.WAN_TOOLS -> "Tùy chỉnh & Công cụ"
-                        },
-                        subtitle = when (currentTab) {
-                            MainNavTab.AI_SOC -> "AI toàn quyền tự kiểm tra, cấu hình & xử lý mạng"
-                            MainNavTab.BROWSER -> "Cấu hình Router • Modem • Camera với Trợ lý AI"
-                            MainNavTab.DEVICES -> "Thiết bị LAN • Router Vault • Sóng Wi-Fi"
-                            MainNavTab.DASHBOARD -> "Tổng quan NOC • Gói tin DPI • Tường lửa & IDS"
-                            MainNavTab.WAN_TOOLS -> "Tùy chỉnh AI • Model • OTA • WAN • Công cụ IT"
-                        },
+                    LiveIslandHeaderBar(
+                        vm = vm,
+                        currentTab = currentTab,
                         vpnActive = vpnRunning,
                         collectorActive = collectorRunning,
                         aiAutoActive = aiAutoObserver.enabled,
-                        rxBytesSec = latestSample?.rxBytesPerSec ?: 0L,
-                        txBytesSec = latestSample?.txBytesPerSec ?: 0L,
                         darkTheme = darkTheme,
                         onToggleTheme = { vm.repo.toggleDarkTheme() }
                     )
@@ -407,19 +413,21 @@ private fun NetSentinelRoot(
                             )
                             MainNavTab.BROWSER -> AdminBrowserScreen(
                                 vm = vm,
-                                onRequestBiometricGate = onRequestBiometric
+                                onRequestBiometricGate = onRequestBiometric,
+                                hasBottomBar = true
                             )
                             MainNavTab.DEVICES -> DevicesScreen(
                                 vm = vm,
-                                onSelectDevice = { ip -> selectedDeviceIp = ip }
+                                onSelectDevice = { ip -> openDeviceDetail(ip) }
                             )
                             MainNavTab.DASHBOARD -> MonitorCenterContainer(
                                 vm = vm,
                                 onToggleVpnRequest = { toggleVpnWithConsent() },
                                 onShareFile = { shareExportFile(it) },
                                 onNavigateTab = { currentTab = it },
-                                onSelectDevice = { ip -> selectedDeviceIp = ip },
+                                onSelectDevice = { ip -> openDeviceDetail(ip) },
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
+                                onRequestBiometricGate = onRequestBiometric,
                                 onAnalyzeAlertWithAi = { alert ->
                                     vm.analyzeSpecificAlertWithAi(alert)
                                     aiModeTab = 1
@@ -449,6 +457,43 @@ private fun NetSentinelRoot(
 }
 
 @Composable
+private fun LiveIslandHeaderBar(
+    vm: MainViewModel,
+    currentTab: MainNavTab,
+    vpnActive: Boolean,
+    collectorActive: Boolean,
+    aiAutoActive: Boolean,
+    darkTheme: Boolean,
+    onToggleTheme: () -> Unit
+) {
+    val trafficHistory by vm.repo.trafficHistory.collectAsState()
+    val latest = trafficHistory.lastOrNull()
+    HyperIslandHeader(
+        title = when (currentTab) {
+            MainNavTab.AI_SOC -> "NetSentinel AI"
+            MainNavTab.BROWSER -> "Trình duyệt Quản trị AI"
+            MainNavTab.DEVICES -> "Thiết bị & Router"
+            MainNavTab.DASHBOARD -> "Giám sát & Bảo vệ"
+            MainNavTab.WAN_TOOLS -> "Tùy chỉnh & Công cụ"
+        },
+        subtitle = when (currentTab) {
+            MainNavTab.AI_SOC -> "AI toàn quyền tự kiểm tra, cấu hình & xử lý mạng"
+            MainNavTab.BROWSER -> "Cấu hình Router • Modem • Camera với Trợ lý AI"
+            MainNavTab.DEVICES -> "Thiết bị LAN • Router Vault • Sóng Wi-Fi"
+            MainNavTab.DASHBOARD -> "Tổng quan NOC • Gói tin DPI • Tường lửa & IDS"
+            MainNavTab.WAN_TOOLS -> "Tùy chỉnh AI • Model • OTA • WAN • Công cụ IT"
+        },
+        vpnActive = vpnActive,
+        collectorActive = collectorActive,
+        aiAutoActive = aiAutoActive,
+        rxBytesSec = latest?.rxBytesPerSec ?: 0L,
+        txBytesSec = latest?.txBytesPerSec ?: 0L,
+        darkTheme = darkTheme,
+        onToggleTheme = onToggleTheme
+    )
+}
+
+@Composable
 private fun MonitorCenterContainer(
     vm: MainViewModel,
     onToggleVpnRequest: () -> Unit,
@@ -456,6 +501,7 @@ private fun MonitorCenterContainer(
     onNavigateTab: (MainNavTab) -> Unit,
     onSelectDevice: (String) -> Unit,
     onInstallApk: (File) -> Unit,
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onAnalyzeAlertWithAi: (com.lanwan.sentinel.model.SecurityAlert) -> Unit
 ) {
     var subTab by remember { mutableIntStateOf(0) }
@@ -476,6 +522,7 @@ private fun MonitorCenterContainer(
                     onNavigateTab = onNavigateTab,
                     onSelectDevice = onSelectDevice,
                     onInstallApk = onInstallApk,
+                    onRequestBiometricGate = onRequestBiometricGate,
                     onAnalyzeAlertWithAi = onAnalyzeAlertWithAi,
                     onOpenPacketsSubTab = { subTab = 1 }
                 )

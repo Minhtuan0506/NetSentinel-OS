@@ -11,6 +11,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -78,8 +80,9 @@ fun WanSecurityScreen(
                     icon = Icons.Rounded.Description,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        val file = vm.exportAuditReportFile()
-                        onShareFile(file.absolutePath)
+                        vm.exportAuditReportAsync { file ->
+                            onShareFile(file.absolutePath)
+                        }
                     }
                 )
             }
@@ -151,6 +154,7 @@ fun WanSecurityScreen(
                     HyperTonalButton(
                         text = "Thêm",
                         icon = Icons.Rounded.Add,
+                        enabled = customSlaHost.isNotBlank(),
                         modifier = Modifier.height(52.dp),
                         onClick = {
                             if (customSlaHost.isNotBlank()) {
@@ -165,16 +169,32 @@ fun WanSecurityScreen(
 
         items(pingTargets, key = { it.host }) { t ->
             val ok = t.lastRttMs >= 0 && t.lossPercent < 5.0
+            val isDefaultTarget = t.label in setOf("LAN Gateway", "Company/ISP DNS", "Cloudflare WAN", "Google WAN")
             HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text(t.label, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
                         Text(t.host, color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
                     }
-                    HyperBadge(
-                        text = if (t.lastRttMs >= 0) "${t.lastRttMs} ms" else if (t.sent == 0) "Chờ đo" else "TIMEOUT",
-                        color = if (t.sent == 0) HyperColors.HyperBlue else if (ok) HyperColors.HyperEmerald else HyperColors.HyperCrimson
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        HyperBadge(
+                            text = if (t.lastRttMs >= 0) "${t.lastRttMs} ms" else if (t.sent == 0) "Chờ đo" else "TIMEOUT",
+                            color = if (t.sent == 0) HyperColors.HyperBlue else if (ok) HyperColors.HyperEmerald else HyperColors.HyperCrimson
+                        )
+                        if (!isDefaultTarget) {
+                            IconButton(
+                                onClick = { vm.removeCustomSlaTarget(t.host) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Xóa điểm SLA",
+                                    tint = p.textMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
                 }
                 if (t.sent > 0) {
                     Spacer(Modifier.height(6.dp))
@@ -252,9 +272,41 @@ fun WanSecurityScreen(
 
         // 5. Company-wide Router Syslog & NetFlow Integration Recipe Card
         item {
+            val clipboard = LocalClipboardManager.current
             val myIp = localNet.localIp.ifBlank { "<IP-DIEN-THOAI>" }
+            val mikrotikSnippet = "# MikroTik RouterOS (Syslog + NetFlow v5):\n" +
+                "/system logging action add name=sentinel target=remote remote=$myIp remote-port=${TelemetryCollectorService.SYSLOG_PORT}\n" +
+                "/system logging add topics=firewall,critical,warning action=sentinel\n" +
+                "/ip traffic-flow set enabled=yes\n" +
+                "/ip traffic-flow target add dst-address=$myIp port=${TelemetryCollectorService.NETFLOW_PORT} version=5"
             HyperCard {
-                Text("Đồng bộ Lưu lượng Toàn công ty (Syslog & NetFlow v5)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Đồng bộ Lưu lượng Toàn công ty (Syslog & NetFlow v5)",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.5.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(mikrotikSnippet))
+                            vm.postToast("Đã copy lệnh MikroTik Syslog/NetFlow vào Clipboard")
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy lệnh MikroTik",
+                            tint = HyperColors.HyperBlue,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
                 Text(
                     "Trên mạng Switch doanh nghiệp, để giám sát 100% gói tin mọi PC/Camera ra WAN ngay trên điện thoại này, hãy trỏ Syslog & Traffic-Flow từ Router chính về:",
                     color = p.textSecondary,
@@ -262,13 +314,9 @@ fun WanSecurityScreen(
                     modifier = Modifier.padding(top = 4.dp)
                 )
                 Spacer(Modifier.height(8.dp))
-                Surface(shape = RoundedCornerShape(14.dp), color = Color(0xFF0C111B)) {
+                Surface(shape = RoundedCornerShape(14.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        text = "# MikroTik RouterOS (Syslog + NetFlow v5):\n" +
-                            "/system logging action add name=sentinel target=remote remote=$myIp remote-port=${TelemetryCollectorService.SYSLOG_PORT}\n" +
-                            "/system logging add topics=firewall,critical,warning action=sentinel\n" +
-                            "/ip traffic-flow set enabled=yes\n" +
-                            "/ip traffic-flow target add dst-address=$myIp port=${TelemetryCollectorService.NETFLOW_PORT} version=5",
+                        text = mikrotikSnippet,
                         color = Color(0xFF7DD3FC),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.5.sp,

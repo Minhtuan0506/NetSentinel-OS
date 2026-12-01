@@ -1,31 +1,35 @@
 """
-NetSentinel OS — VPS SOC Telemetry Server, Web Dashboard & OTA Auto-Update Hub (v1.4.0)
+NetSentinel OS — VPS SOC Telemetry Server, Web Dashboard & OTA Auto-Update Hub (v2.3.0)
 Deployed at https://soc.tuannguyenminh.com
 Endpoints:
-  GET       /                              -> HyperOS 4 Dark Web SOC Portal + Fleet + Policy + APK Download
-  GET       /api/v1/sentinel/health        -> Health check
-  GET       /api/v1/sentinel/update.json   -> Public OTA update manifest (versionCode, versionName, apkUrl, sha256)
-  POST      /api/v1/sentinel/snapshots     -> Receive redacted LAN/WAN/SOC snapshots (Bearer auth, 400 JSON guard, WAL pruning)
-  GET       /api/v1/sentinel/snapshots     -> List recent snapshots (Bearer auth)
-  GET       /api/v1/sentinel/policy        -> Pull centralized Firewall blocklist rules (Bearer auth)
-  POST      /api/v1/sentinel/policy        -> Add centralized Firewall blocklist rule (Bearer auth)
-  DELETE    /api/v1/sentinel/policy/{id}   -> Delete centralized Firewall rule (Bearer auth)
-  GET/HEAD  /downloads/NetSentinelOS.apk   -> Direct HTTPS APK distribution + OTA target
+  GET       /                                 -> HyperOS 4 Dark Web SOC Portal + Fleet + Policy + APK Download
+  GET       /api/v1/sentinel/health           -> Health check
+  GET       /api/v1/sentinel/update.json      -> Public OTA update manifest (versionCode, versionName, apkUrl, sha256)
+  POST      /api/v1/sentinel/snapshots        -> Receive redacted LAN/WAN/SOC snapshots (Bearer auth, 400 JSON guard, WAL pruning)
+  GET       /api/v1/sentinel/snapshots        -> List recent snapshots (Bearer auth)
+  GET       /api/v1/sentinel/snapshots/{id}   -> Read a single stored snapshot detail (Bearer auth)
+  GET       /api/v1/sentinel/policy           -> Pull centralized Firewall blocklist rules (Bearer auth)
+  POST      /api/v1/sentinel/policy           -> Add centralized Firewall blocklist rule (Bearer auth, strict input validation)
+  DELETE    /api/v1/sentinel/policy/{id}      -> Delete centralized Firewall rule (Bearer auth)
+  GET/HEAD  /downloads/NetSentinelOS.apk      -> Direct HTTPS APK distribution + OTA target
 """
+from contextlib import contextmanager
 import hashlib
 import html
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
+SERVER_VERSION = "2.3.0"
 DATA_DIR = Path(os.getenv("SENTINEL_DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "sentinel_soc.db"
@@ -34,18 +38,24 @@ RELEASE_META_PATH = DATA_DIR / "release.json"
 PUBLIC_BASE_URL = os.getenv("SENTINEL_PUBLIC_URL", "https://soc.tuannguyenminh.com").rstrip("/")
 API_TOKEN = os.getenv("SENTINEL_API_TOKEN", "").strip()
 MAX_SNAPSHOTS_KEPT = 500
+_SHA256_CACHE: Dict[str, Any] = {"mtime_ns": -1, "size": -1, "sha256": ""}
+_PORT_TOKEN_RE = re.compile(r"^\d{1,5}(-\d{1,5})?$")
 
 if not API_TOKEN:
     raise RuntimeError("SENTINEL_API_TOKEN environment variable MUST be set before starting server!")
 
-app = FastAPI(title="NetSentinel OS SOC & OTA Hub", version="1.4.0")
+app = FastAPI(title="NetSentinel OS SOC & OTA Hub", version=SERVER_VERSION)
 
 
-def open_db() -> sqlite3.Connection:
+@contextmanager
+def open_db() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    return conn
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        yield conn
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -86,31 +96,62 @@ init_db()
 def compute_apk_sha256() -> str:
     if not APK_PATH.exists():
         return ""
+    st = APK_PATH.stat()
+    if (
+        _SHA256_CACHE["mtime_ns"] == st.st_mtime_ns
+        and _SHA256_CACHE["size"] == st.st_size
+        and _SHA256_CACHE["sha256"]
+    ):
+        return _SHA256_CACHE["sha256"]
     h = hashlib.sha256()
     with APK_PATH.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    _SHA256_CACHE["mtime_ns"] = st.st_mtime_ns
+    _SHA256_CACHE["size"] = st.st_size
+    _SHA256_CACHE["sha256"] = digest
+    return digest
 
 
 def load_release_meta() -> Dict[str, Any]:
-    default_meta = {
-        "versionCode": 5,
-        "versionName": "1.4.0-hyper4-soc",
+    default_meta: Dict[str, Any] = {
+        "versionCode": 16,
+        "versionName": "2.3.0-ultra-audit-polish",
         "apkUrl": f"{PUBLIC_BASE_URL}/downloads/NetSentinelOS.apk",
-        "sha256": compute_apk_sha256(),
-        "releaseNotes": "Hoan thien ma tran E2E hai chieu: CrashGuard, Keystore tu phuc hoi, VPN tach Multicast & gioi han session, dedup Wi-Fi AP, Android 14/15 FGS, OTA thong minh.",
+        "sha256": "",
+        "releaseNotes": "Full-codebase audit & polish (App + VPS SOC Hub): non-blocking persistence, WebView LAN SSL guard & lifecycle cleanup, confirmation dialogs, IT Toolbox copy/clear, SHA-256 caching & snapshot inspector.",
         "mandatory": False,
     }
     if RELEASE_META_PATH.exists():
         try:
             loaded = json.loads(RELEASE_META_PATH.read_text(encoding="utf-8"))
-            default_meta.update(loaded)
+            if isinstance(loaded, dict):
+                default_meta.update(loaded)
         except Exception:
             pass
     if not default_meta.get("sha256"):
         default_meta["sha256"] = compute_apk_sha256()
     return default_meta
+
+
+def _is_valid_port_spec(val: str) -> bool:
+    parts = [p.strip() for p in val.split(",") if p.strip()]
+    if not parts:
+        return False
+    for part in parts:
+        if not _PORT_TOKEN_RE.match(part):
+            return False
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if lo < 1 or hi > 65535 or lo > hi:
+                return False
+        else:
+            port = int(part)
+            if port < 1 or port > 65535:
+                return False
+    return True
 
 
 def verify_token(authorization: Optional[str] = Header(default=None)) -> None:
@@ -133,7 +174,7 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "service": "NetSentinel OS SOC & OTA Hub",
-        "serverVersion": "1.4.0",
+        "serverVersion": SERVER_VERSION,
         "domain": PUBLIC_BASE_URL,
         "latestVersion": meta["versionName"],
         "latestVersionCode": meta["versionCode"],
@@ -162,7 +203,10 @@ async def receive_snapshot(request: Request) -> Dict[str, Any]:
     now_ms = int(time.time() * 1000)
     agent = str(data.get("agentName", "unknown"))[:80]
     site = str(data.get("siteName", "Default Site"))[:80]
-    score = int(data.get("healthScore", 100))
+    try:
+        score = max(0, min(100, int(data.get("healthScore", 100))))
+    except (TypeError, ValueError):
+        score = 100
     threat = str(data.get("threatLevel", "OK"))[:60]
     wan_obj = data.get("wan") if isinstance(data.get("wan"), dict) else {}
     pub_ip = str(wan_obj.get("publicIp", ""))[:64]
@@ -184,7 +228,7 @@ async def receive_snapshot(request: Request) -> Dict[str, Any]:
         )
         conn.commit()
         snap_id = cur.lastrowid
-    return {"ok": True, "id": snap_id, "receivedAt": now_ms}
+    return {"ok": True, "id": snap_id, "receivedAt": now_ms, "healthScore": score}
 
 
 @app.get("/api/v1/sentinel/snapshots", dependencies=[Depends(verify_token)])
@@ -213,6 +257,33 @@ def list_snapshots(limit: int = 30) -> Dict[str, Any]:
     }
 
 
+@app.get("/api/v1/sentinel/snapshots/{snapshot_id}", dependencies=[Depends(verify_token)])
+def get_snapshot_detail(snapshot_id: int) -> Dict[str, Any]:
+    with open_db() as conn:
+        row = conn.execute(
+            "SELECT id, received_at, agent_name, site_name, health_score, threat_level, public_ip, device_count, alert_count, payload_json FROM snapshots WHERE id = ?",
+            (snapshot_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+    try:
+        parsed_payload: Any = json.loads(row[9])
+    except Exception:
+        parsed_payload = row[9]
+    return {
+        "id": row[0],
+        "receivedAt": row[1],
+        "agentName": row[2],
+        "siteName": row[3],
+        "healthScore": row[4],
+        "threatLevel": row[5],
+        "publicIp": row[6],
+        "deviceCount": row[7],
+        "alertCount": row[8],
+        "payload": parsed_payload,
+    }
+
+
 @app.get("/api/v1/sentinel/policy", dependencies=[Depends(verify_token)])
 def get_policy() -> Dict[str, Any]:
     with open_db() as conn:
@@ -224,8 +295,19 @@ def get_policy() -> Dict[str, Any]:
 def add_policy(rule: PolicyRuleIn) -> Dict[str, Any]:
     rtype = rule.type.upper().strip()
     val = rule.value.strip()
-    if rtype not in {"BLOCK_IP", "BLOCK_DOMAIN", "BLOCK_PORT"} or not val:
+    if (
+        rtype not in {"BLOCK_IP", "BLOCK_DOMAIN", "BLOCK_PORT"}
+        or not val
+        or len(val) > 180
+        or any(ord(c) < 32 or ord(c) == 127 for c in val)
+    ):
         raise HTTPException(status_code=400, detail="Invalid rule type or value")
+    if rtype == "BLOCK_PORT" and not _is_valid_port_spec(val):
+        raise HTTPException(status_code=400, detail="Invalid port or port range (expected 1-65535)")
+    if rtype == "BLOCK_IP" and any(ch.isspace() for ch in val):
+        raise HTTPException(status_code=400, detail="IP/CIDR must not contain whitespace")
+    if rtype == "BLOCK_DOMAIN" and (any(ch.isspace() for ch in val) or "://" in val):
+        raise HTTPException(status_code=400, detail="Domain pattern must not contain whitespace or URL scheme")
     with open_db() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO policy_rules (rule_type, value, reason, created_at) VALUES (?, ?, ?, ?)",
@@ -238,9 +320,10 @@ def add_policy(rule: PolicyRuleIn) -> Dict[str, Any]:
 @app.delete("/api/v1/sentinel/policy/{rule_id}", dependencies=[Depends(verify_token)])
 def delete_policy(rule_id: int) -> Dict[str, Any]:
     with open_db() as conn:
-        conn.execute("DELETE FROM policy_rules WHERE id = ?", (rule_id,))
+        cur = conn.execute("DELETE FROM policy_rules WHERE id = ?", (rule_id,))
         conn.commit()
-    return {"ok": True, "deletedId": rule_id}
+        deleted = cur.rowcount > 0
+    return {"ok": True, "deletedId": rule_id, "deleted": deleted}
 
 
 @app.api_route("/downloads/NetSentinelOS.apk", methods=["GET", "HEAD"])
@@ -270,13 +353,20 @@ def download_apk(request: Request):
 def web_dashboard() -> str:
     meta = load_release_meta()
     size_mb = f"{APK_PATH.stat().st_size / (1024 * 1024):.2f} MB" if APK_PATH.exists() else "N/A"
-    sha_short = meta["sha256"][:24] + "..." if meta.get("sha256") else "N/A"
+    sha_full = str(meta.get("sha256") or "")
+    sha_short = sha_full[:24] + "..." if sha_full else "N/A"
+    safe_sha_full = html.escape(sha_full, quote=True)
     safe_ver = html.escape(str(meta["versionName"]))
     safe_notes = html.escape(str(meta.get("releaseNotes", "")))
     apk_btn = (
         f'<a class="btn" href="/downloads/NetSentinelOS.apk">Tải APK v{safe_ver} ({size_mb})</a>'
         if APK_PATH.exists()
         else '<span class="pill warn">Chưa upload APK vào /data/NetSentinelOS.apk</span>'
+    )
+    copy_sha_btn = (
+        f' <button class="btn btn-subtle" onclick="copySha()">Copy SHA-256</button>'
+        if sha_full
+        else ""
     )
     return f"""<!DOCTYPE html>
 <html lang="vi">
@@ -293,13 +383,16 @@ def web_dashboard() -> str:
   .muted {{ color:#94A3B8; font-size:13px; }}
   .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; color:#7DD3FC; }}
   .btn {{ display:inline-block; background:#0D84FF; color:#fff; text-decoration:none; padding:10px 18px; border-radius:14px; font-weight:600; margin-top:10px; border:0; cursor:pointer; font-size:13px; }}
+  .btn-subtle {{ background:#1E293B; color:#93C5FD; padding:6px 11px; font-size:11.5px; margin-top:0; border:1px solid #334155; }}
   .btn-danger {{ background:#EF4444; padding:6px 10px; font-size:11px; margin-top:0; }}
-  .pill {{ display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#1E293B; color:#34D399; margin-right:6px; }}
+  .pill {{ display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#1E293B; color:#34D399; margin-right:6px; margin-bottom:4px; }}
   .warn {{ color:#FBBF24; }}
   input, select {{ background:#0D131D; border:1px solid #263144; color:#fff; padding:9px 12px; border-radius:12px; font-size:13px; }}
-  table {{ width:100%; border-collapse:collapse; margin-top:12px; font-size:13px; }}
+  .table-wrap {{ overflow-x:auto; -webkit-overflow-scrolling:touch; margin-top:12px; }}
+  table {{ width:100%; border-collapse:collapse; font-size:13px; min-width:620px; }}
   th,td {{ text-align:left; padding:10px; border-bottom:1px solid #1F2838; }}
   th {{ color:#94A3B8; }}
+  pre.snap-box {{ background:#0B1018; border:1px solid #263144; border-radius:14px; padding:12px; overflow:auto; max-height:360px; font-size:11.5px; color:#A7F3D0; white-space:pre-wrap; word-break:break-word; }}
 </style>
 </head>
 <body>
@@ -307,26 +400,28 @@ def web_dashboard() -> str:
   <div class="card">
     <span class="pill">HyperOS 4 SOC</span>
     <span class="pill">v{safe_ver} (Build {int(meta['versionCode'])})</span>
+    <span class="pill">Hub v{SERVER_VERSION}</span>
     <span class="pill">OTA Online Ready</span>
     <h1>NetSentinel OS • Enterprise LAN/WAN SOC</h1>
     <div class="muted">{safe_notes}</div>
-    <div class="mono" style="margin-top:8px">SHA-256: {sha_short} • Manifest: /api/v1/sentinel/update.json</div>
+    <div class="mono" style="margin-top:8px">SHA-256: <span id="shaVal" data-full="{safe_sha_full}">{html.escape(sha_short)}</span> • Manifest: /api/v1/sentinel/update.json{copy_sha_btn}</div>
     {apk_btn}
   </div>
   <div class="card">
     <h2>Giám sát Chi nhánh (Fleet) & Chính sách Tường lửa Tập trung</h2>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      <input id="tok" type="password" style="width:280px" placeholder="Nhập SENTINEL_API_TOKEN..."/>
+      <input id="tok" type="password" style="width:280px" placeholder="Nhập SENTINEL_API_TOKEN..." onkeydown="if(event.key==='Enter')loadAll()"/>
       <button class="btn" style="margin-top:0" onclick="loadAll()">Tải Fleet & Policy</button>
     </div>
     <div id="out" class="muted" style="margin-top:12px">Nhập token để xem các chi nhánh đồng bộ và quản trị danh sách chặn chung.</div>
+    <div id="snapDetail" style="margin-top:12px"></div>
   </div>
   <div class="card">
     <h2>Thêm luật chặn tập trung (Đồng bộ về điện thoại IT)</h2>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <select id="rtype"><option value="BLOCK_DOMAIN">BLOCK_DOMAIN</option><option value="BLOCK_IP">BLOCK_IP</option><option value="BLOCK_PORT">BLOCK_PORT</option></select>
-      <input id="rval" placeholder="VD: *.evil.xyz hoặc 185.220.0.0/16"/>
-      <input id="rreason" placeholder="Lý do chặn"/>
+      <input id="rval" placeholder="VD: *.evil.xyz hoặc 185.220.0.0/16" onkeydown="if(event.key==='Enter')addRule()"/>
+      <input id="rreason" placeholder="Lý do chặn" onkeydown="if(event.key==='Enter')addRule()"/>
       <button class="btn" style="margin-top:0" onclick="addRule()">Thêm Policy</button>
     </div>
     <div id="polOut" class="muted" style="margin-top:10px"></div>
@@ -335,40 +430,60 @@ def web_dashboard() -> str:
 <script>
 function tok(){{ return document.getElementById('tok').value.trim(); }}
 function esc(v){{ return String(v ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
+async function copySha(){{
+  const full = document.getElementById('shaVal')?.dataset?.full || '';
+  if(!full) return;
+  try {{ await navigator.clipboard.writeText(full); alert('Đã copy SHA-256: ' + full.slice(0, 16) + '...'); }}
+  catch(_) {{ prompt('SHA-256:', full); }}
+}}
 async function loadAll(){{
+  if(!tok()){{ document.getElementById('out').innerText = 'Vui lòng nhập SENTINEL_API_TOKEN trước.'; return; }}
   const h = {{ 'Authorization': 'Bearer ' + tok() }};
   const r1 = await fetch('/api/v1/sentinel/snapshots', {{ headers: h }});
   if(!r1.ok){{ document.getElementById('out').innerText = 'Lỗi xác thực HTTP ' + r1.status; return; }}
   const d1 = await r1.json();
-  let html = d1.snapshots.length ? '<table><tr><th>Site</th><th>Agent</th><th>SOC Score</th><th>WAN IP</th><th>Thiết bị</th><th>Cảnh báo</th><th>Thời gian</th></tr>' : 'Chưa có snapshot nào gửi lên.';
+  let html = d1.snapshots.length ? '<div class="table-wrap"><table><tr><th>Site</th><th>Agent</th><th>SOC Score</th><th>WAN IP</th><th>Thiết bị</th><th>Cảnh báo</th><th>Thời gian</th><th></th></tr>' : 'Chưa có snapshot nào gửi lên.';
   for(const s of d1.snapshots){{
-    html += `<tr><td><b>${{esc(s.siteName)}}</b></td><td>${{esc(s.agentName)}}</td><td><span class="pill">${{Number(s.healthScore)}}/100</span></td><td class="mono">${{esc(s.publicIp)}}</td><td>${{Number(s.deviceCount)}}</td><td>${{Number(s.alertCount)}}</td><td>${{esc(new Date(s.receivedAt).toLocaleString())}}</td></tr>`;
+    html += `<tr><td><b>${{esc(s.siteName)}}</b></td><td>${{esc(s.agentName)}}</td><td><span class="pill">${{Number(s.healthScore)}}/100</span></td><td class="mono">${{esc(s.publicIp)}}</td><td>${{Number(s.deviceCount)}}</td><td>${{Number(s.alertCount)}}</td><td>${{esc(new Date(s.receivedAt).toLocaleString())}}</td><td><button class="btn btn-subtle" onclick="viewSnap(${{Number(s.id)}})">Xem</button></td></tr>`;
   }}
-  if(d1.snapshots.length) html += '</table>';
+  if(d1.snapshots.length) html += '</table></div>';
   document.getElementById('out').innerHTML = html;
 
   const r2 = await fetch('/api/v1/sentinel/policy', {{ headers: h }});
   if(r2.ok){{
     const d2 = await r2.json();
-    let phtml = d2.rules.length ? '<table><tr><th>Loại</th><th>Giá trị</th><th>Lý do</th><th></th></tr>' : 'Chưa có luật chặn tập trung nào.';
+    let phtml = d2.rules.length ? '<div class="table-wrap"><table><tr><th>Loại</th><th>Giá trị</th><th>Lý do</th><th></th></tr>' : 'Chưa có luật chặn tập trung nào.';
     for(const r of d2.rules){{
       phtml += `<tr><td><span class="pill">${{esc(r.type)}}</span></td><td class="mono">${{esc(r.value)}}</td><td>${{esc(r.reason)}}</td><td><button class="btn btn-danger" onclick="delRule(${{Number(r.id)}})">Xóa</button></td></tr>`;
     }}
-    if(d2.rules.length) phtml += '</table>';
+    if(d2.rules.length) phtml += '</table></div>';
     document.getElementById('polOut').innerHTML = phtml;
   }}
 }}
+async function viewSnap(id){{
+  const r = await fetch('/api/v1/sentinel/snapshots/' + id, {{ headers: {{ 'Authorization': 'Bearer ' + tok() }} }});
+  if(!r.ok){{ document.getElementById('snapDetail').innerText = 'Không tải được chi tiết snapshot #' + id + ' (HTTP ' + r.status + ')'; return; }}
+  const d = await r.json();
+  const pretty = JSON.stringify(d, null, 2);
+  document.getElementById('snapDetail').innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b>Chi tiết Snapshot #${{Number(d.id)}} — ${{esc(d.siteName)}} (${{esc(d.agentName)}})</b><button class="btn btn-subtle" onclick="document.getElementById('snapDetail').innerHTML=''">Đóng</button></div><pre class="snap-box">${{esc(pretty)}}</pre>`;
+}}
 async function addRule(){{
+  if(!tok()){{ alert('Vui lòng nhập SENTINEL_API_TOKEN trước.'); return; }}
+  const val = document.getElementById('rval').value.trim();
+  if(!val){{ alert('Vui lòng nhập IP, Domain hoặc Cổng cần chặn.'); return; }}
   const res = await fetch('/api/v1/sentinel/policy', {{
     method:'POST',
     headers:{{ 'Authorization':'Bearer '+tok(), 'Content-Type':'application/json' }},
-    body: JSON.stringify({{ type:document.getElementById('rtype').value, value:document.getElementById('rval').value, reason:document.getElementById('rreason').value }})
+    body: JSON.stringify({{ type:document.getElementById('rtype').value, value:val, reason:document.getElementById('rreason').value }})
   }});
-  if(res.ok){{ document.getElementById('rval').value=''; loadAll(); }} else {{ alert('Lỗi HTTP ' + res.status); }}
+  if(res.ok){{ document.getElementById('rval').value=''; document.getElementById('rreason').value=''; loadAll(); }}
+  else {{ const err = await res.json().catch(() => ({{}})); alert('Lỗi HTTP ' + res.status + ': ' + (err.detail || 'Không hợp lệ')); }}
 }}
 async function delRule(id){{
+  if(!confirm('Bạn có chắc muốn xóa luật chặn #' + id + ' không?')) return;
   const res = await fetch('/api/v1/sentinel/policy/' + id, {{ method:'DELETE', headers:{{ 'Authorization':'Bearer '+tok() }} }});
   if(res.ok) loadAll();
+  else alert('Xóa thất bại (HTTP ' + res.status + ')');
 }}
 </script>
 </body>

@@ -39,11 +39,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.model.CommandRiskLevel
+import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.WebDomAction
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.net.URL
 
 /**
@@ -54,7 +57,8 @@ import java.net.URL
 @Composable
 fun AdminBrowserScreen(
     vm: MainViewModel,
-    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
+    hasBottomBar: Boolean = true
 ) {
     val p = LocalHyperPalette.current
     val initialUrl by vm.browserUrl.collectAsState()
@@ -88,6 +92,8 @@ fun AdminBrowserScreen(
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var runningWebBatch by remember { mutableStateOf(false) }
+    val uiScope = rememberCoroutineScope()
 
     val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
     val latestRouters by rememberUpdatedState(profileRouters)
@@ -133,6 +139,21 @@ fun AdminBrowserScreen(
         }
     }
 
+    fun executeWebActionsSequentially(actions: List<WebDomAction>) {
+        if (actions.isEmpty() || runningWebBatch) return
+        uiScope.launch {
+            runningWebBatch = true
+            try {
+                actions.forEachIndexed { idx, op ->
+                    executeWebActionInBrowser(op)
+                    if (idx < actions.lastIndex) delay(180L)
+                }
+            } finally {
+                runningWebBatch = false
+            }
+        }
+    }
+
     fun triggerAiReadCurrentPage(goal: String) {
         val wv = webViewRef
         if (wv == null) {
@@ -143,7 +164,7 @@ fun AdminBrowserScreen(
             val snap = WebViewAiBridge.parseDomSnapshotJson(raw.orEmpty())
             val effectiveSnap = if (snap.url.isBlank()) snap.copy(url = urlInput, title = pageTitle) else snap
             vm.runBrowserAiAssist(effectiveSnap, goal) { autoOps ->
-                autoOps.forEach { op -> executeWebActionInBrowser(op) }
+                executeWebActionsSequentially(autoOps)
             }
         }
     }
@@ -205,7 +226,7 @@ fun AdminBrowserScreen(
         modifier = Modifier
             .fillMaxSize()
             .navigationBarsPadding()
-            .padding(bottom = 96.dp)
+            .padding(bottom = if (hasBottomBar) 96.dp else 8.dp)
     ) {
         // 1. Address Bar + Go + Bookmark
         Row(
@@ -399,11 +420,12 @@ fun AdminBrowserScreen(
                     )
                     if (webActions.isNotEmpty()) {
                         HyperTonalButton(
-                            text = "Chạy hết (${webActions.size})",
+                            text = if (runningWebBatch) "Đang chạy..." else "Chạy hết (${webActions.size})",
                             icon = Icons.Rounded.PlayArrow,
                             accentColor = HyperColors.HyperEmerald,
                             compact = true,
-                            onClick = { webActions.forEach { executeWebActionInBrowser(it) } }
+                            enabled = !runningWebBatch,
+                            onClick = { executeWebActionsSequentially(webActions) }
                         )
                     }
                 }
@@ -440,7 +462,14 @@ fun AdminBrowserScreen(
                             compact = true,
                             enabled = !routerActionBusy,
                             modifier = Modifier.fillMaxWidth(),
-                            onClick = { vm.executeAiRouterAction(act) }
+                            onClick = {
+                                val run = { vm.executeAiRouterAction(act) }
+                                if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                                    onRequestBiometricGate("Xác thực chạy lệnh Router: ${act.description}", run)
+                                } else {
+                                    run()
+                                }
+                            }
                         )
                     }
                 }
@@ -522,7 +551,7 @@ fun AdminBrowserScreen(
                             }
                         }
                         webViewRef = this
-                        loadUrl(initialUrl)
+                        if (initialUrl.isNotBlank()) loadUrl(initialUrl)
                     }
                 }
             )

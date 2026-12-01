@@ -326,10 +326,12 @@ private fun FirewallDlpTab(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                Text("Ngưỡng cảnh báo tuồn dữ liệu ra WAN (DLP): $dlpThreshold MB / đích", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                var dlpSlider by remember(dlpThreshold) { mutableFloatStateOf(dlpThreshold.toFloat()) }
+                Text("Ngưỡng cảnh báo tuồn dữ liệu ra WAN (DLP): ${dlpSlider.toInt()} MB / đích", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 Slider(
-                    value = dlpThreshold.toFloat(),
-                    onValueChange = { vm.repo.setDlpThresholdMb(it.toInt()) },
+                    value = dlpSlider,
+                    onValueChange = { dlpSlider = it },
+                    onValueChangeFinished = { vm.repo.setDlpThresholdMb(dlpSlider.toInt()) },
                     valueRange = 5f..500f
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -460,6 +462,7 @@ private fun FirewallDlpTab(
                 HyperPrimaryButton(
                     text = "Lưu luật",
                     compact = true,
+                    enabled = value.isNotBlank(),
                     onClick = {
                         if (value.isNotBlank()) {
                             vm.repo.addFirewallRule(type, value, desc)
@@ -480,6 +483,7 @@ private fun SecurityAlertsTab(
 ) {
     val p = LocalHyperPalette.current
     val alerts by vm.repo.alerts.collectAsState()
+    var confirmClearAlerts by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -492,6 +496,7 @@ private fun SecurityAlertsTab(
                     text = "Đánh dấu đã xem",
                     icon = Icons.Rounded.DoneAll,
                     compact = true,
+                    enabled = alerts.isNotEmpty(),
                     modifier = Modifier.weight(1f),
                     onClick = { vm.repo.acknowledgeAllAlerts() }
                 )
@@ -500,8 +505,9 @@ private fun SecurityAlertsTab(
                     icon = Icons.Rounded.DeleteSweep,
                     accentColor = HyperColors.HyperCrimson,
                     compact = true,
+                    enabled = alerts.isNotEmpty(),
                     modifier = Modifier.weight(1f),
-                    onClick = { vm.repo.clearAlerts() }
+                    onClick = { confirmClearAlerts = true }
                 )
             }
         }
@@ -548,5 +554,28 @@ private fun SecurityAlertsTab(
                 }
             }
         }
+    }
+
+    if (confirmClearAlerts) {
+        AlertDialog(
+            onDismissRequest = { confirmClearAlerts = false },
+            title = { Text("Xóa toàn bộ lịch sử cảnh báo?") },
+            text = { Text("Toàn bộ ${alerts.size} cảnh báo IDS / DLP / ARP trong Profile hiện tại sẽ bị xóa khỏi danh sách.") },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa hết",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        vm.repo.clearAlerts()
+                        confirmClearAlerts = false
+                        vm.postToast("Đã xóa sạch lịch sử cảnh báo")
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearAlerts = false }) { Text("Hủy") }
+            }
+        )
     }
 }

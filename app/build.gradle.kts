@@ -13,8 +13,8 @@ android {
         applicationId = "com.lanwan.sentinel"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "2.2.0-flagship-omniscient-ai"
+        versionCode = 16
+        versionName = "2.3.0-ultra-audit-polish"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

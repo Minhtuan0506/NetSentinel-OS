@@ -14,6 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -148,16 +150,12 @@ private fun ForensicsProToolView(vm: MainViewModel) {
                         rep.hiddenFaults.forEachIndexed { idx, f -> appendLine("${idx + 1}. $f") }
                     }
                 }
-                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = consoleText.trim(),
-                        color = Color(0xFF6EE7B7),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
+                CopyableTerminalBox(
+                    title = "DEEP FORENSICS OUTPUT",
+                    text = consoleText.trim(),
+                    textColor = Color(0xFF6EE7B7),
+                    onCopied = { vm.postToast("Đã copy báo cáo Deep Forensics") }
+                )
             }
         }
     }
@@ -199,7 +197,7 @@ private fun GatewayAuditToolView(vm: MainViewModel, defaultIp: String) {
                         text = if (busy) "Đang dò..." else "Audit",
                         icon = Icons.Rounded.VerifiedUser,
                         accentColor = HyperColors.HyperIndigo,
-                        enabled = !busy,
+                        enabled = !busy && targetIp.isNotBlank(),
                         modifier = Modifier.height(52.dp),
                         onClick = { vm.runToolboxGatewayAudit(targetIp) }
                     )
@@ -227,16 +225,12 @@ private fun GatewayAuditToolView(vm: MainViewModel, defaultIp: String) {
                     appendLine("TR-069 (7547) : ${if (sig.tr069Exposed) "EXPOSED" else "Closed"}")
                     appendLine("UPnP (1900)   : ${if (sig.upnpExposed) "EXPOSED" else "Closed"}")
                 }
-                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = report.trim(),
-                        color = Color(0xFF93C5FD),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.5.sp,
-                        lineHeight = 16.5.sp,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
+                CopyableTerminalBox(
+                    title = "GATEWAY HARDWARE & TLS AUDIT",
+                    text = report.trim(),
+                    textColor = Color(0xFF93C5FD),
+                    onCopied = { vm.postToast("Đã copy kết quả Gateway TLS Audit") }
+                )
             }
         }
     }
@@ -248,7 +242,7 @@ private fun PingToolView(vm: MainViewModel, defaultHost: String) {
     val running by vm.pingRunning.collectAsState()
     val log by vm.pingToolLog.collectAsState()
     val history by vm.pingToolHistory.collectAsState()
-    var host by remember { mutableStateOf(defaultHost) }
+    var host by remember(defaultHost) { mutableStateOf(defaultHost) }
 
     val valid = history.filter { it >= 0 }
     val loss = if (history.isEmpty()) 0 else (history.count { it < 0 } * 100 / history.size)
@@ -268,6 +262,7 @@ private fun PingToolView(vm: MainViewModel, defaultHost: String) {
                         text = if (running) "Dừng" else "Ping",
                         icon = if (running) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                         accentColor = if (running) HyperColors.HyperCrimson else HyperColors.HyperBlue,
+                        enabled = running || host.isNotBlank(),
                         modifier = Modifier.height(52.dp),
                         onClick = { vm.togglePingTool(host) }
                     )
@@ -284,15 +279,13 @@ private fun PingToolView(vm: MainViewModel, defaultHost: String) {
             }
         }
         item {
-            Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = log.joinToString("\n").ifBlank { "Nhập IP hoặc tên miền rồi bấm Ping..." },
-                    color = Color(0xFF6EE7B7),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.5.sp,
-                    modifier = Modifier.padding(14.dp)
-                )
-            }
+            CopyableTerminalBox(
+                title = "PING PRO LOG",
+                text = log.joinToString("\n").ifBlank { "Nhập IP hoặc tên miền rồi bấm Ping..." },
+                textColor = Color(0xFF6EE7B7),
+                onCopied = { vm.postToast("Đã copy log Ping Pro") },
+                onClear = if (log.isNotEmpty()) ({ vm.clearPingToolLog() }) else null
+            )
         }
     }
 }
@@ -318,7 +311,7 @@ private fun TracerouteToolView(vm: MainViewModel) {
                     HyperPrimaryButton(
                         text = if (running) "Đang dò..." else "Trace",
                         icon = Icons.Rounded.Route,
-                        enabled = !running,
+                        enabled = !running && host.isNotBlank(),
                         modifier = Modifier.height(52.dp),
                         onClick = { vm.runTracerouteTool(host) }
                     )
@@ -344,7 +337,7 @@ private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
     val p = LocalHyperPalette.current
     val results by vm.toolboxPortResults.collectAsState()
     val busy by vm.toolBusy.collectAsState()
-    var ip by remember { mutableStateOf(defaultIp) }
+    var ip by remember(defaultIp) { mutableStateOf(defaultIp) }
     var ports by remember { mutableStateOf("21,22,23,53,80,443,445,554,3306,3389,8000,8080,8291,8728,37777") }
 
     LazyColumn(
@@ -363,13 +356,13 @@ private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
                 HyperPrimaryButton(
                     text = if (busy) "Đang quét cổng & banner..." else "Quét cổng ngay",
                     icon = Icons.Rounded.Security,
-                    enabled = !busy,
+                    enabled = !busy && ip.isNotBlank() && ports.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { vm.runToolboxPortScan(ip, ports) }
                 )
             }
         }
-        items(results) { pf ->
+        items(results, key = { it.port }) { pf ->
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("TCP/${pf.port} • ${pf.service}", color = p.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -414,7 +407,7 @@ private fun DnsDigToolView(vm: MainViewModel) {
                 HyperPrimaryButton(
                     text = if (busy) "Đang truy vấn DNS..." else "Truy vấn DNS $recType",
                     icon = Icons.Rounded.Dns,
-                    enabled = !busy,
+                    enabled = !busy && domain.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { vm.runDnsDigTool(domain, recType, server) }
                 )
@@ -463,7 +456,7 @@ private fun WhoisToolView(vm: MainViewModel) {
                     HyperPrimaryButton(
                         text = if (busy) "..." else "Tra cứu",
                         icon = Icons.Rounded.Search,
-                        enabled = !busy,
+                        enabled = !busy && query.isNotBlank(),
                         modifier = Modifier.height(52.dp),
                         onClick = { vm.runWhoisTool(query) }
                     )
@@ -472,9 +465,12 @@ private fun WhoisToolView(vm: MainViewModel) {
         }
         if (output.isNotBlank()) {
             item {
-                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
-                    Text(output.take(6000), color = Color(0xFFE2E8F0), fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
-                }
+                CopyableTerminalBox(
+                    title = "WHOIS RECORD",
+                    text = output.take(6000),
+                    textColor = Color(0xFFE2E8F0),
+                    onCopied = { vm.postToast("Đã copy kết quả WHOIS") }
+                )
             }
         }
     }
@@ -483,7 +479,7 @@ private fun WhoisToolView(vm: MainViewModel) {
 @Composable
 private fun SubnetCalculatorView(defaultCidr: String) {
     val p = LocalHyperPalette.current
-    var cidr by remember { mutableStateOf(defaultCidr) }
+    var cidr by remember(defaultCidr) { mutableStateOf(defaultCidr) }
     val calc = remember(cidr) { DnsWhoisSubnetTools.calculateSubnet(cidr) }
 
     LazyColumn(
@@ -551,11 +547,11 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
     val p = LocalHyperPalette.current
     val output by vm.rawSocketOutput.collectAsState()
     val busy by vm.toolBusy.collectAsState()
-    var host by remember { mutableStateOf(defaultHost) }
+    var host by remember(defaultHost) { mutableStateOf(defaultHost) }
     var port by remember { mutableStateOf("80") }
     var isUdp by remember { mutableStateOf(false) }
     var isHex by remember { mutableStateOf(false) }
-    var payload by remember { mutableStateOf("HEAD / HTTP/1.0\\r\\nHost: $defaultHost\\r\\n\\r\\n") }
+    var payload by remember(defaultHost) { mutableStateOf("HEAD / HTTP/1.0\\r\\nHost: $defaultHost\\r\\n\\r\\n") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -587,7 +583,7 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
                 HyperPrimaryButton(
                     text = if (busy) "Đang gửi gói..." else "Gửi gói Raw ${if (isUdp) "UDP" else "TCP"}",
                     icon = Icons.AutoMirrored.Rounded.Send,
-                    enabled = !busy,
+                    enabled = !busy && host.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { vm.runRawSocketTool(host, port.toIntOrNull() ?: 80, isUdp, payload, isHex) }
                 )
@@ -595,9 +591,12 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
         }
         if (output.isNotBlank()) {
             item {
-                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
-                    Text(output, color = Color(0xFF93C5FD), fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
-                }
+                CopyableTerminalBox(
+                    title = "RAW SOCKET RESPONSE",
+                    text = output,
+                    textColor = Color(0xFF93C5FD),
+                    onCopied = { vm.postToast("Đã copy kết quả Raw Socket") }
+                )
             }
         }
     }
@@ -606,10 +605,12 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
 @Composable
 private fun WakeOnLanToolView(vm: MainViewModel) {
     val p = LocalHyperPalette.current
+    val devices by vm.repo.devices.collectAsState()
+    val macDevices = remember(devices) { devices.filter { it.mac.isNotBlank() }.take(12) }
     var mac by remember { mutableStateOf("") }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
@@ -624,10 +625,29 @@ private fun WakeOnLanToolView(vm: MainViewModel) {
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
                 )
+                if (macDevices.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Chọn nhanh thiết bị trong LAN:", color = p.textSecondary, fontSize = 11.5.sp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        macDevices.forEach { d ->
+                            AssistChip(
+                                onClick = { mac = d.mac },
+                                label = { Text("${d.displayName.take(16)} (${d.mac.takeLast(8)})", fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
                 HyperPrimaryButton(
                     text = "Gửi Magic Packet (UDP 9)",
                     icon = Icons.Rounded.PowerSettingsNew,
+                    enabled = mac.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { vm.sendWakeOnLan(mac) }
                 )
@@ -670,13 +690,65 @@ private fun OuiLookupToolView() {
                 }
             }
         }
-        items(allVendors.take(60)) { (prefix, label) ->
+        items(allVendors.take(60), key = { it.first }) { (prefix, label) ->
             HyperCard(padding = 11.dp, cornerRadius = 14.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(prefix, color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                     Text(label, color = p.textPrimary, fontSize = 12.sp)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CopyableTerminalBox(
+    title: String,
+    text: String,
+    textColor: Color,
+    onCopied: () -> Unit,
+    onClear: (() -> Unit)? = null
+) {
+    val clipboard = LocalClipboardManager.current
+    Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title,
+                    color = Color(0xFF94A3B8),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (onClear != null) {
+                        IconButton(onClick = onClear, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Xóa log", tint = Color(0xFFFCA5A5), modifier = Modifier.size(16.dp))
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(text))
+                            onCopied()
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = Color(0xFF93C5FD), modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = text,
+                color = textColor,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                lineHeight = 16.sp
+            )
         }
     }
 }

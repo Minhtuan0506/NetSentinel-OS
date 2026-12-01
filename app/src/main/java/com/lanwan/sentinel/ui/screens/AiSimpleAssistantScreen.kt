@@ -93,6 +93,8 @@ private fun SimpleAiAutopilotContent(
     val devices by vm.repo.devices.collectAsState()
     val wifiScan by vm.repo.wifiScan.collectAsState()
     val routers by vm.repo.routers.collectAsState()
+    val localNet by vm.repo.localNetwork.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val currentNetLabel by vm.repo.currentNetworkLabel.collectAsState()
     val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
@@ -508,9 +510,12 @@ private fun SimpleAiAutopilotContent(
         val report = finalReport
         if (report != null) {
             item {
+                val hasMatchingRouter = remember(routers, localNet, activeProfileId) {
+                    vm.repo.findMatchingRouterForCurrentNetwork() != null
+                }
                 FinalPlainResultCard(
                     report = report,
-                    hasRouterSaved = routers.isNotEmpty(),
+                    hasRouterSaved = hasMatchingRouter,
                     routerActionBusy = routerActionBusy,
                     showTechDetails = showTechDetails,
                     onToggleTechDetails = { showTechDetails = !showTechDetails },
@@ -556,7 +561,12 @@ private fun FinalPlainResultCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            HyperBadge("Kết quả: ${report.status.labelVi}", statusColor)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                HyperBadge("Kết quả: ${report.status.labelVi}", statusColor)
+                if (report.rootCauseConfidencePct > 0) {
+                    HyperBadge("Tin cậy ${report.rootCauseConfidencePct}%", HyperColors.HyperBlue)
+                }
+            }
             Text(
                 text = formatTimestamp(report.generatedAtMs),
                 color = p.textMuted,
@@ -601,6 +611,28 @@ private fun FinalPlainResultCard(
                 }
                 report.autoFixedItems.forEach { fixed ->
                     Text("✓ $fixed", color = p.textPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                }
+            }
+        }
+
+        // Section A2: Stage 3 Post-Fix Re-Verification Proof
+        if (report.verifiedAfterFixItems.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(HyperColors.HyperBlue.copy(alpha = if (p.isDark) 0.16f else 0.08f))
+                    .border(1.dp, HyperColors.HyperBlue.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Rounded.Verified, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(18.dp))
+                    Text("Vòng 3 — Đã đo kiểm chứng sau khi xử lý", color = HyperColors.HyperBlue, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                }
+                report.verifiedAfterFixItems.forEach { item ->
+                    Text("• $item", color = p.textPrimary, fontSize = 12.sp, lineHeight = 17.sp)
                 }
             }
         }

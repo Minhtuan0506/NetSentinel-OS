@@ -25,12 +25,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
 import com.lanwan.sentinel.engine.mgmt.SshClientManager
@@ -41,6 +44,7 @@ import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import java.net.URL
 
 @Composable
 fun DeviceDetailScreen(
@@ -77,6 +81,7 @@ fun DeviceDetailScreen(
             .fillMaxSize()
             .background(p.background)
             .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
         // HyperOS 4 Top Bar
         Row(
@@ -172,10 +177,10 @@ fun DeviceDetailScreen(
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (activeTab) {
                 0 -> DeviceAuditPortsTab(device.ip, vm, onDiagnoseWithAi)
-                1 -> DeviceWebAdminTab(device.ip, device.webAdminPort ?: 80)
+                1 -> DeviceWebAdminTab(device.ip, device.webAdminPort ?: 80, onToast = { vm.postToast(it) })
                 2 -> DeviceMikroTikTab(device.ip, creds, vm)
                 3 -> DeviceSshTab(device.ip, creds, vm)
-                4 -> DeviceBackupDiffTab(device.ip, device.displayName, creds, vm)
+                4 -> DeviceBackupDiffTab(device.ip, device.displayName, vm)
                 5 -> DeviceSnmpTab(device.ip, creds, vm)
                 6 -> DeviceOnvifCameraTab(device.ip, creds, vm)
             }
@@ -340,7 +345,7 @@ private fun DeviceAuditPortsTab(
             }
         }
 
-        items(device.openPorts) { pf ->
+        items(device.openPorts, key = { it.port }) { pf ->
             HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -365,7 +370,11 @@ private fun DeviceAuditPortsTab(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun DeviceWebAdminTab(ip: String, defaultPort: Int) {
+private fun DeviceWebAdminTab(
+    ip: String,
+    defaultPort: Int,
+    onToast: (String) -> Unit
+) {
     val p = LocalHyperPalette.current
     val initialScheme = if (defaultPort == 443 || defaultPort == 8443 || defaultPort == 8006 || defaultPort == 5001) "https" else "http"
     var urlInput by remember(ip) {
@@ -375,6 +384,19 @@ private fun DeviceWebAdminTab(ip: String, defaultPort: Int) {
     var loadedUrl by remember(ip) { mutableStateOf(urlInput) }
     var allowSelfSignedLan by remember { mutableStateOf(true) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
+    val latestLoadedUrl by rememberUpdatedState(loadedUrl)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.apply {
+                stopLoading()
+                destroy()
+            }
+            webViewRef = null
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp)) {
         Row(
@@ -438,7 +460,13 @@ private fun DeviceWebAdminTab(ip: String, defaultPort: Int) {
                         webViewClient = object : WebViewClient() {
                             @SuppressLint("WebViewClientOnReceivedSslError")
                             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                if (allowSelfSignedLan) handler?.proceed() else handler?.cancel()
+                                val host = runCatching { URL(error?.url ?: latestLoadedUrl).host }.getOrDefault("")
+                                if (latestAllowSelfSigned && PacketCodec.isPrivateOrLanIp(host)) {
+                                    handler?.proceed()
+                                } else {
+                                    handler?.cancel()
+                                    onToast("Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)")
+                                }
                             }
                         }
                         webViewRef = this
@@ -656,19 +684,49 @@ private fun DeviceSshTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCred
         }
 
         item {
+            val clipboard = LocalClipboardManager.current
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = Color(0xFF0C111B),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = output,
-                    color = Color(0xFF6EE7B7),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                    modifier = Modifier.padding(14.dp)
-                )
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "SSH TERMINAL OUTPUT",
+                            color = Color(0xFF94A3B8),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        )
+                        IconButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(output))
+                                vm.postToast("Đã copy kết quả SSH vào Clipboard")
+                            },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy SSH output",
+                                tint = Color(0xFF93C5FD),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = output,
+                        color = Color(0xFF6EE7B7),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp
+                    )
+                }
             }
         }
     }
@@ -678,7 +736,6 @@ private fun DeviceSshTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCred
 private fun DeviceBackupDiffTab(
     ip: String,
     deviceName: String,
-    creds: com.lanwan.sentinel.model.DeviceCredentials,
     vm: MainViewModel
 ) {
     val p = LocalHyperPalette.current
@@ -727,7 +784,8 @@ private fun DeviceBackupDiffTab(
                         enabled = !sshBusy,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            vm.backupDeviceConfigViaSsh(ip, deviceName, creds.sshPort, creds.sshUser, creds.sshPassword, exportCmd)
+                            val liveCreds = vm.repo.getDeviceCredentials(ip)
+                            vm.backupDeviceConfigViaSsh(ip, deviceName, liveCreds.sshPort, liveCreds.sshUser, liveCreds.sshPassword, exportCmd)
                         }
                     )
                     if (deviceBackups.size >= 2) {
@@ -778,6 +836,7 @@ private fun DeviceSnmpTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCre
     val p = LocalHyperPalette.current
     val results by vm.snmpResults.collectAsState()
     val status by vm.snmpStatus.collectAsState()
+    val busy by vm.snmpBusy.collectAsState()
 
     var community by remember(ip) { mutableStateOf(creds.snmpCommunity) }
     var portText by remember(ip) { mutableStateOf(creds.snmpPort.toString()) }
@@ -819,8 +878,9 @@ private fun DeviceSnmpTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCre
                 )
                 Spacer(Modifier.height(10.dp))
                 HyperPrimaryButton(
-                    text = "Chạy SNMP Walk",
+                    text = if (busy) "Đang truy vấn SNMP..." else "Chạy SNMP Walk",
                     icon = Icons.Rounded.AccountTree,
+                    enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { vm.runSnmpWalk(ip, portText.toIntOrNull() ?: 161, community, oid) }
                 )
@@ -831,7 +891,7 @@ private fun DeviceSnmpTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCre
             }
         }
 
-        items(results) { vb ->
+        items(results, key = { "${it.oid}_${it.name}" }) { vb ->
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(vb.name, color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.sp)

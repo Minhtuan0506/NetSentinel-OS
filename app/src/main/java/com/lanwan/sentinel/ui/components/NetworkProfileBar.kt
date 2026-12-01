@@ -218,8 +218,9 @@ fun NetworkProfileStrip(
     }
 
     if (showCreateDialog) {
+        val lastGwSig = vm.repo.lastForensicsReport.collectAsState().value?.gatewaySig
         CreateNetworkProfileDialog(
-            suggestedName = NetworkContextManager.suggestProfileName(localNet, wan),
+            suggestedName = NetworkContextManager.suggestProfileName(localNet, wan, lastGwSig),
             liveSummary = NetworkContextManager.describeNetworkLabel(localNet),
             isConnected = localNet.isConnected,
             onDismiss = { showCreateDialog = false },
@@ -246,6 +247,7 @@ private fun NetworkProfileManagerDialog(
     val routers by vm.repo.routers.collectAsState()
 
     var renamingProfile by remember { mutableStateOf<NetworkProfile?>(null) }
+    var deletingProfile by remember { mutableStateOf<NetworkProfile?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -511,7 +513,7 @@ private fun NetworkProfileManagerDialog(
                                         Icon(Icons.Rounded.Edit, contentDescription = "Đổi tên", tint = p.textSecondary, modifier = Modifier.size(18.dp))
                                     }
                                     IconButton(
-                                        onClick = { vm.deleteNetworkProfile(prof.id) },
+                                        onClick = { deletingProfile = prof },
                                         modifier = Modifier.size(34.dp)
                                     ) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Xóa Profile", tint = HyperColors.HyperCrimson, modifier = Modifier.size(18.dp))
@@ -550,6 +552,28 @@ private fun NetworkProfileManagerDialog(
             },
             dismissButton = {
                 TextButton(onClick = { renamingProfile = null }) { Text("Hủy") }
+            }
+        )
+    }
+
+    deletingProfile?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingProfile = null },
+            title = { Text("Xóa Profile Mạng?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Xóa vĩnh viễn Profile '${target.name}' cùng toàn bộ ${target.devices.size} thiết bị, ${target.alerts.size} cảnh báo và ${target.aiMessages.size} tin nhắn AI đã lưu trong hồ sơ này?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.deleteNetworkProfile(target.id)
+                        deletingProfile = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = HyperColors.HyperCrimson)
+                ) { Text("Xóa Profile") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingProfile = null }) { Text("Hủy") }
             }
         )
     }

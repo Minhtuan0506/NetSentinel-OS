@@ -77,6 +77,8 @@ private fun AiAnalysisChatTab(
     val sensorCoverage by vm.repo.sensorCoverage.collectAsState()
     val aiMessages by vm.repo.aiMessages.collectAsState()
     val routers by vm.repo.routers.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
+    val localNet by vm.repo.localNetwork.collectAsState()
     val execLogs by vm.repo.routerExecLogs.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
     val aiBusy by vm.aiBusy.collectAsState()
@@ -87,7 +89,10 @@ private fun AiAnalysisChatTab(
 
     var selectedMode by remember { mutableStateOf(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX) }
     var customQuestion by remember { mutableStateOf("") }
-    var selectedRouterId by remember(routers) { mutableStateOf(routers.firstOrNull()?.id) }
+    var selectedRouterId by remember(routers, activeProfileId, localNet.gatewayIp) {
+        mutableStateOf(vm.repo.findMatchingRouterForCurrentNetwork()?.id ?: routers.firstOrNull()?.id)
+    }
+    var confirmClearChat by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -320,7 +325,7 @@ private fun AiAnalysisChatTab(
                             text = "Xóa",
                             icon = Icons.Rounded.DeleteSweep,
                             accentColor = HyperColors.HyperCrimson,
-                            onClick = { vm.repo.clearAiMessages() }
+                            onClick = { confirmClearChat = true }
                         )
                     }
                 }
@@ -520,6 +525,29 @@ private fun AiAnalysisChatTab(
                 }
             }
         }
+    }
+
+    if (confirmClearChat) {
+        AlertDialog(
+            onDismissRequest = { confirmClearChat = false },
+            title = { Text("Xóa lịch sử phân tích AI SOC?") },
+            text = { Text("Toàn bộ ${aiMessages.size} tin nhắn phân tích AI trong Profile mạng hiện tại sẽ bị xóa.") },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa lịch sử",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        vm.repo.clearAiMessages()
+                        confirmClearChat = false
+                        vm.postToast("Đã xóa lịch sử trò chuyện AI SOC")
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearChat = false }) { Text("Hủy") }
+            }
+        )
     }
 }
 
@@ -867,7 +895,14 @@ fun AiSettingsAndVaultTab(
                     compact = true,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        vm.updateAiAdvancedSettings(advSettings.copy(customSystemPrompt = customPromptText.trim()))
+                        vm.updateAiAdvancedSettings(
+                            advSettings.copy(
+                                temperature = tempSlider,
+                                maxTokens = snappedMaxTok,
+                                historyTurns = turnsSlider.toInt(),
+                                customSystemPrompt = customPromptText.trim()
+                            )
+                        )
                         vm.postToast("Đã lưu toàn bộ tùy chỉnh AI nâng cao!")
                     }
                 )
@@ -1069,10 +1104,12 @@ fun AiSettingsAndVaultTab(
 
         // 3. App Hardening & Hardware Keystore Vault Card
         item {
+            val vaultSummary = remember(aiConfig, vpsConfig) { vm.repo.vault.vaultStatusSummary() }
+            var confirmWipeVault by remember { mutableStateOf(false) }
             HyperCard {
                 Text("Kho Mã hóa & Bảo mật Ứng dụng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(6.dp))
-                Text(vm.repo.vault.vaultStatusSummary(), color = HyperColors.HyperEmerald, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                Text(vaultSummary, color = HyperColors.HyperEmerald, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                 Spacer(Modifier.height(10.dp))
 
                 Row(
@@ -1109,17 +1146,40 @@ fun AiSettingsAndVaultTab(
                     icon = Icons.Rounded.DeleteForever,
                     accentColor = HyperColors.HyperCrimson,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        val doWipe = {
-                            vm.wipeAllEncryptedCredentials()
-                            apiKey = ""
-                            selectedModel = ""
-                        }
-                        if (bioLock) {
-                            onRequestBiometricGate("Xác thực để xóa toàn bộ Credential mã hóa", doWipe)
-                        } else {
-                            doWipe()
-                        }
+                    onClick = { confirmWipeVault = true }
+                )
+            }
+
+            if (confirmWipeVault) {
+                AlertDialog(
+                    onDismissRequest = { confirmWipeVault = false },
+                    title = { Text("Xóa vĩnh viễn Kho Mã hóa?") },
+                    text = {
+                        Text("Thao tác này sẽ xóa toàn bộ AI API Key, VPS Token, tài khoản Router và mật khẩu SSH/Camera đang lưu trong Android Keystore. Không thể hoàn tác.")
+                    },
+                    confirmButton = {
+                        HyperPrimaryButton(
+                            text = "Xóa vĩnh viễn",
+                            accentColor = HyperColors.HyperCrimson,
+                            compact = true,
+                            onClick = {
+                                confirmWipeVault = false
+                                val doWipe = {
+                                    vm.wipeAllEncryptedCredentials()
+                                    apiKey = ""
+                                    selectedModel = ""
+                                    vpsToken = ""
+                                }
+                                if (bioLock) {
+                                    onRequestBiometricGate("Xác thực để xóa toàn bộ Credential mã hóa", doWipe)
+                                } else {
+                                    doWipe()
+                                }
+                            }
+                        )
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmWipeVault = false }) { Text("Hủy") }
                     }
                 )
             }

@@ -1089,6 +1089,7 @@ fun ConsumerDevicesScreen(
     val devices by vm.repo.devices.collectAsState()
     val isScanning by vm.isScanningLan.collectAsState()
     val scanProgress by vm.scanProgress.collectAsState()
+    val fullSweepBusy by vm.fullSweepBusy.collectAsState()
 
     var renamingDevice by remember { mutableStateOf<NetworkDevice?>(null) }
 
@@ -1242,10 +1243,11 @@ fun ConsumerDevicesScreen(
                             )
                         }
                         HyperTonalButton(
-                            text = if (isStranger) "AI kiểm tra & chặn" else "AI kiểm tra máy",
+                            text = if (fullSweepBusy) "AI đang xử lý..." else if (isStranger) "AI kiểm tra & chặn" else "AI kiểm tra máy",
                             icon = Icons.Rounded.AutoAwesome,
                             accentColor = if (isStranger) HyperColors.HyperCrimson else HyperColors.HyperBlue,
                             compact = true,
+                            enabled = !fullSweepBusy,
                             modifier = Modifier.weight(1f),
                             onClick = { onAskAiCheckDevice(dev) }
                         )
@@ -1257,27 +1259,49 @@ fun ConsumerDevicesScreen(
 
     renamingDevice?.let { dev ->
         var labelDraft by remember(dev.ip) { mutableStateOf(dev.customLabel.ifBlank { dev.displayName }) }
+        var trustedDraft by remember(dev.ip) { mutableStateOf(dev.isTrusted) }
         AlertDialog(
             onDismissRequest = { renamingDevice = null },
-            title = { Text("Đặt tên dễ nhớ cho thiết bị") },
+            title = { Text("Tùy chỉnh thiết bị") },
             text = {
-                OutlinedTextField(
-                    value = labelDraft,
-                    onValueChange = { labelDraft = it },
-                    label = { Text("VD: iPhone của Bố, Camera Cổng, TV Phòng khách") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = labelDraft,
+                        onValueChange = { labelDraft = it },
+                        label = { Text("VD: iPhone của Bố, Camera Cổng, TV Phòng khách") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Thiết bị quen thuộc (Tin cậy)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(
+                                "Tắt mục này nếu bạn nghi ngờ máy lạ để AI đánh dấu cảnh báo.",
+                                fontSize = 11.sp,
+                                color = p.textSecondary
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(checked = trustedDraft, onCheckedChange = { trustedDraft = it })
+                    }
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         vm.repo.setDeviceLabel(dev.ip, labelDraft, dev.category)
-                        vm.postToast("Đã lưu tên '${labelDraft.trim()}'")
+                        if (trustedDraft != dev.isTrusted) {
+                            vm.repo.setDeviceTrusted(dev.ip, trustedDraft)
+                        }
+                        vm.postToast("Đã cập nhật '${labelDraft.trim()}'")
                         renamingDevice = null
                     },
                     enabled = labelDraft.isNotBlank()
-                ) { Text("Lưu tên") }
+                ) { Text("Lưu") }
             },
             dismissButton = {
                 TextButton(onClick = { renamingDevice = null }) { Text("Hủy") }
@@ -1306,6 +1330,7 @@ fun ConsumerSettingsScreen(
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaStatus by vm.otaStatus.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
+    val otaProgress by vm.otaDownloadProgress.collectAsState()
 
     var apiKeyDraft by remember(aiConfig.apiKey) { mutableStateOf(aiConfig.apiKey) }
     var baseUrlDraft by remember(aiConfig.baseUrl) { mutableStateOf(aiConfig.baseUrl) }
@@ -1453,7 +1478,7 @@ fun ConsumerSettingsScreen(
                     )
                     if (otaUpdate != null) {
                         HyperPrimaryButton(
-                            text = "Cập nhật ngay",
+                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật ngay",
                             icon = Icons.Rounded.SystemUpdateAlt,
                             compact = true,
                             enabled = !otaBusy,
@@ -1461,6 +1486,16 @@ fun ConsumerSettingsScreen(
                             onClick = { vm.downloadAndInstallOta(onInstallApk) }
                         )
                     }
+                }
+                if (otaBusy) {
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { otaProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
                 }
             }
         }

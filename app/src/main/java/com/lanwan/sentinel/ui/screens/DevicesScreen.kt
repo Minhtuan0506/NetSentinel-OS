@@ -78,6 +78,7 @@ private fun LanAssetsTab(
     var selectedFilter by remember { mutableStateOf(DeviceFilter.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
+    var confirmResetWorkspace by remember { mutableStateOf(false) }
 
     val filtered = remember(devices, selectedFilter, searchQuery) {
         devices.filter { d ->
@@ -122,6 +123,7 @@ private fun LanAssetsTab(
                 )
                 FilledTonalIconButton(
                     onClick = { vm.startLanDiscovery() },
+                    enabled = !isScanning,
                     modifier = Modifier.size(46.dp)
                 ) {
                     Icon(Icons.Rounded.Radar, contentDescription = "Quét LAN", tint = HyperColors.HyperBlue)
@@ -133,7 +135,7 @@ private fun LanAssetsTab(
                     Icon(Icons.Rounded.Add, contentDescription = "Thêm IP LAN/WAN", tint = HyperColors.HyperEmerald)
                 }
                 FilledTonalIconButton(
-                    onClick = { vm.resetCurrentNetworkWorkspace() },
+                    onClick = { confirmResetWorkspace = true },
                     modifier = Modifier.size(46.dp)
                 ) {
                     Icon(Icons.Rounded.CleaningServices, contentDescription = "Xóa dữ liệu mạng cũ", tint = HyperColors.HyperAmber)
@@ -217,6 +219,30 @@ private fun LanAssetsTab(
             }
         )
     }
+
+    if (confirmResetWorkspace) {
+        AlertDialog(
+            onDismissRequest = { confirmResetWorkspace = false },
+            title = { Text("Dọn sạch dữ liệu mạng hiện tại?") },
+            text = {
+                Text("Thao tác này sẽ xóa danh sách thiết bị, cảnh báo và kết quả đo trong Profile mạng hiện tại rồi quét mới lại từ đầu. Dữ liệu các Profile mạng khác vẫn được giữ nguyên.")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa & Quét lại",
+                    accentColor = HyperColors.HyperAmber,
+                    compact = true,
+                    onClick = {
+                        confirmResetWorkspace = false
+                        vm.resetCurrentNetworkWorkspace()
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmResetWorkspace = false }) { Text("Hủy") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -241,6 +267,7 @@ private fun RoutersAndSitesTab(
 
     var showAddRouter by remember { mutableStateOf(false) }
     var showAddSite by remember { mutableStateOf(false) }
+    var routerPendingDelete by remember { mutableStateOf<RouterProfile?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -368,7 +395,7 @@ private fun RoutersAndSitesTab(
                                 Icon(Icons.Rounded.Link, "Gắn vào Profile này", tint = HyperColors.HyperBlue)
                             }
                         }
-                        IconButton(onClick = { vm.repo.deleteRouterProfile(rtr.id) }) {
+                        IconButton(onClick = { routerPendingDelete = rtr }) {
                             Icon(Icons.Rounded.DeleteOutline, "Xóa router", tint = p.textMuted)
                         }
                     }
@@ -513,6 +540,7 @@ private fun RoutersAndSitesTab(
                 HyperPrimaryButton(
                     text = "Lưu Site",
                     compact = true,
+                    enabled = siteName.isNotBlank(),
                     onClick = {
                         if (siteName.isNotBlank()) {
                             vm.repo.saveCompanySite(
@@ -533,6 +561,31 @@ private fun RoutersAndSitesTab(
                 )
             },
             dismissButton = { TextButton(onClick = { showAddSite = false }) { Text("Hủy") } }
+        )
+    }
+
+    routerPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { routerPendingDelete = null },
+            title = { Text("Xóa Router khỏi Kho Mã hóa?") },
+            text = {
+                Text("Bạn có chắc muốn xóa tài khoản Router '${target.name}' (${target.urlOrHost}) khỏi Android Keystore không?")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa Router",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        vm.repo.deleteRouterProfile(target.id)
+                        vm.postToast("Đã xóa Router '${target.name}'")
+                        routerPendingDelete = null
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { routerPendingDelete = null }) { Text("Hủy") }
+            }
         )
     }
 }
@@ -767,6 +820,7 @@ private fun AddRouterProfileDialog(
             HyperPrimaryButton(
                 text = "Lưu mã hóa",
                 compact = true,
+                enabled = name.isNotBlank() && urlOrHost.isNotBlank(),
                 onClick = {
                     onSave(
                         RouterProfile(

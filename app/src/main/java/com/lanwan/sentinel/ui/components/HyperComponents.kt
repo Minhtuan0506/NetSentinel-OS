@@ -780,5 +780,9 @@ fun formatSpeed(bytesPerSec: Long): String = when {
     else -> "${bytesPerSec}B/s"
 }
 
+private val timestampFormatter = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+}
+
 fun formatTimestamp(ms: Long): String =
-    SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(ms))
+    timestampFormatter.get()?.format(Date(ms)) ?: SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(ms))

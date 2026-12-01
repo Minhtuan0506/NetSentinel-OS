@@ -37,6 +37,7 @@ import com.lanwan.sentinel.model.BottleneckOrigin
 import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.RiskLevel
+import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.SecurityAlert
 import com.lanwan.sentinel.model.SensorCoverageItem
 import com.lanwan.sentinel.model.VpnInspectionMode
@@ -55,7 +56,8 @@ fun DashboardScreen(
     onSelectDevice: (String) -> Unit,
     onInstallApk: (java.io.File) -> Unit,
     onAnalyzeAlertWithAi: (SecurityAlert) -> Unit,
-    onOpenPacketsSubTab: () -> Unit = {}
+    onOpenPacketsSubTab: () -> Unit = {},
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit = { _, run -> run() }
 ) {
     val p = LocalHyperPalette.current
     val clipboard = LocalClipboardManager.current
@@ -96,6 +98,7 @@ fun DashboardScreen(
     val fullSweepBusy by vm.fullSweepBusy.collectAsState()
     val fullSweepStatus by vm.fullSweepStatus.collectAsState()
     val routerActionBusy by vm.routerActionBusy.collectAsState()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsState()
 
     val securityScore = remember(devices, alerts, vpnRunning, wifiScan, correlation) {
         minOf(vm.repo.computeSecurityScore(), correlation.healthScore)
@@ -344,7 +347,7 @@ fun DashboardScreen(
                         OutlinedButton(
                             onClick = {
                                 if (!aiConfig.isConfigured) {
-                                    onNavigateTab(MainNavTab.AI_SOC)
+                                    onNavigateTab(MainNavTab.WAN_TOOLS)
                                 } else {
                                     vm.toggleAiAutoObserver(!aiAutoObserver.enabled)
                                 }
@@ -520,7 +523,14 @@ fun DashboardScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(top = 4.dp),
-                                    onClick = { vm.executeAiRouterAction(act) }
+                                    onClick = {
+                                        val run = { vm.executeAiRouterAction(act) }
+                                        if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                                            onRequestBiometricGate("Xác thực chạy lệnh Router: ${act.description}", run)
+                                        } else {
+                                            run()
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -583,7 +593,7 @@ fun DashboardScreen(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
                             if (aiConfig.isConfigured) vm.runFull360SweepAndAiObserve(triggerAi = true)
-                            else onNavigateTab(MainNavTab.AI_SOC)
+                            else onNavigateTab(MainNavTab.WAN_TOOLS)
                         }
                     )
                 }
@@ -818,7 +828,7 @@ fun DashboardScreen(
                         modifier = Modifier.weight(1f),
                         onClick = {
                             if (vpsConfig.isConfigured) vm.syncTelemetryToVpsNow()
-                            else onNavigateTab(MainNavTab.AI_SOC)
+                            else onNavigateTab(MainNavTab.WAN_TOOLS)
                         }
                     )
                 }
