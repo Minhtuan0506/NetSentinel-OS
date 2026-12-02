@@ -432,7 +432,8 @@ data class AiAdvancedSettings(
     val reasoningDepth: AiReasoningDepth = AiReasoningDepth.ARCHITECT,
     val persona: AiPersona = AiPersona.AUTOPILOT_COMMANDER,
     val enableLiveToolCalling: Boolean = true,
-    val maxToolRounds: Int = 4,
+    val maxToolRounds: Int = 5,
+    val enableAggressiveAudit: Boolean = true,
     val autoRenameDiscoveredDevices: Boolean = false,
     val temperature: Float = 0.15f,
     val maxTokens: Int = 4096,
@@ -933,6 +934,108 @@ data class MeshTopologyReport(
     val recommendations: List<String> = emptyList()
 )
 
+// ==================== DEEP ACTIVE AUDIT, UPNP IGD, UPSTREAM ONT & KERNEL TELEMETRY (v2.5) ====================
+
+@Serializable
+data class ExploitFinding(
+    val id: String,
+    val targetIp: String,
+    val targetName: String = "",
+    val port: Int = 0,
+    val protocol: String = "TCP",
+    val title: String,
+    val severity: RiskLevel = RiskLevel.HIGH,
+    val cvssScore: Double = 7.5,
+    val category: String = "",
+    val wireProof: String = "",
+    val remediation: String = "",
+    val verifiedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class UpnpPortMapping(
+    val externalPort: Int,
+    val protocol: String,
+    val internalClient: String,
+    val internalPort: Int,
+    val enabled: Boolean = true,
+    val description: String = "",
+    val leaseDurationSec: Long = 0L
+)
+
+@Serializable
+data class UpnpIgdAuditReport(
+    val gatewayIp: String = "",
+    val locationUrl: String = "",
+    val controlUrl: String = "",
+    val serviceType: String = "",
+    val externalIp: String = "",
+    val connectionStatus: String = "",
+    val uptimeSeconds: Long = 0L,
+    val maxUpstreamBps: Long = 0L,
+    val maxDownstreamBps: Long = 0L,
+    val portMappings: List<UpnpPortMapping> = emptyList(),
+    val riskyMappingsCount: Int = 0,
+    val auditedAtMs: Long = 0L,
+    val errorNote: String = ""
+)
+
+@Serializable
+data class UpstreamModemFinding(
+    val ip: String,
+    val hopNumber: Int = 2,
+    val reachableVia: String = "",
+    val signature: GatewayHardwareSignature = GatewayHardwareSignature(),
+    val notes: String = ""
+)
+
+@Serializable
+data class KernelSocketEntry(
+    val protocol: String,
+    val localAddr: String,
+    val localPort: Int,
+    val remoteAddr: String = "",
+    val remotePort: Int = 0,
+    val state: String = "",
+    val uid: Int = -1,
+    val processName: String = ""
+)
+
+@Serializable
+data class PrivilegedKernelReport(
+    val rootAvailable: Boolean = false,
+    val privilegeLevel: String = "Android App Sandbox",
+    val arpNeighbors: Map<String, String> = emptyMap(),
+    val ipv6Neighbors: List<String> = emptyList(),
+    val routeTables: List<String> = emptyList(),
+    val listeningSockets: List<KernelSocketEntry> = emptyList(),
+    val establishedSocketsCount: Int = 0,
+    val wifiPhySummary: String = "",
+    val activeAndroidNetworks: List<String> = emptyList(),
+    val privateDnsMode: String = "",
+    val systemHttpProxy: String = "",
+    val rawDiagnostics: String = "",
+    val probedAtMs: Long = 0L
+)
+
+@Serializable
+data class DeepSystemAuditReport(
+    val auditedAtMs: Long = 0L,
+    val targetsAuditedCount: Int = 0,
+    val exploitFindings: List<ExploitFinding> = emptyList(),
+    val upnpIgdReport: UpnpIgdAuditReport? = null,
+    val snmpHarvestedMacs: Map<String, String> = emptyMap(),
+    val snmpRouterSystemInfo: String = "",
+    val snmpRoutes: List<String> = emptyList(),
+    val upstreamModems: List<UpstreamModemFinding> = emptyList(),
+    val kernelReport: PrivilegedKernelReport? = null,
+    val auditDurationMs: Long = 0L,
+    val summaryLine: String = ""
+) {
+    val criticalCount: Int get() = exploitFindings.count { it.severity == RiskLevel.CRITICAL }
+    val highCount: Int get() = exploitFindings.count { it.severity == RiskLevel.HIGH }
+}
+
 /**
  * First-class isolated Network Profile (v2.1+).
  * Auto-created & auto-recalled via multi-signal hardware/modem/ISP fingerprinting
@@ -970,6 +1073,7 @@ data class NetworkProfile(
     val lastFinalUserReport: AiFinalUserReport? = null,
     val lastForensicsReport: DeepForensicsReport? = null,
     val lastMeshReport: MeshTopologyReport? = null,
+    val lastDeepAuditReport: DeepSystemAuditReport? = null,
     val routerExecLogs: List<RouterExecutionLog> = emptyList(),
     val configBackups: List<ConfigBackupRecord> = emptyList(),
     val customBookmarks: List<String> = emptyList(),

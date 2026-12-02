@@ -1,0 +1,359 @@
+package com.lanwan.sentinel.engine.lan
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import com.lanwan.sentinel.model.KernelSocketEntry
+import com.lanwan.sentinel.model.PrivilegedKernelReport
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * Deep Android OS / Kernel / Optional Root Telemetry Bridge (v2.5).
+ *
+ * Operates across TWO tiers automatically:
+ *  - Tier 1 (Universal Non-Root — works on every Android 8..16 phone):
+ *    Reads permitted /proc/net/{arp,tcp,tcp6,udp,udp6,route}, `/system/bin/ip neigh/route`,
+ *    plus full ConnectivityManager.allNetworks inspection (multi-interface Wi-Fi/LTE/VPN routes,
+ *    Private DNS mode, active system HTTP proxy detection).
+ *  - Tier 2 (Privileged Root `su` — auto-detected cleanly with strict timeout when Magisk/KernelSU/APatch present):
+ *    Unlocks full kernel ARP & IPv6 NDP tables (`ip neigh`, `ip -6 neigh`), all policy routing tables
+ *    (`ip route show table all`), process-mapped sockets (`ss -tunap`), and Wi-Fi PHY driver metrics
+ *    (`iw dev wlan0 link` / `station dump`).
+ */
+object PrivilegedKernelBridge {
+
+    private val MAC_REGEX = Regex("^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+
+    @Volatile
+    private var cachedRootCheck: Pair<Boolean, Long>? = null
+
+    fun isRootAvailableFast(): Boolean {
+        val now = System.currentTimeMillis()
+        cachedRootCheck?.let { (avail, ts) ->
+            if (now - ts < 30_000L) return avail
+        }
+        val paths = listOf(
+            "/system/bin/su", "/system/xbin/su", "/sbin/su",
+            "/su/bin/su", "/data/adb/magisk/su", "/data/adb/ksu/bin/su", "/data/adb/ap/bin/su"
+        )
+        val hasSuBinary = paths.any { runCatching { File(it).exists() }.getOrDefault(false) }
+        val avail = if (hasSuBinary) {
+            val out = runShellBounded(listOf("su", "-c", "id"), timeoutMs = 1500L)
+            out.contains("uid=0", ignoreCase = true)
+        } else {
+            false
+        }
+        cachedRootCheck = avail to now
+        return avail
+    }
+
+    /**
+     * Fast ARP/Neighbor harvester that merges /proc/net/arp + unprivileged `ip neigh`
+     * + optional Root `su -c ip neigh` to recover real MAC addresses whenever permitted.
+     */
+    fun readKernelArpNeighbors(allowRootProbe: Boolean = true): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        // 1. Direct /proc/net/arp
+        runCatching {
+            val f = File("/proc/net/arp")
+            if (f.exists() && f.canRead()) {
+                parseProcNetArpText(f.readText()).forEach { (k, v) -> out[k] = v }
+            }
+        }
+        // 2. Unprivileged ip neigh
+        val ipNeigh = runShellBounded(listOf("ip", "neigh", "show"), timeoutMs = 1200L)
+        if (ipNeigh.isNotBlank()) {
+            parseIpNeighText(ipNeigh).forEach { (k, v) -> out[k] = v }
+        }
+        // 3. Optional Root ip neigh + /proc/net/arp
+        if (allowRootProbe && isRootAvailableFast()) {
+            val rootNeigh = runShellBounded(listOf("su", "-c", "ip neigh show; cat /proc/net/arp 2>/dev/null"), timeoutMs = 2000L)
+            if (rootNeigh.isNotBlank()) {
+                parseIpNeighText(rootNeigh).forEach { (k, v) -> out[k] = v }
+                parseProcNetArpText(rootNeigh).forEach { (k, v) -> out[k] = v }
+            }
+        }
+        return out
+    }
+
+    suspend fun probeSystemKernel(context: Context): PrivilegedKernelReport = withContext(Dispatchers.IO) {
+        val rootOk = isRootAvailableFast()
+        val diag = StringBuilder()
+
+        // 1. ARP & IPv6 Neighbor tables
+        val arpMap = readKernelArpNeighbors(allowRootProbe = rootOk)
+        val ip6NeighRaw = if (rootOk) {
+            runShellBounded(listOf("su", "-c", "ip -6 neigh show"), timeoutMs = 1500L)
+        } else {
+            runShellBounded(listOf("ip", "-6", "neigh", "show"), timeoutMs = 1200L)
+        }
+        val ipv6Neighbors = ip6NeighRaw.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.contains("FAILED", true) && it.contains("lladdr", true) }
+            .take(40)
+
+        // 2. Routing tables
+        val routesRaw = if (rootOk) {
+            runShellBounded(listOf("su", "-c", "ip route show table all"), timeoutMs = 1800L)
+        } else {
+            runShellBounded(listOf("ip", "route", "show"), timeoutMs = 1200L)
+        }
+        val routeLines = routesRaw.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("unreachable") && !it.startsWith("broadcast") }
+            .distinct()
+            .take(36)
+
+        // 3. Local listening & established sockets
+        val sockets = mutableListOf<KernelSocketEntry>()
+        if (rootOk) {
+            val ssOut = runShellBounded(listOf("su", "-c", "ss -tunap 2>/dev/null || netstat -tunap 2>/dev/null"), timeoutMs = 2000L)
+            if (ssOut.isNotBlank()) {
+                sockets += parseSsOutput(ssOut)
+            }
+        }
+        if (sockets.isEmpty()) {
+            runCatching {
+                val tcp = File("/proc/net/tcp")
+                if (tcp.exists() && tcp.canRead()) sockets += parseProcNetSockets(tcp.readText(), "TCP", isIpv6 = false)
+            }
+            runCatching {
+                val tcp6 = File("/proc/net/tcp6")
+                if (tcp6.exists() && tcp6.canRead()) sockets += parseProcNetSockets(tcp6.readText(), "TCP6", isIpv6 = true)
+            }
+            runCatching {
+                val udp = File("/proc/net/udp")
+                if (udp.exists() && udp.canRead()) sockets += parseProcNetSockets(udp.readText(), "UDP", isIpv6 = false)
+            }
+        }
+        val listening = sockets.filter { it.state == "LISTEN" || (it.protocol.startsWith("UDP") && it.localPort > 0) }
+            .distinctBy { "${it.protocol}:${it.localAddr}:${it.localPort}" }
+            .sortedBy { it.localPort }
+            .take(60)
+        val establishedCount = sockets.count { it.state == "ESTABLISHED" }
+
+        // 4. Wi-Fi PHY Driver telemetry (Root `iw` if available)
+        val wifiPhy = if (rootOk) {
+            val iwOut = runShellBounded(listOf("su", "-c", "iw dev wlan0 link 2>/dev/null"), timeoutMs = 1500L)
+            iwOut.lines().map { it.trim() }.filter { it.isNotBlank() }.take(12).joinToString(" | ")
+        } else ""
+
+        // 5. Android ConnectivityManager ALL active networks + Private DNS + HTTP Proxy audit
+        val androidNets = mutableListOf<String>()
+        var privateDnsMode = "Không xác định"
+        var sysHttpProxy = ""
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val allNets = cm?.allNetworks.orEmpty()
+            for (net in allNets) {
+                val caps = cm?.getNetworkCapabilities(net)
+                val lp = cm?.getLinkProperties(net)
+                val transports = buildList {
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) add("WI-FI")
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) add("CELLULAR")
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) add("ETHERNET")
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) add("VPN")
+                }.joinToString("+").ifBlank { "OTHER" }
+                val iface = lp?.interfaceName.orEmpty().ifBlank { "?" }
+                val addrs = lp?.linkAddresses?.joinToString(",") { "${it.address.hostAddress}/${it.prefixLength}" }.orEmpty()
+                val dns = lp?.dnsServers?.joinToString(",") { it.hostAddress.orEmpty() }.orEmpty()
+                androidNets += "[$transports] $iface • IP: $addrs • DNS: $dns"
+
+                if (net == cm?.activeNetwork && lp != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        privateDnsMode = when {
+                            !lp.isPrivateDnsActive -> "Tắt (DNS thường)"
+                            !lp.privateDnsServerName.isNullOrBlank() -> "Strict DoT: ${lp.privateDnsServerName}"
+                            else -> "Tự động (Opportunistic DoT)"
+                        }
+                    }
+                    val proxy = lp.httpProxy
+                    if (proxy != null && !proxy.host.isNullOrBlank()) {
+                        sysHttpProxy = "${proxy.host}:${proxy.port}"
+                    }
+                }
+            }
+        }
+
+        val privLabel = when {
+            rootOk -> "ROOT (uid=0 • Toàn quyền Kernel)"
+            arpMap.isNotEmpty() || listening.isNotEmpty() || routeLines.isNotEmpty() -> "Shell / Procfs + Android API"
+            else -> "Android App Sandbox (API chuẩn)"
+        }
+
+        diag.appendLine("Privilege: $privLabel")
+        diag.appendLine("ARP IPv4: ${arpMap.size} mục | IPv6 NDP: ${ipv6Neighbors.size} mục | Routes: ${routeLines.size}")
+        diag.appendLine("Local Sockets: ${listening.size} LISTEN/UDP, $establishedCount ESTABLISHED")
+        diag.appendLine("Private DNS: $privateDnsMode" + if (sysHttpProxy.isNotBlank()) " | HTTP Proxy: $sysHttpProxy" else "")
+        if (wifiPhy.isNotBlank()) diag.appendLine("Wi-Fi PHY (iw): $wifiPhy")
+        androidNets.forEach { diag.appendLine("Net: $it") }
+
+        PrivilegedKernelReport(
+            rootAvailable = rootOk,
+            privilegeLevel = privLabel,
+            arpNeighbors = arpMap,
+            ipv6Neighbors = ipv6Neighbors,
+            routeTables = routeLines,
+            listeningSockets = listening,
+            establishedSocketsCount = establishedCount,
+            wifiPhySummary = wifiPhy,
+            activeAndroidNetworks = androidNets,
+            privateDnsMode = privateDnsMode,
+            systemHttpProxy = sysHttpProxy,
+            rawDiagnostics = diag.toString().trim(),
+            probedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    // ==================== PURE PARSERS (UNIT-TESTABLE ON JVM) ====================
+
+    fun parseProcNetArpText(text: String): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        text.lines().forEach { line ->
+            val cols = line.trim().split(Regex("\\s+"))
+            if (cols.size >= 4 && cols[0].count { it == '.' } == 3) {
+                val mac = cols[3].uppercase(Locale.US)
+                if (mac.matches(MAC_REGEX) && mac != "00:00:00:00:00:00") {
+                    out[cols[0]] = mac
+                }
+            }
+        }
+        return out
+    }
+
+    fun parseIpNeighText(text: String): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        text.lines().forEach { line ->
+            val upper = line.uppercase(Locale.US)
+            if (upper.contains("FAILED") || upper.contains("INCOMPLETE")) return@forEach
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.isNotEmpty() && parts[0].count { it == '.' } == 3) {
+                val llIdx = parts.indexOf("lladdr")
+                if (llIdx >= 0 && llIdx + 1 < parts.size) {
+                    val mac = parts[llIdx + 1].uppercase(Locale.US)
+                    if (mac.matches(MAC_REGEX) && mac != "00:00:00:00:00:00") {
+                        out[parts[0]] = mac
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fun parseProcNetSockets(text: String, protocol: String, isIpv6: Boolean): List<KernelSocketEntry> {
+        val out = mutableListOf<KernelSocketEntry>()
+        text.lines().drop(1).forEach { raw ->
+            val cols = raw.trim().split(Regex("\\s+"))
+            if (cols.size < 8) return@forEach
+            val localParts = cols[1].split(":")
+            val remParts = cols[2].split(":")
+            if (localParts.size != 2 || remParts.size != 2) return@forEach
+            val localPort = localParts[1].toIntOrNull(16) ?: return@forEach
+            val remPort = remParts[1].toIntOrNull(16) ?: 0
+            val stateCode = cols[3].toIntOrNull(16) ?: 0
+            val uid = cols[7].toIntOrNull() ?: -1
+            val localIp = if (isIpv6) decodeProcHexIpv6(localParts[0]) else decodeProcHexIpv4(localParts[0])
+            val remIp = if (isIpv6) decodeProcHexIpv6(remParts[0]) else decodeProcHexIpv4(remParts[0])
+            out += KernelSocketEntry(
+                protocol = protocol,
+                localAddr = localIp,
+                localPort = localPort,
+                remoteAddr = remIp,
+                remotePort = remPort,
+                state = tcpStateName(stateCode),
+                uid = uid
+            )
+        }
+        return out
+    }
+
+    fun parseSsOutput(text: String): List<KernelSocketEntry> {
+        val out = mutableListOf<KernelSocketEntry>()
+        val procRegex = Regex("""users:\(\("([^"]+)",pid=(\d+)""")
+        text.lines().drop(1).forEach { raw ->
+            val cols = raw.trim().split(Regex("\\s+"))
+            if (cols.size < 5) return@forEach
+            val proto = cols[0].uppercase(Locale.US)
+            if (!proto.startsWith("TCP") && !proto.startsWith("UDP")) return@forEach
+            val state = cols[1].uppercase(Locale.US)
+            val localEp = cols[4]
+            val remEp = cols.getOrNull(5).orEmpty()
+            val (lAddr, lPort) = splitEndpoint(localEp)
+            val (rAddr, rPort) = splitEndpoint(remEp)
+            val procMatch = procRegex.find(raw)
+            val procName = if (procMatch != null) "${procMatch.groupValues[1]}(pid=${procMatch.groupValues[2]})" else ""
+            if (lPort > 0) {
+                out += KernelSocketEntry(
+                    protocol = proto,
+                    localAddr = lAddr,
+                    localPort = lPort,
+                    remoteAddr = rAddr,
+                    remotePort = rPort,
+                    state = if (state == "ESTAB") "ESTABLISHED" else state,
+                    processName = procName
+                )
+            }
+        }
+        return out
+    }
+
+    fun decodeProcHexIpv4(hex: String): String {
+        if (hex.length != 8) return hex
+        val b0 = hex.substring(6, 8).toIntOrNull(16) ?: return hex
+        val b1 = hex.substring(4, 6).toIntOrNull(16) ?: return hex
+        val b2 = hex.substring(2, 4).toIntOrNull(16) ?: return hex
+        val b3 = hex.substring(0, 2).toIntOrNull(16) ?: return hex
+        return "$b0.$b1.$b2.$b3"
+    }
+
+    private fun decodeProcHexIpv6(hex: String): String {
+        if (hex.length != 32) return hex
+        if (hex == "00000000000000000000000000000000") return "::"
+        if (hex == "00000000000000000000000001000000") return "::1"
+        if (hex.startsWith("0000000000000000FFFF0000", ignoreCase = true)) {
+            return "::ffff:" + decodeProcHexIpv4(hex.substring(24, 32))
+        }
+        return hex.chunked(4).joinToString(":")
+    }
+
+    private fun tcpStateName(code: Int): String = when (code) {
+        0x01 -> "ESTABLISHED"
+        0x02 -> "SYN_SENT"
+        0x03 -> "SYN_RECV"
+        0x04 -> "FIN_WAIT1"
+        0x05 -> "FIN_WAIT2"
+        0x06 -> "TIME_WAIT"
+        0x07 -> "CLOSE"
+        0x08 -> "CLOSE_WAIT"
+        0x09 -> "LAST_ACK"
+        0x0A -> "LISTEN"
+        0x0B -> "CLOSING"
+        else -> "STATE_$code"
+    }
+
+    private fun splitEndpoint(ep: String): Pair<String, Int> {
+        val lastColon = ep.lastIndexOf(':')
+        if (lastColon <= 0 || lastColon >= ep.length - 1) return ep to 0
+        val addr = ep.substring(0, lastColon).trim('[', ']')
+        val port = ep.substring(lastColon + 1).toIntOrNull() ?: 0
+        return addr to port
+    }
+
+    private fun runShellBounded(cmd: List<String>, timeoutMs: Long): String {
+        return runCatching {
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return ""
+            }
+            val text = proc.inputStream.bufferedReader().use { it.readText() }
+            text.take(64 * 1024)
+        }.getOrDefault("")
+    }
+}

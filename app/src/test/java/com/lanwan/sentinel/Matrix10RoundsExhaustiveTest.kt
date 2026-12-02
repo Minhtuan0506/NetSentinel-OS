@@ -266,10 +266,11 @@ class Matrix10RoundsExhaustiveTest {
                 hasRouterData = true,
                 forensics = forensics,
                 activeProfileName = "Office-R$round",
-                meshReport = meshRep
+                meshReport = meshRep,
+                deepAudit = DeepSystemAuditReport(auditedAtMs = 1_700_000_000_000L, targetsAuditedCount = 4)
             )
-            assertEquals("Round $round: 9 omniscient sensors required", 9, cov.size)
-            assertEquals("Round $round: All 9 sensors must be active", 9, cov.count { it.active })
+            assertEquals("Round $round: 10 omniscient sensors required", 10, cov.size)
+            assertEquals("Round $round: All 10 sensors must be active", 10, cov.count { it.active })
 
             val fpClean = AiAutoSentinelEngine.computePostureFingerprint(localSnap, listOf(dev), emptyList(), corr, emptyList(), wan, null)
             val fpWithForensics = AiAutoSentinelEngine.computePostureFingerprint(localSnap, listOf(dev), emptyList(), corr, emptyList(), wan, forensics)

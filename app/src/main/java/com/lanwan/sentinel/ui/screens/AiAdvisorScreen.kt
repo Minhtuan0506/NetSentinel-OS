@@ -251,8 +251,9 @@ private fun AiAnalysisChatTab(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         listOf(
+                            Triple("Tổng Kiểm Toán (Full Siege)", Icons.Rounded.GppBad, "Gọi FULL_NETWORK_SIEGE, UPNP_NAT_DUMP, SNMP_ARP_HARVEST, UPSTREAM_MODEM_PROBE và KERNEL_SYS_PROBE kiểm toán toàn bộ hệ thống không chừa lỗ hổng nào (ADB 5555, RTSP Camera, SMBv1/Signing, Redis/MQTT/Docker/VNC, UPnP NAT ẩn, Modem GPON/ONT ẩn, Kernel/Root) và đưa phương án khóa cứng triệt để."),
                             Triple("Kiểm toán Mesh", Icons.Rounded.WifiTethering, "Gọi INSPECT_MESH và AUDIT_GATEWAY kiểm toán toàn bộ hệ thống Wi-Fi Mesh, bắt Sticky Client, trùng kênh Backhaul, 802.11r/k/v và lập kế hoạch kênh tối ưu."),
-                            Triple("Săn Smart TV & IoT", Icons.Rounded.Tv, "Kiểm tra không bỏ sót mọi Smart TV, TV Box, Camera, Loa thông minh trong LAN; gọi SCAN_PORTS và INSPECT_DEVICE_HTTP kiểm tra ADB 5555, RTSP/ONVIF lộ và khóa lỗ hổng."),
+                            Triple("Săn Smart TV & IoT", Icons.Rounded.Tv, "Kiểm tra không bỏ sót mọi Smart TV, TV Box, Camera, Loa thông minh trong LAN; gọi DEEP_HOST_AUDIT và INSPECT_DEVICE_HTTP kiểm tra ADB 5555, RTSP/ONVIF lộ và khóa lỗ hổng."),
                             Triple("Chống Lag QoS", Icons.Rounded.Speed, "Chẩn đoán sâu Bufferbloat, Path-MTU, DNS và đề xuất cấu hình QoS/SQM/Simple Queue + DNS tối ưu nhất cho game & họp video."),
                             Triple("Đặt tên sạch LAN", Icons.Rounded.DriveFileRenameOutline, "Dựa trên bằng chứng OUI, mDNS, SmartTV-API, UPnP và HTTP Banner, gọi RENAME_DEVICE đặt tên tiếng Việt gọn gàng, chuẩn xác cho mọi thiết bị chưa có tên đẹp."),
                             Triple("Khóa Zero-Trust", Icons.Rounded.Shield, "Rà soát toàn bộ máy lạ, dịch vụ Telnet/FTP/SNMP public/SMB/RDP và sinh lệnh chặn [ROUTER_CMD:...] + [RULE:...] chặt chẽ nhất.")
@@ -900,7 +901,7 @@ fun AiSettingsAndVaultTab(
                 if (advSettings.enableLiveToolCalling) {
                     var roundsSlider by remember(advSettings.maxToolRounds) { mutableFloatStateOf(advSettings.maxToolRounds.toFloat()) }
                     Text(
-                        "Số vòng gọi công cụ tối đa: ${roundsSlider.toInt()} vòng",
+                        "Số vòng gọi công cụ tối đa (21 công cụ APEX): ${roundsSlider.toInt()} vòng",
                         color = p.textSecondary,
                         fontSize = 11.5.sp,
                         modifier = Modifier.padding(top = 4.dp)
@@ -908,9 +909,19 @@ fun AiSettingsAndVaultTab(
                     Slider(
                         value = roundsSlider,
                         onValueChange = { roundsSlider = it },
-                        onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxToolRounds = roundsSlider.toInt().coerceIn(1, 5))) },
-                        valueRange = 1f..5f,
-                        steps = 3
+                        onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxToolRounds = roundsSlider.toInt().coerceIn(1, 8))) },
+                        valueRange = 1f..8f,
+                        steps = 6
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Tự động chạy Kiểm toán Thực chiến (12 giao thức • UPnP • ONT • Kernel)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("Tự đào sâu lỗ hổng ADB/SMB/RTSP/Redis/MQTT, cổng NAT ẩn & tầng Kernel trong mỗi lần AI quét sâu.", color = p.textSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = advSettings.enableAggressiveAudit,
+                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(enableAggressiveAudit = it)) }
                     )
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

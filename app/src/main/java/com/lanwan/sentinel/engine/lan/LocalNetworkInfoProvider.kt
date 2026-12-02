@@ -185,48 +185,11 @@ object LocalNetworkInfoProvider {
     }
 
     /**
-     * Reads IPv4 -> MAC mappings from /proc/net/arp and falls back to `ip neigh show` on Android 10+.
+     * Reads IPv4 -> MAC mappings from /proc/net/arp, `ip neigh show`, and optional Root `su -c ip neigh`
+     * via PrivilegedKernelBridge for maximum MAC recovery across Android 8..16.
      */
     fun readArpTable(): Map<String, String> {
-        val result = LinkedHashMap<String, String>()
-        // Source 1: /proc/net/arp (works on Android <= 9 and some OEM/rooted ROMs)
-        runCatching {
-            val arpFile = File("/proc/net/arp")
-            if (arpFile.exists() && arpFile.canRead()) {
-                arpFile.readLines().drop(1).forEach { line ->
-                    val cols = line.trim().split(Regex("\\s+"))
-                    if (cols.size >= 4) {
-                        val ip = cols[0]
-                        val mac = cols[3].uppercase()
-                        if (mac.matches(MAC_REGEX) && mac != "00:00:00:00:00:00") {
-                            result[ip] = mac
-                        }
-                    }
-                }
-            }
-        }
-        // Source 2: `ip neigh show` (works on many Android 10-14 devices where /proc/net/arp is restricted)
-        runCatching {
-            val proc = ProcessBuilder("ip", "neigh", "show").redirectErrorStream(true).start()
-            BufferedReader(InputStreamReader(proc.inputStream)).use { br ->
-                br.lineSequence().forEach { line ->
-                    val upperLine = line.uppercase()
-                    if (upperLine.contains("FAILED") || upperLine.contains("INCOMPLETE")) return@forEach
-                    val parts = line.trim().split(Regex("\\s+"))
-                    if (parts.isNotEmpty() && parts[0].count { it == '.' } == 3) {
-                        val llIdx = parts.indexOf("lladdr")
-                        if (llIdx >= 0 && llIdx + 1 < parts.size) {
-                            val mac = parts[llIdx + 1].uppercase()
-                            if (mac.matches(MAC_REGEX) && mac != "00:00:00:00:00:00") {
-                                result[parts[0]] = mac
-                            }
-                        }
-                    }
-                }
-            }
-            proc.destroy()
-        }
-        return result
+        return PrivilegedKernelBridge.readKernelArpNeighbors(allowRootProbe = true)
     }
 
     fun prefixToSubnetMask(prefix: Int): String {

@@ -16,6 +16,7 @@ import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
+import com.lanwan.sentinel.engine.lan.ActiveServiceExploitAuditor
 import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.DeviceFingerprintEngine
 import com.lanwan.sentinel.engine.lan.LanDiscoveryEngine
@@ -23,6 +24,8 @@ import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
 import com.lanwan.sentinel.engine.lan.MeshNetworkAnalyzer
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
+import com.lanwan.sentinel.engine.lan.PrivilegedKernelBridge
+import com.lanwan.sentinel.engine.lan.UpnpIgdAuditor
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.mgmt.*
 import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
@@ -144,6 +147,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _meshBusy = MutableStateFlow(false)
     val meshBusy: StateFlow<Boolean> = _meshBusy.asStateFlow()
+
+    private val _deepAuditBusy = MutableStateFlow(false)
+    val deepAuditBusy: StateFlow<Boolean> = _deepAuditBusy.asStateFlow()
+
+    private val _deepAuditStatus = MutableStateFlow("Sẵn sàng Kiểm toán Lỗ hổng Thực chiến (12 giao thức • UPnP • SNMP ARP • ONT Ẩn • Kernel)")
+    val deepAuditStatus: StateFlow<String> = _deepAuditStatus.asStateFlow()
+
+    private val _hostAuditBusy = MutableStateFlow(false)
+    val hostAuditBusy: StateFlow<Boolean> = _hostAuditBusy.asStateFlow()
+
+    private val _hostAuditFindings = MutableStateFlow<Map<String, List<ExploitFinding>>>(emptyMap())
+    val hostAuditFindings: StateFlow<Map<String, List<ExploitFinding>>> = _hostAuditFindings.asStateFlow()
+
+    private val _customPortScanOutput = MutableStateFlow("")
+    val customPortScanOutput: StateFlow<String> = _customPortScanOutput.asStateFlow()
 
     private val _liveAiToolEvents = MutableStateFlow<List<AiToolExecutionRecord>>(emptyList())
     val liveAiToolEvents: StateFlow<List<AiToolExecutionRecord>> = _liveAiToolEvents.asStateFlow()
@@ -825,7 +843,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeProfileId = repo.activeProfileId.value,
                 activeProfileName = repo.activeProfile()?.name.orEmpty(),
                 forensics = repo.lastForensicsReport.value,
-                meshReport = repo.lastMeshReport.value
+                meshReport = repo.lastMeshReport.value,
+                deepAudit = repo.lastDeepAuditReport.value
             )
 
             val priorHistory = repo.aiMessages.value
@@ -976,7 +995,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeProfileId = repo.activeProfileId.value,
                     activeProfileName = repo.activeProfile()?.name.orEmpty(),
                     forensics = repo.lastForensicsReport.value,
-                    meshReport = repo.lastMeshReport.value
+                    meshReport = repo.lastMeshReport.value,
+                    deepAudit = repo.lastDeepAuditReport.value
                 )
                 val adv = repo.aiAdvancedSettings.value
                 val res = AiNetworkAnalyzer.analyzeWebAdminPage(
@@ -1183,7 +1203,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // 5. Mesh Topology & Cross-layer correlation
+                // 5. Mesh Topology + Full Deep Active Audit (12-protocol Exploit Verify, UPnP NAT, SNMP ARP, Upstream ONT, Kernel/Root)
                 val meshReport = MeshNetworkAnalyzer.analyzeMeshTopology(
                     localNet = repo.localNetwork.value,
                     wifiScan = repo.wifiScan.value,
@@ -1191,6 +1211,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     roamingHistory = repo.roamingHistory.value
                 )
                 repo.updateMeshReport(meshReport, expectedEpoch = epoch)
+
+                val deepAuditReport = if (repo.aiAdvancedSettings.value.enableAggressiveAudit) {
+                    _autopilotProgress.value = 0.76f
+                    val audit = ActiveServiceExploitAuditor.runFullSystemAudit(
+                        context = getApplication(),
+                        localNet = repo.localNetwork.value,
+                        devices = repo.devices.value,
+                        natPathSummary = forensicsReport.natPathSummary
+                    ) { st -> _fullSweepStatus.value = st }
+                    if (epoch != repo.currentProfileEpoch()) return@launch
+                    repo.updateDeepAuditReport(audit, expectedEpoch = epoch)
+                    audit
+                } else repo.lastDeepAuditReport.value
+
                 val corr = repo.recomputeCorrelation()
                 val aiCfg = repo.aiConfig.value
                 val autoFixOn = repo.aiAutoObserver.value.aiAutoFixSafeEnabled
@@ -1205,7 +1239,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         wifiScan = repo.wifiScan.value,
                         correlation = corr,
                         forensics = forensicsReport,
-                        meshReport = meshReport
+                        meshReport = meshReport,
+                        deepAudit = deepAuditReport
                     )
                     repo.updateFinalUserReport(fallback, expectedEpoch = epoch)
                     _fullSweepStatus.value = "Đã hoàn tất điều tra sâu trên máy (nhập Khóa AI trong Cài đặt để AI suy luận 3 vòng)"
@@ -1217,7 +1252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _aiBusy.value = true
                 _liveAiToolEvents.value = emptyList()
                 _autopilotProgress.value = 0.80f
-                _fullSweepStatus.value = "Vòng 1/3 • AI Apex đang điều tra 9 tầng (Mesh • Smart TV • LAN • WAN)..."
+                _fullSweepStatus.value = "Vòng 1/3 • AI Apex đang điều tra 10 tầng (Lỗ hổng thực chiến • Mesh • TV • Kernel)..."
                 val riskyPkts = repo.packets.value.filter {
                     it.action != PacketAction.ALLOWED ||
                         it.risk.weight >= RiskLevel.MEDIUM.weight ||
@@ -1242,7 +1277,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeProfileId = repo.activeProfileId.value,
                     activeProfileName = repo.activeProfile()?.name.orEmpty(),
                     forensics = forensicsReport,
-                    meshReport = meshReport
+                    meshReport = meshReport,
+                    deepAudit = deepAuditReport
                 )
 
                 val advSettings = repo.aiAdvancedSettings.value
@@ -1447,7 +1483,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         devices = repo.devices.value,
                         wifiScan = repo.wifiScan.value,
                         correlation = corr,
-                        forensics = forensicsReport
+                        forensics = forensicsReport,
+                        meshReport = meshReport,
+                        deepAudit = deepAuditReport
                     ).copy(
                         plainSummary = "Đã hoàn tất điều tra sâu trên máy, nhưng không gọi được máy chủ AI (${aiRes.error}). Dưới đây là kết quả đo đạc trực tiếp:"
                     )
@@ -1590,12 +1628,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 repo.updateForensicsReport(sweepForensics, expectedEpoch = epoch)
 
+                // 4.8 Full Active Deep Audit (12-protocol Exploit Verify, UPnP NAT Dump, SNMP ARP Harvest, Upstream ONT, Kernel/Root)
+                val sweepDeepAudit = ActiveServiceExploitAuditor.runFullSystemAudit(
+                    context = getApplication(),
+                    localNet = snap,
+                    devices = repo.devices.value,
+                    natPathSummary = sweepForensics.natPathSummary
+                ) { st -> _fullSweepStatus.value = "4/5 • $st" }
+                if (epoch != repo.currentProfileEpoch()) return@launch
+                repo.updateDeepAuditReport(sweepDeepAudit, expectedEpoch = epoch)
+
                 // 5. Cross-layer correlation + Autonomous AI Guardian Verdict
                 val corr = repo.recomputeCorrelation()
                 val aiCfg = repo.aiConfig.value
                 if (triggerAi && aiCfg.isConfigured) {
                     _aiBusy.value = true
-                    _fullSweepStatus.value = "5/5 • AI Guardian đang tổng hợp toàn bộ 6 cảm biến & hồ sơ phần chìm..."
+                    _fullSweepStatus.value = "5/5 • AI Guardian đang tổng hợp toàn bộ 10 tầng cảm biến & hồ sơ lỗ hổng..."
                     val riskyPkts = repo.packets.value.filter {
                         it.action != PacketAction.ALLOWED ||
                             it.risk.weight >= RiskLevel.MEDIUM.weight ||
@@ -1620,7 +1668,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         activeProfileId = repo.activeProfileId.value,
                         activeProfileName = repo.activeProfile()?.name.orEmpty(),
                         forensics = sweepForensics,
-                        meshReport = repo.lastMeshReport.value
+                        meshReport = repo.lastMeshReport.value,
+                        deepAudit = sweepDeepAudit
                     )
                     val prompt = AiAutoSentinelEngine.buildAutonomousObserverPrompt("Quét toàn mạng 360° theo lệnh quản trị viên IT")
                     val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
@@ -2533,6 +2582,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 repo.addFirewallRule(rType, rVal, "[AI Apex] $reason")
                 true to "Đã bật luật chặn ${rType.labelVi} = $rVal trên tường lửa DPI"
             }
+            "FULL_NETWORK_SIEGE" -> {
+                val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
+                val audit = ActiveServiceExploitAuditor.runFullSystemAudit(
+                    context = getApplication(),
+                    localNet = snap,
+                    devices = repo.devices.value,
+                    natPathSummary = repo.lastForensicsReport.value?.natPathSummary.orEmpty()
+                )
+                if (epoch == repo.currentProfileEpoch()) {
+                    repo.updateDeepAuditReport(audit, expectedEpoch = epoch)
+                }
+                val txt = buildString {
+                    appendLine(audit.summaryLine)
+                    audit.exploitFindings.take(12).forEach { f ->
+                        appendLine("- [${f.severity.name} CVSS ${f.cvssScore}] ${f.targetIp}:${f.port} ${f.title} | ${f.wireProof.take(90)}")
+                    }
+                    audit.upnpIgdReport?.let { u ->
+                        appendLine("UPnP IGD: extIp=${u.externalIp}, mappings=${u.portMappings.size} (risky=${u.riskyMappingsCount})")
+                    }
+                    audit.upstreamModems.forEach { um ->
+                        appendLine("Upstream ONT: Hop ${um.hopNumber} ${um.ip} -> ${um.notes}")
+                    }
+                }
+                true to txt.trim()
+            }
+            "DEEP_HOST_AUDIT" -> {
+                val ip = call.arg1.trim().ifBlank { repo.localNetwork.value.gatewayIp }
+                if (!NetworkContextManager.isValidIpv4(ip)) return@withContext false to "IP không hợp lệ: $ip"
+                val dev = repo.devices.value.firstOrNull { it.ip == ip }
+                val findings = ActiveServiceExploitAuditor.auditSingleHostActive(
+                    ip = ip,
+                    displayName = dev?.displayName ?: ip,
+                    knownOpenPorts = dev?.openPorts?.map { it.port }?.toSet().orEmpty(),
+                    rescanTopPortsIfSparse = true
+                )
+                _hostAuditFindings.value = _hostAuditFindings.value + (ip to findings)
+                if (findings.isEmpty()) true to "Deep Audit $ip: không phát hiện lỗ hổng xác nhận trên 12 giao thức."
+                else true to "Deep Audit $ip (${findings.size} phát hiện): " + findings.joinToString("; ") { "[${it.severity.name} ${it.cvssScore}] :${it.port} ${it.title} (${it.wireProof.take(70)})" }
+            }
+            "CUSTOM_PORT_SCAN" -> {
+                val ip = call.arg1.trim()
+                if (!NetworkContextManager.isValidIpv4(ip)) return@withContext false to "IP không hợp lệ: $ip"
+                val spec = call.arg2.trim().ifBlank { "1-1024" }
+                val portList = PortVulnerabilityScanner.parsePortRangeSpec(spec, maxPorts = 2048)
+                val open = PortVulnerabilityScanner.scanHost(ip, portList, timeoutMs = 220, grabBanner = true)
+                if (epoch == repo.currentProfileEpoch() && open.isNotEmpty()) {
+                    repo.updateSingleDevice(ip) { d ->
+                        val merged = (d.openPorts + open).distinctBy { it.port }.sortedBy { it.port }
+                        val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(merged)
+                        d.copy(openPorts = merged, riskLevel = if (risk.weight > d.riskLevel.weight) risk else d.riskLevel, riskReasons = (d.riskReasons + reasons).distinct())
+                    }
+                }
+                if (open.isEmpty()) true to "Quét ${portList.size} cổng ($spec) trên $ip: không thấy cổng TCP mở."
+                else true to "Quét ${portList.size} cổng trên $ip -> mở ${open.size} cổng: " + open.take(25).joinToString("; ") { "${it.port}/${it.service}(${it.risk.name})${if (it.banner.isNotBlank()) " [${it.banner.take(40)}]" else ""}" }
+            }
+            "UPNP_NAT_DUMP" -> {
+                val gw = call.arg1.trim().takeIf { NetworkContextManager.isValidIpv4(it) } ?: repo.localNetwork.value.gatewayIp
+                val rep = UpnpIgdAuditor.auditGatewayUpnpIgd(gw)
+                val txt = buildString {
+                    appendLine("UPnP IGD $gw: extIp=${rep.externalIp.ifBlank { "-" }}, status=${rep.connectionStatus.ifBlank { "-" }}, uptime=${rep.uptimeSeconds}s, mappings=${rep.portMappings.size} (risky=${rep.riskyMappingsCount})")
+                    if (rep.errorNote.isNotBlank()) appendLine("Note: ${rep.errorNote}")
+                    rep.portMappings.take(20).forEach { m ->
+                        appendLine("- ${m.protocol} WAN:${m.externalPort} -> ${m.internalClient}:${m.internalPort} ('${m.description}')")
+                    }
+                }
+                true to txt.trim()
+            }
+            "SNMP_ARP_HARVEST" -> {
+                val target = call.arg1.trim().takeIf { NetworkContextManager.isValidIpv4(it) } ?: repo.localNetwork.value.gatewayIp
+                val h = ActiveServiceExploitAuditor.harvestSnmpRouterTables(target, walkFullTables = true)
+                if (h.matchedCommunity.isBlank()) {
+                    true to "SNMP $target: không phản hồi community mặc định (public/private/community/admin)."
+                } else {
+                    true to "SNMP $target (community='${h.matchedCommunity}'): sysDescr='${h.sysDescr.take(80)}' | Thu được ${h.arpMacs.size} IP->MAC thật & ${h.routes.size} route | Mẫu: " +
+                        h.arpMacs.entries.take(12).joinToString(", ") { "${it.key}=${it.value}" }
+                }
+            }
+            "UPSTREAM_MODEM_PROBE" -> {
+                val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
+                val found = ActiveServiceExploitAuditor.probeUpstreamModems(snap, repo.lastForensicsReport.value?.natPathSummary.orEmpty())
+                if (found.isEmpty()) true to "Không phát hiện Modem GPON/ONT ẩn nào khác phía trước Gateway ${snap.gatewayIp}."
+                else true to "Phát hiện ${found.size} Modem tầng trên: " + found.joinToString("; ") { "Hop ${it.hopNumber} ${it.ip} (${it.notes}, TR069=${it.signature.tr069Exposed}, Telnet=${23 in it.signature.openMgmtPorts})" }
+            }
+            "KERNEL_SYS_PROBE" -> {
+                val kr = PrivilegedKernelBridge.probeSystemKernel(getApplication())
+                true to kr.rawDiagnostics.take(1400)
+            }
             "ROUTER_READ" -> {
                 val rtr = repo.findMatchingRouterForCurrentNetwork()
                     ?: return@withContext false to "Chưa lưu tài khoản Router khớp mạng hiện tại"
@@ -2574,6 +2710,135 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 _forensicsBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Full System Deep Audit ("Tổng Kiểm Toán Sâu"):
+     * Fires Kernel/Root Bridge + UPnP IGD NAT Port-Map Dump + SNMP Router ARP Harvest + Upstream ONT Hunter
+     * + Active 12-protocol Exploit Verification across up to 16 LAN hosts!
+     */
+    fun runFullSystemDeepAudit() {
+        if (_deepAuditBusy.value) return
+        viewModelScope.launch {
+            _deepAuditBusy.value = true
+            _deepAuditStatus.value = "Khởi chạy Tổng Kiểm Toán Sâu (12 giao thức • UPnP • SNMP ARP • ONT Ẩn • Kernel)..."
+            try {
+                val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
+                val switched = repo.updateLocalNetwork(snap)
+                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
+                val epoch = repo.currentProfileEpoch()
+
+                val report = ActiveServiceExploitAuditor.runFullSystemAudit(
+                    context = getApplication(),
+                    localNet = snap,
+                    devices = repo.devices.value,
+                    natPathSummary = repo.lastForensicsReport.value?.natPathSummary.orEmpty()
+                ) { st -> _deepAuditStatus.value = st }
+
+                if (epoch == repo.currentProfileEpoch()) {
+                    // Fuse SNMP-harvested real MACs back into existing LAN devices where Android hid the MAC!
+                    if (report.snmpHarvestedMacs.isNotEmpty()) {
+                        report.snmpHarvestedMacs.forEach { (ip, mac) ->
+                            repo.updateSingleDevice(ip) { d ->
+                                if (d.mac.isBlank()) d.copy(mac = mac) else d
+                            }
+                        }
+                    }
+                    // Raise critical security alerts for newly verified CRITICAL wire findings
+                    report.exploitFindings.filter { it.severity == RiskLevel.CRITICAL }.take(6).forEach { f ->
+                        repo.addAlert(
+                            severity = AlertSeverity.CRITICAL,
+                            category = AlertCategory.VULNERABILITY,
+                            title = f.title,
+                            detail = "${f.targetIp}:${f.port} — ${f.wireProof}",
+                            sourceIp = f.targetIp
+                        )
+                    }
+                    repo.updateDeepAuditReport(report, expectedEpoch = epoch)
+                    repo.recomputeCorrelation()
+                    _deepAuditStatus.value = report.summaryLine
+                    postToast(report.summaryLine)
+                }
+            } finally {
+                _deepAuditBusy.value = false
+            }
+        }
+    }
+
+    fun auditSingleHostDeep(ip: String) {
+        if (_hostAuditBusy.value || !NetworkContextManager.isValidIpv4(ip)) return
+        viewModelScope.launch {
+            _hostAuditBusy.value = true
+            try {
+                val dev = repo.devices.value.firstOrNull { it.ip == ip }
+                val findings = ActiveServiceExploitAuditor.auditSingleHostActive(
+                    ip = ip,
+                    displayName = dev?.displayName ?: ip,
+                    knownOpenPorts = dev?.openPorts?.map { it.port }?.toSet().orEmpty(),
+                    rescanTopPortsIfSparse = true
+                )
+                _hostAuditFindings.value = _hostAuditFindings.value + (ip to findings)
+                if (findings.isNotEmpty()) {
+                    repo.updateSingleDevice(ip) { d ->
+                        val worst = findings.maxByOrNull { it.severity.weight }?.severity ?: d.riskLevel
+                        val newFaults = findings.map { "[CVSS ${it.cvssScore}] ${it.title}" }
+                        d.copy(
+                            riskLevel = if (worst.weight > d.riskLevel.weight) worst else d.riskLevel,
+                            detectedFaults = (d.detectedFaults + newFaults).distinct()
+                        )
+                    }
+                    postToast("Audit $ip: xác minh ${findings.size} lỗ hổng thực chiến!")
+                } else {
+                    postToast("Audit $ip: sạch lỗ hổng trên 12 giao thức kiểm chứng!")
+                }
+            } finally {
+                _hostAuditBusy.value = false
+            }
+        }
+    }
+
+    fun runToolboxCustomPortScan(targetIp: String, portSpec: String) {
+        val clean = targetIp.trim()
+        if (!NetworkContextManager.isValidIpv4(clean)) {
+            postToast("Địa chỉ IPv4 không hợp lệ (VD: 192.168.1.1)")
+            return
+        }
+        viewModelScope.launch {
+            _toolBusy.value = true
+            _customPortScanOutput.value = "Đang quét cổng '$portSpec' trên $clean..."
+            try {
+                val ports = PortVulnerabilityScanner.parsePortRangeSpec(portSpec, maxPorts = 4096)
+                val t0 = System.currentTimeMillis()
+                val found = PortVulnerabilityScanner.scanHost(clean, ports, timeoutMs = 220, grabBanner = true)
+                val ms = System.currentTimeMillis() - t0
+                _customPortScanOutput.value = buildString {
+                    appendLine("=== CUSTOM PORT SCAN: $clean (${ports.size} cổng trong ${ms}ms) ===")
+                    if (found.isEmpty()) {
+                        appendLine("Không phát hiện cổng TCP nào đang mở trong dải '$portSpec'.")
+                    } else {
+                        appendLine("Tìm thấy ${found.size} cổng TCP đang mở:")
+                        found.forEach { pf ->
+                            appendLine("  • ${pf.port}/TCP [${pf.risk.name}] ${pf.service}" +
+                                if (pf.banner.isNotBlank()) " — ${pf.banner}" else "")
+                        }
+                    }
+                }.trim()
+                if (found.isNotEmpty()) {
+                    repo.updateSingleDevice(clean) { d ->
+                        val merged = (d.openPorts + found).distinctBy { it.port }.sortedBy { it.port }
+                        val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(merged)
+                        d.copy(
+                            openPorts = merged,
+                            riskLevel = if (risk.weight > d.riskLevel.weight) risk else d.riskLevel,
+                            riskReasons = (d.riskReasons + reasons).distinct()
+                        )
+                    }
+                }
+                postToast("Quét xong ${ports.size} cổng trên $clean: mở ${found.size} cổng (${ms}ms)")
+            } finally {
+                _toolBusy.value = false
             }
         }
     }

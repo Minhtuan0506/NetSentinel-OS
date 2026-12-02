@@ -73,14 +73,21 @@ object LanDiscoveryEngine {
             val onvifRecords = ConcurrentHashMap<String, OnvifDiscoveryRecord>()
             val discoveredHosts = ConcurrentHashMap<String, HostProbeResult>()
 
-            // Phase 1: Parallel multicast discovery (mDNS + SSDP + ONVIF) + Active IPv4 sweep
+            // Phase 1: Parallel multicast discovery (mDNS + SSDP + ONVIF) + Router SNMP ARP Harvest + Active IPv4 sweep (up to /22 -> 512 hosts!)
+            val snmpArpMacs = ConcurrentHashMap<String, String>()
             coroutineScope {
                 val mdnsJob = async { DeviceFingerprintEngine.probeMdns(mdnsNames) }
                 val ssdpJob = async { probeSsdp(ssdpRecords) }
                 val onvifJob = async { probeWsDiscoveryOnvif(onvifRecords) }
+                val snmpArpJob = async {
+                    if (snapshot.gatewayIp.isNotBlank()) {
+                        val harvest = ActiveServiceExploitAuditor.harvestSnmpRouterTables(snapshot.gatewayIp, walkFullTables = true)
+                        harvest.arpMacs.forEach { (ip, mac) -> snmpArpMacs[ip] = mac }
+                    }
+                }
 
-                val targets = computeScanHosts(snapshot.localIp, snapshot.prefixLength, maxHosts = 254)
-                val semaphore = Semaphore(48)
+                val targets = computeScanHosts(snapshot.localIp, snapshot.prefixLength, maxHosts = 512)
+                val semaphore = Semaphore(64)
                 val total = targets.size.coerceAtLeast(1)
                 val completed = AtomicInteger(0)
 
@@ -94,7 +101,7 @@ object LanDiscoveryEngine {
                             val done = completed.incrementAndGet()
                             if (done % 12 == 0 || done == total) {
                                 val pct = 0.08f + (done.toFloat() / total.toFloat()) * 0.54f
-                                onProgress(pct, "Quét LAN: $done/$total IP (${discoveredHosts.size} thiết bị)")
+                                onProgress(pct, "Quét sâu LAN: $done/$total IP (${discoveredHosts.size} thiết bị)")
                             }
                         }
                     }
@@ -103,10 +110,15 @@ object LanDiscoveryEngine {
                 mdnsJob.await()
                 ssdpJob.await()
                 onvifJob.await()
+                snmpArpJob.await()
             }
 
-            onProgress(0.66f, "Đọc ARP/Neighbor & nhận diện sâu Model/OS/Lỗi từng thiết bị...")
-            val arpTable = LocalNetworkInfoProvider.readArpTable()
+            onProgress(0.66f, "Đọc ARP/Kernel/SNMP Router & nhận diện sâu Model/OS/Lỗi từng thiết bị...")
+            val arpTable = LinkedHashMap<String, String>().apply {
+                putAll(LocalNetworkInfoProvider.readArpTable())
+                // Fuse real MACs harvested straight from Router's SNMP ipNetToMedia table (bypasses Android 11+ ARP block!)
+                snmpArpMacs.forEach { (ip, mac) -> if (mac.isNotBlank()) putIfAbsent(ip, mac) }
+            }
             val effectivePrefix = snapshot.prefixLength.coerceIn(16, 30)
 
             // Merge ONLY IPs belonging to the CURRENT LAN subnet (prevents stale kernel ARP entries from previous Wi-Fi bleeding in!)
@@ -533,23 +545,40 @@ object LanDiscoveryEngine {
         return m?.groupValues?.get(1)?.trim()?.split(Regex("\\s+"))?.firstOrNull { it.startsWith("http") }
     }
 
-    fun computeScanHosts(localIp: String, prefixLength: Int, maxHosts: Int = 254): List<String> {
+    fun computeScanHosts(localIp: String, prefixLength: Int, maxHosts: Int = 512): List<String> {
         val parts = localIp.split(".").mapNotNull { it.toIntOrNull() }
         if (parts.size != 4 || parts.any { it !in 0..255 }) return emptyList()
         val ipLong = ((parts[0].toLong() and 0xFFL) shl 24) or
             ((parts[1].toLong() and 0xFFL) shl 16) or
             ((parts[2].toLong() and 0xFFL) shl 8) or
             (parts[3].toLong() and 0xFFL)
-        val effectivePrefix = prefixLength.coerceIn(24, 30)
+        val effectivePrefix = prefixLength.coerceIn(22, 30)
         val mask = (0xFFFFFFFFL shl (32 - effectivePrefix)) and 0xFFFFFFFFL
         val network = ipLong and mask
         val broadcast = network or (mask.inv() and 0xFFFFFFFFL)
-        val result = mutableListOf<String>()
-        var curr = network + 1L
-        while (curr < broadcast && result.size < maxHosts) {
-            result += "${(curr ushr 24) and 0xFF}.${(curr ushr 16) and 0xFF}.${(curr ushr 8) and 0xFF}.${curr and 0xFF}"
-            curr++
+        val totalHosts = (broadcast - network - 1L).coerceAtLeast(0L)
+        val result = LinkedHashSet<String>()
+        if (totalHosts <= maxHosts.toLong()) {
+            var curr = network + 1L
+            while (curr < broadcast && result.size < maxHosts) {
+                result += "${(curr ushr 24) and 0xFF}.${(curr ushr 16) and 0xFF}.${(curr ushr 8) and 0xFF}.${curr and 0xFF}"
+                curr++
+            }
+        } else {
+            // For large /22 or /23 enterprise subnets, cover gateway /24 block + local /24 block up to maxHosts!
+            val localBlockStart = (ipLong and 0xFFFFFF00L) + 1L
+            for (i in 0L until 254L) {
+                val cur = localBlockStart + i
+                if (cur in (network + 1L) until broadcast) {
+                    result += "${(cur ushr 24) and 0xFF}.${(cur ushr 16) and 0xFF}.${(cur ushr 8) and 0xFF}.${cur and 0xFF}"
+                }
+            }
+            var curr = network + 1L
+            while (curr < broadcast && result.size < maxHosts) {
+                result += "${(curr ushr 24) and 0xFF}.${(curr ushr 16) and 0xFF}.${(curr ushr 8) and 0xFF}.${curr and 0xFF}"
+                curr++
+            }
         }
-        return result
+        return result.toList()
     }
 }

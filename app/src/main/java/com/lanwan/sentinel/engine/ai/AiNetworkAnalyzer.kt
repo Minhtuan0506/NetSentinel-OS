@@ -341,46 +341,56 @@ object AiNetworkAnalyzer {
         }
 
         val toolsEnabled = advanced.enableLiveToolCalling && onExecuteTool != null
-        val maxRounds = if (toolsEnabled) advanced.maxToolRounds.coerceIn(1, 5) else 1
+        val maxRounds = if (toolsEnabled) advanced.maxToolRounds.coerceIn(1, 8) else 1
         val personaLine = personaDirective(advanced.persona)
         val toolCatalog = if (toolsEnabled) {
             """
             
-            BẠN CÓ QUYỀN GỌI TRỰC TIẾP CÁC CÔNG CỤ ĐO & ĐIỀU KHIỂN THỰC TẾ TRÊN ĐIỆN THOẠI (ReAct Live Tool-Calling):
-            Nếu cần đào sâu thêm dữ liệu thực tế hoặc thao tác ngay trước khi kết luận, hãy xuất 1–3 thẻ sau (KHÔNG giải thích dài dòng khi gọi tool):
-              [AI_TOOL:SCAN_PORTS|<ip>|<ENTERPRISE_TOP|SMART_TV_IOT_MESH|CAMERA_NVR|ROUTER_INFRA>] — Quét sâu cổng & banner lỗ hổng trên 1 thiết bị (TV/Camera/NAS/máy lạ).
-              [AI_TOOL:AUDIT_GATEWAY|<ip>] — Dò dấu vân tay TLS SHA-256, HTTP Title, SSH, SNMP public, TR-069, UPnP của Gateway hoặc Node Mesh.
-              [AI_TOOL:INSPECT_MESH|full] — Quét & phân tích lại cụm Wi-Fi Mesh (Node chính/vệ tinh, Sticky Client, trùng kênh backhaul, 802.11r/k/v, Rogue Mesh).
+            BẠN CÓ QUYỀN GỌI TRỰC TIẾP 21 CÔNG CỤ ĐO, KIỂM TOÁN LỖ HỔNG & ĐIỀU KHIỂN THỰC TẾ TRÊN ĐIỆN THOẠI (APEX ReAct v2.5):
+            Đừng đoán mò hay dừng ở bề nổi! Nếu cần đào sâu lỗ hổng giao thức thực chiến, mở khóa toàn bộ bảng ARP/UPnP/Modem ẩn/Kernel hoặc quét cổng mở rộng trước khi kết luận, hãy xuất 1–4 thẻ sau (KHÔNG giải thích dài dòng khi gọi tool):
+              [AI_TOOL:FULL_NETWORK_SIEGE|all] — Chạy Tổng Kiểm Toán Toàn Hệ Thống (Kernel/Root + UPnP NAT Dump + SNMP ARP Router + Săn Modem ONT ẩn + Kiểm chứng lỗ hổng 12 giao thức trên tối đa 16 máy).
+              [AI_TOOL:DEEP_HOST_AUDIT|<ip>] — Kiểm chứng lỗ hổng thực chiến 12 giao thức trên 1 thiết bị (ADB 5555 CNXN, SMBv1/Signing, Redis, MQTT ẩn danh, Docker 2375, FTP anon, Telnet, RTSP Camera, DNS CHAOS, HTTP /.env/.git, TLS Cert, SNMP).
+              [AI_TOOL:CUSTOM_PORT_SCAN|<ip>|<1-1024|80,443,8000-8100|top|tv|cam>] — Quét dải cổng tùy chỉnh hoặc toàn bộ cổng chuẩn 1–1024 trên 1 máy.
+              [AI_TOOL:UPNP_NAT_DUMP|gateway] — Truy vấn SOAP UPnP IGD để liệt kê TOÀN BỘ cổng NAT đang mở từ Internet vào LAN + IP WAN & tốc độ đồng bộ ISP.
+              [AI_TOOL:SNMP_ARP_HARVEST|<ip_router_hoac_gateway>] — Dò SNMP (public/private/community/admin) & kéo toàn bộ bảng ARP (IP -> MAC thật) + bảng định tuyến từ Router/Switch.
+              [AI_TOOL:UPSTREAM_MODEM_PROBE|auto] — Săn Modem nhà mạng GPON/ONT ẩn phía trước (Double-NAT hop 2, 192.168.100.1 / 192.168.1.1 / 192.168.0.1) và kiểm toán cổng TR-069/Telnet/Web.
+              [AI_TOOL:KERNEL_SYS_PROBE|full] — Khai thác tầng Kernel/Root Android (ip neigh IPv4/IPv6, ip route table all, sockets /proc/net & ss -tunap, Wi-Fi PHY iw, Private DNS, System HTTP Proxy).
+              [AI_TOOL:SCAN_LAN|full] — Quét lại toàn bộ mạng LAN (tối đa 512 IP + mDNS/SSDP/ONVIF/SNMP ARP).
+              [AI_TOOL:SCAN_PORTS|<ip>|<ENTERPRISE_TOP|SMART_TV_IOT_MESH|CAMERA_NVR|ROUTER_INFRA|FULL_WELL_KNOWN_1024>] — Quét sâu cổng & banner trên 1 thiết bị.
+              [AI_TOOL:AUDIT_GATEWAY|<ip>] — Dò dấu vân tay TLS SHA-256, HTTP Title, SSH, SNMP, TR-069, UPnP của Gateway hoặc Node Mesh.
+              [AI_TOOL:INSPECT_MESH|full] — Quét & phân tích cụm Wi-Fi Mesh (Node chính/vệ tinh, Sticky Client, trùng kênh backhaul, 802.11r/k/v, Rogue Mesh).
               [AI_TOOL:INSPECT_DEVICE_HTTP|<ip>|<port>] — Đọc trực tiếp API/HTTP của Smart TV (Samsung :8001, Chromecast :8008, Roku :8060, AirPlay :7000) hoặc Web Admin.
+              [AI_TOOL:RUN_FORENSICS|full] — Chạy lại đo đa tầng 5 nhịp, Bufferbloat, Path-MTU, IPv6 leak, DNS Hijack.
               [AI_TOOL:DNS_DIG|<domain>|<A|AAAA|TXT|MX>|<dns_server>] — Truy vấn DNS thực tế theo RFC 1035.
               [AI_TOOL:PING_HOST|<ip_hoac_domain>] — Đo 4 nhịp độ trễ/jitter/mất gói tới 1 máy/server cụ thể.
               [AI_TOOL:TRACEROUTE|<ip_hoac_domain>] — Theo vết đường định tuyến từng hop.
-              [AI_TOOL:RENAME_DEVICE|<ip>|<Tên gọn gàng VD: TV Samsung Phòng Khách>] — Tự đặt tên hiển thị dễ hiểu cho thiết bị đã nhận diện rõ (khi người dùng yêu cầu hoặc bật auto-rename).
+              [AI_TOOL:RENAME_DEVICE|<ip>|<Tên gọn gàng VD: TV Samsung Phòng Khách>] — Tự đặt tên hiển thị cho thiết bị đã nhận diện rõ.
               [AI_TOOL:TRUST_DEVICE|<ip>|<true|false>] — Đánh dấu tin cậy / nghi ngờ thiết bị.
               [AI_TOOL:WAKE_LAN|<mac>] — Gửi gói Magic Packet bật máy tính/NAS từ xa.
               [AI_TOOL:BLOCK_FIREWALL|<BLOCK_IP|BLOCK_DOMAIN|BLOCK_PORT>|<giá_trị>|<lý_do>] — Áp dụng ngay luật chặn trên DPI Firewall cục bộ.
               [AI_TOOL:ROUTER_READ|<lệnh_xem_chỉ_đọc>] — Đọc thêm trạng thái thực tế từ Router đã lưu (không thay đổi cấu hình).
-            Khi đã đủ bằng chứng thực tế để chốt Hồ sơ Điều tra 9 tầng, KHÔNG xuất thêm [AI_TOOL:...] nữa mà viết thẳng bản tổng hợp sâu kèm thẻ [READY_FOR_SYNTHESIS] ở cuối.
+            Khi đã có đủ bằng chứng gói tin thực tế ở đủ 10 tầng, KHÔNG xuất thêm [AI_TOOL:...] nữa mà viết thẳng Hồ sơ Điều tra kèm thẻ [READY_FOR_SYNTHESIS] ở cuối.
             """.trimIndent()
         } else ""
 
-        // PASS 1: Under-the-Surface 9-Layer Omniscient Forensic + Live ReAct Tool Loop
-        onStageUpdate("Vòng 1/3 • AI Apex đang điều tra 9 tầng (Mesh • Smart TV • LAN • WAN)...")
+        // PASS 1: Under-the-Surface 10-Layer Omniscient Forensic + Active Exploit Audit + Live ReAct Tool Loop
+        onStageUpdate("Vòng 1/3 • AI Apex đang điều tra 10 tầng (Lỗ hổng thực chiến • UPnP • Kernel • Mesh • TV)...")
         val pass1Sys = """
-            Bạn là Chuyên gia Điều tra Sự cố Mạng & An ninh SOC bậc Principal (APEX Omniscient Network AI v2.4).
+            Bạn là Chuyên gia Điều tra Sự cố Mạng & Kiểm toán An ninh Red/Blue Team bậc Principal (APEX Omniscient Network AI v2.5).
             $personaLine
-            Nhiệm vụ ở VÒNG 1 là ĐIỀU TRA PHẦN CHÌM KHÔNG BỎ SÓT — TUYỆT ĐỐI KHÔNG trả lời hời hợt hay chung chung.
-            Hãy mổ xẻ TOÀN BỘ 9 TẦNG dựa trên bằng chứng đo thực tế trong Snapshot, Mesh Report & Deep Forensics:
-            1. **Tầng Wi-Fi Mesh & Roaming**: Đánh giá cụm Mesh (số Node chính/vệ tinh, dải sóng 2.4/5/6GHz, tương quan IP LAN từng Node, Sticky Client, trùng kênh Backhaul, chuẩn 802.11r/k/v và phát hiện AP/Mesh giả mạo).
-            2. **Tầng Smart TV, Box, Camera & Mọi Thiết bị LAN**: Không bỏ sót bất kỳ TV (Samsung Tizen, LG webOS, Sony Bravia, Android TV/Chromecast, Apple TV, Roku), Camera (RTSP/ONVIF), NAS, PC, Điện thoại hay máy lạ nào — đặc biệt kiểm tra TV/Box mở ADB 5555, Camera lộ luồng, PC mở SMB/RDP.
-            3. **Tầng Khoanh vùng Nút cổ chai (Latency / Jitter / Loss)**: So sánh Cục phát Wi-Fi vs DNS vs 1.1.1.1/8.8.8.8 để kết luận dứt khoát nguyên nhân ở Wi-Fi, Router, DNS hay ISP.
-            4. **Tầng Bufferbloat & Nghẽn Hàng đợi khi có Tải**: So sánh idle vs loaded RTT (delta ms, hạng A+..D) để đề xuất QoS/SQM/Cake chính xác.
-            5. **Tầng Path-MTU & IPv6 Dual-Stack Leak**: Kiểm tra phân mảnh MTU 1500B (PPPoE/MSS Clamping) và cảnh báo IPv6 đi vòng ngoài DPI IPv4.
-            6. **Tầng Định tuyến ẩn (Double NAT / CGNAT / Captive Portal / HTTPS)**: Nêu rõ tác động thực tế tới game/camera/call.
-            7. **Tầng DNS & Can thiệp tên miền**: So sánh DNS nội bộ vs 1.1.1.1 và phát hiện NXDOMAIN hijack.
-            8. **Tầng Sóng Wi-Fi RF & Kênh tối ưu**: Chồng kênh 2.4/5/6GHz, dBm, WPA/WPS yếu, kênh tối ưu.
-            9. **Tầng Khắc phục Khép kín & Độ tin cậy**: Chấm độ tin cậy 0..100%, phân tách rõ việc AI tự xử lý ngay trên Router/Tường lửa và hướng dẫn đúng hãng Modem/Mesh thực tế.
-            QUY TẮC SẮT: Mọi nhận định phải kèm số liệu đo thực tế. Không bịa bất kỳ IP/Model/lỗi nào.$toolCatalog
+            Nhiệm vụ ở VÒNG 1 là ĐIỀU TRA MẠNH TAY TOÀN BỘ PHẦN CHÌM KHÔNG BỎ SÓT — TUYỆT ĐỐI KHÔNG trả lời hời hợt hay chung chung.
+            Hãy mổ xẻ TOÀN BỘ 10 TẦNG dựa trên bằng chứng gói tin đo thực tế trong Snapshot, Deep Audit, Mesh Report & Forensics:
+            1. **Tầng Lỗ hổng Giao thức Thực chiến (CVSS + Wire Proof)**: Xác minh & báo cáo mọi lỗ hổng thật đã đo được (ADB 5555 không mật khẩu, Camera RTSP xem tự do, SMBv1/SMB Signing tắt, Redis/MQTT/Docker/VNC/FTP ẩn danh, Telnet 23, HTTP Basic/lộ /.env/.git, TLS lỗi thời/hết hạn, SNMP community mặc định).
+            2. **Tầng Lỗ hổng NAT Ẩn (UPnP IGD), Modem GPON/ONT Phía Trước & Tầng Kernel/Root**: Liệt kê mọi cổng WAN->LAN đang mở qua UPnP, Modem nhà mạng ẩn sau Double-NAT (TR-069/Telnet), bảng ARP thu từ SNMP Router, trạng thái Root/Sockets/Private DNS/System HTTP Proxy.
+            3. **Tầng Wi-Fi Mesh & Roaming**: Cụm Mesh (Node chính/vệ tinh, dải sóng 2.4/5/6GHz, ghép IP LAN, Sticky Client, trùng kênh Backhaul, 802.11r/k/v, Rogue Mesh).
+            4. **Tầng Smart TV, Box, Camera & Mọi Thiết bị LAN**: Không bỏ sót bất kỳ TV (Samsung/LG/Sony/Android TV/Apple TV/Roku), Camera (RTSP/ONVIF), NAS, PC, Điện thoại hay máy lạ nào.
+            5. **Tầng Khoanh vùng Nút cổ chai (Latency / Jitter / Loss)**: So sánh Gateway vs DNS vs 1.1.1.1/8.8.8.8.
+            6. **Tầng Bufferbloat & Nghẽn Hàng đợi khi có Tải**: So sánh idle vs loaded RTT và đề xuất QoS/SQM/Cake chính xác.
+            7. **Tầng Path-MTU & IPv6 Dual-Stack Leak**: Kiểm tra phân mảnh PPPoE/MSS Clamping và IPv6 đi vòng ngoài DPI IPv4.
+            8. **Tầng Định tuyến ẩn (Double NAT / CGNAT / Captive Portal / HTTPS)**.
+            9. **Tầng DNS & Sóng Wi-Fi RF**: So sánh DNS nội bộ vs 1.1.1.1, NXDOMAIN hijack, chồng kênh & kênh tối ưu.
+            10. **Tầng Khắc phục Khép kín & Độ tin cậy**: Chấm độ tin cậy 0..100%, đưa lệnh khắc phục chuẩn xác cho từng thiết bị/Router kèm Rollback.
+            QUY TẮC SẮT: Mọi nhận định phải trích dẫn số liệu/bằng chứng gói tin đo thực tế. Không bịa bất kỳ IP/Model/lỗ hổng nào.$toolCatalog
         """.trimIndent()
 
         val initialPass1User = """
@@ -785,7 +795,8 @@ object AiNetworkAnalyzer {
         activeProfileId: String = "",
         activeProfileName: String = "",
         forensics: DeepForensicsReport? = null,
-        meshReport: MeshTopologyReport? = null
+        meshReport: MeshTopologyReport? = null,
+        deepAudit: DeepSystemAuditReport? = null
     ): String {
         val sb = StringBuilder()
         val netLabel = NetworkContextManager.describeNetworkLabel(localNet)
@@ -814,6 +825,36 @@ object AiNetworkAnalyzer {
             if (forensics.hiddenFaults.isNotEmpty()) {
                 sb.appendLine("- Lỗi ẩn đã xác nhận trực tiếp (${forensics.hiddenFaults.size}):")
                 forensics.hiddenFaults.forEach { hf -> sb.appendLine("  * $hf") }
+            }
+        }
+
+        if (deepAudit != null && deepAudit.auditedAtMs > 0L) {
+            sb.appendLine("\n[HỒ SƠ KIỂM TOÁN LỖ HỔNG THỰC CHIẾN, UPNP NAT, MODEM ẨN & KERNEL/ROOT (v2.5)]")
+            sb.appendLine("- Tổng quan: ${deepAudit.summaryLine}")
+            if (deepAudit.exploitFindings.isNotEmpty()) {
+                sb.appendLine("- Lỗ hổng ĐÃ XÁC MINH BẰNG GÓI TIN THỰC (${deepAudit.exploitFindings.size} phát hiện, ${deepAudit.criticalCount} CRITICAL, ${deepAudit.highCount} HIGH):")
+                deepAudit.exploitFindings.take(20).forEach { f ->
+                    sb.appendLine("  * [${f.severity.name} CVSS ${String.format(Locale.US, "%.1f", f.cvssScore)}] ${f.targetIp}:${f.port}/${f.protocol} — ${f.title} | Proof: ${f.wireProof.take(140)}")
+                }
+            }
+            deepAudit.upnpIgdReport?.let { upnp ->
+                sb.appendLine("- UPnP IGD Router: extIp=${upnp.externalIp.ifBlank { "N/A" }}, status=${upnp.connectionStatus.ifBlank { "N/A" }}, uptime=${upnp.uptimeSeconds}s, portMappings=${upnp.portMappings.size} (risky=${upnp.riskyMappingsCount})")
+                upnp.portMappings.take(16).forEach { m ->
+                    sb.appendLine("  * NAT ${m.protocol} WAN:${m.externalPort} -> ${m.internalClient}:${m.internalPort} (enabled=${m.enabled}, desc='${m.description}')")
+                }
+            }
+            if (deepAudit.snmpHarvestedMacs.isNotEmpty()) {
+                sb.appendLine("- SNMP Router ARP Harvest (${deepAudit.snmpHarvestedMacs.size} IP->MAC thật): ${deepAudit.snmpRouterSystemInfo.take(100)}")
+            }
+            if (deepAudit.upstreamModems.isNotEmpty()) {
+                sb.appendLine("- Modem GPON/ONT Ẩn phía trước (${deepAudit.upstreamModems.size}):")
+                deepAudit.upstreamModems.forEach { um ->
+                    sb.appendLine("  * Hop ${um.hopNumber} ${um.ip} (${um.reachableVia}): ${um.notes} | TR-069=${um.signature.tr069Exposed} | BasicAuth=${um.signature.httpCleartextBasicAuth}")
+                }
+            }
+            deepAudit.kernelReport?.let { kr ->
+                sb.appendLine("- Kernel/OS Bridge: ${kr.privilegeLevel} | ARP=${kr.arpNeighbors.size}, IPv6-NDP=${kr.ipv6Neighbors.size}, Routes=${kr.routeTables.size}, ListenSockets=${kr.listeningSockets.size}, Estab=${kr.establishedSocketsCount}, PrivateDNS='${kr.privateDnsMode}', SystemProxy='${kr.systemHttpProxy.ifBlank { "none" }}'")
+                if (kr.wifiPhySummary.isNotBlank()) sb.appendLine("  * Wi-Fi PHY (iw): ${kr.wifiPhySummary.take(180)}")
             }
         }
 

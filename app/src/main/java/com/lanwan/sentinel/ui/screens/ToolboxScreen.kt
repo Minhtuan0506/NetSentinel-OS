@@ -28,6 +28,7 @@ import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 
 private enum class NetTool(val label: String) {
+    DEEP_AUDIT("Deep Audit"),
     MESH_PRO("Mesh Pro"),
     FORENSICS("Forensics Pro"),
     GW_AUDIT("Gateway TLS/Sec"),
@@ -46,7 +47,7 @@ private enum class NetTool(val label: String) {
 fun ToolboxScreen(vm: MainViewModel) {
     val p = LocalHyperPalette.current
     val localNet by vm.repo.localNetwork.collectAsState()
-    var selectedTool by remember { mutableStateOf(NetTool.MESH_PRO) }
+    var selectedTool by remember { mutableStateOf(NetTool.DEEP_AUDIT) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -77,6 +78,7 @@ fun ToolboxScreen(vm: MainViewModel) {
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (selectedTool) {
+                NetTool.DEEP_AUDIT -> DeepAuditToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
                 NetTool.MESH_PRO -> MeshProToolView(vm)
                 NetTool.FORENSICS -> ForensicsProToolView(vm)
                 NetTool.GW_AUDIT -> GatewayAuditToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
@@ -89,6 +91,156 @@ fun ToolboxScreen(vm: MainViewModel) {
                 NetTool.RAW_SOCKET -> RawSocketToolView(vm, localNet.gatewayIp.ifBlank { "192.168.1.1" })
                 NetTool.WOL -> WakeOnLanToolView(vm)
                 NetTool.OUI -> OuiLookupToolView()
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeepAuditToolView(vm: MainViewModel, defaultTarget: String) {
+    val p = LocalHyperPalette.current
+    val audit by vm.repo.lastDeepAuditReport.collectAsState()
+    val busy by vm.deepAuditBusy.collectAsState()
+    val status by vm.deepAuditStatus.collectAsState()
+    val toolBusy by vm.toolBusy.collectAsState()
+    val customPortOut by vm.customPortScanOutput.collectAsState()
+    var scanIp by remember(defaultTarget) { mutableStateOf(defaultTarget) }
+    var portSpec by remember { mutableStateOf("1-1024") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            HyperCard {
+                Text("Tổng Kiểm Toán Sâu (12 Giao thức • UPnP NAT • SNMP ARP • ONT Ẩn • Kernel)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Kiểm chứng gói tin thực (ADB 5555 CNXN, SMBv1/Signing, Redis, MQTT ẩn danh, Docker 2375, VNC, FTP anon, Telnet, RTSP Camera, DNS CHAOS, HTTP /.env/.git, TLS Cert), trích xuất cổng NAT UPnP IGD, bảng ARP thật từ Router SNMP, săn Modem GPON/ONT ẩn sau Double-NAT & đọc tầng Kernel/Root Android.",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = if (busy) "Đang chạy Tổng Kiểm Toán Sâu..." else "Chạy Tổng Kiểm Toán Toàn Hệ Thống",
+                    icon = Icons.Rounded.GppBad,
+                    accentColor = HyperColors.HyperCrimson,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.runFullSystemDeepAudit() }
+                )
+                if (busy || status.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(status, color = HyperColors.HyperCrimson, fontSize = 11.5.sp)
+                }
+            }
+        }
+
+        val rep = audit
+        if (rep != null && rep.auditedAtMs > 0L) {
+            item {
+                val dossier = buildString {
+                    appendLine("=== NETSENTINEL DEEP SYSTEM AUDIT DOSSIER (v2.5) ===")
+                    appendLine(rep.summaryLine)
+                    appendLine("\n--- 1) VERIFIED WIRE-LEVEL FINDINGS (${rep.exploitFindings.size}) ---")
+                    if (rep.exploitFindings.isEmpty()) {
+                        appendLine("Không phát hiện lỗ hổng xác nhận nào trên 12 giao thức.")
+                    } else {
+                        rep.exploitFindings.forEachIndexed { idx, f ->
+                            appendLine("${idx + 1}. [${f.severity.name} | CVSS ${f.cvssScore}] ${f.targetIp}:${f.port}/${f.protocol} — ${f.title}")
+                            appendLine("   WireProof  : ${f.wireProof}")
+                            appendLine("   Remediation: ${f.remediation}")
+                        }
+                    }
+                    rep.upnpIgdReport?.let { u ->
+                        appendLine("\n--- 2) UPNP IGD NAT PORT MAPPINGS (${u.portMappings.size} total, ${u.riskyMappingsCount} risky) ---")
+                        appendLine("Gateway=${u.gatewayIp} | ExternalIP=${u.externalIp.ifBlank { "N/A" }} | Status=${u.connectionStatus.ifBlank { "N/A" }} | Uptime=${u.uptimeSeconds}s")
+                        if (u.errorNote.isNotBlank()) appendLine("Note: ${u.errorNote}")
+                        u.portMappings.forEach { m ->
+                            appendLine("  * ${m.protocol} WAN:${m.externalPort} -> ${m.internalClient}:${m.internalPort} (enabled=${m.enabled}, desc='${m.description}')")
+                        }
+                    }
+                    if (rep.snmpHarvestedMacs.isNotEmpty()) {
+                        appendLine("\n--- 3) SNMP ROUTER ARP HARVEST (${rep.snmpHarvestedMacs.size} real MACs) ---")
+                        if (rep.snmpRouterSystemInfo.isNotBlank()) appendLine("Router: ${rep.snmpRouterSystemInfo}")
+                        rep.snmpHarvestedMacs.entries.take(40).forEach { (ip, mac) -> appendLine("  * $ip -> $mac") }
+                    }
+                    if (rep.upstreamModems.isNotEmpty()) {
+                        appendLine("\n--- 4) HIDDEN UPSTREAM GPON / ONT MODEMS (${rep.upstreamModems.size}) ---")
+                        rep.upstreamModems.forEach { um ->
+                            appendLine("  * Hop ${um.hopNumber} ${um.ip} (${um.reachableVia}): ${um.notes}")
+                            appendLine("    TR-069=${um.signature.tr069Exposed} | BasicAuth=${um.signature.httpCleartextBasicAuth} | TLS=${um.signature.tlsSubjectCn}")
+                        }
+                    }
+                    rep.kernelReport?.let { kr ->
+                        appendLine("\n--- 5) ANDROID KERNEL / ROOT TELEMETRY ---")
+                        appendLine(kr.rawDiagnostics)
+                        if (kr.listeningSockets.isNotEmpty()) {
+                            appendLine("Listening Sockets (${kr.listeningSockets.size}):")
+                            kr.listeningSockets.take(20).forEach { s ->
+                                appendLine("  * ${s.protocol} ${s.localAddr}:${s.localPort} (${s.state}) uid=${s.uid} ${s.processName}")
+                            }
+                        }
+                    }
+                }
+                CopyableTerminalBox(
+                    title = "DEEP AUDIT WIRE DOSSIER",
+                    text = dossier.trim(),
+                    textColor = Color(0xFFFCA5A5),
+                    onCopied = { vm.postToast("Đã copy toàn bộ Hồ sơ Kiểm toán Sâu") }
+                )
+            }
+        }
+
+        item {
+            HyperCard {
+                Text("Quét Dải Cổng Mở rộng (1–1024 hoặc tùy chỉnh tới 4096 cổng)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = scanIp,
+                    onValueChange = { scanIp = it },
+                    label = { Text("IP mục tiêu (LAN / Router / Camera / Server)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = portSpec,
+                    onValueChange = { portSpec = it },
+                    label = { Text("Dải cổng (VD: 1-1024 hoặc 21-25,80,443,554,3000-9000)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("1-1024", "top", "tv", "cam", "router", "8000-9200").forEach { preset ->
+                        FilterChip(
+                            selected = portSpec == preset,
+                            onClick = { portSpec = preset },
+                            label = { Text(preset, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                HyperPrimaryButton(
+                    text = if (toolBusy) "Đang quét dải cổng..." else "Quét Dải Cổng & Grab Banner",
+                    icon = Icons.Rounded.Radar,
+                    accentColor = HyperColors.HyperBlue,
+                    enabled = !toolBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.runToolboxCustomPortScan(scanIp, portSpec) }
+                )
+                if (customPortOut.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    CopyableTerminalBox(
+                        title = "CUSTOM PORT SCANNER OUTPUT",
+                        text = customPortOut,
+                        textColor = Color(0xFF93C5FD),
+                        onCopied = { vm.postToast("Đã copy kết quả quét cổng") }
+                    )
+                }
             }
         }
     }

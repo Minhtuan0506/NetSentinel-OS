@@ -78,6 +78,9 @@ fun DashboardScreen(
     val forensicsBusy by vm.forensicsBusy.collectAsState()
     val meshReport by vm.repo.lastMeshReport.collectAsState()
     val meshBusy by vm.meshBusy.collectAsState()
+    val deepAudit by vm.repo.lastDeepAuditReport.collectAsState()
+    val deepAuditBusy by vm.deepAuditBusy.collectAsState()
+    val deepAuditStatus by vm.deepAuditStatus.collectAsState()
     val sensorCoverage by vm.repo.sensorCoverage.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
     val correlation by vm.repo.correlationReport.collectAsState()
@@ -444,7 +447,7 @@ fun DashboardScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "Phủ cảm biến: $activeSensors/${sensorCoverage.size.coerceAtLeast(9)} tầng" +
+                                text = "Phủ cảm biến: $activeSensors/${sensorCoverage.size.coerceAtLeast(10)} tầng" +
                                     if (aiAutoObserver.enabled) " • Tự động ${aiAutoObserver.cooldownMinutes}p" else " • Thủ công",
                                 color = p.textSecondary,
                                 fontSize = 11.sp,
@@ -600,6 +603,142 @@ fun DashboardScreen(
                             else onNavigateTab(MainNavTab.WAN_TOOLS)
                         }
                     )
+                }
+            }
+        }
+
+        // 2.4 Active Offensive Security Audit & Kernel/UPnP/ONT Dossier Card (v2.5)
+        item {
+            HyperCard(padding = 15.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(HyperColors.HyperCrimson.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.GppBad, null, tint = HyperColors.HyperCrimson, modifier = Modifier.size(19.dp))
+                        }
+                        Column {
+                            Text("Kiểm toán Thực chiến & Kernel", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                            Text(
+                                text = deepAudit?.takeIf { it.auditedAtMs > 0L }?.summaryLine
+                                    ?: "ADB • SMB • RTSP • Redis • MQTT • UPnP NAT • SNMP ARP • ONT Ẩn",
+                                color = p.textSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    HyperTonalButton(
+                        text = if (deepAuditBusy) "Đang quét..." else "Tổng Kiểm Toán",
+                        icon = Icons.Rounded.Security,
+                        accentColor = HyperColors.HyperCrimson,
+                        compact = true,
+                        enabled = !deepAuditBusy && !fullSweepBusy,
+                        onClick = { vm.runFullSystemDeepAudit() }
+                    )
+                }
+
+                if (deepAuditBusy) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(deepAuditStatus, color = HyperColors.HyperCrimson, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)))
+                }
+
+                val da = deepAudit
+                if (da != null && da.auditedAtMs > 0L) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        HyperBadge(
+                            if (da.criticalCount > 0) "${da.criticalCount} CRITICAL" else "0 CRITICAL",
+                            if (da.criticalCount > 0) HyperColors.HyperCrimson else HyperColors.HyperEmerald
+                        )
+                        if (da.highCount > 0) HyperBadge("${da.highCount} HIGH", HyperColors.HyperAmber)
+                        da.upnpIgdReport?.let { u ->
+                            HyperBadge(
+                                "UPnP NAT: ${u.portMappings.size}",
+                                if (u.riskyMappingsCount > 0) HyperColors.HyperCrimson else HyperColors.HyperBlue
+                            )
+                        }
+                        if (da.snmpHarvestedMacs.isNotEmpty()) {
+                            HyperBadge("SNMP ARP: ${da.snmpHarvestedMacs.size} MAC", HyperColors.HyperIndigo)
+                        }
+                        if (da.upstreamModems.isNotEmpty()) {
+                            HyperBadge("ONT Ẩn: ${da.upstreamModems.size}", HyperColors.HyperAmber)
+                        }
+                        da.kernelReport?.let { kr ->
+                            HyperBadge(
+                                if (kr.rootAvailable) "ROOT Kernel" else "Sockets: ${kr.listeningSockets.size}",
+                                if (kr.rootAvailable) HyperColors.HyperEmerald else HyperColors.HyperCyan
+                            )
+                        }
+                    }
+
+                    if (da.exploitFindings.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(p.surfaceSubtle)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            da.exploitFindings.take(4).forEach { f ->
+                                val col = riskColor(f.severity)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Text(
+                                        String.format(Locale.US, "%.1f", f.cvssScore),
+                                        color = col,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            "${f.targetIp}:${f.port} • ${f.title}",
+                                            color = p.textPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (f.wireProof.isNotBlank()) {
+                                            Text(
+                                                f.wireProof,
+                                                color = p.textSecondary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

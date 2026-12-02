@@ -156,6 +156,9 @@ class SentinelRepository(private val context: Context) {
     private val _lastMeshReport = MutableStateFlow<MeshTopologyReport?>(null)
     val lastMeshReport: StateFlow<MeshTopologyReport?> = _lastMeshReport.asStateFlow()
 
+    private val _lastDeepAuditReport = MutableStateFlow<DeepSystemAuditReport?>(null)
+    val lastDeepAuditReport: StateFlow<DeepSystemAuditReport?> = _lastDeepAuditReport.asStateFlow()
+
     private val _appMode = MutableStateFlow(AppExperienceMode.SIMPLE)
     val appMode: StateFlow<AppExperienceMode> = _appMode.asStateFlow()
 
@@ -460,6 +463,7 @@ class SentinelRepository(private val context: Context) {
                         lastFinalUserReport = _lastFinalUserReport.value,
                         lastForensicsReport = _lastForensicsReport.value,
                         lastMeshReport = _lastMeshReport.value,
+                        lastDeepAuditReport = _lastDeepAuditReport.value,
                         routerExecLogs = _routerExecLogs.value.take(50),
                         configBackups = _configBackups.value.take(80),
                         customBookmarks = _customBookmarks.value.take(30),
@@ -505,6 +509,7 @@ class SentinelRepository(private val context: Context) {
         _lastFinalUserReport.value = null
         _lastForensicsReport.value = null
         _lastMeshReport.value = null
+        _lastDeepAuditReport.value = null
         _routerExecLogs.value = emptyList()
         _configBackups.value = emptyList()
         _customBookmarks.value = emptyList()
@@ -528,6 +533,7 @@ class SentinelRepository(private val context: Context) {
         _lastFinalUserReport.value = profile.lastFinalUserReport
         _lastForensicsReport.value = profile.lastForensicsReport
         _lastMeshReport.value = profile.lastMeshReport
+        _lastDeepAuditReport.value = profile.lastDeepAuditReport
         _routerExecLogs.value = profile.routerExecLogs.take(50)
         _configBackups.value = profile.configBackups.take(80)
         _customBookmarks.value = profile.customBookmarks.take(30)
@@ -679,6 +685,13 @@ class SentinelRepository(private val context: Context) {
         refreshSensorCoverage()
     }
 
+    fun updateDeepAuditReport(report: DeepSystemAuditReport?, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+        _lastDeepAuditReport.value = report
+        savePersistedState()
+        refreshSensorCoverage()
+    }
+
     // --- AI Provider & Per-Profile History ---
     fun updateAiConfig(config: AiProviderConfig) {
         _aiConfig.value = config
@@ -794,7 +807,8 @@ class SentinelRepository(private val context: Context) {
             hasRouterData = hasRouterSnapshot || lastFusedFromRouterCount > 0,
             forensics = _lastForensicsReport.value,
             activeProfileName = activeProfile()?.name.orEmpty(),
-            meshReport = _lastMeshReport.value
+            meshReport = _lastMeshReport.value,
+            deepAudit = _lastDeepAuditReport.value
         )
     }
 

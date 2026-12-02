@@ -171,7 +171,7 @@ class ApexMeshSmartTvAiTest {
             hasRouterData = false,
             meshReport = meshReport
         )
-        assertEquals(9, sensors.size)
+        assertEquals(10, sensors.size)
         val meshSensor = sensors.firstOrNull { it.key == "MESH" }
         assertNotNull(meshSensor)
         assertTrue(meshSensor!!.active)

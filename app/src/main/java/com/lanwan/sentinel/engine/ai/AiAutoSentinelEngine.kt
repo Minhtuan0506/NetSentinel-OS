@@ -22,7 +22,8 @@ object AiAutoSentinelEngine {
         hasRouterData: Boolean,
         forensics: DeepForensicsReport? = null,
         activeProfileName: String = "",
-        meshReport: MeshTopologyReport? = null
+        meshReport: MeshTopologyReport? = null,
+        deepAudit: DeepSystemAuditReport? = null
     ): List<SensorCoverageItem> = listOf(
         SensorCoverageItem(
             key = "LAN",
@@ -53,6 +54,17 @@ object AiAutoSentinelEngine {
             detail = if (forensics != null && forensics.capturedAtMs > 0L) {
                 if (forensics.hiddenFaults.isEmpty()) "Sạch lỗi ẩn" else "${forensics.hiddenFaults.size} lỗi ẩn"
             } else "Chưa đo sâu"
+        ),
+        SensorCoverageItem(
+            key = "DEEP_AUDIT",
+            label = "Audit Sâu",
+            active = deepAudit != null && deepAudit.auditedAtMs > 0L,
+            detail = when {
+                deepAudit == null || deepAudit.auditedAtMs == 0L -> "Chưa quét"
+                deepAudit.criticalCount > 0 -> "${deepAudit.criticalCount} Nguy hiểm!"
+                deepAudit.exploitFindings.isNotEmpty() -> "${deepAudit.exploitFindings.size} phát hiện"
+                else -> "Sạch (${deepAudit.targetsAuditedCount} máy)"
+            }
         ),
         SensorCoverageItem(
             key = "DPI",

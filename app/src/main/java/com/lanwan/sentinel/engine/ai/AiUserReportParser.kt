@@ -201,7 +201,8 @@ object AiUserReportParser {
         wifiScan: WifiScanSnapshot,
         correlation: CorrelationReport,
         forensics: DeepForensicsReport? = null,
-        meshReport: MeshTopologyReport? = null
+        meshReport: MeshTopologyReport? = null,
+        deepAudit: DeepSystemAuditReport? = null
     ): AiFinalUserReport {
         val issues = mutableListOf<SimpleIssueItem>()
         if (forensics != null) {
@@ -307,6 +308,21 @@ object AiUserReportParser {
                 explanation = "Cổng ADB 5555 cho phép cài ứng dụng hoặc điều khiển ngầm TV qua mạng Wi-Fi mà không cần mật khẩu.",
                 howToFix = "Vào Cài đặt trên TV/Box -> Tùy chọn nhà phát triển -> Tắt ngay 'Gỡ lỗi qua mạng / USB Debugging'."
             )
+        }
+        if (deepAudit != null && deepAudit.auditedAtMs > 0L) {
+            deepAudit.exploitFindings
+                .filter { it.severity.weight >= RiskLevel.HIGH.weight }
+                .take(5)
+                .forEach { f ->
+                    if (issues.none { it.title.equals(f.title, ignoreCase = true) }) {
+                        issues += SimpleIssueItem(
+                            title = f.title,
+                            severity = if (f.severity == RiskLevel.CRITICAL) AlertSeverity.CRITICAL else AlertSeverity.HIGH,
+                            explanation = "Đã xác minh trực tiếp qua gói tin thực (${f.targetIp}:${f.port}): ${f.wireProof}",
+                            howToFix = f.remediation.ifBlank { "Kiểm tra lại dịch vụ trên ${f.targetIp} và khóa cổng không cần thiết." }
+                        )
+                    }
+                }
         }
         for (f in correlation.findings.take(6)) {
             if (issues.size >= 7) break

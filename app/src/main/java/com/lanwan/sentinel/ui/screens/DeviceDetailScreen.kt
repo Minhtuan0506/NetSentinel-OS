@@ -242,6 +242,9 @@ private fun DeviceAuditPortsTab(
     val device = devices.firstOrNull { it.ip == ip } ?: return
     val scanning by vm.isScanningPorts.collectAsState()
     val progress by vm.portScanProgress.collectAsState()
+    val hostAuditBusy by vm.hostAuditBusy.collectAsState()
+    val hostAuditMap by vm.hostAuditFindings.collectAsState()
+    val hostExploits = hostAuditMap[ip].orEmpty()
     var profile by remember { mutableStateOf(PortVulnerabilityScanner.ScanProfile.ENTERPRISE_TOP) }
 
     LazyColumn(
@@ -275,6 +278,48 @@ private fun DeviceAuditPortsTab(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { onDiagnoseWithAi(device) }
                 )
+                Spacer(Modifier.height(8.dp))
+                HyperTonalButton(
+                    text = if (hostAuditBusy) "Đang kiểm chứng 12 giao thức..." else "Kiểm toán Lỗ hổng Thực chiến (ADB/SMB/RTSP/TLS)",
+                    icon = Icons.Rounded.GppBad,
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    enabled = !hostAuditBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.auditSingleHostDeep(ip) }
+                )
+            }
+        }
+
+        if (hostExploits.isNotEmpty()) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Text("Lỗ hổng Đã Xác Minh Qua Gói Tin Thực (${hostExploits.size})", color = HyperColors.HyperCrimson, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(Modifier.height(6.dp))
+                    hostExploits.forEach { f ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.surfaceSubtle)
+                                .padding(10.dp)
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                HyperBadge("${f.severity.name} ${f.cvssScore}", riskColor(f.severity))
+                                Text(":${f.port}/${f.protocol}", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(f.title, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            if (f.wireProof.isNotBlank()) {
+                                Text("Bằng chứng: ${f.wireProof}", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, modifier = Modifier.padding(top = 2.dp))
+                            }
+                            if (f.remediation.isNotBlank()) {
+                                Text("Khắc phục: ${f.remediation}", color = HyperColors.HyperBlue, fontSize = 11.5.sp, modifier = Modifier.padding(top = 2.dp))
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -863,9 +863,18 @@ object DeepNetworkForensicsEngine {
             compareByDescending<NetworkDevice> { it.ip == gatewayIp || it.isGateway }
                 .thenByDescending { it.riskLevel.weight }
                 .thenByDescending { !it.isTrusted }
-                .thenByDescending { it.category == DeviceCategory.CAMERA_NVR || it.category == DeviceCategory.SERVER_NAS }
+                .thenByDescending {
+                    it.category in setOf(
+                        DeviceCategory.CAMERA_NVR,
+                        DeviceCategory.SERVER_NAS,
+                        DeviceCategory.SMART_TV_MEDIA,
+                        DeviceCategory.MESH_NODE,
+                        DeviceCategory.ROUTER,
+                        DeviceCategory.MODEM
+                    )
+                }
         )
-        return ranked.take(5)
+        return ranked.take(12)
     }
 
     private fun fmtMs(v: Double): String = if (v < 0) "timeout" else String.format(Locale.US, "%.0fms", v)
