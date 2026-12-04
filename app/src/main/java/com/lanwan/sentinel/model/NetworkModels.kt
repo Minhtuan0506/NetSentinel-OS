@@ -181,7 +181,8 @@ data class SecurityAlert(
     val detail: String,
     val sourceIp: String = "",
     val targetIp: String = "",
-    val acknowledged: Boolean = false
+    val acknowledged: Boolean = false,
+    val profileId: String = ""
 )
 
 @Serializable

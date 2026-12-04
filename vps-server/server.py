@@ -32,7 +32,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
-SERVER_VERSION = "2.5.1"
+SERVER_VERSION = "2.5.2"
 DATA_DIR = Path(os.getenv("SENTINEL_DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "sentinel_soc.db"
@@ -123,10 +123,10 @@ def compute_apk_sha256() -> str:
 
 
 def load_release_meta() -> Dict[str, Any]:
-    notes = "v2.5.1 QA-Hardened: 2-Team Full Audit & Fix Sprint — 50+ P0/P1/P2 fixes across Core/VPN/AI/Security Vault/VPS & UI."
+    notes = "v2.5.2 Profile-Isolation: Tách tuyệt đối cảnh báo IDS/DLP/ARP, thông báo Android, CompanySite & WAN/DNS theo từng Network Profile — đổi mạng hoặc tạo Profile mới sạch 100%, không bao giờ báo lại cảnh báo của mạng cũ."
     default_meta: Dict[str, Any] = {
-        "versionCode": 19,
-        "versionName": "2.5.1-qa-hardened",
+        "versionCode": 20,
+        "versionName": "2.5.2-profile-isolation",
         "apkUrl": f"{PUBLIC_BASE_URL}/downloads/NetSentinelOS.apk",
         "sha256": "",
         "releaseNotes": notes,

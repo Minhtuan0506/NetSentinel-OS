@@ -1,8 +1,10 @@
 package com.lanwan.sentinel
 
+import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.DpiInspector
+import com.lanwan.sentinel.engine.dpi.FirewallDlpEngine
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.lan.PrivilegedKernelBridge
@@ -11,6 +13,7 @@ import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
 import com.lanwan.sentinel.engine.mgmt.WakeOnLanSender
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
+import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
 import com.lanwan.sentinel.engine.vps.OtaUpdater
 import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
 import com.lanwan.sentinel.model.*
@@ -255,9 +258,204 @@ class Team2QaRegressionTest {
 
         // OTA manifest parsing
         val parsedOta = OtaUpdater.parseUpdateManifest(
-            """{"versionCode":19,"versionName":"2.5.1-qa-hardened","apkUrl":"https://soc.tuannguyenminh.com/downloads/NetSentinelOS.apk","sha256":"${"a".repeat(64)}","releaseNotes":"ok"}"""
+            """{"versionCode":20,"versionName":"2.5.2-profile-isolation","apkUrl":"https://soc.tuannguyenminh.com/downloads/NetSentinelOS.apk","sha256":"${"a".repeat(64)}","releaseNotes":"ok"}"""
         )
-        assertEquals(19, parsedOta.versionCode)
-        assertEquals("2.5.1-qa-hardened", parsedOta.versionName)
+        assertEquals(20, parsedOta.versionCode)
+        assertEquals("2.5.2-profile-isolation", parsedOta.versionName)
+    }
+
+    @Test
+    fun test_09_strict_profile_alert_company_site_and_wan_isolation() {
+        // 1. SecurityAlert.profileId filtering MUST strictly exclude alerts from another profile
+        val oldAlert = SecurityAlert(
+            id = "a-old",
+            severity = AlertSeverity.CRITICAL,
+            category = AlertCategory.ARP_SPOOF,
+            title = "Old network ARP Spoof",
+            detail = "Gateway MAC changed on Office Wi-Fi",
+            profileId = "prof-office"
+        )
+        val newAlert = SecurityAlert(
+            id = "a-new",
+            severity = AlertSeverity.WARNING,
+            category = AlertCategory.ROGUE_DEVICE,
+            title = "New home device",
+            detail = "Smart TV joined",
+            profileId = "prof-home"
+        )
+        val legacyAlert = SecurityAlert(
+            id = "a-legacy",
+            severity = AlertSeverity.INFO,
+            category = AlertCategory.VULNERABILITY,
+            title = "Legacy un-stamped alert",
+            detail = "Pre-v2.5.2 alert",
+            profileId = ""
+        )
+        val filteredForHome = SentinelRepository.filterAlertsForProfile(
+            listOf(oldAlert, newAlert, legacyAlert),
+            profileId = "prof-home"
+        )
+        assertEquals(2, filteredForHome.size)
+        assertFalse(filteredForHome.any { it.id == "a-old" })
+        assertTrue(filteredForHome.any { it.id == "a-new" })
+        assertTrue(filteredForHome.any { it.id == "a-legacy" })
+
+        val filteredForFresh = SentinelRepository.filterAlertsForProfile(
+            listOf(oldAlert, newAlert),
+            profileId = "prof-fresh-cafe"
+        )
+        assertTrue("Brand-new profile must receive 0 alerts from other profiles", filteredForFresh.isEmpty())
+
+        // 2. CompanySiteProfile matching MUST veto SSID/BSSID conflict even when gateway IP 192.168.1.1 collides!
+        val officeSite = CompanySiteProfile(
+            id = "site-office",
+            name = "VP Công ty A",
+            expectedGatewayIp = "192.168.1.1",
+            expectedSubnetCidr = "192.168.1.0/24",
+            expectedSsid = "Company_Corp_5G",
+            expectedBssid = "AA:BB:CC:11:22:33"
+        )
+        val homeSnapSameGateway = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "WI-FI",
+            wifiSsid = "NhaRieng_WiFi",
+            wifiBssid = "DD:EE:FF:44:55:66",
+            gatewayIp = "192.168.1.1",
+            subnetCidr = "192.168.1.0/24"
+        )
+        assertFalse(
+            "Old CompanySite must NOT match a different Wi-Fi sharing 192.168.1.1!",
+            SentinelRepository.matchesCompanySiteStrict(officeSite, homeSnapSameGateway)
+        )
+
+        val cellularSnap = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "CELLULAR",
+            gatewayIp = "192.168.1.1"
+        )
+        assertFalse(
+            "CompanySite must NEVER match Cellular",
+            SentinelRepository.matchesCompanySiteStrict(officeSite, cellularSnap)
+        )
+
+        val realOfficeSnap = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "WI-FI",
+            wifiSsid = "Company_Corp_5G",
+            wifiBssid = "AA:BB:CC:11:22:33",
+            gatewayIp = "192.168.1.1",
+            subnetCidr = "192.168.1.0/24"
+        )
+        assertTrue(SentinelRepository.matchesCompanySiteStrict(officeSite, realOfficeSnap))
+
+        // 3. Fresh profile with cleared state MUST correlate cleanly with 0 findings and 100 healthScore
+        val corr = ThreatCorrelationEngine.correlate(
+            localNet = homeSnapSameGateway,
+            wan = WanTelemetry(),
+            wifiScan = WifiScanSnapshot(),
+            devices = emptyList(),
+            alerts = emptyList(),
+            packets = emptyList(),
+            dlpStats = emptyList(),
+            pingTargets = emptyList(),
+            activeSite = null,
+            fusedFromRouterCount = 0,
+            mikrotikRest = null
+        )
+        assertEquals(0, corr.findings.size)
+        assertEquals(0, corr.evilTwinCount)
+        assertEquals(100, corr.healthScore)
+    }
+
+    @Test
+    fun test_10_silent_router_swap_hard_conflict_detached_old_profile_and_dlp_reset() {
+        // 1. Silent router swap on identical 192.168.1.1 subnet (Android GPS OFF -> blank SSID/BSSID)
+        // MUST yield Int.MIN_VALUE conflict when physical router hardware cert/model or ISP ASN changed
+        val oldRouterProfile = NetworkProfile(
+            id = "prof-fpt-old",
+            name = "FPT Home",
+            transportType = "WI-FI",
+            networkKey = "wifi|sub=192.168.1.0/24|gw=192.168.1.1",
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1",
+            ispAsn = "AS18403",
+            gatewayVendor = "Huawei",
+            gatewayModel = "HG8145V5",
+            gatewayCertThumbprint = "1111222233334444",
+            autoMatched = true
+        )
+        val anonymousSnap = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "WI-FI",
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1"
+        )
+        val newRouterHw = GatewayHardwareSignature(
+            gatewayIp = "192.168.1.1",
+            vendor = "TP-Link",
+            modelHint = "Archer AX73",
+            tlsCertThumbprint = "9999888877776666"
+        )
+        val conflictScore = NetworkContextManager.scoreProfileMatch(
+            profile = oldRouterProfile,
+            snapshot = anonymousSnap,
+            wanPublicIp = "14.161.22.5",
+            ispAsn = "AS45899",
+            gatewaySig = newRouterHw
+        )
+        assertEquals(
+            "Different router hardware + ISP ASN on same 192.168.1.1 must trigger HARD CONFLICT (Int.MIN_VALUE)",
+            Int.MIN_VALUE,
+            conflictScore
+        )
+
+        // 2. When a user creates a new profile bound to the live network, old detached profile (autoMatched=false)
+        // MUST NOT steal auto-matching back from the new profile (even if old profile had stronger BSSID/SSID signals!)
+        val officeSnap = LocalNetworkSnapshot(
+            isConnected = true,
+            transportType = "WI-FI",
+            wifiSsid = "Office_5G",
+            wifiBssid = "AA:BB:CC:11:22:33",
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1"
+        )
+        val detachedOld = oldRouterProfile.copy(
+            ssid = "Office_5G",
+            bssid = "AA:BB:CC:11:22:33",
+            autoMatched = false
+        )
+        val brandNew = NetworkProfile(
+            id = "prof-new-clean",
+            name = "Mạng Mới Sạch",
+            transportType = "WI-FI",
+            ssid = "Office_5G",
+            subnetCidr = "192.168.1.0/24",
+            gatewayIp = "192.168.1.1",
+            autoMatched = true
+        )
+        val chosen = NetworkContextManager.findBestProfileForNetwork(
+            profiles = listOf(detachedOld, brandNew),
+            snapshot = officeSnap
+        )
+        assertEquals("prof-new-clean", chosen?.id)
+
+        // 3. FirewallDlpEngine.reset() MUST purge all previous network DLP flow stats & flaggedExfil alerts
+        val dlpEngine = FirewallDlpEngine()
+        val dlpEvent = dlpEngine.recordFlowTraffic(
+            dstIp = "185.220.101.1",
+            hostOrSni = "exfil.test",
+            bytesOut = 30L * 1024L * 1024L,
+            bytesIn = 4096L,
+            thresholdMb = 10
+        )
+        assertNotNull("30MB upload over 10MB threshold must flag DLP exfiltration", dlpEvent)
+        assertTrue(dlpEngine.snapshotDlpStats().any { it.flaggedExfil })
+
+        // On profile switch, VPN resets FirewallDlpEngine synchronously
+        dlpEngine.reset()
+        assertTrue(
+            "After profile switch reset(), DLP stats MUST be 100% empty so old profile DLP never leaks!",
+            dlpEngine.snapshotDlpStats().isEmpty()
+        )
     }
 }

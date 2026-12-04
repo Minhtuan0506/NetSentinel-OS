@@ -260,6 +260,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var forensicsJob: Job? = null
     private var meshJob: Job? = null
     private var hostAuditJob: Job? = null
+    private var portScanJob: Job? = null
+    private var speedTestJob: Job? = null
     private val refreshNetworkJobRef = AtomicReference<Job?>(null)
     private val networkChangeDebounceJobRef = AtomicReference<Job?>(null)
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
@@ -267,7 +269,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         registerLiveNetworkObserver()
         refreshNetworkAndWan(autoScanIfSwitched = true)
-        scanWifiSpectrum()
         checkOtaUpdate(silent = true)
     }
 
@@ -327,8 +328,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleProfileTransition(
         newSnap: LocalNetworkSnapshot,
         cancelLanScan: Boolean = true,
-        cancelFullSweep: Boolean = true
+        cancelFullSweep: Boolean = true,
+        cancelRefreshJob: Boolean = false
     ) {
+        if (cancelRefreshJob) {
+            refreshNetworkJobRef.getAndSet(null)?.cancel()
+            networkChangeDebounceJobRef.getAndSet(null)?.cancel()
+        }
         if (cancelLanScan) {
             lanScanJob?.cancel()
             lanScanJob = null
@@ -350,6 +356,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         meshJob = null
         hostAuditJob?.cancel()
         hostAuditJob = null
+        portScanJob?.cancel()
+        portScanJob = null
+        speedTestJob?.cancel()
+        speedTestJob = null
         slaJob?.cancel()
         slaJob = null
         _slaMonitoring.value = false
@@ -360,6 +370,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _wifiScanning.value = false
         _pingRunning.value = false
+        _isScanningPorts.value = false
+        _portScanProgress.value = 0f
+        _speedTestBusy.value = false
         _deepAuditBusy.value = false
         _forensicsBusy.value = false
         _meshBusy.value = false
@@ -400,6 +413,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _browserUrl.value = "http://${newSnap.gatewayIp}"
         }
 
+        // Immediately clear any lingering Android status-bar alert notifications from the previous profile
+        BackgroundWatchdogService.cancelAllAlertNotifications(getApplication())
+
         // Purge VPN service's in-memory FirewallDlpEngine flow stats so old network DLP NEVER writes back!
         if (repo.vpnRunning.value) {
             runCatching {
@@ -416,26 +432,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- v2.0 Network Profile User Actions ---
     fun switchNetworkProfile(profileId: String) {
         viewModelScope.launch {
+            refreshNetworkJobRef.getAndSet(null)?.cancel()
+            networkChangeDebounceJobRef.getAndSet(null)?.cancel()
             val switched = repo.switchToProfile(profileId) ?: return@launch
             val snap = withContext(Dispatchers.IO) {
                 LocalNetworkInfoProvider.readSnapshot(getApplication())
             }
-            handleProfileTransition(snap)
-            initDefaultSlaTargets(snap, forceReplaceDefaults = true)
-            scanWifiSpectrum()
-            postToast("Đã chuyển sang Profile: ${switched.name} (${switched.devices.size} thiết bị)")
+            handleProfileTransition(snap, cancelRefreshJob = true)
+            val matchesLiveNetwork = snap.isConnected && (
+                (switched.networkKey.isNotBlank() && switched.networkKey == NetworkContextManager.computeNetworkKey(snap)) ||
+                    NetworkContextManager.scoreProfileMatch(switched, snap) >= 50
+                )
+            if (matchesLiveNetwork) {
+                initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                scanWifiSpectrum()
+            }
+            postToast("Đã chuyển sang Profile: ${switched.name} (${switched.devices.size} thiết bị • ${switched.alerts.size} cảnh báo)")
         }
     }
 
     fun createFreshNetworkProfile(name: String, bindCurrentNetwork: Boolean = true) {
         viewModelScope.launch {
+            refreshNetworkJobRef.getAndSet(null)?.cancel()
+            networkChangeDebounceJobRef.getAndSet(null)?.cancel()
             val snap = withContext(Dispatchers.IO) {
                 LocalNetworkInfoProvider.readSnapshot(getApplication())
             }
-            val created = repo.createNewProfile(name, bindCurrentNetwork)
-            handleProfileTransition(snap)
-            initDefaultSlaTargets(snap, forceReplaceDefaults = true)
-            scanWifiSpectrum()
+            val created = repo.createNewProfile(name, bindCurrentNetwork, liveSnapshot = snap)
+            handleProfileTransition(snap, cancelRefreshJob = true)
+            if (bindCurrentNetwork && snap.isConnected) {
+                val epoch = repo.currentProfileEpoch()
+                initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                scanWifiSpectrum()
+                // Enrich the brand-new profile with fresh WAN/router info without pulling old profile state
+                val freshJob = viewModelScope.launch {
+                    val (freshWan, gwSig) = coroutineScope {
+                        val wanJob = async { WanMonitorEngine.fetchPublicWanInfo(WanTelemetry()) }
+                        val gwJob = async {
+                            if (!snap.transportType.equals("CELLULAR", ignoreCase = true) && snap.gatewayIp.isNotBlank()) {
+                                DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
+                            } else null
+                        }
+                        wanJob.await() to gwJob.await()
+                    }
+                    if (epoch != repo.currentProfileEpoch()) return@launch
+                    repo.reconcileActiveProfileWithHardwareAndWan(gwSig, freshWan, snap, expectedEpoch = epoch)
+                    val (ok, note) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
+                    if (epoch != repo.currentProfileEpoch()) return@launch
+                    repo.updateWanTelemetry(
+                        repo.wanTelemetry.value.copy(dnsIntegrityOk = ok, dnsIntegrityNote = note),
+                        expectedEpoch = epoch
+                    )
+                    if (!ok && epoch == repo.currentProfileEpoch()) {
+                        repo.addAlert(
+                            severity = AlertSeverity.HIGH,
+                            category = AlertCategory.DNS_TUNNEL,
+                            title = "Cảnh báo bất thường DNS / DNS Hijack",
+                            detail = note,
+                            expectedEpoch = epoch
+                        )
+                    }
+                }
+                refreshNetworkJobRef.getAndSet(freshJob)?.cancel()
+            }
             postToast("Đã tạo Profile mới sạch trắng: ${created.name}")
         }
     }
@@ -454,7 +513,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val snap = withContext(Dispatchers.IO) {
                         LocalNetworkInfoProvider.readSnapshot(getApplication())
                     }
-                    handleProfileTransition(snap)
+                    handleProfileTransition(snap, cancelRefreshJob = true)
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true)
                 }
                 postToast("Đã xóa Profile Mạng khỏi bộ nhớ")
@@ -467,7 +526,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val bound = repo.bindCurrentNetworkToProfile(profileId)
             if (bound != null) {
                 val snap = repo.localNetwork.value
-                handleProfileTransition(snap)
+                handleProfileTransition(snap, cancelRefreshJob = true)
                 initDefaultSlaTargets(snap, forceReplaceDefaults = true)
                 postToast("Đã gắn mạng hiện tại vào Profile '${bound.name}'")
             } else {
@@ -498,7 +557,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val snap = withContext(Dispatchers.IO) {
                 LocalNetworkInfoProvider.readSnapshot(getApplication())
             }
-            handleProfileTransition(snap)
+            handleProfileTransition(snap, cancelRefreshJob = true)
             repo.updateLocalNetwork(snap)
             initDefaultSlaTargets(snap, forceReplaceDefaults = true)
             scanWifiSpectrum()
@@ -574,7 +633,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         severity = AlertSeverity.HIGH,
                         category = AlertCategory.VULNERABILITY,
                         title = "Wi-Fi hiện tại dùng bảo mật yếu (${currentInsecure.securitySummary})",
-                        detail = "SSID ${currentInsecure.ssid} (${currentInsecure.bssid}) — nên nâng cấp lên WPA2-AES hoặc WPA3 và tắt WPS."
+                        detail = "SSID ${currentInsecure.ssid} (${currentInsecure.bssid}) — nên nâng cấp lên WPA2-AES hoặc WPA3 và tắt WPS.",
+                        expectedEpoch = epoch
                     )
                 }
             } finally {
@@ -1212,7 +1272,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val wanSwitched = repo.reconcileActiveProfileWithHardwareAndWan(gwSigQuick, updatedWan, snap, expectedEpoch = epoch)
                 if (wanSwitched) {
                     handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
-                    repo.updateWanTelemetry(updatedWan)
                     epoch = repo.currentProfileEpoch()
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true)
                     if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
@@ -1229,7 +1288,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         severity = AlertSeverity.HIGH,
                         category = AlertCategory.DNS_TUNNEL,
                         title = "Bất thường hệ thống tên miền (DNS)",
-                        detail = dnsNote
+                        detail = dnsNote,
+                        expectedEpoch = epoch
                     )
                 }
 
@@ -1619,7 +1679,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         BackgroundWatchdogService.postAlertNotification(
                             getApplication(),
                             "Cảnh báo Mạng: ${finalReport.headline}",
-                            finalReport.foundIssues.firstOrNull()?.howToFix ?: finalReport.plainSummary
+                            finalReport.foundIssues.firstOrNull()?.howToFix ?: finalReport.plainSummary,
+                            notifId = BackgroundWatchdogService.NOTIF_AUTOPILOT_ALERT,
+                            expectedEpoch = epoch
                         )
                     }
                     _autopilotProgress.value = 1f
@@ -1695,7 +1757,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val wanSwitched = repo.reconcileActiveProfileWithWan(updatedWan, snap, expectedEpoch = epoch)
                 if (wanSwitched) {
                     handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
-                    repo.updateWanTelemetry(updatedWan)
                     epoch = repo.currentProfileEpoch()
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true)
                     if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
@@ -1894,7 +1955,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             BackgroundWatchdogService.postAlertNotification(
                                 getApplication(),
                                 "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
-                                verdict.immediateAction
+                                verdict.immediateAction,
+                                notifId = BackgroundWatchdogService.NOTIF_AI_GUARDIAN,
+                                expectedEpoch = epoch
                             )
                         }
                         _fullSweepStatus.value = "Hoàn tất 360° + AI Guardian (${aiRes.latencyMs}ms) • ${verdict.severity.labelVi}"
@@ -2072,8 +2135,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val profName = repo.activeProfile()?.name ?: NetworkContextManager.describeNetworkLabel(snap)
                 postToast("Đã chuyển Profile mạng: $profName — tách riêng dữ liệu mạng cũ")
                 scanWifiSpectrum()
-            } else if (snap.gatewayIp.isNotBlank() && !snap.transportType.equals("CELLULAR", ignoreCase = true) && _browserUrl.value == "http://192.168.1.1") {
-                _browserUrl.value = "http://${snap.gatewayIp}"
+            } else {
+                if (snap.gatewayIp.isNotBlank() && !snap.transportType.equals("CELLULAR", ignoreCase = true) && _browserUrl.value == "http://192.168.1.1") {
+                    _browserUrl.value = "http://${snap.gatewayIp}"
+                }
+                if (repo.wifiScan.value.accessPoints.isEmpty()) {
+                    scanWifiSpectrum()
+                }
             }
             initDefaultSlaTargets(snap, forceReplaceDefaults = switched)
             var epoch = repo.currentProfileEpoch()
@@ -2091,7 +2159,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val hwWanSwitched = repo.reconcileActiveProfileWithHardwareAndWan(gwSig, updatedWan, snap, expectedEpoch = epoch)
                 if (hwWanSwitched) {
                     handleProfileTransition(snap)
-                    repo.updateWanTelemetry(updatedWan)
                     epoch = repo.currentProfileEpoch()
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true)
                     val profName = repo.activeProfile()?.name ?: NetworkContextManager.describeNetworkLabel(snap)
@@ -2290,7 +2357,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deepScanDevicePorts(ip: String, profile: PortVulnerabilityScanner.ScanProfile) {
         if (_isScanningPorts.value) return
-        viewModelScope.launch {
+        portScanJob?.cancel()
+        portScanJob = viewModelScope.launch {
             _isScanningPorts.value = true
             _portScanProgress.value = 0f
             val epoch = repo.currentProfileEpoch()
@@ -2535,7 +2603,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- WAN & Security Audit ---
     fun runWanSpeedTest() {
         if (_speedTestBusy.value) return
-        viewModelScope.launch {
+        speedTestJob?.cancel()
+        speedTestJob = viewModelScope.launch {
             _speedTestBusy.value = true
             val epoch = repo.currentProfileEpoch()
             try {
@@ -2741,7 +2810,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val ports = PortVulnerabilityScanner.scanHost(ip, prof.ports, timeoutMs = 320, grabBanner = true)
                 if (ports.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
                     val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(ports)
-                    repo.updateSingleDevice(ip) { dev ->
+                    repo.updateSingleDevice(ip, expectedEpoch = epoch) { dev ->
                         val merged = (dev.openPorts + ports).distinctBy { it.port }.sortedBy { it.port }
                         dev.copy(openPorts = merged, riskLevel = if (risk.weight > dev.riskLevel.weight) risk else dev.riskLevel, riskReasons = (dev.riskReasons + reasons).distinct())
                     }
@@ -2925,7 +2994,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val portList = PortVulnerabilityScanner.parsePortRangeSpec(spec, maxPorts = 2048)
                 val open = PortVulnerabilityScanner.scanHost(ip, portList, timeoutMs = 220, grabBanner = true)
                 if (epoch == repo.currentProfileEpoch() && open.isNotEmpty()) {
-                    repo.updateSingleDevice(ip) { d ->
+                    repo.updateSingleDevice(ip, expectedEpoch = epoch) { d ->
                         val merged = (d.openPorts + open).distinctBy { it.port }.sortedBy { it.port }
                         val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(merged)
                         d.copy(openPorts = merged, riskLevel = if (risk.weight > d.riskLevel.weight) risk else d.riskLevel, riskReasons = (d.riskReasons + reasons).distinct())
@@ -3068,7 +3137,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // Fuse SNMP-harvested real MACs back into existing LAN devices where Android hid the MAC!
                     if (report.snmpHarvestedMacs.isNotEmpty()) {
                         report.snmpHarvestedMacs.forEach { (ip, mac) ->
-                            repo.updateSingleDevice(ip) { d ->
+                            repo.updateSingleDevice(ip, expectedEpoch = epoch) { d ->
                                 if (d.mac.isBlank()) d.copy(mac = mac) else d
                             }
                         }
@@ -3080,7 +3149,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             category = AlertCategory.VULNERABILITY,
                             title = f.title,
                             detail = "${f.targetIp}:${f.port} — ${f.wireProof}",
-                            sourceIp = f.targetIp
+                            sourceIp = f.targetIp,
+                            expectedEpoch = epoch
                         )
                     }
                     repo.updateDeepAuditReport(report, expectedEpoch = epoch)
@@ -3139,11 +3209,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _toolBusy.value = true
             _customPortScanOutput.value = "Đang quét cổng '$portSpec' trên $clean..."
+            val epoch = repo.currentProfileEpoch()
             try {
                 val ports = PortVulnerabilityScanner.parsePortRangeSpec(portSpec, maxPorts = 4096)
                 val t0 = System.currentTimeMillis()
                 val found = PortVulnerabilityScanner.scanHost(clean, ports, timeoutMs = 220, grabBanner = true)
                 val ms = System.currentTimeMillis() - t0
+                if (epoch != repo.currentProfileEpoch()) return@launch
                 _customPortScanOutput.value = buildString {
                     appendLine("=== CUSTOM PORT SCAN: $clean (${ports.size} cổng trong ${ms}ms) ===")
                     if (found.isEmpty()) {
@@ -3157,7 +3229,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.trim()
                 if (found.isNotEmpty()) {
-                    repo.updateSingleDevice(clean) { d ->
+                    repo.updateSingleDevice(clean, expectedEpoch = epoch) { d ->
                         val merged = (d.openPorts + found).distinctBy { it.port }.sortedBy { it.port }
                         val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(merged)
                         d.copy(

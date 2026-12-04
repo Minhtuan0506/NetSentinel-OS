@@ -53,6 +53,9 @@ class NetSentinelVpnService : VpnService() {
     private val firewallEngine = FirewallDlpEngine()
 
     @Volatile
+    private var activeProfileEpoch: Long = -1L
+
+    @Volatile
     private var pcapWriter: PcapWriter? = null
 
     private val secBytesIn = AtomicLong(0)
@@ -142,6 +145,7 @@ class NetSentinelVpnService : VpnService() {
         secBytesIn.set(0L)
         secBytesOut.set(0L)
         secPackets.set(0)
+        activeProfileEpoch = runCatching { SentinelApplication.instance.repository.currentProfileEpoch() }.getOrDefault(-1L)
         // Drop NAT sessions bound to the outgoing physical network so connections recover cleanly on new Wi-Fi/Cellular
         val udpSnapshot = udpSessions.entries.toList()
         for ((k, s) in udpSnapshot) {
@@ -153,6 +157,38 @@ class NetSentinelVpnService : VpnService() {
         for ((k, s) in tcpSnapshot) {
             closeTcpSession(k, s, sendRst = true)
         }
+    }
+
+    /**
+     * Synchronously detects any Network Profile switch/creation/reset BEFORE emitting packets, DLP stats, or alerts,
+     * eliminating the async Intent race window where old-profile DLP/alerts could leak into the new profile.
+     */
+    private fun syncEpochWithRepository(repo: com.lanwan.sentinel.data.SentinelRepository): Long {
+        val current = repo.currentProfileEpoch()
+        if (activeProfileEpoch != current) {
+            synchronized(this) {
+                val rechecked = repo.currentProfileEpoch()
+                if (activeProfileEpoch != rechecked) {
+                    firewallEngine.reset()
+                    secBytesIn.set(0L)
+                    secBytesOut.set(0L)
+                    secPackets.set(0)
+                    val udpSnapshot = udpSessions.entries.toList()
+                    for ((k, s) in udpSnapshot) {
+                        if (udpSessions.remove(k, s)) {
+                            runCatching { s.socket.close() }
+                        }
+                    }
+                    val tcpSnapshot = tcpSessions.entries.toList()
+                    for ((k, s) in tcpSnapshot) {
+                        closeTcpSession(k, s, sendRst = true)
+                    }
+                    activeProfileEpoch = rechecked
+                }
+                return rechecked
+            }
+        }
+        return current
     }
 
     private fun submitIoTask(task: Runnable): Boolean {
@@ -222,6 +258,7 @@ class NetSentinelVpnService : VpnService() {
                 SynchronousQueue()
             )
             firewallEngine.reset()
+            activeProfileEpoch = repo.currentProfileEpoch()
             repo.setVpnRunning(true)
 
             submitIoTask { tunReadLoop() }
@@ -296,6 +333,7 @@ class NetSentinelVpnService : VpnService() {
     private fun handleOutboundUdp(raw: ByteArray, ip: PacketCodec.Ipv4Packet) {
         val udp = PacketCodec.parseUdp(raw, ip) ?: return
         val repo = SentinelApplication.instance.repository
+        val epoch = syncEpochWithRepository(repo)
         val verdict = DpiInspector.inspect(
             ipProto = PacketCodec.PROTO_UDP,
             srcIp = ip.srcIp,
@@ -317,7 +355,8 @@ class NetSentinelVpnService : VpnService() {
                 title = "Phát hiện lưu lượng UDP bất thường",
                 detail = "${verdict.threatReason} (${ip.srcIp}:${udp.srcPort} -> $actualDstIp:${udp.dstPort})",
                 sourceIp = ip.srcIp,
-                targetIp = actualDstIp
+                targetIp = actualDstIp,
+                expectedEpoch = epoch
             )
         }
 
@@ -346,7 +385,8 @@ class NetSentinelVpnService : VpnService() {
                 threatReason = if (ruleMatch.blocked) ruleMatch.reason else verdict.threatReason,
                 sourceEngine = "VPN-DPI",
                 hexPreview = PacketCodec.formatHexDump(raw, 0, ip.totalLength, 64)
-            )
+            ),
+            expectedEpoch = epoch
         )
 
         if (ruleMatch.blocked) {
@@ -357,7 +397,8 @@ class NetSentinelVpnService : VpnService() {
                 title = "Đã chặn gói UDP/DNS theo luật tường lửa",
                 detail = "${ruleMatch.reason} (${verdict.hostOrSni.ifBlank { "$actualDstIp:${udp.dstPort}" }})",
                 sourceIp = ip.srcIp,
-                targetIp = actualDstIp
+                targetIp = actualDstIp,
+                expectedEpoch = epoch
             )
             // If blocked DNS query, immediately reply NXDOMAIN so client does not stall
             if (udp.dstPort == 53 && udp.payloadLength >= 12) {
@@ -392,7 +433,8 @@ class NetSentinelVpnService : VpnService() {
                 title = "Cảnh báo rò rỉ dữ liệu ra ngoài (DLP)",
                 detail = dlp.reason,
                 sourceIp = ip.srcIp,
-                targetIp = dlp.ip
+                targetIp = dlp.ip,
+                expectedEpoch = epoch
             )
         }
 
@@ -470,7 +512,8 @@ class NetSentinelVpnService : VpnService() {
                                 hostOrSni = dns.qName,
                                 l7Summary = "DNS Reply ${dns.qName} -> ${dns.answerIps.joinToString()}",
                                 sourceEngine = "VPN-DPI"
-                            )
+                            ),
+                            expectedEpoch = activeProfileEpoch
                         )
                     }
                 }
@@ -498,6 +541,7 @@ class NetSentinelVpnService : VpnService() {
     private fun handleOutboundTcp(raw: ByteArray, ip: PacketCodec.Ipv4Packet) {
         val tcp = PacketCodec.parseTcp(raw, ip) ?: return
         val repo = SentinelApplication.instance.repository
+        val epoch = syncEpochWithRepository(repo)
         val key = FlowKey(ip.srcIp, tcp.srcPort, ip.dstIp, tcp.dstPort)
 
         if (tcp.isRst) {
@@ -514,7 +558,8 @@ class NetSentinelVpnService : VpnService() {
                     title = "Phát hiện quét cổng TCP hàng loạt (Port Scan)",
                     detail = "Nguồn ${ip.srcIp} mở kết nối tới >= 15 cổng khác nhau trong 5 giây (đích gần nhất ${ip.dstIp}:${tcp.dstPort})",
                     sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp
+                    targetIp = ip.dstIp,
+                    expectedEpoch = epoch
                 )
             }
 
@@ -543,7 +588,8 @@ class NetSentinelVpnService : VpnService() {
                         threatReason = ruleMatch.reason,
                         sourceEngine = "VPN-DPI",
                         hexPreview = PacketCodec.formatHexDump(raw, 0, ip.totalLength, 64)
-                    )
+                    ),
+                    expectedEpoch = epoch
                 )
                 repo.addAlert(
                     severity = AlertSeverity.WARNING,
@@ -551,7 +597,8 @@ class NetSentinelVpnService : VpnService() {
                     title = "Đã chặn kết nối TCP theo tường lửa",
                     detail = "${ruleMatch.reason} (${ip.dstIp}:${tcp.dstPort})",
                     sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp
+                    targetIp = ip.dstIp,
+                    expectedEpoch = epoch
                 )
                 sendTcpRst(ip.dstIpBytes, tcp.dstPort, ip.srcIpBytes, tcp.srcPort, 0L, (tcp.seqNum + 1) and 0xFFFFFFFFL)
                 return
@@ -564,7 +611,8 @@ class NetSentinelVpnService : VpnService() {
                     title = "Kết nối tới cổng nguy hiểm / nghi C2",
                     detail = "${preVerdict.threatReason} (${ip.srcIp}:${tcp.srcPort} -> ${ip.dstIp}:${tcp.dstPort})",
                     sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp
+                    targetIp = ip.dstIp,
+                    expectedEpoch = epoch
                 )
             }
 
@@ -656,7 +704,8 @@ class NetSentinelVpnService : VpnService() {
                         threatReason = if (ruleMatch.blocked) ruleMatch.reason else verdict.threatReason,
                         sourceEngine = "VPN-DPI",
                         hexPreview = PacketCodec.formatHexDump(payload, 0, payload.size, 96)
-                    )
+                    ),
+                    expectedEpoch = epoch
                 )
             }
 
@@ -667,7 +716,8 @@ class NetSentinelVpnService : VpnService() {
                     title = "Cảnh báo DPI gói tin TCP/L7",
                     detail = "${verdict.threatReason} (${hostToCheck.ifBlank { ip.dstIp }}:${tcp.dstPort})",
                     sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp
+                    targetIp = ip.dstIp,
+                    expectedEpoch = epoch
                 )
             }
 
@@ -679,7 +729,8 @@ class NetSentinelVpnService : VpnService() {
                     title = "Chặn tên miền / SNI qua DPI Firewall",
                     detail = "${ruleMatch.reason} (SNI/Host: $hostToCheck)",
                     sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp
+                    targetIp = ip.dstIp,
+                    expectedEpoch = epoch
                 )
                 closeTcpSession(key, sendRst = true)
                 return
@@ -699,7 +750,8 @@ class NetSentinelVpnService : VpnService() {
                     title = "Cảnh báo tuồn dữ liệu ra WAN (DLP)",
                     detail = dlp.reason,
                     sourceIp = ip.srcIp,
-                    targetIp = dlp.ip
+                    targetIp = dlp.ip,
+                    expectedEpoch = epoch
                 )
             }
 
@@ -930,6 +982,7 @@ class NetSentinelVpnService : VpnService() {
         summary: String
     ) {
         val repo = SentinelApplication.instance.repository
+        val epoch = syncEpochWithRepository(repo)
         repo.recordPacket(
             PacketRecord(
                 id = repo.nextPacketId(),
@@ -944,7 +997,8 @@ class NetSentinelVpnService : VpnService() {
                 l7Summary = summary,
                 sourceEngine = "VPN-DPI",
                 hexPreview = PacketCodec.formatHexDump(raw, 0, ip.totalLength, 48)
-            )
+            ),
+            expectedEpoch = epoch
         )
     }
 
@@ -967,12 +1021,13 @@ class NetSentinelVpnService : VpnService() {
             } catch (_: InterruptedException) {
                 break
             }
+            val epoch = syncEpochWithRepository(repo)
             val rx = secBytesIn.getAndSet(0)
             val tx = secBytesOut.getAndSet(0)
             val pps = secPackets.getAndSet(0)
-            repo.appendTrafficSample(TrafficSample(System.currentTimeMillis(), rx, tx, pps))
-            repo.updateDlpStats(firewallEngine.snapshotDlpStats())
-            if (++ticks % 5 == 0) {
+            repo.appendTrafficSample(TrafficSample(System.currentTimeMillis(), rx, tx, pps), expectedEpoch = epoch)
+            repo.updateDlpStats(firewallEngine.snapshotDlpStats(), expectedEpoch = epoch)
+            if (++ticks % 5 == 0 && epoch == repo.currentProfileEpoch()) {
                 repo.recomputeCorrelation()
             }
 

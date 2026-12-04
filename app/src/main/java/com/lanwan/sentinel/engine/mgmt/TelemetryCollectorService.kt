@@ -175,6 +175,7 @@ class TelemetryCollectorService : Service() {
             while (running.get() && !sock.isClosed) {
                 val dp = DatagramPacket(buf, buf.size)
                 sock.receive(dp)
+                val epoch = repo.currentProfileEpoch()
                 val senderIp = dp.address.hostAddress.orEmpty()
                 val text = String(dp.data, 0, dp.length, Charsets.UTF_8)
                 val parsed = TelemetryParsers.parseSyslog(text)
@@ -199,7 +200,8 @@ class TelemetryCollectorService : Service() {
                         },
                         threatReason = parsed.alertHint,
                         sourceEngine = "SYSLOG"
-                    )
+                    ),
+                    expectedEpoch = epoch
                 )
 
                 if (parsed.isSecurityAlert) {
@@ -208,7 +210,8 @@ class TelemetryCollectorService : Service() {
                         category = AlertCategory.SYSLOG_SECURITY,
                         title = parsed.alertHint,
                         detail = "Nguồn $senderIp: ${parsed.message.take(220)}",
-                        sourceIp = senderIp
+                        sourceIp = senderIp,
+                        expectedEpoch = epoch
                     )
                 }
                 repo.setCollectorRunning(true, "Syslog:$SYSLOG_PORT ($count) • NetFlow:$NETFLOW_PORT (${netflowCount.get()})")
@@ -237,6 +240,7 @@ class TelemetryCollectorService : Service() {
             while (running.get() && !sock.isClosed) {
                 val dp = DatagramPacket(buf, buf.size)
                 sock.receive(dp)
+                val epoch = repo.currentProfileEpoch()
                 val records = TelemetryParsers.parseNetFlowV5(dp.data, dp.length)
                 for (flow in records) {
                     val count = netflowCount.incrementAndGet()
@@ -263,7 +267,8 @@ class TelemetryCollectorService : Service() {
                             risk = if (highExfil) RiskLevel.HIGH else RiskLevel.SAFE,
                             threatReason = if (highExfil) "Lưu lượng LAN->WAN lớn qua NetFlow (${flow.bytes / 1024 / 1024} MB)" else "",
                             sourceEngine = "NETFLOW-v5"
-                        )
+                        ),
+                        expectedEpoch = epoch
                     )
                     if (highExfil) {
                         repo.addAlert(
@@ -272,7 +277,8 @@ class TelemetryCollectorService : Service() {
                             title = "NetFlow phát hiện đẩy dữ liệu lớn ra WAN",
                             detail = "${flow.srcIp}:${flow.srcPort} -> ${flow.dstIp}:${flow.dstPort} (${flow.bytes / 1024 / 1024} MB)",
                             sourceIp = flow.srcIp,
-                            targetIp = flow.dstIp
+                            targetIp = flow.dstIp,
+                            expectedEpoch = epoch
                         )
                     }
                     if (count % 5L == 0L) {

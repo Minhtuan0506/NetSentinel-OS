@@ -53,13 +53,13 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["serverVersion"], "2.5.1")
+        self.assertEqual(body["serverVersion"], "2.5.2")
         self.assertFalse(body["apkAvailable"])
 
         m = self.client.get("/api/v1/sentinel/update.json")
         self.assertEqual(m.status_code, 200)
         mj = m.json()
-        self.assertEqual(mj["versionCode"], 19)
+        self.assertEqual(mj["versionCode"], 20)
         self.assertEqual(mj["apkUrl"], "https://soc.example.test/downloads/NetSentinelOS.apk")
 
     def test_02_apk_sha256_cache_and_invalidation(self):

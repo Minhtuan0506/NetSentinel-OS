@@ -27,6 +27,7 @@ import com.lanwan.sentinel.model.AlertSeverity
 import com.lanwan.sentinel.model.PacketAction
 import com.lanwan.sentinel.model.PacketProtocol
 import com.lanwan.sentinel.model.RiskLevel
+import com.lanwan.sentinel.model.WanTelemetry
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -97,10 +98,45 @@ class BackgroundWatchdogService : Service() {
                 try {
                     val snap = LocalNetworkInfoProvider.readSnapshot(applicationContext)
                     val switched = repo.updateLocalNetwork(snap)
-                    if (switched) notifyVpnResetIfRunning(repo)
-                    val epoch = repo.currentProfileEpoch()
+                    if (switched) {
+                        cancelAllAlertNotifications(this@BackgroundWatchdogService)
+                        notifyVpnResetIfRunning(repo)
+                    }
+                    var epoch = repo.currentProfileEpoch()
 
-                    // Check WAN reachability
+                    // Silently probe physical router/modem hardware signature + WAN IP FIRST on switch or every 5 ticks (~5m)
+                    // so silent router swaps (same 192.168.1.1, GPS OFF) switch profiles and clear old alerts BEFORE any checks run!
+                    var hwSwitched = false
+                    if (snap.isConnected && (switched || tick % 5 == 0)) {
+                        val freshWan = WanMonitorEngine.fetchPublicWanInfo(WanTelemetry())
+                        val gwSig = if (!snap.transportType.equals("CELLULAR", ignoreCase = true) && snap.gatewayIp.isNotBlank()) {
+                            DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
+                        } else null
+                        if (epoch == repo.currentProfileEpoch()) {
+                            hwSwitched = repo.reconcileActiveProfileWithHardwareAndWan(
+                                gatewaySig = gwSig,
+                                wan = freshWan,
+                                snapshot = snap,
+                                expectedEpoch = epoch
+                            )
+                            if (hwSwitched) {
+                                cancelAllAlertNotifications(this@BackgroundWatchdogService)
+                                notifyVpnResetIfRunning(repo)
+                                epoch = repo.currentProfileEpoch()
+                            }
+                            if (gwSig != null && 23 in gwSig.openMgmtPorts && epoch == repo.currentProfileEpoch()) {
+                                postAlertNotification(
+                                    this@BackgroundWatchdogService,
+                                    "Cảnh báo bảo mật Router (${gwSig.friendlyRouterLabel.ifBlank { snap.gatewayIp }})",
+                                    "Phát hiện cục phát đang mở cổng Telnet 23 không mã hóa.",
+                                    NOTIF_ROUTER_TELNET,
+                                    expectedEpoch = epoch
+                                )
+                            }
+                        }
+                    }
+
+                    // Check WAN reachability strictly under the settled active profile epoch
                     val wanRtt = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1)
                     if (wanRtt < 0 && snap.isConnected && epoch == repo.currentProfileEpoch()) {
                         repo.addAlert(
@@ -115,38 +151,15 @@ class BackgroundWatchdogService : Service() {
                             this@BackgroundWatchdogService,
                             "Cảnh báo Mất kết nối WAN!",
                             "Gateway ${snap.gatewayIp} không thể truy cập Internet (1.1.1.1 timeout).",
-                            NOTIF_WAN_OUTAGE
+                            NOTIF_WAN_OUTAGE,
+                            expectedEpoch = epoch
                         )
                     }
 
-                    // Immediately refresh Wi-Fi RF on network switch, or every 2 ticks (~2 minutes)
-                    if (switched || tick % 2 == 0) {
+                    // Immediately refresh Wi-Fi RF on network/profile switch, or every 2 ticks (~2 minutes)
+                    if (switched || hwSwitched || tick % 2 == 0) {
                         val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(applicationContext, snap.wifiBssid)
                         repo.updateWifiScan(wifi, expectedEpoch = epoch)
-                    }
-                    // Silently probe physical router/modem hardware signature on switch or every 5 ticks (~5m)
-                    // so silent router swaps (same 192.168.1.1, GPS OFF) switch profiles and alert 24/7!
-                    if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true) &&
-                        snap.gatewayIp.isNotBlank() && (switched || tick % 5 == 0)
-                    ) {
-                        val gwSig = DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
-                        if (epoch == repo.currentProfileEpoch()) {
-                            val hwSwitched = repo.reconcileActiveProfileWithHardwareAndWan(
-                                gatewaySig = gwSig,
-                                wan = repo.wanTelemetry.value,
-                                snapshot = snap,
-                                expectedEpoch = epoch
-                            )
-                            if (hwSwitched) notifyVpnResetIfRunning(repo)
-                            if (23 in gwSig.openMgmtPorts) {
-                                postAlertNotification(
-                                    this@BackgroundWatchdogService,
-                                    "Cảnh báo bảo mật Router (${gwSig.friendlyRouterLabel.ifBlank { snap.gatewayIp }})",
-                                    "Phát hiện cục phát đang mở cổng Telnet 23 không mã hóa.",
-                                    NOTIF_ROUTER_TELNET
-                                )
-                            }
-                        }
                     }
                     if (epoch == repo.currentProfileEpoch()) {
                         // Recompute cross-layer correlation report
@@ -156,7 +169,8 @@ class BackgroundWatchdogService : Service() {
                                 this@BackgroundWatchdogService,
                                 "KHẨN CẤP: Phát hiện Evil Twin Wi-Fi!",
                                 "Có ${corr.evilTwinCount} AP giả mạo SSID '${snap.wifiSsid}' hạ cấp bảo mật trong vùng phủ sóng.",
-                                NOTIF_EVIL_TWIN
+                                NOTIF_EVIL_TWIN,
+                                expectedEpoch = epoch
                             )
                         }
 
@@ -258,7 +272,8 @@ class BackgroundWatchdogService : Service() {
                                         this@BackgroundWatchdogService,
                                         "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
                                         verdict.immediateAction,
-                                        NOTIF_AI_GUARDIAN
+                                        NOTIF_AI_GUARDIAN,
+                                        expectedEpoch = epoch
                                     )
                                 }
                             }
@@ -298,10 +313,6 @@ class BackgroundWatchdogService : Service() {
         }
     }
 
-    private fun postSystemAlertNotification(title: String, body: String) {
-        postAlertNotification(this, title, body, alertNotifId.getAndIncrement())
-    }
-
     private fun buildForegroundNotification(text: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
@@ -335,19 +346,54 @@ class BackgroundWatchdogService : Service() {
         const val ACTION_START = "com.lanwan.sentinel.WATCHDOG_START"
         const val ACTION_STOP = "com.lanwan.sentinel.WATCHDOG_STOP"
         private const val NOTIFICATION_ID = 4103
-        private const val NOTIF_WAN_OUTAGE = 5201
-        private const val NOTIF_ROUTER_TELNET = 5202
-        private const val NOTIF_EVIL_TWIN = 5203
-        private const val NOTIF_AI_GUARDIAN = 5204
+        const val NOTIF_TAG_PROFILE_ALERT = "NETSENTINEL_PROFILE_ALERT"
+        const val NOTIF_WAN_OUTAGE = 5201
+        const val NOTIF_ROUTER_TELNET = 5202
+        const val NOTIF_EVIL_TWIN = 5203
+        const val NOTIF_AI_GUARDIAN = 5204
+        const val NOTIF_AUTOPILOT_ALERT = 5205
         private val sharedNotifSeq = AtomicInteger(5600)
+
+        /**
+         * Clears ALL profile-scoped alert notifications from the Android notification bar
+         * whenever the user switches to a new network or creates/resets a Network Profile,
+         * while leaving persistent Foreground Service notifications (4101/4102/4103) untouched.
+         */
+        fun cancelAllAlertNotifications(context: Context) {
+            runCatching {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                for (id in listOf(NOTIF_WAN_OUTAGE, NOTIF_ROUTER_TELNET, NOTIF_EVIL_TWIN, NOTIF_AI_GUARDIAN, NOTIF_AUTOPILOT_ALERT)) {
+                    nm.cancel(NOTIF_TAG_PROFILE_ALERT, id)
+                    nm.cancel(id)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    nm.activeNotifications?.forEach { sbn ->
+                        val isAlertChannel = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            sbn.notification?.channelId == SentinelApplication.CHANNEL_ALERTS
+                        if (sbn.tag == NOTIF_TAG_PROFILE_ALERT || isAlertChannel) {
+                            if (sbn.tag != null) nm.cancel(sbn.tag, sbn.id) else nm.cancel(sbn.id)
+                        }
+                    }
+                }
+            }
+        }
 
         fun postAlertNotification(
             context: Context,
             title: String,
             body: String,
-            notifId: Int = sharedNotifSeq.getAndIncrement()
+            notifId: Int = sharedNotifSeq.getAndIncrement(),
+            expectedEpoch: Long? = null
         ) {
             runCatching {
+                val repo = runCatching { SentinelApplication.instance.repository }.getOrNull()
+                if (expectedEpoch != null && repo != null && expectedEpoch != repo.currentProfileEpoch()) {
+                    return
+                }
+                val profName = repo?.activeProfile()?.name.orEmpty().trim()
+                val scopedTitle = if (profName.isNotBlank() && !title.contains(profName, ignoreCase = true)) {
+                    "[$profName] $title"
+                } else title
                 val nm = context.getSystemService(NotificationManager::class.java) ?: return
                 val openIntent = PendingIntent.getActivity(
                     context,
@@ -357,14 +403,14 @@ class BackgroundWatchdogService : Service() {
                 )
                 val notif = NotificationCompat.Builder(context, SentinelApplication.CHANNEL_ALERTS)
                     .setSmallIcon(android.R.drawable.stat_sys_warning)
-                    .setContentTitle(title)
+                    .setContentTitle(scopedTitle)
                     .setContentText(body)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setAutoCancel(true)
                     .setContentIntent(openIntent)
                     .build()
-                nm.notify(notifId, notif)
+                nm.notify(NOTIF_TAG_PROFILE_ALERT, notifId, notif)
             }
         }
     }
