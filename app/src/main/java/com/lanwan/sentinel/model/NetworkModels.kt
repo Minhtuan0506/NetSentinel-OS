@@ -52,7 +52,8 @@ data class DeviceCredentials(
     val onvifPort: Int = 80,
     val onvifUser: String = "admin",
     val onvifPassword: String = "",
-    val webAdminUrl: String = ""
+    val webAdminUrl: String = "",
+    val networkProfileId: String = ""
 )
 
 @Serializable

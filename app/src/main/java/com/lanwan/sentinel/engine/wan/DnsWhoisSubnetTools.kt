@@ -86,9 +86,11 @@ object DnsWhoisSubnetTools {
         out.write(0x00); out.write(0x00) // NSCOUNT = 0
         out.write(0x00); out.write(0x00) // ARCOUNT = 0
 
-        val labels = domain.trim().removeSuffix(".").split(".")
+        val labels = domain.trim().removeSuffix(".").split(".").filter { it.isNotEmpty() }
+        require(labels.isNotEmpty()) { "Tên miền DNS không hợp lệ" }
         for (lbl in labels) {
             val bytes = lbl.toByteArray(Charsets.US_ASCII)
+            require(bytes.size in 1..63) { "Nhãn tên miền DNS vượt quá 63 byte: '$lbl'" }
             out.write(bytes.size and 0xFF)
             out.write(bytes)
         }
@@ -169,11 +171,26 @@ object DnsWhoisSubnetTools {
                 1 -> if (rdLen == 4) PacketCodec.formatIpv4(data.copyOfRange(pos, pos + 4)) else ""
                 28 -> if (rdLen == 16) InetAddress.getByAddress(data.copyOfRange(pos, pos + 16)).hostAddress.orEmpty() else ""
                 2, 5, 12 -> DpiInspector.readDnsName(data, pos)?.first.orEmpty()
-                15 -> {
+                6 -> {
+                    val mname = DpiInspector.readDnsName(data, pos)
+                    val rname = mname?.let { DpiInspector.readDnsName(data, it.second) }
+                    if (mname != null && rname != null && rname.second + 20 <= pos + rdLen) {
+                        val p = rname.second
+                        val serial = PacketCodec.readU32(data, p)
+                        val refresh = PacketCodec.readU32(data, p + 4)
+                        val retry = PacketCodec.readU32(data, p + 8)
+                        val expire = PacketCodec.readU32(data, p + 12)
+                        val minTtl = PacketCodec.readU32(data, p + 16)
+                        "${mname.first} ${rname.first} (serial=$serial refresh=$refresh retry=$retry expire=$expire min=$minTtl)"
+                    } else {
+                        "${mname?.first.orEmpty()} ${rname?.first.orEmpty()}".trim()
+                    }
+                }
+                15 -> if (rdLen >= 2) {
                     val pref = PacketCodec.readU16(data, pos)
                     val exch = DpiInspector.readDnsName(data, pos + 2)?.first.orEmpty()
                     "$pref $exch"
-                }
+                } else ""
                 16 -> {
                     val sb = StringBuilder()
                     var p = pos
@@ -188,6 +205,13 @@ object DnsWhoisSubnetTools {
                     }
                     sb.toString()
                 }
+                33 -> if (rdLen >= 6) {
+                    val prio = PacketCodec.readU16(data, pos)
+                    val weight = PacketCodec.readU16(data, pos + 2)
+                    val port = PacketCodec.readU16(data, pos + 4)
+                    val target = DpiInspector.readDnsName(data, pos + 6)?.first.orEmpty()
+                    "$prio $weight $port $target"
+                } else ""
                 else -> data.copyOfRange(pos, pos + rdLen).joinToString(" ") { "%02X".format(it) }.take(80)
             }
             answers += DnsAnswerRecord(namePair.first, DpiInspector.dnsTypeName(rType), ttl, value)
@@ -211,13 +235,31 @@ object DnsWhoisSubnetTools {
         }
     }
 
+    private const val MAX_WHOIS_BYTES = 128 * 1024
+
     private fun queryWhoisServer(server: String, query: String): String {
+        val safeQuery = query.replace(Regex("[\\r\\n]+"), "").trim()
+        require(safeQuery.isNotEmpty() && safeQuery.length <= 253) { "Truy vấn WHOIS không hợp lệ" }
         Socket().use { s ->
             s.connect(InetSocketAddress(server, 43), 5000)
             s.soTimeout = 6000
-            s.getOutputStream().write("$query\r\n".toByteArray(Charsets.US_ASCII))
+            s.getOutputStream().write("$safeQuery\r\n".toByteArray(Charsets.US_ASCII))
             s.getOutputStream().flush()
-            return s.getInputStream().bufferedReader().readText()
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            val inp = s.getInputStream()
+            var total = 0
+            while (true) {
+                val r = inp.read(buf)
+                if (r <= 0) break
+                val take = minOf(r, MAX_WHOIS_BYTES - total)
+                if (take > 0) {
+                    baos.write(buf, 0, take)
+                    total += take
+                }
+                if (total >= MAX_WHOIS_BYTES) break
+            }
+            return baos.toString("UTF-8")
         }
     }
 
@@ -264,9 +306,10 @@ object DnsWhoisSubnetTools {
         val splits = if (prefix < 31) {
             val nextPrefix = prefix + 1
             val halfSize = total / 2L
+            val halfUsable = if (nextPrefix == 31) 2L else (halfSize - 2L).coerceAtLeast(0L)
             listOf(
-                "${longToIpv4(networkLong)}/$nextPrefix (${halfSize - 2} hosts)",
-                "${longToIpv4(networkLong + halfSize)}/$nextPrefix (${halfSize - 2} hosts)"
+                "${longToIpv4(networkLong)}/$nextPrefix ($halfUsable hosts)",
+                "${longToIpv4(networkLong + halfSize)}/$nextPrefix ($halfUsable hosts)"
             )
         } else emptyList()
 

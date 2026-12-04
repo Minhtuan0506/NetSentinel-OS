@@ -27,7 +27,7 @@ object WifiSpectrumAnalyzer {
             val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
             val hasNearby = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
-            } else true
+            } else false
 
             if (!hasFine && !hasNearby) {
                 return@withContext WifiScanSnapshot(
@@ -82,11 +82,16 @@ object WifiSpectrumAnalyzer {
                 } else ""
                 val ieTags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     runCatching {
-                        val ids = sr.informationElements.orEmpty().map { it.id }.toSet()
+                        val ies = sr.informationElements.orEmpty()
+                        val ids = ies.map { it.id }.toSet()
+                        val ie127 = ies.firstOrNull { it.id == 127 }?.bytes
+                        // IEEE 802.11-2020 §9.4.2.26: 802.11v BSS Transition is Bit 19 (octet 2, mask 0x08) of Extended Capabilities IE 127
+                        val supports11v = ie127 != null && ie127.remaining() >= 3 &&
+                            ((ie127.get(ie127.position() + 2).toInt() and 0x08) != 0)
                         buildString {
                             if (54 in ids) append("[802.11R]") // Mobility Domain IE
                             if (70 in ids) append("[802.11K]") // RM Enabled Capabilities IE
-                            if (127 in ids) append("[802.11V]") // Extended Capabilities (BSS Transition)
+                            if (supports11v) append("[802.11V]") // Real 802.11v BSS Transition bit
                         }
                     }.getOrDefault("")
                 } else ""

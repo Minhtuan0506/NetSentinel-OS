@@ -16,20 +16,23 @@ Endpoints:
 from contextlib import contextmanager
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
+import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.5.1"
 DATA_DIR = Path(os.getenv("SENTINEL_DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "sentinel_soc.db"
@@ -38,6 +41,8 @@ RELEASE_META_PATH = DATA_DIR / "release.json"
 PUBLIC_BASE_URL = os.getenv("SENTINEL_PUBLIC_URL", "https://soc.tuannguyenminh.com").rstrip("/")
 API_TOKEN = os.getenv("SENTINEL_API_TOKEN", "").strip()
 MAX_SNAPSHOTS_KEPT = 500
+MAX_SNAPSHOT_BODY_BYTES = 512 * 1024
+_SHA256_LOCK = threading.Lock()
 _SHA256_CACHE: Dict[str, Any] = {"mtime_ns": -1, "size": -1, "sha256": ""}
 _PORT_TOKEN_RE = re.compile(r"^\d{1,5}(-\d{1,5})?$")
 
@@ -51,7 +56,7 @@ app = FastAPI(title="NetSentinel OS SOC & OTA Hub", version=SERVER_VERSION)
 def open_db() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         yield conn
     finally:
@@ -60,6 +65,7 @@ def open_db() -> Iterator[sqlite3.Connection]:
 
 def init_db() -> None:
     with open_db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS snapshots (
@@ -97,30 +103,34 @@ def compute_apk_sha256() -> str:
     if not APK_PATH.exists():
         return ""
     st = APK_PATH.stat()
-    if (
-        _SHA256_CACHE["mtime_ns"] == st.st_mtime_ns
-        and _SHA256_CACHE["size"] == st.st_size
-        and _SHA256_CACHE["sha256"]
-    ):
-        return _SHA256_CACHE["sha256"]
+    with _SHA256_LOCK:
+        if (
+            _SHA256_CACHE["mtime_ns"] == st.st_mtime_ns
+            and _SHA256_CACHE["size"] == st.st_size
+            and _SHA256_CACHE["sha256"]
+        ):
+            return _SHA256_CACHE["sha256"]
     h = hashlib.sha256()
     with APK_PATH.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     digest = h.hexdigest()
-    _SHA256_CACHE["mtime_ns"] = st.st_mtime_ns
-    _SHA256_CACHE["size"] = st.st_size
-    _SHA256_CACHE["sha256"] = digest
+    with _SHA256_LOCK:
+        _SHA256_CACHE["mtime_ns"] = st.st_mtime_ns
+        _SHA256_CACHE["size"] = st.st_size
+        _SHA256_CACHE["sha256"] = digest
     return digest
 
 
 def load_release_meta() -> Dict[str, Any]:
+    notes = "v2.5.1 QA-Hardened: 2-Team Full Audit & Fix Sprint — 50+ P0/P1/P2 fixes across Core/VPN/AI/Security Vault/VPS & UI."
     default_meta: Dict[str, Any] = {
-        "versionCode": 16,
-        "versionName": "2.3.0-ultra-audit-polish",
+        "versionCode": 19,
+        "versionName": "2.5.1-qa-hardened",
         "apkUrl": f"{PUBLIC_BASE_URL}/downloads/NetSentinelOS.apk",
         "sha256": "",
-        "releaseNotes": "Full-codebase audit & polish (App + VPS SOC Hub): non-blocking persistence, WebView LAN SSL guard & lifecycle cleanup, confirmation dialogs, IT Toolbox copy/clear, SHA-256 caching & snapshot inspector.",
+        "releaseNotes": notes,
+        "changelog": notes,
         "mandatory": False,
     }
     if RELEASE_META_PATH.exists():
@@ -188,13 +198,43 @@ def update_manifest() -> Dict[str, Any]:
     return load_release_meta()
 
 
+def _insert_snapshot_sync(
+    now_ms: int, agent: str, site: str, score: int, threat: str, pub_ip: str, dev_cnt: int, alert_cnt: int, payload_text: str
+) -> Optional[int]:
+    with open_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO snapshots (received_at, agent_name, site_name, health_score, threat_level, public_ip, device_count, alert_count, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (now_ms, agent, site, score, threat, pub_ip, dev_cnt, alert_cnt, payload_text),
+        )
+        conn.execute(
+            "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT ?)",
+            (MAX_SNAPSHOTS_KEPT,),
+        )
+        conn.commit()
+        return cur.lastrowid
+
+
 @app.post("/api/v1/sentinel/snapshots", dependencies=[Depends(verify_token)])
 async def receive_snapshot(request: Request) -> Dict[str, Any]:
-    raw = await request.body()
-    if len(raw) > 512 * 1024:
-        raise HTTPException(status_code=413, detail="Payload exceeds 512 KB")
+    cl_hdr = request.headers.get("content-length")
+    if cl_hdr:
+        try:
+            if int(cl_hdr) > MAX_SNAPSHOT_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Payload exceeds 512 KB")
+        except ValueError:
+            pass
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > MAX_SNAPSHOT_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Payload exceeds 512 KB")
+    raw = bytes(buf)
     try:
-        data = json.loads(raw.decode("utf-8"))
+        payload_text = raw.decode("utf-8")
+        data = json.loads(payload_text)
         if not isinstance(data, dict):
             raise ValueError("JSON root must be an object")
     except Exception as exc:
@@ -213,21 +253,9 @@ async def receive_snapshot(request: Request) -> Dict[str, Any]:
     dev_cnt = len(data.get("devices", [])) if isinstance(data.get("devices"), list) else 0
     alert_cnt = len(data.get("alerts", [])) if isinstance(data.get("alerts"), list) else 0
 
-    with open_db() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO snapshots (received_at, agent_name, site_name, health_score, threat_level, public_ip, device_count, alert_count, payload_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (now_ms, agent, site, score, threat, pub_ip, dev_cnt, alert_cnt, raw.decode("utf-8")),
-        )
-        # Keep disk footprint bounded (latest MAX_SNAPSHOTS_KEPT records)
-        conn.execute(
-            "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT ?)",
-            (MAX_SNAPSHOTS_KEPT,),
-        )
-        conn.commit()
-        snap_id = cur.lastrowid
+    snap_id = await anyio.to_thread.run_sync(
+        _insert_snapshot_sync, now_ms, agent, site, score, threat, pub_ip, dev_cnt, alert_cnt, payload_text
+    )
     return {"ok": True, "id": snap_id, "receivedAt": now_ms, "healthScore": score}
 
 
@@ -304,8 +332,15 @@ def add_policy(rule: PolicyRuleIn) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Invalid rule type or value")
     if rtype == "BLOCK_PORT" and not _is_valid_port_spec(val):
         raise HTTPException(status_code=400, detail="Invalid port or port range (expected 1-65535)")
-    if rtype == "BLOCK_IP" and any(ch.isspace() for ch in val):
-        raise HTTPException(status_code=400, detail="IP/CIDR must not contain whitespace")
+    if rtype == "BLOCK_IP":
+        if any(ch.isspace() for ch in val):
+            raise HTTPException(status_code=400, detail="IP/CIDR must not contain whitespace")
+        try:
+            net = ipaddress.ip_network(val, strict=False)
+            if net.version != 4 or net.prefixlen < 8:
+                raise ValueError("Only IPv4 hosts or prefixes >= /8 are permitted")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid IPv4/CIDR policy target: {exc}")
     if rtype == "BLOCK_DOMAIN" and (any(ch.isspace() for ch in val) or "://" in val):
         raise HTTPException(status_code=400, detail="Domain pattern must not contain whitespace or URL scheme")
     with open_db() as conn:

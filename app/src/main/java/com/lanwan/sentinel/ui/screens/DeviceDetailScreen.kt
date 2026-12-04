@@ -12,6 +12,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -56,8 +57,10 @@ fun DeviceDetailScreen(
 ) {
     val p = LocalHyperPalette.current
     val devices by vm.repo.devices.collectAsState()
+    val credentialsMap by vm.repo.credentials.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val device = devices.firstOrNull { it.ip == deviceIp }
-    val creds = remember(deviceIp) { vm.repo.getDeviceCredentials(deviceIp) }
+    val creds = remember(deviceIp, credentialsMap, activeProfileId) { vm.repo.getDeviceCredentials(deviceIp) }
 
     var activeTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("Cổng/Audit", "Web Admin", "MikroTik", "SSH", "Backup/Diff", "SNMP", "Camera")
@@ -82,6 +85,7 @@ fun DeviceDetailScreen(
             .background(p.background)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .imePadding()
     ) {
         // HyperOS 4 Top Bar
         Row(
@@ -100,7 +104,10 @@ fun DeviceDetailScreen(
                     Text("${device.ip} • ${device.mac.ifBlank { "MAC N/A" }} • ${device.vendor}", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp, maxLines = 1)
                 }
             }
-            IconButton(onClick = { showEditName = true }) {
+            IconButton(onClick = {
+                customName = device.customLabel
+                showEditName = true
+            }) {
                 Icon(Icons.Rounded.Edit, "Đổi tên", tint = HyperColors.HyperBlue)
             }
         }
@@ -188,7 +195,7 @@ fun DeviceDetailScreen(
     }
 
     if (showEditName) {
-        var selectedCat by remember { mutableStateOf(device.category) }
+        var selectedCat by remember(device.ip, showEditName) { mutableStateOf(device.category) }
         AlertDialog(
             onDismissRequest = { showEditName = false },
             title = { Text("Gán nhãn & Phân loại Thiết bị") },
@@ -242,6 +249,7 @@ private fun DeviceAuditPortsTab(
     val device = devices.firstOrNull { it.ip == ip } ?: return
     val scanning by vm.isScanningPorts.collectAsState()
     val progress by vm.portScanProgress.collectAsState()
+    val aiBusy by vm.aiBusy.collectAsState()
     val hostAuditBusy by vm.hostAuditBusy.collectAsState()
     val hostAuditMap by vm.hostAuditFindings.collectAsState()
     val hostExploits = hostAuditMap[ip].orEmpty()
@@ -272,9 +280,10 @@ private fun DeviceAuditPortsTab(
                 }
                 Spacer(Modifier.height(10.dp))
                 HyperPrimaryButton(
-                    text = "AI Chẩn đoán sâu & Hướng dẫn Fix thiết bị này",
+                    text = if (aiBusy) "AI đang phân tích..." else "AI Chẩn đoán sâu & Hướng dẫn Fix thiết bị này",
                     icon = Icons.Rounded.AutoAwesome,
                     accentColor = HyperColors.HyperIndigo,
+                    enabled = !aiBusy,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { onDiagnoseWithAi(device) }
                 )
@@ -436,7 +445,9 @@ private fun DeviceWebAdminTab(
     DisposableEffect(Unit) {
         onDispose {
             webViewRef?.apply {
+                loadUrl("about:blank")
                 stopLoading()
+                (parent as? android.view.ViewGroup)?.removeView(this)
                 destroy()
             }
             webViewRef = null
@@ -461,7 +472,9 @@ private fun DeviceWebAdminTab(
                 text = "Mở",
                 modifier = Modifier.height(52.dp),
                 onClick = {
-                    val fixed = if (urlInput.startsWith("http://") || urlInput.startsWith("https://")) urlInput else "http://$urlInput"
+                    val clean = urlInput.trim()
+                    if (clean.isBlank()) return@HyperPrimaryButton
+                    val fixed = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) clean else "http://$clean"
                     urlInput = fixed
                     loadedUrl = fixed
                     webViewRef?.loadUrl(fixed)
@@ -469,19 +482,24 @@ private fun DeviceWebAdminTab(
             )
         }
         Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                AssistChip(onClick = { urlInput = "http://$ip"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":80", fontSize = 11.sp) })
-                AssistChip(onClick = { urlInput = "https://$ip"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":443", fontSize = 11.sp) })
-                AssistChip(onClick = { urlInput = "http://$ip:8080"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":8080", fontSize = 11.sp) })
-                AssistChip(onClick = { webViewRef?.reload() }, label = { Text("Tải lại", fontSize = 11.sp) })
-            }
+            AssistChip(onClick = { urlInput = "http://$ip"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":80", fontSize = 11.sp) })
+            AssistChip(onClick = { urlInput = "https://$ip"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":443", fontSize = 11.sp) })
+            AssistChip(onClick = { urlInput = "http://$ip:8080"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":8080", fontSize = 11.sp) })
+            AssistChip(onClick = { webViewRef?.reload() }, label = { Text("Tải lại", fontSize = 11.sp) })
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("HTTPS nội bộ", fontSize = 11.sp, color = p.textSecondary)
-                Switch(checked = allowSelfSignedLan, onCheckedChange = { allowSelfSignedLan = it })
+                Spacer(Modifier.width(4.dp))
+                Switch(checked = allowSelfSignedLan, onCheckedChange = {
+                    allowSelfSignedLan = it
+                    if (it) webViewRef?.reload()
+                })
             }
         }
 
@@ -506,11 +524,17 @@ private fun DeviceWebAdminTab(
                             @SuppressLint("WebViewClientOnReceivedSslError")
                             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
                                 val host = runCatching { URL(error?.url ?: latestLoadedUrl).host }.getOrDefault("")
-                                if (latestAllowSelfSigned && PacketCodec.isPrivateOrLanIp(host)) {
+                                val isLan = PacketCodec.isPrivateOrLanIp(host)
+                                if (latestAllowSelfSigned && isLan) {
                                     handler?.proceed()
                                 } else {
                                     handler?.cancel()
-                                    onToast("Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)")
+                                    val msg = if (isLan) {
+                                        "Đã tắt cho phép chứng chỉ tự ký LAN ($host) — bật 'HTTPS nội bộ' để mở"
+                                    } else {
+                                        "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
+                                    }
+                                    onToast(msg)
                                 }
                             }
                         }
@@ -936,10 +960,22 @@ private fun DeviceSnmpTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCre
             }
         }
 
-        items(results, key = { "${it.oid}_${it.name}" }) { vb ->
+        itemsIndexed(results, key = { idx, vb -> "${idx}_${vb.oid}" }) { _, vb ->
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(vb.name, color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        vb.name,
+                        color = HyperColors.HyperBlue,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
                     HyperBadge(vb.type, HyperColors.HyperIndigo)
                 }
                 Text(vb.value, color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))

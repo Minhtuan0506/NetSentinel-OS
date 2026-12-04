@@ -42,14 +42,21 @@ class DeepOffensiveAuditTest {
         assertTrue(smbReq.size > 40)
         assertEquals(0xFF, smbReq[4].toInt() and 0xFF)
 
-        // Simulated SMBv1 response (signing not required)
+        // Simulated SMBv1 response (WordCount = 17, dialectIdx = 0, signing not required)
         val smb1Resp = ByteArray(48)
         smb1Resp[4] = 0xFF.toByte(); smb1Resp[5] = 'S'.code.toByte(); smb1Resp[6] = 'M'.code.toByte(); smb1Resp[7] = 'B'.code.toByte()
+        smb1Resp[36] = 17 // WordCount = 17 (NT LM 0.12 negotiate response)
+        smb1Resp[37] = 0x00; smb1Resp[38] = 0x00 // DialectIndex = 0
         smb1Resp[39] = 0x03 // signing not required (bit 0x08 clear)
         val smb1Parsed = ActiveServiceExploitAuditor.parseSmbNegotiateResponse(smb1Resp, smb1Resp.size)
         assertNotNull(smb1Parsed)
         assertTrue(smb1Parsed!!.smb1Supported)
         assertFalse(smb1Parsed.signingRequired)
+
+        // Rejected SMBv1 response (DialectIndex = 0xFFFF) MUST return null (no false positive!)
+        val smb1Rejected = smb1Resp.copyOf()
+        smb1Rejected[37] = 0xFF.toByte(); smb1Rejected[38] = 0xFF.toByte()
+        assertNull(ActiveServiceExploitAuditor.parseSmbNegotiateResponse(smb1Rejected, smb1Rejected.size))
 
         // Simulated SMB 3.1.1 response with signing disabled (secMode = 0x0001 enabled, 0x0002 required clear)
         val smb2Resp = ByteArray(80)

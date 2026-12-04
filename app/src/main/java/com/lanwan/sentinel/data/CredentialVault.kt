@@ -2,6 +2,7 @@ package com.lanwan.sentinel.data
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.DeviceCredentials
@@ -11,8 +12,10 @@ import com.lanwan.sentinel.model.VpsSyncConfig
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
 import java.net.URI
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -45,8 +48,11 @@ object SecurityConfigValidator {
             val urlCheck = validateHttpsUrl(profile.urlOrHost, "URL Router/Controller HTTPS")
             if (!urlCheck.ok) return urlCheck
         } else {
-            if (profile.urlOrHost.isBlank() || profile.urlOrHost.contains(" ")) {
-                return ValidationResult(false, "IP/Host Router không hợp lệ")
+            val hostTrim = profile.urlOrHost.trim()
+            if (hostTrim.isBlank() || hostTrim.length > 256 ||
+                hostTrim.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
+            ) {
+                return ValidationResult(false, "IP/Host Router không hợp lệ (không chứa khoảng trắng hoặc ký tự điều khiển)")
             }
         }
         if (profile.port !in 1..65535) return ValidationResult(false, "Cổng kết nối phải trong 1..65535")
@@ -77,14 +83,25 @@ object SecurityConfigValidator {
         if (uri.host.isNullOrBlank()) {
             return ValidationResult(false, "$fieldName thiếu tên miền hoặc IP máy chủ")
         }
-        if (!uri.rawUserInfo.isNullOrBlank()) {
+        if (uri.rawUserInfo != null) {
             return ValidationResult(false, "$fieldName không được chứa username/password trong URL")
         }
-        if (!uri.rawQuery.isNullOrBlank()) {
+        if (uri.rawQuery != null) {
             return ValidationResult(false, "$fieldName không được chứa query string (?)")
         }
-        if (!uri.rawFragment.isNullOrBlank()) {
+        if (uri.rawFragment != null) {
             return ValidationResult(false, "$fieldName không được chứa fragment (#)")
+        }
+        if (uri.port != -1 && uri.port !in 1..65535) {
+            return ValidationResult(false, "$fieldName có số cổng không hợp lệ (${uri.port})")
+        }
+        return ValidationResult(true)
+    }
+
+    fun validateVpsToken(token: String): ValidationResult {
+        if (token.length > 512) return ValidationResult(false, "VPS Token quá dài (tối đa 512 ký tự)")
+        if (token.any { it == '\r' || it == '\n' }) {
+            return ValidationResult(false, "VPS Token không được chứa ký tự xuống dòng")
         }
         return ValidationResult(true)
     }
@@ -105,6 +122,7 @@ class CredentialVault(private val context: Context) {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        coerceInputValues = true
     }
 
     private val aiFile: File get() = File(context.noBackupFilesDir, "ai-provider.enc")
@@ -143,10 +161,19 @@ class CredentialVault(private val context: Context) {
             doEncryptAndWrite(file, plaintext, forceRecreate = false)
             lastVaultError = null
         } catch (firstErr: Exception) {
-            // Auto-recover if OEM lock-screen reset invalidated the Keystore key
+            // ONLY recreate the shared Keystore alias if the key itself was permanently invalidated;
+            // NEVER wipe KEY_ALIAS on transient IOException / storage errors (which would destroy sibling .enc files!).
+            val isKeyInvalidated = firstErr is KeyPermanentlyInvalidatedException ||
+                firstErr is UnrecoverableKeyException ||
+                firstErr.cause is KeyPermanentlyInvalidatedException ||
+                firstErr.cause is UnrecoverableKeyException
+            if (!isKeyInvalidated) {
+                lastVaultError = firstErr.message ?: "Lỗi ghi kho khóa Keystore"
+                throw firstErr
+            }
             try {
                 doEncryptAndWrite(file, plaintext, forceRecreate = true)
-                lastVaultError = null
+                lastVaultError = "Khóa Keystore đã được tạo lại do thay đổi bảo mật thiết bị"
             } catch (secondErr: Exception) {
                 lastVaultError = secondErr.message ?: firstErr.message ?: "Lỗi mã hóa Keystore"
                 throw secondErr
@@ -168,13 +195,22 @@ class CredentialVault(private val context: Context) {
 
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeBytes(blob)
-        if (!tmp.renameTo(file)) {
-            file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(blob)
+                fos.flush()
+                runCatching { fos.fd.sync() }
             }
+            if (!tmp.renameTo(file)) {
+                file.delete()
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            }
+        } catch (e: Exception) {
+            runCatching { tmp.delete() }
+            throw e
         }
     }
 
@@ -202,11 +238,11 @@ class CredentialVault(private val context: Context) {
     }
 
     @Synchronized
-    fun saveAiProvider(config: AiProviderConfig) {
+    fun saveAiProvider(config: AiProviderConfig): Boolean =
         runCatching {
             encryptAndWrite(aiFile, json.encodeToString(config))
-        }
-    }
+            true
+        }.getOrDefault(false)
 
     @Synchronized
     fun loadRouters(): List<RouterProfile> {
@@ -217,26 +253,28 @@ class CredentialVault(private val context: Context) {
     }
 
     @Synchronized
-    fun saveRouters(routers: List<RouterProfile>) {
+    fun saveRouters(routers: List<RouterProfile>): Boolean =
         runCatching {
             encryptAndWrite(routersFile, json.encodeToString(routers))
-        }
-    }
+            true
+        }.getOrDefault(false)
 
     @Synchronized
     fun loadDeviceCredentials(): Map<String, DeviceCredentials> {
         return runCatching {
             val raw = readAndDecrypt(deviceCredsFile) ?: return emptyMap()
-            json.decodeFromString<List<DeviceCredentials>>(raw).associateBy { it.ip }
+            json.decodeFromString<List<DeviceCredentials>>(raw).associateBy { cred ->
+                if (cred.networkProfileId.isBlank()) cred.ip else "${cred.networkProfileId}|${cred.ip}"
+            }
         }.getOrDefault(emptyMap())
     }
 
     @Synchronized
-    fun saveDeviceCredentials(creds: Map<String, DeviceCredentials>) {
+    fun saveDeviceCredentials(creds: Map<String, DeviceCredentials>): Boolean =
         runCatching {
             encryptAndWrite(deviceCredsFile, json.encodeToString(creds.values.toList()))
-        }
-    }
+            true
+        }.getOrDefault(false)
 
     @Synchronized
     fun loadVpsConfig(): VpsSyncConfig {
@@ -247,11 +285,11 @@ class CredentialVault(private val context: Context) {
     }
 
     @Synchronized
-    fun saveVpsConfig(config: VpsSyncConfig) {
+    fun saveVpsConfig(config: VpsSyncConfig): Boolean =
         runCatching {
             encryptAndWrite(vpsFile, json.encodeToString(config))
-        }
-    }
+            true
+        }.getOrDefault(false)
 
     @Synchronized
     fun wipeAllSecrets() {

@@ -2,9 +2,12 @@ package com.lanwan.sentinel.engine.mgmt
 
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.JSch
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.util.Properties
 
 /**
@@ -12,6 +15,41 @@ import java.util.Properties
  * OpenWrt, Linux/Ubuntu/Proxmox, pfSense/OPNsense, NAS).
  */
 object SshClientManager {
+
+    private const val MAX_OUTPUT_BYTES = 262_144
+
+    private class BoundedSyncOutputStream(private val maxBytes: Int = MAX_OUTPUT_BYTES) : OutputStream() {
+        private val baos = ByteArrayOutputStream()
+        private var truncated = false
+
+        @Synchronized
+        override fun write(b: Int) {
+            if (baos.size() < maxBytes) {
+                baos.write(b)
+            } else {
+                truncated = true
+            }
+        }
+
+        @Synchronized
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len <= 0) return
+            val remaining = maxBytes - baos.size()
+            if (remaining <= 0) {
+                truncated = true
+                return
+            }
+            val take = minOf(len, remaining)
+            baos.write(b, off, take)
+            if (take < len) truncated = true
+        }
+
+        @Synchronized
+        fun toUtf8String(): String {
+            val raw = baos.toString("UTF-8")
+            return if (truncated) "$raw\n...[Đã cắt gọn ở giới hạn ${maxBytes / 1024} KB]" else raw
+        }
+    }
 
     data class SshPreset(
         val vendor: String,
@@ -53,28 +91,34 @@ object SshClientManager {
 
             channel = session.openChannel("exec") as ChannelExec
             channel.setCommand(command)
-            val stdout = ByteArrayOutputStream()
-            val stderr = ByteArrayOutputStream()
+            val stdout = BoundedSyncOutputStream()
+            val stderr = BoundedSyncOutputStream()
             channel.outputStream = stdout
             channel.setErrStream(stderr)
             channel.connect(timeoutMs)
 
             val deadline = System.currentTimeMillis() + 15_000L
             while (!channel.isClosed && System.currentTimeMillis() < deadline) {
-                Thread.sleep(80)
+                delay(80)
             }
 
-            val outText = stdout.toString("UTF-8")
-            val errText = stderr.toString("UTF-8")
+            val exitCode = channel.exitStatus
+            runCatching { channel.disconnect() }
+            channel = null
+
+            val outText = stdout.toUtf8String()
+            val errText = stderr.toUtf8String()
             val combined = buildString {
                 if (outText.isNotBlank()) append(outText.trimEnd())
                 if (errText.isNotBlank()) {
                     if (isNotEmpty()) append("\n--- STDERR ---\n")
                     append(errText.trimEnd())
                 }
-                if (isEmpty()) append("(Lệnh đã thực thi, mã thoát = ${channel.exitStatus})")
+                if (isEmpty()) append("(Lệnh đã thực thi, mã thoát = $exitCode)")
             }
             Result.success(combined)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {

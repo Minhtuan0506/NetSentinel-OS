@@ -42,8 +42,10 @@ object MikroTikRestClient {
         "/rest/system/reboot",
         "/rest/system/shutdown",
         "/rest/user",
-        "/rest/file/remove"
+        "/rest/file"
     )
+
+    private val SAFE_REST_PATH_REGEX = Regex("^/rest/[a-zA-Z0-9/_.*-]+$")
 
     suspend fun fetchRouterSnapshot(
         baseUrl: String,
@@ -373,10 +375,10 @@ object MikroTikRestClient {
         val rawPath = if (restPath.startsWith("/")) restPath.trim() else "/${restPath.trim()}"
         val cleanPath = rawPath.replace(Regex("/+"), "/")
         val lowerPath = cleanPath.lowercase()
-        if (!cleanPath.startsWith("/rest/") || cleanPath.contains("..") || lowerPath.contains("%2e") || lowerPath.contains("%2f")) {
-            return@withContext Result.failure(IllegalArgumentException("Đường dẫn RouterOS REST phải bắt đầu bằng /rest/ và không chứa traversal ('..'/'%2e')"))
+        if (!SAFE_REST_PATH_REGEX.matches(cleanPath) || cleanPath.contains("..")) {
+            return@withContext Result.failure(IllegalArgumentException("Đường dẫn RouterOS REST không hợp lệ (chỉ chấp nhận /rest/... không chứa '..', '%', '?', '#', khoảng trắng)"))
         }
-        if (blockedWritePaths.any { lowerPath.startsWith(it) }) {
+        if (blockedWritePaths.any { lowerPath == it || lowerPath.startsWith("$it/") }) {
             return@withContext Result.failure(SecurityException("Chặn bảo vệ: không cho phép gọi endpoint phá hủy '$cleanPath'"))
         }
         val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)

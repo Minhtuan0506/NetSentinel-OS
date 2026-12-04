@@ -32,6 +32,8 @@ object VpsSyncClient {
     suspend fun testHealth(config: VpsSyncConfig): VpsCallResult = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(config.baseUrl, "URL VPS Sync")
         if (!check.ok) return@withContext VpsCallResult(false, check.error)
+        val tokCheck = SecurityConfigValidator.validateVpsToken(config.apiToken)
+        if (!tokCheck.ok) return@withContext VpsCallResult(false, tokCheck.error)
         val base = SecurityConfigValidator.normalizeBaseUrl(config.baseUrl)
         val t0 = System.nanoTime()
         try {
@@ -62,6 +64,8 @@ object VpsSyncClient {
         val check = SecurityConfigValidator.validateHttpsUrl(config.baseUrl, "URL VPS Sync")
         if (!check.ok) return@withContext VpsCallResult(false, check.error)
         if (config.apiToken.isBlank()) return@withContext VpsCallResult(false, "Chưa nhập VPS Sync Token")
+        val tokCheck = SecurityConfigValidator.validateVpsToken(config.apiToken)
+        if (!tokCheck.ok) return@withContext VpsCallResult(false, tokCheck.error)
 
         val base = SecurityConfigValidator.normalizeBaseUrl(config.baseUrl)
         val payload = buildRedactedTelemetryJson(
@@ -93,6 +97,8 @@ object VpsSyncClient {
         val check = SecurityConfigValidator.validateHttpsUrl(config.baseUrl, "URL VPS Sync")
         if (!check.ok) return@withContext VpsCallResult(false, check.error)
         if (config.apiToken.isBlank()) return@withContext VpsCallResult(false, "Chưa nhập VPS Sync Token")
+        val tokCheck = SecurityConfigValidator.validateVpsToken(config.apiToken)
+        if (!tokCheck.ok) return@withContext VpsCallResult(false, tokCheck.error)
 
         val base = SecurityConfigValidator.normalizeBaseUrl(config.baseUrl)
         val t0 = System.nanoTime()

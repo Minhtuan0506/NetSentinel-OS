@@ -45,8 +45,37 @@ object LocalNetworkInfoProvider {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return LocalNetworkSnapshot()
         val activeNetwork = cm.activeNetwork ?: return LocalNetworkSnapshot()
-        val caps = cm.getNetworkCapabilities(activeNetwork)
-        val linkProps = cm.getLinkProperties(activeNetwork)
+        var targetNetwork = activeNetwork
+        var caps = cm.getNetworkCapabilities(targetNetwork)
+        var linkProps = cm.getLinkProperties(targetNetwork)
+
+        // When NetSentinel's own local DPI VPN (tun0 / 10.215.0.x) is active, unwrap the underlying physical
+        // Ethernet/Wi-Fi/Cellular network so Wi-Fi SSID/BSSID/RSSI, real DNS & Gateway remain accurate!
+        val isLocalVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true ||
+            linkProps?.linkAddresses?.any { it.address.hostAddress?.startsWith("10.215.0.") == true } == true
+        if (isLocalVpn) {
+            val underlying = cm.allNetworks
+                .filter { net ->
+                    val nc = cm.getNetworkCapabilities(net)
+                    nc != null && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                }
+                .sortedByDescending { net ->
+                    val nc = cm.getNetworkCapabilities(net)
+                    when {
+                        nc?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> 3
+                        nc?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 2
+                        nc?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> 1
+                        else -> 0
+                    }
+                }
+                .firstOrNull()
+            if (underlying != null) {
+                targetNetwork = underlying
+                caps = cm.getNetworkCapabilities(underlying)
+                linkProps = cm.getLinkProperties(underlying)
+            }
+        }
 
         val transport = when {
             caps == null -> "UNKNOWN"
@@ -202,7 +231,8 @@ object LocalNetworkInfoProvider {
         val parts = ip.split(".").mapNotNull { it.toIntOrNull() }
         if (parts.size != 4) return ip
         val ipInt = (parts[0] shl 24) or (parts[1] shl 16) or (parts[2] shl 8) or parts[3]
-        val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix.coerceIn(0, 32)))
+        val p = prefix.coerceIn(0, 32)
+        val mask = if (p == 0) 0 else (-1 shl (32 - p))
         val net = ipInt and mask
         return "${(net ushr 24) and 0xFF}.${(net ushr 16) and 0xFF}.${(net ushr 8) and 0xFF}.${net and 0xFF}"
     }

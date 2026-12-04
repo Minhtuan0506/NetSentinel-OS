@@ -39,9 +39,9 @@ object RouterAutomationEngine {
      *   [ROUTER_CMD:SSH_CLI|EXEC|uci set firewall.@defaults[0].input='REJECT' && uci commit|Siết WAN Input OpenWrt|uci set firewall.@defaults[0].input='ACCEPT']
      */
     fun extractRouterActions(aiText: String): List<AiRouterAction> {
-        // Supports nested [...] inside rollback hints such as MikroTik [find address=1.2.3.4]
+        // Supports nested [...] inside payload, description, and rollback (e.g. OpenWrt firewall.@defaults[0] & MikroTik [find ...])
         val regex = Regex(
-            """\[ROUTER_CMD:([A-Z_]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)(?:\|((?:\[[^\]]*\]|[^\]])*))?\]""",
+            """\[ROUTER_CMD:([A-Z_]+)\|([^|\]]+)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^|\]])+)(?:\|((?:\[[^\]]*\]|[^\]])*))?\]""",
             RegexOption.IGNORE_CASE
         )
         val out = mutableListOf<AiRouterAction>()
@@ -218,7 +218,8 @@ object RouterAutomationEngine {
                             password = router.password,
                             useTls = router.port == 8729,
                             targetIp = cmd.payload,
-                            comment = "AI-SOC: ${cmd.description.take(48)}"
+                            comment = "AI-SOC: ${cmd.description.take(48)}",
+                            allowSelfSignedLan = router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload, "targetIp") }.fold(
@@ -254,7 +255,8 @@ object RouterAutomationEngine {
                             username = router.username,
                             password = router.password,
                             useTls = router.port == 8729,
-                            serviceName = cmd.payload
+                            serviceName = cmd.payload,
+                            allowSelfSignedLan = router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload.lowercase(), "serviceName") }.fold(
@@ -290,7 +292,8 @@ object RouterAutomationEngine {
                             username = router.username,
                             password = router.password,
                             useTls = router.port == 8729,
-                            serversCsv = cmd.payload
+                            serversCsv = cmd.payload,
+                            allowSelfSignedLan = router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload, "dnsServers") }.fold(
@@ -336,7 +339,8 @@ object RouterAutomationEngine {
                             chain = chain,
                             protocol = proto,
                             dstPort = portSpec,
-                            comment = "NetSentinel-AI: ${cmd.description.take(40)}"
+                            comment = "NetSentinel-AI: ${cmd.description.take(40)}",
+                            allowSelfSignedLan = router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -372,7 +376,7 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.isolateHostFromWan(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            srcAddr, "NetSentinel-AI: ${cmd.description.take(40)}"
+                            srcAddr, "NetSentinel-AI: ${cmd.description.take(40)}", router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(srcAddr, "srcAddr") }.fold(
@@ -400,7 +404,7 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.setSimpleQueueLimit(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            targetIp, limit, "NetSentinel-AI QoS"
+                            targetIp, limit, "NetSentinel-AI QoS", router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -437,7 +441,7 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addNatPortForward(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            proto, wanPort, lanIp, lanPort, "NetSentinel-AI NAT"
+                            proto, wanPort, lanIp, lanPort, "NetSentinel-AI NAT", router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -507,7 +511,8 @@ object RouterAutomationEngine {
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addStaticDhcpLease(
-                            hostOnly, router.port, router.username, router.password, router.port == 8729, ip, mac, note
+                            hostOnly, router.port, router.username, router.password, router.port == 8729,
+                            ip, mac, note, router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {

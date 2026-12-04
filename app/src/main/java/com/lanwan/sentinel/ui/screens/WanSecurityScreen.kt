@@ -1,8 +1,10 @@
 package com.lanwan.sentinel.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -15,6 +17,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.engine.mgmt.TelemetryCollectorService
@@ -51,7 +54,13 @@ fun WanSecurityScreen(
         item {
             HyperCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Thông tin Đường truyền WAN & Biên mạng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.5.sp)
+                    Text(
+                        "Thông tin Đường truyền WAN & Biên mạng",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.5.sp,
+                        modifier = Modifier.weight(1f)
+                    )
                     IconButton(onClick = { vm.refreshNetworkAndWan() }) {
                         Icon(Icons.Rounded.Refresh, "Cập nhật WAN", tint = HyperColors.HyperBlue)
                     }
@@ -139,6 +148,7 @@ fun WanSecurityScreen(
                         Text("Giám sát SLA Đa điểm (Latency / Jitter / Loss)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Text("Phát hiện ngay rớt mạng Gateway / ISP / Server công ty", color = p.textSecondary, fontSize = 11.5.sp)
                     }
+                    Spacer(Modifier.width(8.dp))
                     Switch(checked = slaMonitoring, onCheckedChange = { vm.toggleSlaMonitor() })
                 }
                 Spacer(Modifier.height(8.dp))
@@ -167,7 +177,7 @@ fun WanSecurityScreen(
             }
         }
 
-        items(pingTargets, key = { it.host }) { t ->
+        itemsIndexed(pingTargets, key = { idx, t -> "${idx}_${t.host}" }) { _, t ->
             val ok = t.lastRttMs >= 0 && t.lossPercent < 5.0
             val isDefaultTarget = t.label in setOf("LAN Gateway", "Company/ISP DNS", "Cloudflare WAN", "Google WAN")
             HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
@@ -252,7 +262,10 @@ fun WanSecurityScreen(
                             res.daysRemaining <= 30 -> HyperColors.HyperAmber
                             else -> HyperColors.HyperEmerald
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             HyperBadge(res.protocol, HyperColors.HyperBlue)
                             HyperBadge("Còn ${res.daysRemaining} ngày", expiryColor)
                             if (res.isSelfSigned) HyperBadge("Self-Signed", HyperColors.HyperAmber)
@@ -334,10 +347,19 @@ private fun InfoRow(label: String, value: String, valueColor: Color) {
     val p = LocalHyperPalette.current
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
     ) {
         Text(label, color = p.textMuted, fontSize = 12.sp)
         Spacer(Modifier.width(12.dp))
-        Text(value, color = valueColor, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium, fontSize = 12.sp)
+        Text(
+            text = value,
+            color = valueColor,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            fontSize = 12.sp,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f)
+        )
     }
 }

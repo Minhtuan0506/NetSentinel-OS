@@ -76,6 +76,10 @@ class FirewallDlpEngine {
         if (PacketCodec.isPrivateOrLanIp(dstIp)) return null
         val key = dstIp
         val now = System.currentTimeMillis()
+        if (flowMap.size >= 2000 && !flowMap.containsKey(key)) {
+            val oldestKeys = flowMap.entries.sortedBy { it.value.lastSeenMs }.take(250).map { it.key }
+            oldestKeys.forEach { flowMap.remove(it) }
+        }
         val stat = flowMap.computeIfAbsent(key) {
             MutableFlowStats(destination = hostOrSni.ifBlank { dstIp }, ip = dstIp, lastSeenMs = now)
         }
@@ -106,6 +110,14 @@ class FirewallDlpEngine {
      * Detects rapid port scanning bursts (>= 15 distinct destination ports within 5 seconds from same source IP).
      */
     fun checkPortScanBurst(srcIp: String, dstPort: Int, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (recentPortsBySrc.size >= 512 && !recentPortsBySrc.containsKey(srcIp)) {
+            recentPortsBySrc.entries.removeIf { entry ->
+                synchronized(entry.value) {
+                    entry.value.removeAll { nowMs - it.first > 5_000L }
+                    entry.value.isEmpty()
+                }
+            }
+        }
         val list = recentPortsBySrc.computeIfAbsent(srcIp) { mutableListOf() }
         synchronized(list) {
             list.removeAll { nowMs - it.first > 5_000L }

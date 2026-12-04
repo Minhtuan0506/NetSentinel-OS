@@ -94,24 +94,29 @@ object ConfigDiffEngine {
     }
 
     private fun fastSetDiff(oldLines: List<String>, newLines: List<String>): DiffSummary {
-        val oldSet = oldLines.toSet()
-        val newSet = newLines.toSet()
+        val oldCounts = oldLines.groupingBy { it }.eachCount().toMutableMap()
+        val newCounts = newLines.groupingBy { it }.eachCount().toMutableMap()
         val out = mutableListOf<DiffLine>()
         var added = 0
         var removed = 0
         var same = 0
         oldLines.forEachIndexed { idx, l ->
-            if (l !in newSet) {
+            val remNew = newCounts[l] ?: 0
+            if (remNew > 0) {
+                newCounts[l] = remNew - 1
+            } else {
                 out += DiffLine('-', idx + 1, l)
                 removed++
             }
         }
         newLines.forEachIndexed { idx, l ->
-            if (l !in oldSet) {
+            val remOld = oldCounts[l] ?: 0
+            if (remOld > 0) {
+                oldCounts[l] = remOld - 1
+                same++
+            } else {
                 out += DiffLine('+', idx + 1, l)
                 added++
-            } else {
-                same++
             }
         }
         return DiffSummary(added, removed, same, out)

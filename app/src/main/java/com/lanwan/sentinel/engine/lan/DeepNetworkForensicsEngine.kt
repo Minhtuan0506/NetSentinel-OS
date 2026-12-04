@@ -107,11 +107,15 @@ object DeepNetworkForensicsEngine {
             val snmpJob = async {
                 DeviceFingerprintEngine.probeSnmpQuickIdentity(cleanIp)
             }
+            val upnpUdpJob = async {
+                probeUnicastUpnp1900(cleanIp)
+            }
 
             val httpId = httpJob.await()
             val tlsInfo = tlsJob.await()
             val sshBanner = sshJob.await()
             val snmpId = snmpJob.await()
+            val upnpOpen = upnpUdpJob.await() || (1900 in openPorts)
 
             val (vendor, modelHint) = inferRouterBrandAndModel(
                 httpTitle = httpId?.title.orEmpty(),
@@ -138,7 +142,7 @@ object DeepNetworkForensicsEngine {
                 openMgmtPorts = openPorts,
                 tr069Exposed = 7547 in openPorts,
                 httpCleartextBasicAuth = httpId?.usesCleartextBasicAuth ?: false,
-                upnpExposed = 1900 in openPorts,
+                upnpExposed = upnpOpen,
                 probedAtMs = System.currentTimeMillis()
             )
         }
@@ -221,7 +225,13 @@ object DeepNetworkForensicsEngine {
                             grabBanner = true
                         )
                         if (findings.isEmpty()) return@async null
-                        val mergedPorts = (dev.openPorts + findings).distinctBy { it.port }.sortedBy { it.port }
+                        val mergedPorts = (findings + dev.openPorts)
+                            .groupBy { it.port }
+                            .values
+                            .map { list ->
+                                list.maxWith(compareBy<PortFinding> { it.banner.isNotBlank() }.thenBy { it.risk.weight })
+                            }
+                            .sortedBy { it.port }
                         val (portRisk, portReasons) = PortVulnerabilityScanner.evaluateDeviceRisk(mergedPorts)
                         val maxRisk = if (portRisk.weight >= dev.riskLevel.weight) portRisk else dev.riskLevel
                         val mergedFaults = (dev.detectedFaults + portReasons).distinct()
@@ -703,28 +713,49 @@ object DeepNetworkForensicsEngine {
         }.getOrDefault(emptyList())
     }
 
+    private fun probeUnicastUpnp1900(ip: String): Boolean = runCatching {
+        DatagramSocket().use { sock ->
+            sock.soTimeout = 320
+            val payload = (
+                "M-SEARCH * HTTP/1.1\r\n" +
+                    "HOST: 239.255.255.250:1900\r\n" +
+                    "MAN: \"ssdp:discover\"\r\n" +
+                    "MX: 1\r\n" +
+                    "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+                ).toByteArray(Charsets.US_ASCII)
+            sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(ip), 1900))
+            val buf = ByteArray(512)
+            val dp = DatagramPacket(buf, buf.size)
+            sock.receive(dp)
+            dp.length > 0 && String(dp.data, 0, dp.length, Charsets.ISO_8859_1).contains("HTTP/", ignoreCase = true)
+        }
+    }.getOrDefault(false)
+
     private suspend fun probeBufferbloatLoadedRtt(): Double = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(4500L) {
+        withTimeoutOrNull(5000L) {
             coroutineScope {
+                val connRef = java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>(null)
                 val loadJob = async {
                     runCatching {
                         val conn = (URL("https://speed.cloudflare.com/__down?bytes=2000000").openConnection() as HttpURLConnection).apply {
                             connectTimeout = 2000
                             readTimeout = 2800
                             requestMethod = "GET"
-                            setRequestProperty("User-Agent", "NetSentinelOS/2.2")
+                            setRequestProperty("User-Agent", "NetSentinelOS/2.5")
                         }
+                        connRef.set(conn)
                         try {
                             val buf = ByteArray(16 * 1024)
                             var total = 0
                             conn.inputStream.use { inp ->
-                                while (total < 1_500_000) {
+                                while (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true && total < 1_500_000) {
                                     val n = inp.read(buf)
                                     if (n <= 0) break
                                     total += n
                                 }
                             }
                         } finally {
+                            connRef.compareAndSet(conn, null)
                             conn.disconnect()
                         }
                     }
@@ -736,6 +767,8 @@ object DeepNetworkForensicsEngine {
                     val rtt = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1)
                     if (rtt >= 0) samples += rtt
                 }
+                // Disconnect active stream BEFORE cancel so slow links don't block coroutineScope until 4500ms timeout!
+                runCatching { connRef.getAndSet(null)?.disconnect() }
                 loadJob.cancel()
                 if (samples.isEmpty()) -1.0 else samples.average()
             }
@@ -747,12 +780,20 @@ object DeepNetworkForensicsEngine {
             val proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-M", "do", "-s", payloadSize.toString(), "-W", "1", "1.1.1.1")
                 .redirectErrorStream(true)
                 .start()
-            val finished = proc.waitFor(1500, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                false
-            } else {
-                proc.exitValue() == 0
+            try {
+                val finished = proc.waitFor(1500, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    false
+                } else {
+                    runCatching { proc.inputStream.readBytes() }
+                    proc.exitValue() == 0
+                }
+            } finally {
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.outputStream.close() }
+                runCatching { proc.errorStream.close() }
+                proc.destroy()
             }
         }.getOrDefault(false)
 

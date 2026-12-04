@@ -302,6 +302,8 @@ fun ConsumerHomeScreen(
     val localNet by vm.repo.localNetwork.collectAsState()
     val wan by vm.repo.wanTelemetry.collectAsState()
     val devices by vm.repo.devices.collectAsState()
+    val alerts by vm.repo.alerts.collectAsState()
+    val vpnRunning by vm.repo.vpnRunning.collectAsState()
     val wifiScan by vm.repo.wifiScan.collectAsState()
     val meshReport by vm.repo.lastMeshReport.collectAsState()
     val correlation by vm.repo.correlationReport.collectAsState()
@@ -314,8 +316,10 @@ fun ConsumerHomeScreen(
     val autopilotProgress by vm.autopilotProgress.collectAsState()
     val routerActionBusy by vm.routerActionBusy.collectAsState()
     val speedTestBusy by vm.speedTestBusy.collectAsState()
+    val meshBusy by vm.meshBusy.collectAsState()
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
+    val otaDownloading by vm.otaDownloading.collectAsState()
     val otaProgress by vm.otaDownloadProgress.collectAsState()
 
     var userQuestion by remember { mutableStateOf("") }
@@ -323,7 +327,7 @@ fun ConsumerHomeScreen(
 
     val onlineCount = devices.count { it.isOnline }
     val strangerCount = devices.count { it.isOnline && !it.isTrusted }
-    val healthScore = remember(devices, wifiScan, correlation, finalReport) {
+    val healthScore = remember(devices, wifiScan, alerts, vpnRunning, correlation, finalReport) {
         finalReport?.overallScore ?: minOf(vm.repo.computeSecurityScore(), correlation.healthScore).coerceIn(0, 100)
     }
     val animatedScoreSweep by animateFloatAsState(
@@ -388,19 +392,30 @@ fun ConsumerHomeScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         HyperPrimaryButton(
-                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật",
+                            text = when {
+                                otaDownloading && otaProgress >= 0f -> "${(otaProgress * 100).toInt()}%"
+                                otaDownloading -> "Đang tải..."
+                                otaBusy -> "Đang kiểm..."
+                                else -> "Cập nhật"
+                            },
                             icon = Icons.Rounded.SystemUpdateAlt,
                             compact = true,
                             enabled = !otaBusy,
                             onClick = { vm.downloadAndInstallOta(onInstallApk) }
                         )
                     }
-                    if (otaBusy) {
+                    if (otaDownloading) {
                         Spacer(Modifier.height(6.dp))
-                        LinearProgressIndicator(
-                            progress = { otaProgress.coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50))
-                        )
+                        if (otaProgress < 0f) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50))
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { otaProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50))
+                            )
+                        }
                     }
                 }
             }
@@ -578,11 +593,11 @@ fun ConsumerHomeScreen(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 CompactEverydayPill(
                     title = "Wi-Fi",
-                    value = wifiShortLabel,
+                    value = if (meshBusy) "Đang đo..." else wifiShortLabel,
                     icon = Icons.Rounded.Wifi,
                     color = wifiShortColor,
                     modifier = Modifier.weight(1f),
-                    onClick = { vm.runStandaloneMeshAudit() }
+                    onClick = { if (!meshBusy && localNet.isConnected) vm.runStandaloneMeshAudit() }
                 )
                 CompactEverydayPill(
                     title = "Thiết bị",
@@ -638,17 +653,20 @@ fun ConsumerHomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     AssistChip(
-                        onClick = { if (!fullSweepBusy) vm.runAiAutopilotRequest("Tại sao mạng nhà tôi bị chậm hoặc giật? Chỉ cách xử lý đơn giản nhất") },
+                        enabled = !fullSweepBusy,
+                        onClick = { vm.runAiAutopilotRequest("Tại sao mạng nhà tôi bị chậm hoặc giật? Chỉ cách xử lý đơn giản nhất") },
                         leadingIcon = { Icon(Icons.Rounded.Speed, null, Modifier.size(15.dp)) },
                         label = { Text("Mạng chậm", fontSize = 12.sp) }
                     )
                     AssistChip(
-                        onClick = { if (!fullSweepBusy) vm.runAiAutopilotRequest("Kiểm tra xem có ai dùng chùa Wi-Fi nhà tôi không và chặn giúp tôi") },
+                        enabled = !fullSweepBusy,
+                        onClick = { vm.runAiAutopilotRequest("Kiểm tra xem có ai dùng chùa Wi-Fi nhà tôi không và chặn giúp tôi") },
                         leadingIcon = { Icon(Icons.Rounded.PersonSearch, null, Modifier.size(15.dp)) },
                         label = { Text("Ai dùng chùa?", fontSize = 12.sp) }
                     )
                     AssistChip(
-                        onClick = { if (!fullSweepBusy) vm.runAiAutopilotRequest("Kiểm tra toàn bộ Smart TV, Camera và cục Wi-Fi Mesh trong nhà có ổn định và an toàn không") },
+                        enabled = !fullSweepBusy,
+                        onClick = { vm.runAiAutopilotRequest("Kiểm tra toàn bộ Smart TV, Camera và cục Wi-Fi Mesh trong nhà có ổn định và an toàn không") },
                         leadingIcon = { Icon(Icons.Rounded.Tv, null, Modifier.size(15.dp)) },
                         label = { Text("Kiểm tra TV & Wi-Fi", fontSize = 12.sp) }
                     )
@@ -840,7 +858,7 @@ private fun ConsumerFinalAnswerCard(
                     }
                 }
             }
-        } else {
+        } else if (report.status == SimpleHealthStatus.AN_TOAN) {
             Spacer(Modifier.height(10.dp))
             Row(
                 modifier = Modifier
@@ -853,6 +871,20 @@ private fun ConsumerFinalAnswerCard(
             ) {
                 Icon(Icons.Rounded.ThumbUp, null, tint = HyperColors.HyperEmerald, modifier = Modifier.size(20.dp))
                 Text("Mạng đang ổn định, không phát hiện lỗi ẩn nghiêm trọng nào.", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+            }
+        } else {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(statusColor.copy(alpha = 0.10f))
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Rounded.Info, null, tint = statusColor, modifier = Modifier.size(20.dp))
+                Text("Có điểm cần lưu ý ở phần tóm tắt phía trên — bấm kiểm tra lại hoặc xem mục Thiết bị.", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
             }
         }
 
@@ -1026,7 +1058,7 @@ fun ConsumerDevicesScreen(
                     .thenByDescending { it.isOnline }
                     .thenBy { it.category.ordinal }
             )
-            items(sortedSimpleDevices, key = { it.uniqueKey }) { dev ->
+            items(sortedSimpleDevices, key = { "${it.uniqueKey}_${it.ip}" }) { dev ->
                 val isStranger = dev.isOnline && !dev.isTrusted
                 val hasIssue = dev.detectedFaults.isNotEmpty() || dev.riskLevel == RiskLevel.HIGH || dev.riskLevel == RiskLevel.CRITICAL
                 val friendlyType = when {
@@ -1145,7 +1177,7 @@ fun ConsumerDevicesScreen(
     }
 
     renamingDevice?.let { dev ->
-        var labelDraft by remember(dev.ip) { mutableStateOf(dev.customLabel.ifBlank { dev.displayName }) }
+        var labelDraft by remember(dev.ip) { mutableStateOf(dev.customLabel) }
         var trustedDraft by remember(dev.ip) { mutableStateOf(dev.isTrusted) }
         AlertDialog(
             onDismissRequest = { renamingDevice = null },
@@ -1155,7 +1187,8 @@ fun ConsumerDevicesScreen(
                     OutlinedTextField(
                         value = labelDraft,
                         onValueChange = { labelDraft = it },
-                        label = { Text("VD: iPhone của Bố, Camera Cổng, TV Phòng khách") },
+                        label = { Text("Tên gợi nhớ (tùy chọn)") },
+                        placeholder = { Text(dev.displayName) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1180,14 +1213,17 @@ fun ConsumerDevicesScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        vm.repo.setDeviceLabel(dev.ip, labelDraft, dev.category)
+                        val trimmed = labelDraft.trim()
+                        if (trimmed != dev.customLabel) {
+                            vm.repo.setDeviceLabel(dev.ip, trimmed, dev.category)
+                        }
                         if (trustedDraft != dev.isTrusted) {
                             vm.repo.setDeviceTrusted(dev.ip, trustedDraft)
                         }
-                        vm.postToast("Đã cập nhật '${labelDraft.trim()}'")
+                        vm.postToast("Đã cập nhật '${trimmed.ifBlank { dev.displayName }}'")
                         renamingDevice = null
                     },
-                    enabled = labelDraft.isNotBlank()
+                    enabled = labelDraft.trim() != dev.customLabel || trustedDraft != dev.isTrusted
                 ) { Text("Lưu") }
             },
             dismissButton = {
@@ -1217,6 +1253,8 @@ fun ConsumerSettingsScreen(
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaStatus by vm.otaStatus.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
+    val otaChecking by vm.otaChecking.collectAsState()
+    val otaDownloading by vm.otaDownloading.collectAsState()
     val otaProgress by vm.otaDownloadProgress.collectAsState()
 
     var apiKeyDraft by remember(aiConfig.apiKey) { mutableStateOf(aiConfig.apiKey) }
@@ -1341,7 +1379,14 @@ fun ConsumerSettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Cho phép AI tự xử lý lỗi an toàn", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Cho phép AI tự xử lý lỗi an toàn",
+                        color = p.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
                     Switch(checked = aiAutoObserver.aiAutoFixSafeEnabled, onCheckedChange = { vm.toggleAiAutoFixSafe(it) })
                 }
             }
@@ -1356,7 +1401,7 @@ fun ConsumerSettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     HyperTonalButton(
-                        text = "Kiểm tra bản mới",
+                        text = if (otaChecking) "Đang kiểm..." else "Kiểm tra bản mới",
                         icon = Icons.Rounded.Refresh,
                         compact = true,
                         enabled = !otaBusy,
@@ -1365,7 +1410,11 @@ fun ConsumerSettingsScreen(
                     )
                     if (otaUpdate != null) {
                         HyperPrimaryButton(
-                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật ngay",
+                            text = when {
+                                otaDownloading && otaProgress >= 0f -> "${(otaProgress * 100).toInt()}%"
+                                otaDownloading -> "Đang tải..."
+                                else -> "Cập nhật ngay"
+                            },
                             icon = Icons.Rounded.SystemUpdateAlt,
                             compact = true,
                             enabled = !otaBusy,
@@ -1374,15 +1423,24 @@ fun ConsumerSettingsScreen(
                         )
                     }
                 }
-                if (otaBusy) {
+                if (otaDownloading) {
                     Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { otaProgress.coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(50))
-                    )
+                    if (otaProgress < 0f) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { otaProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                    }
                 }
             }
         }

@@ -52,12 +52,26 @@ object SnmpClient {
             val pkt = encodeSnmpPacket(version = if (version2c) 1 else 0, community = community, pduType = PDU_GET_REQUEST, requestId = reqId, oid = oid)
             DatagramSocket().use { sock ->
                 sock.soTimeout = timeoutMs
-                sock.send(DatagramPacket(pkt, pkt.size, InetAddress.getByName(host), port))
+                val addr = InetAddress.getByName(host)
+                sock.send(DatagramPacket(pkt, pkt.size, addr, port))
                 val buf = ByteArray(8192)
-                val dp = DatagramPacket(buf, buf.size)
-                sock.receive(dp)
-                decodeSnmpResponse(buf.copyOf(dp.length))
+                val deadline = System.currentTimeMillis() + timeoutMs
+                while (true) {
+                    val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+                    sock.soTimeout = remaining
+                    val dp = DatagramPacket(buf, buf.size)
+                    sock.receive(dp)
+                    if (dp.address != addr) continue
+                    val decoded = decodeSnmpResponseDetailed(buf.copyOf(dp.length), expectedReqId = reqId)
+                        ?: continue
+                    if (decoded.errStatus != 0L) {
+                        throw IllegalStateException("SNMP Agent trả về mã lỗi status=${decoded.errStatus}")
+                    }
+                    return@runCatching decoded.varBinds
+                }
             }
+            @Suppress("UNREACHABLE_CODE")
+            emptyList()
         }
     }
 
@@ -85,11 +99,27 @@ object SnmpClient {
                     val reqId = reqIdGen.getAndIncrement()
                     val pkt = encodeSnmpPacket(if (version2c) 1 else 0, community, PDU_GET_NEXT_REQUEST, reqId, currentOid)
                     sock.send(DatagramPacket(pkt, pkt.size, addr, port))
-                    val dp = DatagramPacket(buf, buf.size)
-                    sock.receive(dp)
-                    val binds = decodeSnmpResponse(buf.copyOf(dp.length))
-                    val next = binds.firstOrNull() ?: break
-                    if (next.type == "EndOfMibView" || next.type == "NoSuchObject") break
+                    var decoded: DecodedSnmpReply? = null
+                    val deadline = System.currentTimeMillis() + timeoutMs
+                    while (System.currentTimeMillis() < deadline) {
+                        sock.soTimeout = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+                        val dp = DatagramPacket(buf, buf.size)
+                        sock.receive(dp)
+                        if (dp.address != addr) continue
+                        val d = decodeSnmpResponseDetailed(buf.copyOf(dp.length), expectedReqId = reqId)
+                        if (d != null) {
+                            decoded = d
+                            break
+                        }
+                    }
+                    val reply = decoded ?: break
+                    // SNMPv1 signals end-of-MIB with errStatus=2 (noSuchName) -> stop cleanly preserving collected rows
+                    if (reply.errStatus == 2L) break
+                    if (reply.errStatus != 0L) {
+                        throw IllegalStateException("SNMP Agent trả về mã lỗi status=${reply.errStatus}")
+                    }
+                    val next = reply.varBinds.firstOrNull() ?: break
+                    if (next.type == "EndOfMibView" || next.type == "NoSuchObject" || next.type == "NoSuchInstance") break
                     if (next.oid != cleanRoot && !next.oid.startsWith(prefix)) break
                     if (next.oid == currentOid) break
                     results += next
@@ -130,25 +160,36 @@ object SnmpClient {
         return tlv(0x30, msgBody)
     }
 
-    fun decodeSnmpResponse(data: ByteArray): List<SnmpVarBind> {
+    private data class DecodedSnmpReply(
+        val requestId: Long,
+        val errStatus: Long,
+        val varBinds: List<SnmpVarBind>
+    )
+
+    fun decodeSnmpResponse(data: ByteArray): List<SnmpVarBind> =
+        decodeSnmpResponseDetailed(data, expectedReqId = null)
+            ?.takeIf { it.errStatus == 0L }
+            ?.varBinds
+            .orEmpty()
+
+    private fun decodeSnmpResponseDetailed(data: ByteArray, expectedReqId: Int?): DecodedSnmpReply? {
         val cursor = Cursor(data)
-        val seq = readTlv(cursor) ?: return emptyList()
-        if (seq.tag != 0x30) return emptyList()
+        val seq = readTlv(cursor) ?: return null
+        if (seq.tag != 0x30) return null
         val msgCur = Cursor(seq.value)
-        readTlv(msgCur) ?: return emptyList() // version
-        readTlv(msgCur) ?: return emptyList() // community
-        val pdu = readTlv(msgCur) ?: return emptyList()
-        if (pdu.tag != PDU_GET_RESPONSE) return emptyList()
+        readTlv(msgCur) ?: return null // version
+        readTlv(msgCur) ?: return null // community
+        val pdu = readTlv(msgCur) ?: return null
+        if (pdu.tag != PDU_GET_RESPONSE) return null
 
         val pduCur = Cursor(pdu.value)
-        readTlv(pduCur) ?: return emptyList() // requestId
+        val reqIdTlv = readTlv(pduCur) ?: return null
+        val reqId = decodeSignedLong(reqIdTlv.value)
+        if (expectedReqId != null && reqId != expectedReqId.toLong()) return null
         val errStatus = readTlv(pduCur)?.let { decodeSignedLong(it.value) } ?: 0L
-        readTlv(pduCur) ?: return emptyList() // errorIndex
-        if (errStatus != 0L) {
-            throw IllegalStateException("SNMP Agent trả về mã lỗi status=$errStatus")
-        }
+        readTlv(pduCur) ?: return null // errorIndex
 
-        val vbList = readTlv(pduCur) ?: return emptyList()
+        val vbList = readTlv(pduCur) ?: return DecodedSnmpReply(reqId, errStatus, emptyList())
         val listCur = Cursor(vbList.value)
         val out = mutableListOf<SnmpVarBind>()
         while (listCur.hasMore()) {
@@ -158,24 +199,30 @@ object SnmpClient {
             val oidTlv = readTlv(vbCur) ?: continue
             val valTlv = readTlv(vbCur) ?: continue
             val oidStr = decodeOid(oidTlv.value)
-            val (typeName, formattedVal) = formatValue(valTlv)
+            val (typeName, formattedVal) = formatValue(oidStr, valTlv)
             val friendly = friendlyOids[oidStr] ?: oidStr
             out += SnmpVarBind(oid = oidStr, name = friendly, type = typeName, value = formattedVal)
         }
-        return out
+        return DecodedSnmpReply(reqId, errStatus, out)
     }
 
-    private fun formatValue(tlv: BerTlv): Pair<String, String> = when (tlv.tag) {
+    private fun formatValue(oidStr: String, tlv: BerTlv): Pair<String, String> = when (tlv.tag) {
         0x02 -> "Integer" to decodeSignedLong(tlv.value).toString()
         0x04 -> {
-            val printable = tlv.value.all { b ->
-                val c = b.toInt() and 0xFF
-                c in 32..126 || c == 9 || c == 10 || c == 13
-            }
-            if (printable && tlv.value.isNotEmpty()) {
-                "OctetString" to String(tlv.value, Charsets.UTF_8)
-            } else {
+            // Force HexString for 6-byte hardware MAC OIDs (ipNetToMediaPhysAddress / ifPhysAddress) so printable-ASCII OUIs (Apple/ASUS/Xiaomi) never decode as garbage text!
+            val isMacOid = oidStr.startsWith("1.3.6.1.2.1.4.22.1.2.") || oidStr.startsWith("1.3.6.1.2.1.2.2.1.6.")
+            if (isMacOid && tlv.value.size == 6) {
                 "HexString" to tlv.value.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
+            } else {
+                val printable = tlv.value.all { b ->
+                    val c = b.toInt() and 0xFF
+                    c in 32..126 || c == 9 || c == 10 || c == 13
+                }
+                if (printable && tlv.value.isNotEmpty()) {
+                    "OctetString" to String(tlv.value, Charsets.UTF_8)
+                } else {
+                    "HexString" to tlv.value.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
+                }
             }
         }
         0x05 -> "Null" to "NULL"

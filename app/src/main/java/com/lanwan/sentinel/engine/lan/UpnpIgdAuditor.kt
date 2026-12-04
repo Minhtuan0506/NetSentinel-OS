@@ -163,7 +163,10 @@ object UpnpIgdAuditor {
                 id = "upnp-igd-${report.gatewayIp}",
                 targetIp = report.gatewayIp,
                 targetName = "Router Gateway (${report.gatewayIp})",
-                port = runCatching { URL(report.controlUrl).port.takeIf { it > 0 } ?: 1900 }.getOrDefault(1900),
+                port = runCatching {
+                    val u = URL(report.controlUrl)
+                    u.port.takeIf { it > 0 } ?: u.defaultPort.takeIf { it > 0 } ?: 80
+                }.getOrDefault(80),
                 protocol = "UPnP/SOAP",
                 title = "UPnP IGD đang mở tự do trên Router (${report.portMappings.size} cổng NAT đang ánh xạ)",
                 severity = if (report.riskyMappingsCount > 0) RiskLevel.HIGH else RiskLevel.MEDIUM,
@@ -209,15 +212,22 @@ object UpnpIgdAuditor {
 
     // ==================== PURE XML & SOAP PARSERS ====================
 
+    private val SERVICE_BLOCK_REGEX = Regex(
+        """<(?:[a-zA-Z0-9_-]+:)?service(?:\s[^>]*)?>(.*?)</(?:[a-zA-Z0-9_-]+:)?service\s*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val SAFE_SERVICE_TYPE_REGEX = Regex("""^[a-zA-Z0-9:._-]{4,120}$""")
+
     fun extractIgdControlService(xml: String, baseLocationUrl: String): Pair<String, String>? {
-        val serviceBlocks = Regex("<service>(.*?)</service>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .findAll(xml)
-        for (m in serviceBlocks) {
+        val urlBase = extractXmlTag(xml, "URLBase").takeIf { it.startsWith("http://", true) } ?: baseLocationUrl
+        for (m in SERVICE_BLOCK_REGEX.findAll(xml)) {
             val block = m.groupValues[1]
             val st = extractXmlTag(block, "serviceType")
             val cu = extractXmlTag(block, "controlURL")
-            if ((st.contains("WANIPConnection", true) || st.contains("WANPPPConnection", true)) && cu.isNotBlank()) {
-                val resolved = resolveUrlSafe(baseLocationUrl, cu) ?: continue
+            if ((st.contains("WANIPConnection", true) || st.contains("WANPPPConnection", true)) &&
+                cu.isNotBlank() && SAFE_SERVICE_TYPE_REGEX.matches(st)
+            ) {
+                val resolved = resolveUrlSafe(urlBase, cu) ?: continue
                 return st to resolved
             }
         }
@@ -225,14 +235,13 @@ object UpnpIgdAuditor {
     }
 
     fun extractIgdCommonLinkService(xml: String, baseLocationUrl: String): Pair<String, String>? {
-        val serviceBlocks = Regex("<service>(.*?)</service>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .findAll(xml)
-        for (m in serviceBlocks) {
+        val urlBase = extractXmlTag(xml, "URLBase").takeIf { it.startsWith("http://", true) } ?: baseLocationUrl
+        for (m in SERVICE_BLOCK_REGEX.findAll(xml)) {
             val block = m.groupValues[1]
             val st = extractXmlTag(block, "serviceType")
             val cu = extractXmlTag(block, "controlURL")
-            if (st.contains("WANCommonInterfaceConfig", true) && cu.isNotBlank()) {
-                val resolved = resolveUrlSafe(baseLocationUrl, cu) ?: continue
+            if (st.contains("WANCommonInterfaceConfig", true) && cu.isNotBlank() && SAFE_SERVICE_TYPE_REGEX.matches(st)) {
+                val resolved = resolveUrlSafe(urlBase, cu) ?: continue
                 return st to resolved
             }
         }
@@ -267,7 +276,7 @@ object UpnpIgdAuditor {
     private fun resolveUrlSafe(baseUrl: String, relativeOrFull: String): String? {
         return runCatching {
             val resolved = URL(URL(baseUrl), relativeOrFull.trim())
-            if (resolved.protocol.equals("http", true) && PacketCodec.isPrivateOrLanIp(resolved.host)) {
+            if (resolved.protocol.equals("http", true) && PacketCodec.isLanNonLoopbackIp(resolved.host)) {
                 resolved.toString()
             } else null
         }.getOrNull()
@@ -309,7 +318,7 @@ object UpnpIgdAuditor {
                             .find(text)?.groupValues?.get(1)?.trim().orEmpty()
                         if (loc.startsWith("http://", true)) {
                             val host = runCatching { URL(loc).host }.getOrDefault("")
-                            if (PacketCodec.isPrivateOrLanIp(host)) out += loc
+                            if (PacketCodec.isLanNonLoopbackIp(host)) out += loc
                         }
                     } catch (_: Exception) {
                         break
@@ -317,14 +326,14 @@ object UpnpIgdAuditor {
                 }
             }
         }
-        // Prioritize gateway IP locations first
-        return out.sortedByDescending { it.contains("://$gatewayIp") }
+        // Prioritize exact gateway IP locations first (avoids 192.168.1.1 matching 192.168.1.100)
+        return out.sortedByDescending { runCatching { URL(it).host == gatewayIp }.getOrDefault(false) }
     }
 
     private fun fetchLanXml(urlStr: String): String? {
         return runCatching {
             val u = URL(urlStr)
-            if (!PacketCodec.isPrivateOrLanIp(u.host)) return null
+            if (!PacketCodec.isLanNonLoopbackIp(u.host)) return null
             val conn = (u.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
@@ -342,9 +351,10 @@ object UpnpIgdAuditor {
     }
 
     private fun sendSoapAction(controlUrl: String, serviceType: String, actionName: String, innerBody: String): String? {
+        if (!SAFE_SERVICE_TYPE_REGEX.matches(serviceType)) return null
         return runCatching {
             val u = URL(controlUrl)
-            if (!PacketCodec.isPrivateOrLanIp(u.host)) return null
+            if (!PacketCodec.isLanNonLoopbackIp(u.host)) return null
             val envelope = """
                 <?xml version="1.0"?>
                 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">

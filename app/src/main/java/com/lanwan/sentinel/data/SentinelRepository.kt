@@ -14,6 +14,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -52,7 +53,8 @@ private data class PersistedState(
     val networkProfiles: List<NetworkProfile> = emptyList(),
     val activeProfileId: String = "",
     val autoProfileSwitchEnabled: Boolean = true,
-    val appMode: AppExperienceMode = AppExperienceMode.SIMPLE
+    val appMode: AppExperienceMode = AppExperienceMode.SIMPLE,
+    val vpnMode: VpnInspectionMode = VpnInspectionMode.FULL_DPI
 )
 
 class SentinelRepository(private val context: Context) {
@@ -63,6 +65,7 @@ class SentinelRepository(private val context: Context) {
         prettyPrint = false
         ignoreUnknownKeys = true
         encodeDefaults = true
+        coerceInputValues = true
     }
 
     // Single-threaded background persistence queue with latest-state coalescing (0ms Main-thread UI jank!)
@@ -340,6 +343,7 @@ class SentinelRepository(private val context: Context) {
             _aiAdvancedSettings.value = state.aiAdvancedSettings
             _autoProfileSwitchEnabled.value = state.autoProfileSwitchEnabled
             _appMode.value = state.appMode
+            _vpnMode.value = state.vpnMode
 
             val loadedGlobal = state.rules.filter { it.profileId.isBlank() }
             globalRules = loadedGlobal.ifEmpty { defaultRules() }
@@ -433,6 +437,13 @@ class SentinelRepository(private val context: Context) {
                 }
             }
         } catch (_: Exception) {
+            // Preserve corrupt state file before falling back so user history isn't silently lost
+            runCatching {
+                if (stateFile.exists()) {
+                    val backup = File(context.filesDir, "sentinel_state_v2.corrupt.json")
+                    stateFile.copyTo(backup, overwrite = true)
+                }
+            }
             refreshCombinedRulesLocked()
         }
     }
@@ -513,6 +524,7 @@ class SentinelRepository(private val context: Context) {
         _routerExecLogs.value = emptyList()
         _configBackups.value = emptyList()
         _customBookmarks.value = emptyList()
+        _pingTargets.value = emptyList()
         profileLocalRules = emptyList()
         refreshCombinedRulesLocked()
         clearTransientSensorsLocked()
@@ -537,6 +549,7 @@ class SentinelRepository(private val context: Context) {
         _routerExecLogs.value = profile.routerExecLogs.take(50)
         _configBackups.value = profile.configBackups.take(80)
         _customBookmarks.value = profile.customBookmarks.take(30)
+        _pingTargets.value = profile.customSlaTargets.take(16)
         profileLocalRules = profile.localFirewallRules.take(128)
         refreshCombinedRulesLocked()
         clearTransientSensorsLocked()
@@ -614,7 +627,8 @@ class SentinelRepository(private val context: Context) {
                 networkProfiles = orderedProfiles,
                 activeProfileId = _activeProfileId.value,
                 autoProfileSwitchEnabled = _autoProfileSwitchEnabled.value,
-                appMode = _appMode.value
+                appMode = _appMode.value,
+                vpnMode = _vpnMode.value
             )
             // Coalesce rapid state updates and serialize/fsync off the UI thread
             val wasIdle = pendingPersistState.getAndSet(state) == null
@@ -628,10 +642,14 @@ class SentinelRepository(private val context: Context) {
     private fun flushPersistedStateQueue() {
         while (true) {
             val next = pendingPersistState.getAndSet(null) ?: break
+            val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
             try {
                 val encoded = json.encodeToString(next)
-                val tmp = File(context.filesDir, "sentinel_state_v2.tmp")
-                tmp.writeText(encoded)
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(encoded.toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
                 if (!tmp.renameTo(stateFile)) {
                     stateFile.delete()
                     if (!tmp.renameTo(stateFile)) {
@@ -640,6 +658,7 @@ class SentinelRepository(private val context: Context) {
                     }
                 }
             } catch (_: Exception) {
+                runCatching { tmp.delete() }
             }
         }
     }
@@ -671,6 +690,7 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
+    @Synchronized
     fun updateForensicsReport(report: DeepForensicsReport?, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _lastForensicsReport.value = report
@@ -678,6 +698,7 @@ class SentinelRepository(private val context: Context) {
         refreshSensorCoverage()
     }
 
+    @Synchronized
     fun updateMeshReport(report: MeshTopologyReport?, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _lastMeshReport.value = report
@@ -685,6 +706,7 @@ class SentinelRepository(private val context: Context) {
         refreshSensorCoverage()
     }
 
+    @Synchronized
     fun updateDeepAuditReport(report: DeepSystemAuditReport?, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _lastDeepAuditReport.value = report
@@ -693,11 +715,12 @@ class SentinelRepository(private val context: Context) {
     }
 
     // --- AI Provider & Per-Profile History ---
-    fun updateAiConfig(config: AiProviderConfig) {
+    fun updateAiConfig(config: AiProviderConfig): Boolean {
         _aiConfig.value = config
-        vault.saveAiProvider(config)
+        return vault.saveAiProvider(config)
     }
 
+    @Synchronized
     fun appendAiMessage(
         role: String,
         content: String,
@@ -721,13 +744,16 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
+    @Synchronized
     fun addRouterExecutionLog(
         routerName: String,
         commandSummary: String,
         success: Boolean,
         output: String,
-        rollbackHint: String = ""
+        rollbackHint: String = "",
+        expectedEpoch: Long? = null
     ) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         val entry = RouterExecutionLog(
             id = "exec-${UUID.randomUUID().toString().take(8)}",
             routerName = routerName,
@@ -740,6 +766,7 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
+    @Synchronized
     fun updateMikroTikRestSnapshot(snap: MikroTikRestSnapshot?, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         lastMikroTikRestSnapshot = snap
@@ -747,9 +774,9 @@ class SentinelRepository(private val context: Context) {
         recomputeCorrelation()
     }
 
-    fun updateVpsConfig(config: VpsSyncConfig) {
+    fun updateVpsConfig(config: VpsSyncConfig): Boolean {
         _vpsConfig.value = config
-        vault.saveVpsConfig(config)
+        return vault.saveVpsConfig(config)
     }
 
     fun setWatchdogRunning(running: Boolean) {
@@ -766,6 +793,7 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
+    @Synchronized
     fun addCustomBookmark(url: String) {
         val clean = url.trim()
         if (clean.isBlank()) return
@@ -773,23 +801,27 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
+    @Synchronized
     fun removeCustomBookmark(url: String) {
         _customBookmarks.update { it.filterNot { x -> x.equals(url, ignoreCase = true) } }
         savePersistedState()
     }
 
+    @Synchronized
     fun updateAiExecutiveVerdict(verdict: AiExecutiveVerdict?, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _aiExecutiveVerdict.value = verdict
         savePersistedState()
     }
 
+    @Synchronized
     fun updateFinalUserReport(report: AiFinalUserReport?, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _lastFinalUserReport.value = report
         savePersistedState()
     }
 
+    @Synchronized
     fun markRouterDataAvailable(available: Boolean = true, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         hasRouterSnapshot = available
@@ -812,6 +844,7 @@ class SentinelRepository(private val context: Context) {
         )
     }
 
+    @Synchronized
     fun fuseRouterLeases(leases: List<DhcpLeaseEntry>, expectedEpoch: Long? = null): Int {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return 0
         if (leases.isEmpty()) return 0
@@ -848,13 +881,15 @@ class SentinelRepository(private val context: Context) {
         return report
     }
 
+    @Synchronized
     fun clearAiMessages() {
         _aiMessages.value = emptyList()
         savePersistedState()
     }
 
     // --- Encrypted Router Profiles (scoped to active NetworkProfile when created) ---
-    fun saveRouterProfile(profile: RouterProfile) {
+    @Synchronized
+    fun saveRouterProfile(profile: RouterProfile): Boolean {
         val normMac = if (profile.mac.isNotBlank()) OuiDatabase.normalizeMac(profile.mac) else ""
         val boundProfileId = profile.networkProfileId.ifBlank { _activeProfileId.value }
         val cleaned = profile.copy(
@@ -869,14 +904,16 @@ class SentinelRepository(private val context: Context) {
             }
             listOf(cleaned) + filtered
         }
-        vault.saveRouters(_routers.value)
+        return vault.saveRouters(_routers.value)
     }
 
+    @Synchronized
     fun deleteRouterProfile(id: String) {
         _routers.update { it.filterNot { r -> r.id == id } }
         vault.saveRouters(_routers.value)
     }
 
+    @Synchronized
     fun wipeAllVaultCredentials() {
         vault.wipeAllSecrets()
         _aiConfig.value = AiProviderConfig()
@@ -886,6 +923,7 @@ class SentinelRepository(private val context: Context) {
     }
 
     // --- Wi-Fi Spectrum & Live Mesh Correlation ---
+    @Synchronized
     fun updateWifiScan(scan: WifiScanSnapshot, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _wifiScan.value = scan
@@ -1093,6 +1131,7 @@ class SentinelRepository(private val context: Context) {
             _currentNetworkLabel.value = updatedTarget.name
         }
         lastObservedPhysicalKey = NetworkContextManager.computeNetworkKey(snap)
+        recomputeCorrelation()
         savePersistedState()
         return updatedTarget
     }
@@ -1150,7 +1189,15 @@ class SentinelRepository(private val context: Context) {
     }
 
     // --- Config Backups & Diff (Per-Profile) ---
-    fun addConfigBackup(deviceIp: String, deviceName: String, source: String, content: String) {
+    @Synchronized
+    fun addConfigBackup(
+        deviceIp: String,
+        deviceName: String,
+        source: String,
+        content: String,
+        expectedEpoch: Long? = null
+    ) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         val rec = ConfigBackupRecord(
             id = "cfg-${UUID.randomUUID().toString().take(8)}",
             deviceIp = deviceIp,
@@ -1162,6 +1209,7 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
+    @Synchronized
     fun deleteConfigBackup(id: String) {
         _configBackups.update { it.filterNot { c -> c.id == id } }
         savePersistedState()
@@ -1169,6 +1217,7 @@ class SentinelRepository(private val context: Context) {
 
     fun setVpnMode(mode: VpnInspectionMode) {
         _vpnMode.value = mode
+        savePersistedState()
     }
 
     fun setVpnRunning(running: Boolean) {
@@ -1228,8 +1277,19 @@ class SentinelRepository(private val context: Context) {
                 profileChanged = true
             } else if (_autoProfileSwitchEnabled.value) {
                 val matched = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snapshot)
-                val shouldReconcile = physicalChanged ||
-                    (lastObservedPhysicalKey.isBlank() && (matched == null || matched.id != currentProf.id))
+                // Cold-start anonymous Wi-Fi guard: when Android hides SSID/BSSID/MAC on cold launch
+                // and the active profile is already a Wi-Fi profile on the exact same subnet+gateway,
+                // keep the active profile until reconcileActiveProfileWithHardwareAndWan confirms hardware/WAN!
+                val deferAnonymousColdStart = lastObservedPhysicalKey.isBlank() &&
+                    matched == null &&
+                    NetworkContextManager.isAnonymousWifiSnapshot(snapshot) &&
+                    currentProf.transportType.equals("WI-FI", ignoreCase = true) &&
+                    currentProf.subnetCidr == snapshot.subnetCidr.trim() &&
+                    currentProf.gatewayIp == snapshot.gatewayIp.trim()
+                val shouldReconcile = !deferAnonymousColdStart && (
+                    physicalChanged ||
+                        (lastObservedPhysicalKey.isBlank() && (matched == null || matched.id != currentProf.id))
+                    )
 
                 if (shouldReconcile) {
                     if (matched != null && matched.id != currentProf.id) {
@@ -1330,7 +1390,21 @@ class SentinelRepository(private val context: Context) {
         _networkProfiles.update { list ->
             list.map { p ->
                 if (p.id == profileId) {
-                    val upgradedKey = NetworkContextManager.computeNetworkKey(snapshot, p.lastPublicIp)
+                    val existingHwSig = if (p.gatewayCertThumbprint.isNotBlank() || p.gatewayHardwareSig.isNotBlank() || p.gatewayModel.isNotBlank()) {
+                        GatewayHardwareSignature(
+                            gatewayIp = p.gatewayIp,
+                            vendor = p.gatewayVendor,
+                            modelHint = p.gatewayModel,
+                            httpTitle = if (p.gatewayVendor.isBlank() && p.gatewayModel.isBlank()) p.gatewayHardwareSig else "",
+                            tlsCertThumbprint = p.gatewayCertThumbprint
+                        )
+                    } else null
+                    val upgradedKey = NetworkContextManager.computeNetworkKey(
+                        snapshot = snapshot,
+                        publicIp = p.lastPublicIp,
+                        gatewaySig = existingHwSig,
+                        ispAsn = p.ispAsn
+                    )
                     val upgradedName = if (p.ssid.isBlank() && snapshot.wifiSsid.isNotBlank() && p.name.startsWith("Wi-Fi (")) {
                         "Wi-Fi ${snapshot.wifiSsid.trim()}"
                     } else p.name
@@ -1465,7 +1539,16 @@ class SentinelRepository(private val context: Context) {
                     val mergedIsp = cleanIsp.ifBlank { p.ispName }
                     val mergedWan = cleanWanIp.ifBlank { p.lastPublicIp }
                     val mergedPrefix = wanPrefix.ifBlank { p.wanIpPrefix }
-                    val updatedKey = NetworkContextManager.computeNetworkKey(snapshot, mergedWan, gatewaySig, mergedAsn)
+                    val mergedHwSigObj = gatewaySig ?: if (mergedCert.isNotBlank() || mergedHwSig.isNotBlank() || mergedModel.isNotBlank()) {
+                        GatewayHardwareSignature(
+                            gatewayIp = snapshot.gatewayIp.ifBlank { p.gatewayIp },
+                            vendor = mergedVendor,
+                            modelHint = mergedModel,
+                            httpTitle = if (mergedVendor.isBlank() && mergedModel.isBlank()) mergedHwSig else "",
+                            tlsCertThumbprint = mergedCert
+                        )
+                    } else null
+                    val updatedKey = NetworkContextManager.computeNetworkKey(snapshot, mergedWan, mergedHwSigObj, mergedAsn)
 
                     // Only upgrade generic auto-generated placeholder names (never overwrite user's custom name!)
                     val isGenericName = p.name.startsWith("Wi-Fi (") || p.name == "Wi-Fi mới" || p.name == "Hồ sơ Mạng mới"
@@ -1507,16 +1590,19 @@ class SentinelRepository(private val context: Context) {
         expectedEpoch = expectedEpoch
     )
 
+    @Synchronized
     fun updateWanTelemetry(telemetry: WanTelemetry, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _wanTelemetry.value = telemetry
         refreshSensorCoverage()
     }
 
+    @Synchronized
     fun updatePingTargets(targets: List<PingTargetStats>) {
         _pingTargets.value = targets
     }
 
+    @Synchronized
     fun upsertDevices(
         discovered: List<NetworkDevice>,
         markMissingOffline: Boolean = false,
@@ -1546,13 +1632,19 @@ class SentinelRepository(private val context: Context) {
                 val mergedVendor = if (!item.vendor.startsWith("Không xác định")) item.vendor else prev.vendor
                 val mergedMac = item.mac.ifBlank { prev.mac }
                 val mergedHost = item.hostname.ifBlank { prev.hostname }
+                val mergedGateway = prev.isGateway || item.isGateway
+                val mergedLocal = prev.isLocalDevice || item.isLocalDevice
                 val updated = item.copy(
                     mac = mergedMac,
                     hostname = mergedHost,
                     customLabel = prev.customLabel,
                     vendor = mergedVendor,
                     category = mergedCategory,
-                    isTrusted = prev.isTrusted || item.isGateway || item.isLocalDevice,
+                    isGateway = mergedGateway,
+                    isLocalDevice = mergedLocal,
+                    rttMs = if (item.rttMs >= 0) item.rttMs else prev.rttMs,
+                    webAdminPort = item.webAdminPort ?: prev.webAdminPort,
+                    isTrusted = prev.isTrusted || mergedGateway || mergedLocal,
                     openPorts = mergedPorts,
                     discoveredServices = mergedServices,
                     modelName = item.modelName.ifBlank { prev.modelName },
@@ -1602,28 +1694,42 @@ class SentinelRepository(private val context: Context) {
         refreshSensorCoverage()
     }
 
-    fun updateSingleDevice(ip: String, transform: (NetworkDevice) -> NetworkDevice) {
+    @Synchronized
+    fun updateSingleDevice(ip: String, expectedEpoch: Long? = null, transform: (NetworkDevice) -> NetworkDevice) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _devices.update { list ->
             list.map { if (it.ip == ip) transform(it) else it }
         }
         savePersistedState()
     }
 
+    @Synchronized
     fun setDeviceTrusted(ip: String, trusted: Boolean) {
         updateSingleDevice(ip) { it.copy(isTrusted = trusted) }
     }
 
+    @Synchronized
     fun setDeviceLabel(ip: String, label: String, category: DeviceCategory) {
         updateSingleDevice(ip) { it.copy(customLabel = label.trim(), category = category) }
     }
 
-    fun saveDeviceCredentials(creds: DeviceCredentials) {
-        _credentials.update { it + (creds.ip to creds) }
-        vault.saveDeviceCredentials(_credentials.value)
+    @Synchronized
+    fun saveDeviceCredentials(creds: DeviceCredentials): Boolean {
+        val profId = creds.networkProfileId.ifBlank { _activeProfileId.value }
+        val scoped = creds.copy(networkProfileId = profId)
+        val key = if (profId.isBlank()) scoped.ip else "$profId|${scoped.ip}"
+        _credentials.update { it + (key to scoped) }
+        return vault.saveDeviceCredentials(_credentials.value)
     }
 
-    fun getDeviceCredentials(ip: String): DeviceCredentials =
-        _credentials.value[ip] ?: DeviceCredentials(ip = ip, webAdminUrl = "http://$ip")
+    fun getDeviceCredentials(ip: String): DeviceCredentials {
+        val profId = _activeProfileId.value
+        val map = _credentials.value
+        if (profId.isNotBlank()) {
+            map["$profId|$ip"]?.let { return it }
+        }
+        return map[ip] ?: DeviceCredentials(ip = ip, webAdminUrl = "http://$ip", networkProfileId = profId)
+    }
 
     fun recordPacket(record: PacketRecord) {
         _totalPacketsInspected.update { it + 1 }
@@ -1662,11 +1768,11 @@ class SentinelRepository(private val context: Context) {
         value: String,
         description: String,
         scopeToCurrentProfile: Boolean? = null
-    ) {
+    ): Boolean {
         val clean = value.trim()
-        if (clean.isEmpty()) return
+        if (!isValidFirewallRuleValue(type, clean)) return false
         val existing = _rules.value.any { it.type == type && it.value.equals(clean, ignoreCase = true) }
-        if (existing) return
+        if (existing) return false
 
         val isLanIpRule = type == RuleType.BLOCK_IP &&
             PacketCodec.isPrivateOrLanIp(clean.substringBefore("/"))
@@ -1686,6 +1792,33 @@ class SentinelRepository(private val context: Context) {
         }
         refreshCombinedRulesLocked()
         savePersistedState()
+        return true
+    }
+
+    fun isValidFirewallRuleValue(type: RuleType, rawValue: String): Boolean {
+        val clean = rawValue.trim()
+        if (clean.isEmpty() || clean.length > 253 || clean.any { it.isWhitespace() }) return false
+        return when (type) {
+            RuleType.BLOCK_PORT -> clean.toIntOrNull()?.let { it in 1..65535 } == true
+            RuleType.BLOCK_IP -> {
+                val parts = clean.split("/")
+                if (parts.size > 2) return false
+                val ipOk = PacketCodec.parseIpv4Bytes(parts[0]) != null
+                if (!ipOk) return false
+                if (parts.size == 2) {
+                    val prefix = parts[1].toIntOrNull() ?: return false
+                    prefix in 1..32
+                } else {
+                    parts[0] != "0.0.0.0"
+                }
+            }
+            RuleType.BLOCK_DOMAIN -> {
+                val domainCore = clean.removePrefix("*.")
+                domainCore.isNotBlank() &&
+                    domainCore.contains(".") &&
+                    domainCore.matches(Regex("^[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$"))
+            }
+        }
     }
 
     @Synchronized
@@ -1711,14 +1844,17 @@ class SentinelRepository(private val context: Context) {
         refreshCombinedRulesLocked()
     }
 
+    @Synchronized
     fun addAlert(
         severity: AlertSeverity,
         category: AlertCategory,
         title: String,
         detail: String,
         sourceIp: String = "",
-        targetIp: String = ""
+        targetIp: String = "",
+        expectedEpoch: Long? = null
     ) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         val now = System.currentTimeMillis()
         val duplicate = _alerts.value.take(15).any {
             it.category == category && it.title == title && it.sourceIp == sourceIp && (now - it.timestampMs) < 15_000L
@@ -1739,11 +1875,13 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
+    @Synchronized
     fun acknowledgeAllAlerts() {
         _alerts.update { list -> list.map { it.copy(acknowledged = true) } }
         savePersistedState()
     }
 
+    @Synchronized
     fun clearAlerts() {
         _alerts.value = emptyList()
         savePersistedState()

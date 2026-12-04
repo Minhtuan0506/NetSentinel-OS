@@ -37,7 +37,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
+import com.lanwan.sentinel.model.AiAuthorityLevel
 import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.WebDomAction
@@ -98,6 +100,8 @@ fun AdminBrowserScreen(
     val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
     val latestRouters by rememberUpdatedState(profileRouters)
     val latestUrlInput by rememberUpdatedState(urlInput)
+    val latestBioLock by rememberUpdatedState(bioLock)
+    val httpAuthAttemptedHosts = remember { mutableStateMapOf<String, Int>() }
 
     BackHandler(enabled = canGoBack) {
         webViewRef?.goBack()
@@ -114,7 +118,9 @@ fun AdminBrowserScreen(
     DisposableEffect(Unit) {
         onDispose {
             webViewRef?.apply {
+                loadUrl("about:blank")
                 stopLoading()
+                (parent as? android.view.ViewGroup)?.removeView(this)
                 destroy()
             }
             webViewRef = null
@@ -125,9 +131,12 @@ fun AdminBrowserScreen(
         val clean = raw.trim()
         if (clean.isBlank()) return
         val full = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) clean else "http://$clean"
+        val sameAsCurrent = initialUrl == full
         urlInput = full
         vm.openInAdminBrowser(full)
-        webViewRef?.loadUrl(full)
+        if (sameAsCurrent) {
+            webViewRef?.loadUrl(full)
+        }
     }
 
     fun executeWebActionInBrowser(action: WebDomAction) {
@@ -171,21 +180,25 @@ fun AdminBrowserScreen(
 
     fun autofillMatchingCredentials() {
         val wv = webViewRef ?: return
-        val host = runCatching { URL(urlInput).host }.getOrDefault("")
-        val matchedRouter = profileRouters.firstOrNull {
-            host.isNotBlank() && it.urlOrHost.contains(host, ignoreCase = true)
-        } ?: profileRouters.firstOrNull { activeProfileId.isNotBlank() && it.networkProfileId == activeProfileId }
-        val devCreds = if (host.isNotBlank()) vm.repo.getDeviceCredentials(host) else null
+        val host = runCatching { URL(urlInput).host }.getOrDefault("").trim()
+        if (host.isBlank()) {
+            vm.postToast("URL hiện tại không hợp lệ để tự điền mật khẩu")
+            return
+        }
+        val matchedRouter = profileRouters.firstOrNull { r ->
+            NetworkContextManager.extractHost(r.urlOrHost).equals(host, ignoreCase = true)
+        }
+        val devCreds = vm.repo.getDeviceCredentials(host)
         val user = matchedRouter?.username?.takeIf { it.isNotBlank() }
-            ?: devCreds?.mikrotikUser?.takeIf { it.isNotBlank() }
-            ?: devCreds?.sshUser?.takeIf { it.isNotBlank() }
+            ?: devCreds.mikrotikUser.takeIf { it.isNotBlank() }
+            ?: devCreds.sshUser.takeIf { it.isNotBlank() }
             ?: "admin"
         val pass = matchedRouter?.password?.takeIf { it.isNotBlank() }
-            ?: devCreds?.mikrotikPassword?.takeIf { it.isNotBlank() }
-            ?: devCreds?.sshPassword?.takeIf { it.isNotBlank() }
-            ?: devCreds?.onvifPassword.orEmpty()
+            ?: devCreds.mikrotikPassword.takeIf { it.isNotBlank() }
+            ?: devCreds.sshPassword.takeIf { it.isNotBlank() }
+            ?: devCreds.onvifPassword
         if (pass.isBlank()) {
-            vm.postToast("Chưa lưu mật khẩu cho '$host' trong Profile hiện tại (Thiết bị -> Router & Site)")
+            vm.postToast("Chưa lưu mật khẩu khớp chính xác máy chủ '$host' trong Profile hiện tại")
             return
         }
         val doFill = {
@@ -249,11 +262,13 @@ fun AdminBrowserScreen(
                 trailingIcon = {
                     val isBookmarked = customBookmarks.any { it.equals(urlInput.trim(), ignoreCase = true) }
                     IconButton(onClick = {
+                        val trimmed = urlInput.trim()
+                        if (trimmed.isBlank()) return@IconButton
                         if (isBookmarked) {
-                            vm.repo.removeCustomBookmark(urlInput)
+                            vm.repo.removeCustomBookmark(trimmed)
                             vm.postToast("Đã gỡ dấu trang")
                         } else {
-                            vm.repo.addCustomBookmark(urlInput)
+                            vm.repo.addCustomBookmark(trimmed)
                             vm.postToast("Đã lưu dấu trang nhanh")
                         }
                     }) {
@@ -335,6 +350,7 @@ fun AdminBrowserScreen(
                 onClick = {
                     allowSelfSignedLan = !allowSelfSignedLan
                     vm.updateAiAdvancedSettings(advSettings.copy(browserAllowSelfSignedLan = allowSelfSignedLan))
+                    if (allowSelfSignedLan) webViewRef?.reload()
                 },
                 label = { Text("HTTPS LAN", fontSize = 11.sp) }
             )
@@ -393,9 +409,10 @@ fun AdminBrowserScreen(
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.5.sp
                     )
+                    val autoDriveActive = advSettings.browserAiAutoDrive && advSettings.authorityLevel == AiAuthorityLevel.FULL_AUTOPILOT
                     HyperBadge(
-                        if (advSettings.browserAiAutoDrive) "Tự điền: BẬT" else "Hỏi duyệt",
-                        if (advSettings.browserAiAutoDrive) HyperColors.HyperEmerald else HyperColors.HyperAmber
+                        if (autoDriveActive) "Tự điền: BẬT" else "Hỏi duyệt",
+                        if (autoDriveActive) HyperColors.HyperEmerald else HyperColors.HyperAmber
                     )
                 }
 
@@ -528,11 +545,17 @@ fun AdminBrowserScreen(
                             @SuppressLint("WebViewClientOnReceivedSslError")
                             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
                                 val host = runCatching { URL(error?.url ?: latestUrlInput).host }.getOrDefault("")
-                                if (latestAllowSelfSigned && PacketCodec.isPrivateOrLanIp(host)) {
+                                val isLan = PacketCodec.isPrivateOrLanIp(host)
+                                if (latestAllowSelfSigned && isLan) {
                                     handler?.proceed()
                                 } else {
                                     handler?.cancel()
-                                    vm.postToast("Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)")
+                                    val msg = if (isLan) {
+                                        "Đã tắt HTTPS tự ký LAN ($host) — bật nút 'HTTPS LAN' để tiếp tục"
+                                    } else {
+                                        "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
+                                    }
+                                    vm.postToast(msg)
                                 }
                             }
                             override fun onReceivedHttpAuthRequest(
@@ -541,12 +564,29 @@ fun AdminBrowserScreen(
                                 host: String?,
                                 realm: String?
                             ) {
-                                val h = host.orEmpty()
-                                val matched = latestRouters.firstOrNull { it.urlOrHost.contains(h, ignoreCase = true) }
-                                if (matched != null && matched.password.isNotBlank()) {
-                                    handler?.proceed(matched.username, matched.password)
+                                val h = host.orEmpty().trim()
+                                val authKey = "${h.lowercase()}|${realm.orEmpty()}"
+                                val tries = httpAuthAttemptedHosts[authKey] ?: 0
+                                val matched = if (h.isNotBlank()) {
+                                    latestRouters.firstOrNull { r ->
+                                        NetworkContextManager.extractHost(r.urlOrHost).equals(h, ignoreCase = true)
+                                    }
+                                } else null
+                                if (matched != null && matched.password.isNotBlank() && tries == 0) {
+                                    httpAuthAttemptedHosts[authKey] = 1
+                                    if (latestBioLock) {
+                                        onRequestBiometricGate("Xác thực đăng nhập HTTP Basic vào $h") {
+                                            handler?.proceed(matched.username, matched.password)
+                                        }
+                                    } else {
+                                        handler?.proceed(matched.username, matched.password)
+                                    }
                                 } else {
-                                    super.onReceivedHttpAuthRequest(view, handler, host, realm)
+                                    httpAuthAttemptedHosts.remove(authKey)
+                                    handler?.cancel()
+                                    if (tries > 0) {
+                                        vm.postToast("Sai tài khoản HTTP Basic trên $h — kiểm tra mật khẩu đã lưu")
+                                    }
                                 }
                             }
                         }

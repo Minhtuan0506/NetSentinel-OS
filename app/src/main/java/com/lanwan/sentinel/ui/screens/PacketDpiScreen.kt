@@ -27,6 +27,7 @@ import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import kotlin.math.roundToInt
 
 @Composable
 fun PacketDpiScreen(
@@ -182,13 +183,18 @@ private fun LivePacketsTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         HyperBadge(pkt.protocol.name, badgeColor)
                         if (pkt.action == PacketAction.BLOCKED) {
                             HyperBadge("BLOCKED", HyperColors.HyperCrimson)
                         }
                         Text(pkt.sourceEngine, color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
                     }
+                    Spacer(Modifier.width(6.dp))
                     Text("${pkt.sizeBytes}B • ${formatTimestamp(pkt.timestampMs)}", color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp)
                 }
                 Spacer(Modifier.height(5.dp))
@@ -247,8 +253,8 @@ private fun LivePacketsTab(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         AssistChip(
                             onClick = {
-                                vm.repo.addFirewallRule(RuleType.BLOCK_IP, pkt.dstIp, "Chặn từ Packet Inspector")
-                                vm.postToast("Đã chặn IP đích ${pkt.dstIp}")
+                                val ok = vm.repo.addFirewallRule(RuleType.BLOCK_IP, pkt.dstIp, "Chặn từ Packet Inspector")
+                                vm.postToast(if (ok) "Đã chặn IP đích ${pkt.dstIp}" else "IP ${pkt.dstIp} không hợp lệ hoặc đã tồn tại")
                                 inspectedPacket = null
                             },
                             label = { Text("Chặn IP ${pkt.dstIp}", fontSize = 11.sp, color = HyperColors.HyperCrimson) }
@@ -256,8 +262,8 @@ private fun LivePacketsTab(
                         if (pkt.hostOrSni.isNotBlank()) {
                             AssistChip(
                                 onClick = {
-                                    vm.repo.addFirewallRule(RuleType.BLOCK_DOMAIN, pkt.hostOrSni, "Chặn SNI/Domain từ DPI")
-                                    vm.postToast("Đã chặn tên miền ${pkt.hostOrSni}")
+                                    val ok = vm.repo.addFirewallRule(RuleType.BLOCK_DOMAIN, pkt.hostOrSni, "Chặn SNI/Domain từ DPI")
+                                    vm.postToast(if (ok) "Đã chặn tên miền ${pkt.hostOrSni}" else "Domain ${pkt.hostOrSni} không hợp lệ hoặc đã tồn tại")
                                     inspectedPacket = null
                                 },
                                 label = { Text("Chặn Domain", fontSize = 11.sp, color = HyperColors.HyperCrimson) }
@@ -266,8 +272,8 @@ private fun LivePacketsTab(
                         if (pkt.dstPort > 0) {
                             AssistChip(
                                 onClick = {
-                                    vm.repo.addFirewallRule(RuleType.BLOCK_PORT, pkt.dstPort.toString(), "Chặn cổng đích ${pkt.dstPort}")
-                                    vm.postToast("Đã chặn cổng ${pkt.dstPort}")
+                                    val ok = vm.repo.addFirewallRule(RuleType.BLOCK_PORT, pkt.dstPort.toString(), "Chặn cổng đích ${pkt.dstPort}")
+                                    vm.postToast(if (ok) "Đã chặn cổng ${pkt.dstPort}" else "Cổng ${pkt.dstPort} không hợp lệ hoặc đã tồn tại")
                                     inspectedPacket = null
                                 },
                                 label = { Text("Chặn Port ${pkt.dstPort}", fontSize = 11.sp) }
@@ -313,25 +319,29 @@ private fun FirewallDlpTab(
                         Text("Chế độ Bảo vệ DPI & PCAP", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Text(vpnMode.subtitleVi, color = p.textSecondary, fontSize = 11.5.sp)
                     }
+                    Spacer(Modifier.width(8.dp))
                     Switch(checked = vpnRunning, onCheckedChange = { onToggleVpnRequest() })
                 }
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     VpnInspectionMode.entries.forEach { m ->
                         FilterChip(
                             selected = vpnMode == m,
-                            onClick = { vm.repo.setVpnMode(m) },
+                            onClick = { vm.setVpnModeAndNotify(m) },
                             label = { Text(m.labelVi, fontSize = 11.5.sp) }
                         )
                     }
                 }
                 Spacer(Modifier.height(10.dp))
                 var dlpSlider by remember(dlpThreshold) { mutableFloatStateOf(dlpThreshold.toFloat()) }
-                Text("Ngưỡng cảnh báo tuồn dữ liệu ra WAN (DLP): ${dlpSlider.toInt()} MB / đích", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                Text("Ngưỡng cảnh báo tuồn dữ liệu ra WAN (DLP): ${dlpSlider.roundToInt()} MB / đích", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 Slider(
                     value = dlpSlider,
                     onValueChange = { dlpSlider = it },
-                    onValueChangeFinished = { vm.repo.setDlpThresholdMb(dlpSlider.toInt()) },
+                    onValueChangeFinished = { vm.repo.setDlpThresholdMb(dlpSlider.roundToInt()) },
                     valueRange = 5f..500f
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -344,10 +354,11 @@ private fun FirewallDlpTab(
                     )
                     if (lastPcap != null) {
                         HyperPrimaryButton(
-                            text = "Xuất Wireshark",
+                            text = if (pcapRecording) "Đang ghi..." else "Xuất Wireshark",
                             icon = Icons.Rounded.FileDownload,
+                            enabled = !pcapRecording,
                             modifier = Modifier.weight(1f),
-                            onClick = { onShareFile(lastPcap!!) }
+                            onClick = { lastPcap?.let(onShareFile) }
                         )
                     }
                 }
@@ -465,8 +476,13 @@ private fun FirewallDlpTab(
                     enabled = value.isNotBlank(),
                     onClick = {
                         if (value.isNotBlank()) {
-                            vm.repo.addFirewallRule(type, value, desc)
-                            showAddRule = false
+                            val ok = vm.repo.addFirewallRule(type, value, desc)
+                            if (ok) {
+                                showAddRule = false
+                                vm.postToast("Đã thêm luật tường lửa: ${value.trim()}")
+                            } else {
+                                vm.postToast("Luật không hợp lệ hoặc đã tồn tại (kiểm tra định dạng IP/CIDR/Port/Domain)")
+                            }
                         }
                     }
                 )
@@ -483,6 +499,7 @@ private fun SecurityAlertsTab(
 ) {
     val p = LocalHyperPalette.current
     val alerts by vm.repo.alerts.collectAsState()
+    val aiBusy by vm.aiBusy.collectAsState()
     var confirmClearAlerts by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -523,11 +540,16 @@ private fun SecurityAlertsTab(
                 val c = severityColor(a.severity)
                 HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Box(Modifier.size(8.dp).clip(CircleShape).background(c))
                             HyperBadge(a.severity.labelVi, c)
                             HyperBadge(a.category.labelVi, HyperColors.HyperIndigo)
                         }
+                        Spacer(Modifier.width(6.dp))
                         Text(formatTimestamp(a.timestampMs), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp)
                     }
                     Spacer(Modifier.height(6.dp))
@@ -544,10 +566,11 @@ private fun SecurityAlertsTab(
                     }
                     Spacer(Modifier.height(8.dp))
                     HyperTonalButton(
-                        text = "AI phân tích cảnh báo này",
+                        text = if (aiBusy) "AI đang phân tích..." else "AI phân tích cảnh báo này",
                         icon = Icons.Rounded.AutoAwesome,
                         accentColor = HyperColors.HyperIndigo,
                         compact = true,
+                        enabled = !aiBusy,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onAnalyzeAlertWithAi(a) }
                     )

@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.engine.mgmt
 
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.MikroTikResourceInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -12,6 +13,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
@@ -27,11 +29,12 @@ object MikroTikApiClient {
         port: Int = 8728,
         username: String,
         password: String,
-        useTls: Boolean = false
+        useTls: Boolean = false,
+        allowSelfSignedLan: Boolean = false
     ): MikroTikResourceInfo = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -72,11 +75,12 @@ object MikroTikApiClient {
         useTls: Boolean = false,
         targetIp: String,
         listName: String = "NetSentinel_Block",
-        comment: String = "Blocked by NetSentinel OS"
+        comment: String = "Blocked by NetSentinel OS",
+        allowSelfSignedLan: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -105,7 +109,8 @@ object MikroTikApiClient {
         username: String,
         password: String,
         useTls: Boolean = false,
-        serviceName: String
+        serviceName: String,
+        allowSelfSignedLan: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val cleanSvc = serviceName.trim().lowercase()
         if (cleanSvc !in setOf("telnet", "ftp", "www", "api", "winbox", "ssh", "www-ssl", "api-ssl")) {
@@ -113,7 +118,7 @@ object MikroTikApiClient {
         }
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -135,11 +140,12 @@ object MikroTikApiClient {
         username: String,
         password: String,
         useTls: Boolean = false,
-        serversCsv: String
+        serversCsv: String,
+        allowSelfSignedLan: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -165,13 +171,14 @@ object MikroTikApiClient {
         chain: String,
         protocol: String,
         dstPort: String,
-        comment: String
+        comment: String,
+        allowSelfSignedLan: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeChain = chain.lowercase().takeIf { it in setOf("input", "forward", "output") } ?: "input"
         val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -202,7 +209,8 @@ object MikroTikApiClient {
         password: String,
         useTls: Boolean = false,
         srcAddress: String,
-        comment: String
+        comment: String,
+        allowSelfSignedLan: Boolean = false
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -212,7 +220,8 @@ object MikroTikApiClient {
             "=dst-address-type=!local",
             "=action=drop",
             "=comment=${comment.ifBlank { "NetSentinel-AI Isolate WAN" }}"
-        )
+        ),
+        allowSelfSignedLan = allowSelfSignedLan
     ).map { "Đã cô lập chiều ra WAN cho $srcAddress trên MikroTik $host" }
 
     suspend fun setSimpleQueueLimit(
@@ -223,7 +232,8 @@ object MikroTikApiClient {
         useTls: Boolean = false,
         targetIp: String,
         maxLimit: String,
-        comment: String
+        comment: String,
+        allowSelfSignedLan: Boolean = false
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -232,7 +242,8 @@ object MikroTikApiClient {
             "=target=${targetIp.trim()}",
             "=max-limit=${maxLimit.trim()}",
             "=comment=${comment.ifBlank { "NetSentinel-AI QoS" }}"
-        )
+        ),
+        allowSelfSignedLan = allowSelfSignedLan
     ).map { "Đã giới hạn băng thông $targetIp = $maxLimit trên MikroTik $host" }
 
     suspend fun addNatPortForward(
@@ -245,7 +256,8 @@ object MikroTikApiClient {
         wanPort: String,
         lanIp: String,
         lanPort: String,
-        comment: String
+        comment: String,
+        allowSelfSignedLan: Boolean = false
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -257,7 +269,8 @@ object MikroTikApiClient {
             "=to-addresses=${lanIp.trim()}",
             "=to-ports=${lanPort.trim()}",
             "=comment=${comment.ifBlank { "NetSentinel-AI NAT" }}"
-        )
+        ),
+        allowSelfSignedLan = allowSelfSignedLan
     ).map { "Đã mở Port Forward $protocol:$wanPort -> $lanIp:$lanPort trên MikroTik $host" }
 
     suspend fun addStaticDhcpLease(
@@ -268,7 +281,8 @@ object MikroTikApiClient {
         useTls: Boolean = false,
         ip: String,
         mac: String,
-        comment: String
+        comment: String,
+        allowSelfSignedLan: Boolean = false
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -276,7 +290,8 @@ object MikroTikApiClient {
             "=address=${ip.trim()}",
             "=mac-address=${mac.trim().uppercase()}",
             "=comment=${comment.ifBlank { "NetSentinel-AI Static Lease" }}"
-        )
+        ),
+        allowSelfSignedLan = allowSelfSignedLan
     ).map { "Đã cố định IP $ip cho MAC $mac trên MikroTik $host" }
 
     suspend fun executeRawApiCommand(
@@ -285,11 +300,12 @@ object MikroTikApiClient {
         username: String,
         password: String,
         useTls: Boolean = false,
-        words: List<String>
+        words: List<String>,
+        allowSelfSignedLan: Boolean = false
     ): Result<List<Map<String, String>>> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -302,24 +318,44 @@ object MikroTikApiClient {
         }
     }
 
-    private fun openSocket(host: String, port: Int, useTls: Boolean): Socket {
+    private fun openSocket(host: String, port: Int, useTls: Boolean, allowSelfSignedLan: Boolean = false): Socket {
         return if (useTls) {
-            val tm = arrayOf<TrustManager>(object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            })
-            val ctx = SSLContext.getInstance("TLS")
-            ctx.init(null, tm, SecureRandom())
-            val s = ctx.socketFactory.createSocket()
-            s.connect(InetSocketAddress(host, port), 5000)
-            s.soTimeout = 7000
-            s
+            val s = if (allowSelfSignedLan && PacketCodec.isPrivateOrLanIp(host)) {
+                val tm = arrayOf<TrustManager>(object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                })
+                val ctx = SSLContext.getInstance("TLS")
+                ctx.init(null, tm, SecureRandom())
+                ctx.socketFactory.createSocket()
+            } else {
+                SSLContext.getDefault().socketFactory.createSocket().also { sock ->
+                    if (sock is SSLSocket) {
+                        sock.sslParameters = sock.sslParameters.apply {
+                            endpointIdentificationAlgorithm = "HTTPS"
+                        }
+                    }
+                }
+            }
+            try {
+                s.connect(InetSocketAddress(host, port), 5000)
+                s.soTimeout = 7000
+                s
+            } catch (e: Exception) {
+                runCatching { s.close() }
+                throw e
+            }
         } else {
             val s = Socket()
-            s.connect(InetSocketAddress(host, port), 5000)
-            s.soTimeout = 7000
-            s
+            try {
+                s.connect(InetSocketAddress(host, port), 5000)
+                s.soTimeout = 7000
+                s
+            } catch (e: Exception) {
+                runCatching { s.close() }
+                throw e
+            }
         }
     }
 
@@ -354,25 +390,30 @@ object MikroTikApiClient {
     private const val MAX_API_WORD_BYTES = 1_048_576
     private const val MAX_WORDS_PER_SENTENCE = 256
     private const val MAX_ROWS_PER_COMMAND = 2_000
+    private const val MAX_TOTAL_SENTENCES = 50_000
 
     private fun runCommand(input: InputStream, out: OutputStream, words: List<String>): List<Map<String, String>> {
         writeSentence(out, words)
         val rows = mutableListOf<Map<String, String>>()
-        while (rows.size < MAX_ROWS_PER_COMMAND) {
+        var seenSentences = 0
+        while (seenSentences < MAX_TOTAL_SENTENCES) {
             val sentence = readSentence(input)
             if (sentence.isEmpty()) break
+            seenSentences++
             when (sentence[0]) {
                 "!re" -> {
-                    val map = LinkedHashMap<String, String>()
-                    for (w in sentence.drop(1)) {
-                        if (w.startsWith("=")) {
-                            val eq = w.indexOf('=', 1)
-                            if (eq > 1) {
-                                map[w.substring(1, eq)] = w.substring(eq + 1)
+                    if (rows.size < MAX_ROWS_PER_COMMAND) {
+                        val map = LinkedHashMap<String, String>()
+                        for (w in sentence.drop(1)) {
+                            if (w.startsWith("=")) {
+                                val eq = w.indexOf('=', 1)
+                                if (eq > 1) {
+                                    map[w.substring(1, eq)] = w.substring(eq + 1)
+                                }
                             }
                         }
+                        rows += map
                     }
-                    rows += map
                 }
                 "!done" -> break
                 "!trap", "!fatal" -> {
@@ -399,9 +440,12 @@ object MikroTikApiClient {
 
     fun readSentence(input: InputStream): List<String> {
         val words = mutableListOf<String>()
-        while (words.size < MAX_WORDS_PER_SENTENCE) {
+        while (true) {
             val len = decodeLength(input)
             if (len <= 0) break
+            if (words.size >= MAX_WORDS_PER_SENTENCE) {
+                throw IllegalStateException("RouterOS API sentence vượt quá giới hạn $MAX_WORDS_PER_SENTENCE từ")
+            }
             if (len > MAX_API_WORD_BYTES) {
                 throw IllegalStateException("RouterOS API word length vượt giới hạn an toàn ($len bytes)")
             }

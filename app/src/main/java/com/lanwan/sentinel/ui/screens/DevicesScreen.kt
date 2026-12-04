@@ -24,6 +24,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
@@ -272,6 +273,7 @@ private fun RoutersAndSitesTab(
     var showAddRouter by remember { mutableStateOf(false) }
     var showAddSite by remember { mutableStateOf(false) }
     var routerPendingDelete by remember { mutableStateOf<RouterProfile?>(null) }
+    var sitePendingDelete by remember { mutableStateOf<CompanySiteProfile?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -316,7 +318,7 @@ private fun RoutersAndSitesTab(
                             },
                             trailingIcon = {
                                 IconButton(
-                                    onClick = { vm.repo.deleteCompanySite(site.id) },
+                                    onClick = { sitePendingDelete = site },
                                     modifier = Modifier.size(18.dp)
                                 ) {
                                     Icon(Icons.Rounded.Close, "Xóa site", modifier = Modifier.size(14.dp))
@@ -425,13 +427,20 @@ private fun RoutersAndSitesTab(
                                 )
                             }
                             else -> {
-                                val hostOnly = rtr.urlOrHost.removePrefix("https://").removePrefix("http://").substringBefore(":").substringBefore("/")
+                                val hostOnly = NetworkContextManager.extractHost(rtr.urlOrHost)
                                 HyperPrimaryButton(
                                     text = "Mở bảng điều khiển",
                                     icon = Icons.Rounded.SettingsEthernet,
+                                    enabled = hostOnly.isNotBlank(),
                                     modifier = Modifier.weight(1f),
                                     onClick = {
-                                        vm.addManualDevice(hostOnly, rtr.name, DeviceCategory.ROUTER)
+                                        if (hostOnly.isBlank()) {
+                                            vm.postToast("Địa chỉ Router không hợp lệ")
+                                            return@HyperPrimaryButton
+                                        }
+                                        if (vm.repo.devices.value.none { it.ip == hostOnly }) {
+                                            vm.addManualDevice(hostOnly, rtr.name, DeviceCategory.ROUTER)
+                                        }
                                         onOpenDevice(hostOnly)
                                     }
                                 )
@@ -589,6 +598,31 @@ private fun RoutersAndSitesTab(
             },
             dismissButton = {
                 TextButton(onClick = { routerPendingDelete = null }) { Text("Hủy") }
+            }
+        )
+    }
+
+    sitePendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { sitePendingDelete = null },
+            title = { Text("Xóa Hồ sơ Công ty / Site?") },
+            text = {
+                Text("Bạn có chắc muốn xóa hồ sơ '${target.name}' (${target.expectedGatewayIp.ifBlank { target.expectedSsid.ifBlank { "Site" } }}) không?")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa Site",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        vm.repo.deleteCompanySite(target.id)
+                        vm.postToast("Đã xóa hồ sơ '${target.name}'")
+                        sitePendingDelete = null
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { sitePendingDelete = null }) { Text("Hủy") }
             }
         )
     }
@@ -750,7 +784,10 @@ private fun WifiSpectrumTab(
                 )
                 if (scan.accessPoints.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         HyperBadge("Khuyên dùng 2.4G: Kênh ${scan.recommended24Channel}", HyperColors.HyperEmerald)
                         HyperBadge("Khuyên dùng 5G: Kênh ${scan.recommended5Channel}", HyperColors.HyperBlue)
                     }
@@ -843,7 +880,10 @@ private fun WifiSpectrumTab(
                     HyperBadge("${ap.rssiDbm} dBm", rssiColor)
                 }
                 Spacer(Modifier.height(5.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     HyperBadge("${ap.band} CH${ap.channel} (${ap.channelWidthMhz}MHz)", HyperColors.HyperCyan)
                     HyperBadge(ap.securitySummary, if (ap.isInsecure) HyperColors.HyperCrimson else HyperColors.HyperEmerald)
                 }
@@ -886,19 +926,29 @@ private fun AddRouterProfileDialog(
                             selected = connector == t,
                             onClick = {
                                 connector = t
-                                if (t == RouterConnectorType.MIKROTIK_REST_HTTPS && !urlOrHost.startsWith("https://")) {
-                                    urlOrHost = "https://$defaultGateway"
-                                    portText = "443"
-                                } else if (t == RouterConnectorType.UNIFI_REST_HTTPS) {
-                                    urlOrHost = "https://$defaultGateway:8443"
-                                    portText = "8443"
-                                } else if (t == RouterConnectorType.MIKROTIK_BINARY_API) {
-                                    urlOrHost = defaultGateway
-                                    portText = "8728"
-                                } else if (t == RouterConnectorType.SSH_CLI || t == RouterConnectorType.OPENWRT_SSH) {
-                                    urlOrHost = defaultGateway
-                                    portText = "22"
-                                    if (t == RouterConnectorType.OPENWRT_SSH && username == "admin") username = "root"
+                                val currentHost = NetworkContextManager.extractHost(urlOrHost).ifBlank { defaultGateway }
+                                when (t) {
+                                    RouterConnectorType.MIKROTIK_REST_HTTPS -> {
+                                        urlOrHost = "https://$currentHost"
+                                        portText = "443"
+                                    }
+                                    RouterConnectorType.UNIFI_REST_HTTPS -> {
+                                        urlOrHost = "https://$currentHost:8443"
+                                        portText = "8443"
+                                    }
+                                    RouterConnectorType.MIKROTIK_BINARY_API -> {
+                                        urlOrHost = currentHost
+                                        portText = "8728"
+                                    }
+                                    RouterConnectorType.SSH_CLI, RouterConnectorType.OPENWRT_SSH -> {
+                                        urlOrHost = currentHost
+                                        portText = "22"
+                                        if (t == RouterConnectorType.OPENWRT_SSH && username == "admin") username = "root"
+                                    }
+                                    else -> {
+                                        urlOrHost = "http://$currentHost"
+                                        portText = "80"
+                                    }
                                 }
                             },
                             label = { Text(t.labelVi, fontSize = 10.5.sp) }
@@ -928,7 +978,10 @@ private fun AddRouterProfileDialog(
                     label = { Text("MAC Router (tùy chọn — chống trùng)") },
                     singleLine = true
                 )
-                if (connector == RouterConnectorType.MIKROTIK_REST_HTTPS || connector == RouterConnectorType.UNIFI_REST_HTTPS) {
+                if (connector == RouterConnectorType.MIKROTIK_REST_HTTPS ||
+                    connector == RouterConnectorType.UNIFI_REST_HTTPS ||
+                    connector == RouterConnectorType.MIKROTIK_BINARY_API
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = allowSelfSigned, onCheckedChange = { allowSelfSigned = it })
                         Text("Chấp nhận chứng chỉ tự ký nội bộ (LAN)", fontSize = 11.5.sp)
@@ -1118,6 +1171,7 @@ private fun AddManualDeviceDialog(
             HyperPrimaryButton(
                 text = "Thêm & Giám sát",
                 compact = true,
+                enabled = ip.isNotBlank(),
                 onClick = { if (ip.isNotBlank()) onAdd(ip, label, category) }
             )
         },

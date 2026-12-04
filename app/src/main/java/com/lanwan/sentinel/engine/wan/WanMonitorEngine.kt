@@ -44,11 +44,13 @@ object WanMonitorEngine {
                 connectTimeout = 4500
                 readTimeout = 4500
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "NetSentinelOS/1.0")
+                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
             }
-            val code = conn.responseCode
-            val body = if (code in 200..299) conn.inputStream.bufferedReader().readText() else ""
-            conn.disconnect()
+            val body = try {
+                if (conn.responseCode in 200..299) conn.inputStream.bufferedReader().use { it.readText() } else ""
+            } finally {
+                conn.disconnect()
+            }
             if (body.isNotBlank()) {
                 val obj = JSONObject(body)
                 val ip = obj.optString("ip", "Không rõ")
@@ -69,9 +71,19 @@ object WanMonitorEngine {
         } catch (_: Exception) {
         }
 
-        // Fallback plain IP lookup
+        // Fallback plain IP lookup with explicit connect/read timeouts (never URL.readText() infinite hang!)
         try {
-            val ip = URL("https://api.ipify.org").readText().trim()
+            val conn = (URL("https://api.ipify.org").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4500
+                readTimeout = 4500
+                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
+            }
+            val ip = try {
+                if (conn.responseCode in 200..299) conn.inputStream.bufferedReader().use { it.readText() }.trim() else ""
+            } finally {
+                conn.disconnect()
+            }
+            if (ip.isBlank()) throw IllegalStateException("Empty IP response")
             return@withContext existing.copy(
                 publicIp = ip,
                 lastUpdatedMs = System.currentTimeMillis()
@@ -134,7 +146,10 @@ object WanMonitorEngine {
     ): List<TracerouteHop> = withContext(Dispatchers.IO) {
         val cleanHost = host.trim()
         if (!SAFE_HOST_REGEX.matches(cleanHost)) return@withContext emptyList()
-        val targetIp = runCatching { InetAddress.getByName(cleanHost).hostAddress }.getOrNull() ?: cleanHost
+        val targetIp = runCatching {
+            InetAddress.getAllByName(cleanHost).firstOrNull { it is java.net.Inet4Address }?.hostAddress
+                ?: InetAddress.getByName(cleanHost).hostAddress
+        }.getOrNull() ?: cleanHost
         val hops = mutableListOf<TracerouteHop>()
 
         for (ttl in 1..maxHops.coerceIn(1, 30)) {
@@ -145,19 +160,22 @@ object WanMonitorEngine {
             var proc: Process? = null
 
             try {
-                proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-t", ttl.toString(), "-W", "1", targetIp)
+                // -n forces numeric-only output so slow reverse-DNS PTR lookups never timeout hops or break IP parsing!
+                proc = ProcessBuilder("/system/bin/ping", "-n", "-c", "1", "-t", ttl.toString(), "-W", "1", targetIp)
                     .redirectErrorStream(true)
                     .start()
                 val finished = proc.waitFor(3L, TimeUnit.SECONDS)
                 val text = if (finished) BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() } else ""
                 val elapsed = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
 
-                val fromMatch = Regex("From\\s+([0-9.]+)", RegexOption.IGNORE_CASE).find(text)
-                    ?: Regex("from\\s+([0-9.]+):", RegexOption.IGNORE_CASE).find(text)
-                    ?: Regex("\\(([0-9.]+)\\)").find(text.lines().drop(1).joinToString("\n"))
+                val bodyLines = text.lines().drop(1).joinToString("\n")
+                val ipCandidate = Regex("""\b(\d{1,3}(?:\.\d{1,3}){3})\b""")
+                    .findAll(bodyLines)
+                    .map { it.groupValues[1] }
+                    .firstOrNull { com.lanwan.sentinel.engine.lan.NetworkContextManager.isValidIpv4(it) }
 
-                if (fromMatch != null) {
-                    hopIp = fromMatch.groupValues[1]
+                if (ipCandidate != null) {
+                    hopIp = ipCandidate
                     val timeMatch = Regex("time=([0-9.]+)\\s*ms").find(text)
                     rtt = timeMatch?.groupValues?.get(1)?.toDoubleOrNull()?.toLong()?.coerceAtLeast(1L) ?: elapsed
                 }
@@ -190,21 +208,26 @@ object WanMonitorEngine {
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6000
                 readTimeout = 15000
-                setRequestProperty("User-Agent", "NetSentinelOS/1.0")
+                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
             }
-            val startNs = System.nanoTime()
-            var totalBytes = 0L
-            conn.inputStream.use { inp ->
-                val buf = ByteArray(16384)
-                while (true) {
-                    val r = inp.read(buf)
-                    if (r <= 0) break
-                    totalBytes += r
+            try {
+                if (conn.responseCode in 200..299) {
+                    val startNs = System.nanoTime()
+                    var totalBytes = 0L
+                    conn.inputStream.use { inp ->
+                        val buf = ByteArray(16384)
+                        while (true) {
+                            val r = inp.read(buf)
+                            if (r <= 0) break
+                            totalBytes += r
+                        }
+                    }
+                    val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                    if (totalBytes > 0L) downMbps = (totalBytes * 8.0) / (elapsedSec * 1_000_000.0)
                 }
+            } finally {
+                conn.disconnect()
             }
-            val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-            conn.disconnect()
-            downMbps = (totalBytes * 8.0) / (elapsedSec * 1_000_000.0)
         } catch (_: Exception) {
         }
 
@@ -220,13 +243,19 @@ object WanMonitorEngine {
                 readTimeout = 15000
                 setFixedLengthStreamingMode(payload.size)
                 setRequestProperty("Content-Type", "application/octet-stream")
+                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
             }
-            val startNs = System.nanoTime()
-            conn.outputStream.use { it.write(payload) }
-            conn.responseCode
-            val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-            conn.disconnect()
-            upMbps = (payload.size * 8.0) / (elapsedSec * 1_000_000.0)
+            try {
+                val startNs = System.nanoTime()
+                conn.outputStream.use { it.write(payload) }
+                val code = conn.responseCode
+                val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                if (code in 200..299) {
+                    upMbps = (payload.size * 8.0) / (elapsedSec * 1_000_000.0)
+                }
+            } finally {
+                conn.disconnect()
+            }
         } catch (_: Exception) {
         }
 

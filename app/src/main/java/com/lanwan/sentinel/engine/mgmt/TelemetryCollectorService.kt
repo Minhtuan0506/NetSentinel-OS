@@ -99,8 +99,12 @@ object TelemetryParsers {
 class TelemetryCollectorService : Service() {
 
     private val running = AtomicBoolean(false)
+    private val syslogFailed = AtomicBoolean(false)
+    private val netflowFailed = AtomicBoolean(false)
     private var pool: ExecutorService? = null
+    @Volatile
     private var syslogSocket: DatagramSocket? = null
+    @Volatile
     private var netflowSocket: DatagramSocket? = null
     private val syslogCount = AtomicLong(0)
     private val netflowCount = AtomicLong(0)
@@ -114,16 +118,32 @@ class TelemetryCollectorService : Service() {
             return START_NOT_STICKY
         }
         startCollector()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
-    private fun startCollector() {
-        if (running.getAndSet(true)) return
-        val repo = SentinelApplication.instance.repository
+    private fun startForegroundSafe(): Boolean {
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else 0
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgsType)
+        return try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgsType)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun startCollector() {
+        val repo = SentinelApplication.instance.repository
+        if (!startForegroundSafe()) {
+            running.set(false)
+            repo.setCollectorRunning(false, "Không đủ quyền khởi chạy Foreground Collector")
+            stopSelf()
+            return
+        }
+        if (running.getAndSet(true)) return
+        syslogFailed.set(false)
+        netflowFailed.set(false)
         pool = Executors.newFixedThreadPool(2)
         repo.setCollectorRunning(true, "Đang lắng nghe Syslog UDP:$SYSLOG_PORT • NetFlow v5 UDP:$NETFLOW_PORT")
 
@@ -131,10 +151,25 @@ class TelemetryCollectorService : Service() {
         pool?.execute { netflowLoop() }
     }
 
+    private fun handleBothFailedIfNeeded(reason: String) {
+        if (running.get() && syslogFailed.get() && netflowFailed.get()) {
+            SentinelApplication.instance.repository.setCollectorRunning(
+                false,
+                "Lỗi mở cổng UDP ($SYSLOG_PORT/$NETFLOW_PORT): $reason"
+            )
+            stopCollector()
+            stopSelf()
+        }
+    }
+
     private fun syslogLoop() {
         val repo = SentinelApplication.instance.repository
         try {
             val sock = DatagramSocket(SYSLOG_PORT)
+            if (!running.get()) {
+                runCatching { sock.close() }
+                return
+            }
             syslogSocket = sock
             val buf = ByteArray(4096)
             while (running.get() && !sock.isClosed) {
@@ -178,7 +213,14 @@ class TelemetryCollectorService : Service() {
                 }
                 repo.setCollectorRunning(true, "Syslog:$SYSLOG_PORT ($count) • NetFlow:$NETFLOW_PORT (${netflowCount.get()})")
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (running.get()) {
+                syslogFailed.set(true)
+                handleBothFailedIfNeeded(e.message ?: "Port bận")
+            }
+        } finally {
+            runCatching { syslogSocket?.close() }
+            syslogSocket = null
         }
     }
 
@@ -186,6 +228,10 @@ class TelemetryCollectorService : Service() {
         val repo = SentinelApplication.instance.repository
         try {
             val sock = DatagramSocket(NETFLOW_PORT)
+            if (!running.get()) {
+                runCatching { sock.close() }
+                return
+            }
             netflowSocket = sock
             val buf = ByteArray(8192)
             while (running.get() && !sock.isClosed) {
@@ -234,7 +280,14 @@ class TelemetryCollectorService : Service() {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (running.get()) {
+                netflowFailed.set(true)
+                handleBothFailedIfNeeded(e.message ?: "Port bận")
+            }
+        } finally {
+            runCatching { netflowSocket?.close() }
+            netflowSocket = null
         }
     }
 
@@ -242,6 +295,8 @@ class TelemetryCollectorService : Service() {
         running.set(false)
         runCatching { syslogSocket?.close() }
         runCatching { netflowSocket?.close() }
+        syslogSocket = null
+        netflowSocket = null
         pool?.shutdownNow()
         pool = null
         SentinelApplication.instance.repository.setCollectorRunning(false, "Syslog UDP:$SYSLOG_PORT • NetFlow UDP:$NETFLOW_PORT (Tắt)")

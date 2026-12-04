@@ -51,11 +51,16 @@ object ThreatCorrelationEngine {
                 if (upgradedMac != prev.mac || upgradedHost != prev.hostname || upgradedVendor != prev.vendor) {
                     fusedCount++
                 }
+                val leaseOnline = lease.status.isBlank() ||
+                    lease.status.equals("bound", ignoreCase = true) ||
+                    lease.status.equals("unifi-online", ignoreCase = true) ||
+                    lease.status.equals("unifi-client", ignoreCase = true)
                 byIp[lease.ip] = prev.copy(
                     mac = upgradedMac,
                     hostname = upgradedHost,
                     vendor = upgradedVendor,
                     category = upgradedCat,
+                    isOnline = prev.isOnline || leaseOnline,
                     discoveredServices = (prev.discoveredServices + "Router DHCP Lease (${lease.status.ifBlank { "bound" }})").distinct()
                 )
             } else {
@@ -67,13 +72,17 @@ object ThreatCorrelationEngine {
                     hostname = lease.hostname,
                     isGateway = lease.ip == gatewayIp
                 )
+                val leaseOnline = lease.status.isBlank() ||
+                    lease.status.equals("bound", ignoreCase = true) ||
+                    lease.status.equals("unifi-online", ignoreCase = true) ||
+                    lease.status.equals("unifi-client", ignoreCase = true)
                 byIp[lease.ip] = NetworkDevice(
                     ip = lease.ip,
                     mac = normMac,
                     hostname = lease.hostname,
                     vendor = vendor,
                     category = inferred,
-                    isOnline = lease.status.equals("bound", ignoreCase = true) || lease.status.isBlank(),
+                    isOnline = leaseOnline,
                     isGateway = lease.ip == gatewayIp,
                     discoveredServices = listOf("Router DHCP Lease")
                 )

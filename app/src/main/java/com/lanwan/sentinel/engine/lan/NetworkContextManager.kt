@@ -36,8 +36,17 @@ object NetworkContextManager {
     fun isValidPublicWanIp(ip: String): Boolean {
         val clean = ip.trim()
         if (clean.isBlank()) return false
-        if (isValidIpv4(clean)) return !PacketCodec.isPrivateOrLanIp(clean)
-        return clean.contains(":") && clean.length in 6..45 && clean.all { it in "0123456789abcdefABCDEF:" }
+        if (isValidIpv4(clean)) {
+            val b = PacketCodec.parseIpv4Bytes(clean) ?: return false
+            val a = b[0].toInt() and 0xFF
+            val c = b[1].toInt() and 0xFF
+            if (a == 0 || (a == 100 && c in 64..127)) return false // Reject 0.0.0.0/8 and RFC 6598 CGNAT 100.64.0.0/10
+            return !PacketCodec.isPrivateOrLanIp(clean)
+        }
+        val lower = clean.lowercase()
+        if (!lower.contains(":") || lower.length !in 6..45 || !lower.all { it in "0123456789abcdef:" }) return false
+        if (lower == "::" || lower == "::1" || lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("ff")) return false
+        return runCatching { java.net.InetAddress.getByName(clean) is java.net.Inet6Address }.getOrDefault(false)
     }
 
     fun extractWanIpPrefix16(publicIp: String): String {
@@ -226,7 +235,7 @@ object NetworkContextManager {
         return profiles
             .map { p -> p to scoreProfileMatch(p, snapshot, wanPublicIp, ispAsn, gatewaySig) }
             .filter { (_, score) -> score >= MIN_MATCH_SCORE }
-            .maxByOrNull { (p, score) -> score.toLong() * 10_000_000L + (p.lastActiveAtMs % 10_000_000L) }
+            .maxWithOrNull(compareBy<Pair<NetworkProfile, Int>> { it.second }.thenBy { it.first.lastActiveAtMs })
             ?.first
     }
 

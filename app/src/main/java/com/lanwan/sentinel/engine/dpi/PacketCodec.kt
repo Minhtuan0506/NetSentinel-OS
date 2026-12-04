@@ -29,7 +29,8 @@ object PacketCodec {
         val srcIp: String,
         val dstIp: String,
         val payloadOffset: Int,
-        val payloadLength: Int
+        val payloadLength: Int,
+        val fragmentOffset: Int = 0
     )
 
     data class TcpSegment(
@@ -81,6 +82,7 @@ object PacketCodec {
         if (totalLength < ihlBytes) return null
 
         val id = readU16(raw, 4)
+        val fragOff = (readU16(raw, 6) and 0x1FFF) * 8
         val ttl = raw[8].toInt() and 0xFF
         val protocol = raw[9].toInt() and 0xFF
         val srcBytes = raw.copyOfRange(12, 16)
@@ -96,11 +98,13 @@ object PacketCodec {
             srcIp = formatIpv4(srcBytes),
             dstIp = formatIpv4(dstBytes),
             payloadOffset = ihlBytes,
-            payloadLength = totalLength - ihlBytes
+            payloadLength = totalLength - ihlBytes,
+            fragmentOffset = fragOff
         )
     }
 
     fun parseTcp(raw: ByteArray, ip: Ipv4Packet): TcpSegment? {
+        if (ip.fragmentOffset > 0) return null
         val off = ip.payloadOffset
         if (ip.payloadLength < 20 || off + 20 > raw.size) return null
         val srcPort = readU16(raw, off)
@@ -331,12 +335,27 @@ object PacketCodec {
         val b = parseIpv4Bytes(ip) ?: return false
         val a = b[0].toInt() and 0xFF
         val c = b[1].toInt() and 0xFF
-        return a == 10 ||
+        return a == 0 ||
+            a == 10 ||
             (a == 172 && c in 16..31) ||
             (a == 192 && c == 168) ||
             (a == 169 && c == 254) ||
             a == 127 ||
             (a in 224..255)
+    }
+
+    /**
+     * Strict LAN unicast IPv4 check for SSRF guards (SSDP/UPnP/Smart TV HTTP):
+     * allows ONLY RFC1918 + RFC3927 link-local, rejecting loopback 127.0.0.0/8, 0.0.0.0/8 & multicast/broadcast.
+     */
+    fun isLanNonLoopbackIp(ip: String): Boolean {
+        val b = parseIpv4Bytes(ip) ?: return false
+        val a = b[0].toInt() and 0xFF
+        val c = b[1].toInt() and 0xFF
+        return a == 10 ||
+            (a == 172 && c in 16..31) ||
+            (a == 192 && c == 168) ||
+            (a == 169 && c == 254)
     }
 
     fun formatHexDump(data: ByteArray, offset: Int = 0, length: Int = data.size, maxBytes: Int = 96): String {

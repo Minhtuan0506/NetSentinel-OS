@@ -15,6 +15,8 @@ class PcapWriter(val outputFile: File) : Closeable {
 
     private val stream: BufferedOutputStream
     @Volatile
+    private var closed: Boolean = false
+    @Volatile
     var packetCount: Long = 0
         private set
     @Volatile
@@ -42,27 +44,33 @@ class PcapWriter(val outputFile: File) : Closeable {
 
     @Synchronized
     fun writePacket(rawIpPacket: ByteArray, length: Int = rawIpPacket.size, timestampMs: Long = System.currentTimeMillis()) {
-        if (length <= 0 || length > rawIpPacket.size) return
-        val sec = (timestampMs / 1000L).toInt()
-        val usec = ((timestampMs % 1000L) * 1000L).toInt()
-        val rec = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
-        rec.putInt(sec)
-        rec.putInt(usec)
-        rec.putInt(length)
-        rec.putInt(length)
-        stream.write(rec.array())
-        stream.write(rawIpPacket, 0, length)
-        packetCount++
-        byteCount += length
+        if (closed || length <= 0 || length > rawIpPacket.size) return
+        runCatching {
+            val inclLen = minOf(length, 65535)
+            val sec = (timestampMs / 1000L).toInt()
+            val usec = ((timestampMs % 1000L) * 1000L).toInt()
+            val rec = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            rec.putInt(sec)
+            rec.putInt(usec)
+            rec.putInt(inclLen)
+            rec.putInt(length)
+            stream.write(rec.array())
+            stream.write(rawIpPacket, 0, inclLen)
+            packetCount++
+            byteCount += inclLen
+        }
     }
 
     @Synchronized
     fun flush() {
-        stream.flush()
+        if (closed) return
+        runCatching { stream.flush() }
     }
 
     @Synchronized
     override fun close() {
+        if (closed) return
+        closed = true
         try {
             stream.flush()
             stream.close()

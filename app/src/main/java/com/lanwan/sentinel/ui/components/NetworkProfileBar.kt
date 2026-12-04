@@ -3,9 +3,11 @@ package com.lanwan.sentinel.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -114,24 +116,24 @@ fun NetworkProfileStrip(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 11.dp, vertical = 7.dp),
+                .padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(28.dp)
                     .clip(CircleShape)
                     .background(accent.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(transportIcon, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
+                Icon(transportIcon, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
             }
 
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
                         text = displayName,
@@ -169,9 +171,11 @@ fun NetworkProfileStrip(
                     Text(
                         text = "Phổ thông",
                         color = HyperColors.HyperEmerald,
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
                     )
                 }
             }
@@ -184,24 +188,31 @@ fun NetworkProfileStrip(
                     .clickable { showManager = true }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Icon(Icons.Rounded.SwapHoriz, contentDescription = "Đổi Profile", tint = HyperColors.HyperBlue, modifier = Modifier.size(14.dp))
-                    Text(if (simpleMode) "Mạng" else "Profile", color = HyperColors.HyperBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Icon(Icons.Rounded.SwapHoriz, contentDescription = "Đổi Profile", tint = HyperColors.HyperBlue, modifier = Modifier.size(13.dp))
+                    Text(
+                        if (simpleMode) "Mạng" else "Profile",
+                        color = HyperColors.HyperBlue,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
 
             Box(
                 modifier = Modifier
-                    .size(28.dp)
+                    .size(26.dp)
                     .clip(CircleShape)
                     .background(HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f))
                     .clickable { showCreateDialog = true },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Tạo Profile mới", tint = HyperColors.HyperEmerald, modifier = Modifier.size(16.dp))
+                Icon(Icons.Rounded.Add, contentDescription = "Tạo Profile mới", tint = HyperColors.HyperEmerald, modifier = Modifier.size(15.dp))
             }
         }
     }
@@ -248,6 +259,7 @@ private fun NetworkProfileManagerDialog(
 
     var renamingProfile by remember { mutableStateOf<NetworkProfile?>(null) }
     var deletingProfile by remember { mutableStateOf<NetworkProfile?>(null) }
+    var confirmCleanProfile by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -457,7 +469,10 @@ private fun NetworkProfileManagerDialog(
                                 }
 
                                 // Counters row
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                     HyperBadge("${prof.devices.size} thiết bị", HyperColors.HyperBlue)
                                     HyperBadge("${prof.alerts.size} cảnh báo", if (prof.alerts.isNotEmpty()) HyperColors.HyperAmber else p.textMuted)
                                     HyperBadge("${prof.aiMessages.size} chat AI", HyperColors.HyperIndigo)
@@ -501,8 +516,7 @@ private fun NetworkProfileManagerDialog(
                                             accentColor = HyperColors.HyperAmber,
                                             modifier = Modifier.weight(1f),
                                             onClick = {
-                                                vm.resetCurrentNetworkWorkspace()
-                                                onDismiss()
+                                                confirmCleanProfile = true
                                             }
                                         )
                                     }
@@ -574,6 +588,29 @@ private fun NetworkProfileManagerDialog(
             },
             dismissButton = {
                 TextButton(onClick = { deletingProfile = null }) { Text("Hủy") }
+            }
+        )
+    }
+
+    if (confirmCleanProfile) {
+        AlertDialog(
+            onDismissRequest = { confirmCleanProfile = false },
+            title = { Text("Làm sạch Profile hiện tại?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Toàn bộ danh sách thiết bị, cảnh báo, lịch sử chat AI và báo cáo trong Profile đang dùng sẽ được xóa trắng để quét mới lại từ đầu. Các Profile khác vẫn được giữ nguyên.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmCleanProfile = false
+                        vm.resetCurrentNetworkWorkspace()
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = HyperColors.HyperAmber)
+                ) { Text("Làm sạch ngay") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCleanProfile = false }) { Text("Hủy") }
             }
         )
     }

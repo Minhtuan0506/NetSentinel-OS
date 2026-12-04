@@ -5,7 +5,10 @@ import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.model.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import java.io.ByteArrayOutputStream
@@ -61,7 +64,7 @@ object AiNetworkAnalyzer {
                 out += AiToolCall(name, a1, a2, a3)
             }
         }
-        return out.distinctBy { "${it.toolName}|${it.arg1.lowercase()}|${it.arg2.lowercase()}" }.take(6)
+        return out.distinctBy { "${it.toolName}|${it.arg1.lowercase()}|${it.arg2.lowercase()}|${it.arg3.lowercase()}" }.take(6)
     }
 
     fun personaDirective(persona: AiPersona): String = when (persona) {
@@ -89,7 +92,7 @@ object AiNetworkAnalyzer {
                 readTimeout = 20_000
                 setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "NetSentinelOS/1.2")
+                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
             }
             try {
                 val code = conn.responseCode
@@ -148,7 +151,7 @@ object AiNetworkAnalyzer {
             model = chosenModel,
             systemPrompt = "You are a network diagnostics verifier. Reply in 1 short Vietnamese sentence confirming ready.",
             history = emptyList(),
-            userPrompt = "Ping kiểm tra kết nối NetSentinel OS v1.2."
+            userPrompt = "Ping kiểm tra kết nối NetSentinel OS v2.5."
         )
         val elapsed = (System.nanoTime() - t0) / 1_000_000L
         if (probeRes.success) {
@@ -188,10 +191,12 @@ object AiNetworkAnalyzer {
 
         val turnLimit = advanced.historyTurns.coerceIn(0, 16)
         val recentTurns = if (turnLimit > 0) {
-            history
-                .filter { it.role == "user" || it.role == "assistant" }
-                .takeLast(turnLimit)
-                .map { it.role to it.content.take(1800) }
+            sanitizeAlternatingHistory(
+                history
+                    .filter { it.role == "user" || it.role == "assistant" }
+                    .takeLast(turnLimit)
+                    .map { it.role to it.content.take(1800) }
+            )
         } else emptyList()
 
         val res = sendChatCompletion(
@@ -400,17 +405,19 @@ object AiNetworkAnalyzer {
             === YÊU CẦU TỪ NGƯỜI DÙNG ===
             ${userRequest.ifBlank { "Kiểm tra toàn bộ mạng (bao gồm Mesh Wi-Fi, Smart TV, Camera và mọi thiết bị), đào sâu mọi lỗi ẩn không chừa lớp nào, chủ động dùng công cụ xác minh nếu cần và đưa hướng xử lý triệt để nhất." }}
 
-            Hãy phân tích sâu theo đủ 9 tầng ở trên (tối đa ~800 từ). Nếu cần kiểm tra trực tiếp 1 thiết bị/Mesh/cổng/DNS cụ thể, hãy gọi [AI_TOOL:...].
+            Hãy phân tích sâu theo đủ 10 tầng ở trên (tối đa ~900 từ). Nếu cần kiểm tra trực tiếp 1 thiết bị/Mesh/cổng/DNS cụ thể, hãy gọi [AI_TOOL:...].
         """.trimIndent()
 
         val reactHistory = mutableListOf<Pair<String, String>>()
         val executedToolRecords = mutableListOf<AiToolExecutionRecord>()
+        val allToolObservations = StringBuilder()
         val seenCalls = HashSet<String>()
         var currentUserMsg = initialPass1User
         var pass1Res = AiCallResult(false, "", error = "Chưa thực thi vòng 1")
         var stepSeq = 0
 
         for (round in 1..maxRounds) {
+            currentCoroutineContext().ensureActive()
             if (round > 1) {
                 onStageUpdate("Vòng 1/3 (Bước $round/$maxRounds) • AI đang đối chiếu kết quả đo sống vừa thu về...")
             }
@@ -428,23 +435,34 @@ object AiNetworkAnalyzer {
                 return@withContext pass1Res.copy(toolHistory = executedToolRecords)
             }
 
-            if (!toolsEnabled || round == maxRounds || pass1Res.content.contains("[READY_FOR_SYNTHESIS]", ignoreCase = true)) {
+            if (!toolsEnabled || pass1Res.content.contains("[READY_FOR_SYNTHESIS]", ignoreCase = true)) {
                 break
             }
-            val requestedTools = extractAiToolCalls(pass1Res.content).filter { call ->
-                val key = "${call.toolName}|${call.arg1.lowercase()}|${call.arg2.lowercase()}"
-                seenCalls.add(key)
+            val candidateTools = extractAiToolCalls(pass1Res.content).filter { call ->
+                val key = "${call.toolName}|${call.arg1.lowercase()}|${call.arg2.lowercase()}|${call.arg3.lowercase()}"
+                key !in seenCalls
             }
-            if (requestedTools.isEmpty()) break
+            if (candidateTools.isEmpty()) break
+
+            val batch = candidateTools.take(4)
+            batch.forEach { call ->
+                seenCalls.add("${call.toolName}|${call.arg1.lowercase()}|${call.arg2.lowercase()}|${call.arg3.lowercase()}")
+            }
 
             val observationSb = StringBuilder("=== KẾT QUẢ THỰC THI CÔNG CỤ TRỰC TIẾP (BƯỚC $round) ===\n")
-            for (call in requestedTools.take(3)) {
+            for (call in batch) {
+                currentCoroutineContext().ensureActive()
                 stepSeq++
-                val targetLabel = listOf(call.arg1, call.arg2).filter { it.isNotBlank() }.joinToString(" ")
+                val targetLabel = listOf(call.arg1, call.arg2, call.arg3).filter { it.isNotBlank() }.joinToString(" ")
                 onStageUpdate("AI đang gọi công cụ #$stepSeq: ${call.toolName} ${targetLabel.take(28)}...")
                 val toolStart = System.nanoTime()
-                val (ok, toolOut) = runCatching { onExecuteTool!!.invoke(call) }
-                    .getOrElse { false to "Lỗi thực thi công cụ: ${it.message}" }
+                val (ok, toolOut) = try {
+                    onExecuteTool!!.invoke(call)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    false to "Lỗi thực thi công cụ: ${e.message}"
+                }
                 val durMs = (System.nanoTime() - toolStart) / 1_000_000L
                 val rec = AiToolExecutionRecord(
                     step = stepSeq,
@@ -460,14 +478,36 @@ object AiNetworkAnalyzer {
                 observationSb.appendLine(toolOut.take(1600))
                 observationSb.appendLine()
             }
-            observationSb.appendLine("Dựa trên dữ liệu đo sống ở trên, hãy tiếp tục phân tích sâu hoặc chốt Hồ sơ Điều tra 9 tầng (kèm [READY_FOR_SYNTHESIS] khi đã đủ bằng chứng).")
+            allToolObservations.append(observationSb).append('\n')
+            observationSb.appendLine("Dựa trên dữ liệu đo sống ở trên, hãy tiếp tục phân tích sâu hoặc chốt Hồ sơ Điều tra 10 tầng (kèm [READY_FOR_SYNTHESIS] khi đã đủ bằng chứng).")
 
             reactHistory += "user" to currentUserMsg.take(6000)
             reactHistory += "assistant" to pass1Res.content.take(3200)
             currentUserMsg = observationSb.toString()
+
+            // If we executed tools on the final allowed round (including maxToolRounds == 1),
+            // run one concluding synthesis turn so Pass 1 never hands an empty tool-only reply to Pass 2!
+            if (round == maxRounds) {
+                currentCoroutineContext().ensureActive()
+                onStageUpdate("Vòng 1/3 (Tổng hợp cuối) • AI đang chốt hồ sơ điều tra 10 tầng từ kết quả đo sống...")
+                val finalConsolidate = sendChatCompletion(
+                    baseUrl = config.baseUrl,
+                    apiKey = config.apiKey,
+                    model = model,
+                    systemPrompt = pass1Sys,
+                    history = reactHistory,
+                    userPrompt = "$currentUserMsg\nKHÔNG gọi thêm [AI_TOOL:...] nữa. Hãy chốt Hồ sơ Điều tra 10 tầng đầy đủ nhất kèm [READY_FOR_SYNTHESIS].",
+                    temperature = (temp * 0.8).coerceIn(0.05, 0.5),
+                    maxTokens = minOf(maxTok, 3072)
+                )
+                if (finalConsolidate.success) {
+                    pass1Res = finalConsolidate
+                }
+            }
         }
 
         // PASS 2: Cross-Verification + Action Generation + Everyday Plain-Vietnamese Synthesis
+        currentCoroutineContext().ensureActive()
         onStageUpdate("Vòng 2/3 • AI đang kiểm chứng chéo kết luận & xuất giải pháp tối ưu...")
         val pass2Sys = buildSystemPrompt(AiAnalysisMode.USER_FRIENDLY_AUTOPILOT, advanced)
         val toolAuditBlock = if (executedToolRecords.isNotEmpty()) {
@@ -476,12 +516,17 @@ object AiNetworkAnalyzer {
                 executedToolRecords.forEach { r ->
                     appendLine("- #${r.step} ${r.toolName}(${r.target}) [${if (r.success) "OK" else "FAIL"} ${r.durationMs}ms]: ${r.summary}")
                 }
+                if (allToolObservations.isNotBlank()) {
+                    appendLine()
+                    appendLine(allToolObservations.toString().take(4500))
+                }
             }
         } else ""
 
+        val cleanedPass1 = AiUserReportParser.stripAllControlTags(pass1Res.content)
         val pass2User = """
-            === HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (9 TẦNG + CÔNG CỤ SỐNG) ===
-            ${AiUserReportParser.stripAllControlTags(pass1Res.content).take(7500)}
+            === HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (10 TẦNG + CÔNG CỤ SỐNG) ===
+            ${cleanedPass1.take(7500).ifBlank { "(Vòng 1 đã thực thi công cụ đo trực tiếp — xem dữ liệu đo sống bên dưới)" }}
 
             $toolAuditBlock
             === TÓM TẮT DỮ LIỆU GỐC ĐỂ KIỂM CHỨNG ===
@@ -525,7 +570,7 @@ object AiNetworkAnalyzer {
         }
     }
 
-    private fun sendChatCompletion(
+    private suspend fun sendChatCompletion(
         baseUrl: String,
         apiKey: String,
         model: String,
@@ -535,6 +580,7 @@ object AiNetworkAnalyzer {
         temperature: Double = 0.15,
         maxTokens: Int = 4096
     ): AiCallResult {
+        currentCoroutineContext().ensureActive()
         val endpoint = "${SecurityConfigValidator.normalizeBaseUrl(baseUrl)}/chat/completions"
         val t0 = System.nanoTime()
         return try {
@@ -569,7 +615,7 @@ object AiNetworkAnalyzer {
                 setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "NetSentinelOS/1.2")
+                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
             }
             try {
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
@@ -588,10 +634,32 @@ object AiNetworkAnalyzer {
             } finally {
                 conn.disconnect()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             val latency = (System.nanoTime() - t0) / 1_000_000L
             AiCallResult(false, "", model, latency, error = e.message ?: "Lỗi kết nối HTTPS tới AI API")
         }
+    }
+
+    internal fun sanitizeAlternatingHistory(turns: List<Pair<String, String>>): List<Pair<String, String>> {
+        val merged = mutableListOf<Pair<String, String>>()
+        for ((role, content) in turns) {
+            if (content.isBlank()) continue
+            if (merged.isEmpty()) {
+                if (role == "assistant") continue
+                merged += role to content
+            } else if (merged.last().first == role) {
+                val prev = merged.removeAt(merged.lastIndex)
+                merged += role to "${prev.second}\n\n$content".take(2400)
+            } else {
+                merged += role to content
+            }
+        }
+        if (merged.lastOrNull()?.first == "user") {
+            merged.removeAt(merged.lastIndex)
+        }
+        return merged
     }
 
     /**
@@ -625,9 +693,23 @@ object AiNetworkAnalyzer {
         if (choices.isEmpty()) return ""
         val first = choices[0].jsonObject
         val msg = first["message"] as? JsonObject
-        val content = msg?.get("content")?.jsonPrimitive?.contentOrNull
-            ?: first["text"]?.jsonPrimitive?.contentOrNull
-            ?: ""
+        val rawContent = msg?.get("content")
+        val content = when (rawContent) {
+            is JsonPrimitive -> rawContent.contentOrNull.orEmpty()
+            is JsonArray -> rawContent.mapNotNull { block ->
+                when (block) {
+                    is JsonPrimitive -> block.contentOrNull
+                    is JsonObject -> {
+                        val bType = block["type"]?.jsonPrimitive?.contentOrNull
+                        if (bType == null || bType == "text" || bType == "output_text") {
+                            block["text"]?.jsonPrimitive?.contentOrNull
+                        } else null
+                    }
+                    else -> null
+                }
+            }.joinToString("")
+            else -> first["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        }
         return content.trim()
     }
 
@@ -652,7 +734,7 @@ object AiNetworkAnalyzer {
                 if (r <= 0) break
                 total += r
                 if (total > MAX_RESPONSE_BYTES) {
-                    throw IllegalStateException("Phản hồi vượt giới hạn an toàn 256 KB")
+                    throw IllegalStateException("Phản hồi vượt giới hạn an toàn 512 KB")
                 }
                 out.write(buf, 0, r)
             }
@@ -692,7 +774,7 @@ object AiNetworkAnalyzer {
             }
         }
         val baseRules = """
-            Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v2.4.
+            Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v2.5.
             $personaLine
             $depthHint
             $authorityHint

@@ -83,17 +83,17 @@ object AiUserReportParser {
             .find(aiText)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 100)
             ?: if (forensics != null && forensics.capturedAtMs > 0L) 92 else 82
 
-        val headline = Regex("""\[HEADLINE:([^\]]+)\]""", RegexOption.IGNORE_CASE)
+        val headline = Regex("""\[HEADLINE:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.trim()
             ?: stripAllControlTags(aiText).lines().firstOrNull { it.isNotBlank() }?.trimStart('#', '*', '-', ' ')?.take(90)
             ?: status.labelVi
 
-        val summary = Regex("""\[SUMMARY:([^\]]+)\]""", RegexOption.IGNORE_CASE)
+        val summary = Regex("""\[SUMMARY:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.trim()
             ?: stripAllControlTags(aiText).lines().filter { it.isNotBlank() }.take(3).joinToString(" ").take(360)
 
         val issueRegex = Regex(
-            """\[ISSUE:(CRITICAL|HIGH|WARNING|INFO)\|([^|\]]+)\|([^|\]]+)\|([^\]]+)\]""",
+            """\[ISSUE:(CRITICAL|HIGH|WARNING|INFO)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^\]])+)\]""",
             RegexOption.IGNORE_CASE
         )
         val issues = issueRegex.findAll(aiText).map { m ->
@@ -111,7 +111,7 @@ object AiUserReportParser {
             )
         }.take(8).toList()
 
-        val adviceRegex = Regex("""\[ADVICE:([^\]]+)\]""", RegexOption.IGNORE_CASE)
+        val adviceRegex = Regex("""\[ADVICE:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
         val adviceList = adviceRegex.findAll(aiText)
             .map { it.groupValues[1].trim() }
             .filter { it.isNotBlank() }
@@ -141,7 +141,7 @@ object AiUserReportParser {
         }
         val finalTechnicalReport = buildString {
             if (deepDossier.isNotBlank()) {
-                appendLine("### Hồ sơ Điều tra Phần chìm (Vòng 1 — 8 tầng)")
+                appendLine("### Hồ sơ Điều tra Phần chìm (Vòng 1 — 10 tầng)")
                 appendLine(stripAllControlTags(deepDossier))
             }
             if (forensics != null && forensics.forensicSummaryLines.isNotEmpty()) {
@@ -202,7 +202,9 @@ object AiUserReportParser {
         correlation: CorrelationReport,
         forensics: DeepForensicsReport? = null,
         meshReport: MeshTopologyReport? = null,
-        deepAudit: DeepSystemAuditReport? = null
+        deepAudit: DeepSystemAuditReport? = null,
+        aiConfigured: Boolean = false,
+        aiErrorNote: String = ""
     ): AiFinalUserReport {
         val issues = mutableListOf<SimpleIssueItem>()
         if (forensics != null) {
@@ -273,6 +275,22 @@ object AiUserReportParser {
                     howToFix = "Nếu cần kiểm soát chặt toàn bộ lưu lượng trên máy, tắt tạm IPv6 trên cục phát hoặc bổ sung luật chặn trực tiếp trên Router."
                 )
             }
+            if (forensics.captivePortalDetected) {
+                issues += SimpleIssueItem(
+                    title = "Mạng Wi-Fi yêu cầu đăng nhập trình duyệt (Captive Portal)",
+                    severity = AlertSeverity.WARNING,
+                    explanation = "Mạng hiện tại đang chặn hoặc chuyển hướng truy cập web cho đến khi xác nhận đăng nhập trên trang cổng chào.",
+                    howToFix = "Mở trình duyệt để hoàn tất đăng nhập Wi-Fi công cộng, tránh nhập mật khẩu ngân hàng trên mạng mở."
+                )
+            }
+            if (forensics.cgnatDetected && !forensics.doubleNatDetected) {
+                issues += SimpleIssueItem(
+                    title = "Đường truyền nhà mạng dùng chung IP (CGNAT)",
+                    severity = AlertSeverity.INFO,
+                    explanation = "Nhà mạng cấp IP chia sẻ (${forensics.natPathSummary}), không ảnh hưởng lướt web nhưng có thể khó mở cổng Camera/VPN từ xa.",
+                    howToFix = "Nếu cần mở port Camera hoặc VPN trực tiếp, hãy yêu cầu nhà mạng cấp IPv4 Public riêng."
+                )
+            }
             if (23 in forensics.gatewaySig.openMgmtPorts || forensics.gatewaySig.httpCleartextBasicAuth || forensics.gatewaySig.snmpSysDescr.isNotBlank()) {
                 issues += SimpleIssueItem(
                     title = "Cục phát ${forensics.gatewaySig.friendlyRouterLabel.ifBlank { "Wi-Fi" }} đang mở cổng điều khiển kém an toàn",
@@ -289,6 +307,14 @@ object AiUserReportParser {
                     severity = AlertSeverity.CRITICAL,
                     explanation = "Có thiết bị phát cùng tên Wi-Fi nhưng khác chuẩn mã hóa/hãng với hệ thống Mesh của bạn.",
                     howToFix = "Kiểm tra lại các cục phát Wi-Fi trong nhà, bật chuẩn bảo mật WPA2/WPA3 đồng nhất và đổi mật khẩu Wi-Fi."
+                )
+            }
+            if (meshReport.backhaulOverlapCount > 0) {
+                issues += SimpleIssueItem(
+                    title = "Các cục phát Wi-Fi Mesh đang phát đè chung kênh sóng",
+                    severity = AlertSeverity.WARNING,
+                    explanation = "Phát hiện ${meshReport.backhaulOverlapCount} cặp Node Mesh chồng kênh sóng với nhau, dễ gây tụt tốc độ và giật khi nhiều người dùng cùng lúc.",
+                    howToFix = "Đặt kênh 2.4GHz tách biệt (1, 6, 11) hoặc bật chế độ tối ưu kênh tự động (Auto Channel Optimization) trong app quản lý Mesh."
                 )
             }
             if (meshReport.stickyClientDetected) {
@@ -323,26 +349,45 @@ object AiUserReportParser {
                         )
                     }
                 }
+            val riskyUpnp = deepAudit.upnpIgdReport?.riskyMappingsCount ?: 0
+            if (riskyUpnp > 0) {
+                issues += SimpleIssueItem(
+                    title = "Router đang tự mở $riskyUpnp cổng NAT rủi ro ra Internet qua UPnP",
+                    severity = AlertSeverity.HIGH,
+                    explanation = "UPnP IGD đang chuyển tiếp cổng từ ngoài Internet thẳng vào thiết bị trong LAN mà không cần bạn phê duyệt.",
+                    howToFix = "Mở trang quản trị Router -> tắt UPnP nếu không cần thiết và kiểm tra bảng Port Forwarding."
+                )
+            }
         }
         for (f in correlation.findings.take(6)) {
-            if (issues.size >= 7) break
-            issues += SimpleIssueItem(
-                title = f.title,
-                severity = f.severity,
-                explanation = f.detail,
-                howToFix = f.recommendedAction.ifBlank { "Kiểm tra lại thiết bị này trong mục Thiết bị." }
-            )
+            if (issues.size >= 8) break
+            if (issues.none { it.title.equals(f.title, ignoreCase = true) }) {
+                issues += SimpleIssueItem(
+                    title = f.title,
+                    severity = f.severity,
+                    explanation = f.detail,
+                    howToFix = f.recommendedAction.ifBlank { "Kiểm tra lại thiết bị này trong mục Thiết bị." }
+                )
+            }
         }
         val status = when {
+            !localNet.isConnected -> SimpleHealthStatus.CAN_CHU_Y
             issues.any { it.severity == AlertSeverity.CRITICAL } || correlation.healthScore < 55 -> SimpleHealthStatus.NGUY_HIEM
             issues.isNotEmpty() || correlation.healthScore < 85 -> SimpleHealthStatus.CAN_CHU_Y
             else -> SimpleHealthStatus.AN_TOAN
         }
         val online = devices.count { it.isOnline }
-        val headline = when (status) {
-            SimpleHealthStatus.NGUY_HIEM -> "Phát hiện ${issues.size} vấn đề nghiêm trọng cần xử lý ngay"
-            SimpleHealthStatus.CAN_CHU_Y -> "Tìm thấy ${issues.size} điểm cần chỉnh trong mạng ($online thiết bị)"
-            SimpleHealthStatus.AN_TOAN -> "Mạng đang khỏe và ổn định ($online thiết bị đang dùng)"
+        val headline = when {
+            !localNet.isConnected -> "Điện thoại chưa kết nối Wi-Fi hoặc mạng nội bộ"
+            status == SimpleHealthStatus.NGUY_HIEM && issues.isNotEmpty() ->
+                "Phát hiện ${issues.size} vấn đề nghiêm trọng cần xử lý ngay"
+            status == SimpleHealthStatus.NGUY_HIEM ->
+                "Điểm an toàn mạng đang thấp (${correlation.healthScore}/100) — cần kiểm tra ngay"
+            status == SimpleHealthStatus.CAN_CHU_Y && issues.isNotEmpty() ->
+                "Tìm thấy ${issues.size} điểm cần chỉnh trong mạng ($online thiết bị)"
+            status == SimpleHealthStatus.CAN_CHU_Y ->
+                "Mạng ổn định nhưng còn điểm cần tối ưu (${correlation.healthScore}/100, $online thiết bị)"
+            else -> "Mạng đang khỏe và ổn định ($online thiết bị đang dùng)"
         }
         val summary = buildString {
             if (!localNet.isConnected) {
@@ -352,6 +397,9 @@ object AiUserReportParser {
                 if (forensics != null) {
                     append("${forensics.bottleneckOrigin.plainUserVi}. ")
                 }
+                if (aiConfigured && aiErrorNote.isNotBlank()) {
+                    append("(Lưu ý: AI Cloud tạm gián đoạn: ${aiErrorNote.take(90)}, hệ thống đã tự tổng hợp bằng 10 cảm biến trực tiếp trên máy.) ")
+                }
                 if (issues.isEmpty()) {
                     append("Chưa phát hiện thiết bị lạ hay lỗi ẩn nào.")
                 } else {
@@ -360,13 +408,23 @@ object AiUserReportParser {
             }
         }
         val advice = listOfNotNull(
-            "Vào Cài đặt nhập Khóa AI để AI phân tích sâu 2 vòng và tự xử lý trực tiếp lỗi trên cục phát giúp bạn.",
+            if (!aiConfigured) {
+                "Vào Cài đặt nhập Khóa AI để AI phân tích sâu 3 vòng và tự xử lý trực tiếp lỗi trên cục phát giúp bạn."
+            } else if (aiErrorNote.isNotBlank()) {
+                "Kiểm tra lại kết nối Internet hoặc Model AI trong Cài đặt -> Tùy chỉnh AI để bật lại phân tích 3 vòng đám mây."
+            } else null,
             if (wifiScan.accessPoints.isNotEmpty()) "Nếu Wi-Fi hay giật, hãy đặt kênh 2.4GHz sang kênh ${wifiScan.recommended24Channel} và ưu tiên kết nối băng tần 5GHz." else null,
             "Đổi mật khẩu Wi-Fi mạnh và đánh dấu các máy quen thuộc trong mục Thiết bị để dễ phát hiện máy dùng chùa."
         )
         val techLines = buildString {
-            appendLine("Báo cáo điều tra cục bộ (chưa cài Khóa AI). Điểm sức khỏe: ${correlation.healthScore}/100 • Gateway: ${localNet.gatewayIp} • Public IP: ${wan.publicIp}.")
+            val headerNote = when {
+                !aiConfigured -> "Báo cáo điều tra cục bộ (chưa cài Khóa AI)."
+                aiErrorNote.isNotBlank() -> "Báo cáo điều tra cục bộ (AI Cloud tạm lỗi: $aiErrorNote)."
+                else -> "Báo cáo điều tra cục bộ 10 cảm biến."
+            }
+            appendLine("$headerNote Điểm sức khỏe: ${correlation.healthScore}/100 • Gateway: ${localNet.gatewayIp} • Public IP: ${wan.publicIp}.")
             forensics?.forensicSummaryLines?.forEach { appendLine("- $it") }
+            deepAudit?.summaryLine?.takeIf { it.isNotBlank() }?.let { appendLine("- Deep Audit: $it") }
         }.trim()
         return AiFinalUserReport(
             generatedAtMs = System.currentTimeMillis(),

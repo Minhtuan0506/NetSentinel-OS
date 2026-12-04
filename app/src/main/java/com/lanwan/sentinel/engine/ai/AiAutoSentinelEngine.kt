@@ -193,16 +193,17 @@ object AiAutoSentinelEngine {
             "INFO" -> AlertSeverity.INFO
             else -> fallbackSeverity
         }
-        val headline = Regex("""\[HEADLINE:([^\]]+)\]""", RegexOption.IGNORE_CASE)
+        val headline = Regex("""\[HEADLINE:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.trim()
             ?: aiText.lines().firstOrNull { it.isNotBlank() && !it.startsWith("[") }?.trimStart('#', ' ', '*', '-')?.take(90)
             ?: "Hoàn tất quan sát toàn mạng"
-        val action = Regex("""\[ACTION:([^\]]+)\]""", RegexOption.IGNORE_CASE)
+        val action = Regex("""\[ACTION:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.trim()
             ?: "Kiểm tra chi tiết phân tích trong tab AI SOC."
 
         val cleanSummary = aiText
             .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[READY_FOR_SYNTHESIS\]""", RegexOption.IGNORE_CASE), "")
             .trim()
         val rules = AiNetworkAnalyzer.extractSuggestedRules(aiText)
         val routerActions = RouterAutomationEngine.extractRouterActions(aiText)

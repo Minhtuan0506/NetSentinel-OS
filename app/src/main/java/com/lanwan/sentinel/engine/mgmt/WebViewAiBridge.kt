@@ -113,8 +113,9 @@ object WebViewAiBridge {
      *   [WEB_ACTION:NAVIGATE|http://192.168.1.1/wlan.htm||Mở trang cấu hình Wi-Fi]
      */
     fun extractWebActions(aiText: String): List<WebDomAction> {
+        // Supports nested [...] such as [name="dns1"] or input[name="ssid"] inside selector/value/description
         val regex = Regex(
-            """\[WEB_ACTION:(FILL|CLICK|SELECT|TOGGLE|NAVIGATE)\|([^|\]]+)\|([^|\]]*)\|([^\]]+)\]""",
+            """\[WEB_ACTION:(FILL|CLICK|SELECT|TOGGLE|NAVIGATE)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^|\]])*)\|((?:\[[^\]]*\]|[^\]])+)\]""",
             RegexOption.IGNORE_CASE
         )
         val out = mutableListOf<WebDomAction>()
@@ -168,6 +169,10 @@ object WebViewAiBridge {
               function findEl(docs, sel) {
                 for (var i = 0; i < docs.length; i++) {
                   var d = docs[i];
+                  if (sel.charAt(0) === '#' && sel.indexOf(' ') === -1) {
+                    var byId = d.getElementById(sel.slice(1));
+                    if (byId) return byId;
+                  }
                   try { var direct = d.querySelector(sel); if (direct) return direct; } catch (e) {}
                   var byName = d.getElementsByName(sel);
                   if (byName && byName.length > 0) return byName[0];
@@ -192,7 +197,8 @@ object WebViewAiBridge {
               if (!el) return 'NOT_FOUND: Không thấy phần tử ' + target;
               try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
               if ('$typeName' === 'FILL') {
-                var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                var proto = el.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
                 var setter = Object.getOwnPropertyDescriptor(proto, 'value');
                 if (setter && setter.set && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) setter.set.call(el, val); else el.value = val;
                 el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -250,9 +256,10 @@ object WebViewAiBridge {
               }
               var docs = [];
               collectDocs(window, docs);
-              var inputSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
               function setInputVal(el, v) {
-                if (inputSetter && inputSetter.set) inputSetter.set.call(el, v); else el.value = v;
+                var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                var setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value');
+                if (setter && setter.set) setter.set.call(el, v); else el.value = v;
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
               }

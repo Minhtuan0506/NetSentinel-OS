@@ -42,19 +42,39 @@ object OnvifCameraClient {
             val soap = buildGetDeviceInformationSoap(username, password)
             val conn = (URL(xAddr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
+                instanceFollowRedirects = false
                 connectTimeout = 3500
                 readTimeout = 4500
                 doOutput = true
                 setRequestProperty("Content-Type", "application/soap+xml; charset=utf-8")
                 setRequestProperty("SOAPAction", "\"http://www.onvif.org/ver10/device/wsdl/GetDeviceInformation\"")
             }
-            conn.outputStream.use { it.write(soap.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val body = runCatching {
-                (if (code in 200..299) conn.inputStream else conn.errorStream)
-                    ?.bufferedReader()?.readText().orEmpty()
-            }.getOrDefault("")
-            conn.disconnect()
+            val (code, body) = try {
+                conn.outputStream.use { it.write(soap.toByteArray(Charsets.UTF_8)) }
+                val c = conn.responseCode
+                val b = runCatching {
+                    val stream = if (c in 200..299) conn.inputStream else conn.errorStream
+                    stream?.use { inp ->
+                        val baos = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(4096)
+                        var total = 0
+                        while (true) {
+                            val r = inp.read(buf)
+                            if (r <= 0) break
+                            val take = minOf(r, MAX_SOAP_BYTES - total)
+                            if (take > 0) {
+                                baos.write(buf, 0, take)
+                                total += take
+                            }
+                            if (total >= MAX_SOAP_BYTES) break
+                        }
+                        baos.toString("UTF-8")
+                    }.orEmpty()
+                }.getOrDefault("")
+                c to b
+            } finally {
+                conn.disconnect()
+            }
 
             if (code in 200..299) {
                 manufacturer = extractXmlTag(body, "Manufacturer")
@@ -74,14 +94,25 @@ object OnvifCameraClient {
             errMsg = "Không phản hồi ONVIF tại $xAddr (${e.message})"
         }
 
-        // 2. RTSP Port 554 Security & Stream Probe
+        // 2. RTSP Port 554 Security & Stream Probe (try all 4 common vendor paths)
         val rtspCandidates = listOf(
             "rtsp://$ip:554/Streaming/Channels/101", // Hikvision
             "rtsp://$ip:554/cam/realmonitor?channel=1&subtype=0", // Dahua
             "rtsp://$ip:554/stream1",
             "rtsp://$ip:554/h264/ch1/main/av_stream"
         )
-        val rtspStatus = probeRtspStream(ip, 554, rtspCandidates.first(), findings)
+        var rtspStatus = "Không mở RTSP trên cổng 554"
+        for (candidate in rtspCandidates) {
+            val res = probeRtspStream(ip, 554, candidate, findings)
+            if (res.startsWith("Không mở RTSP")) {
+                rtspStatus = res
+                break
+            }
+            rtspStatus = res
+            if (res.startsWith("MỞ KHÔNG XÁC THỰC") || res.startsWith("Đã bật xác thực")) {
+                break
+            }
+        }
 
         // 3. Try HTTP Snapshot grab (if credentials or open snapshot)
         val snapshot = tryFetchSnapshot(ip, port, username, password, findings)
@@ -148,8 +179,10 @@ object OnvifCameraClient {
         } else null
 
         for (p in paths) {
+            var conn: HttpURLConnection? = null
             try {
-                val conn = (URL("http://$ip:$port$p").openConnection() as HttpURLConnection).apply {
+                conn = (URL("http://$ip:$port$p").openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
                     connectTimeout = 1800
                     readTimeout = 2500
                     if (authHeader != null) setRequestProperty("Authorization", authHeader)
@@ -168,7 +201,6 @@ object OnvifCameraClient {
                         }
                     }
                     val bytes = baos.toByteArray()
-                    conn.disconnect()
                     if (bytes.size > 1000) {
                         if (pass.isBlank()) {
                             findings += "NGUY HIỂM: Lấy được ảnh Snapshot tại $p không cần mật khẩu!"
@@ -176,13 +208,15 @@ object OnvifCameraClient {
                         return bytes
                     }
                 }
-                conn.disconnect()
             } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
             }
         }
         return null
     }
 
+    private const val MAX_SOAP_BYTES = 64 * 1024
     private const val MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
 
     private fun escapeXml(raw: String): String = raw

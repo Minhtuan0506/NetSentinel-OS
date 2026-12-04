@@ -130,6 +130,10 @@ object PrivilegedKernelBridge {
                 val udp = File("/proc/net/udp")
                 if (udp.exists() && udp.canRead()) sockets += parseProcNetSockets(udp.readText(), "UDP", isIpv6 = false)
             }
+            runCatching {
+                val udp6 = File("/proc/net/udp6")
+                if (udp6.exists() && udp6.canRead()) sockets += parseProcNetSockets(udp6.readText(), "UDP6", isIpv6 = true)
+            }
         }
         val listening = sockets.filter { it.state == "LISTEN" || (it.protocol.startsWith("UDP") && it.localPort > 0) }
             .distinctBy { "${it.protocol}:${it.localAddr}:${it.localPort}" }
@@ -274,19 +278,41 @@ object PrivilegedKernelBridge {
 
     fun parseSsOutput(text: String): List<KernelSocketEntry> {
         val out = mutableListOf<KernelSocketEntry>()
-        val procRegex = Regex("""users:\(\("([^"]+)",pid=(\d+)""")
-        text.lines().drop(1).forEach { raw ->
+        val ssProcRegex = Regex("""users:\(\("([^"]+)",pid=(\d+)""")
+        val netstatProcRegex = Regex("""\b(\d+)/([^\s]+)""")
+        text.lines().forEach { raw ->
             val cols = raw.trim().split(Regex("\\s+"))
             if (cols.size < 5) return@forEach
             val proto = cols[0].uppercase(Locale.US)
             if (!proto.startsWith("TCP") && !proto.startsWith("UDP")) return@forEach
-            val state = cols[1].uppercase(Locale.US)
-            val localEp = cols[4]
-            val remEp = cols.getOrNull(5).orEmpty()
+
+            // Detect netstat layout: Proto Recv-Q Send-Q Local Foreign [State] [PID/Program]
+            val isNetstat = cols[1].toIntOrNull() != null && cols[2].toIntOrNull() != null
+            val localEp: String
+            val remEp: String
+            val state: String
+            val procName: String
+            if (isNetstat) {
+                localEp = cols[3]
+                remEp = cols[4]
+                val maybeState = cols.getOrNull(5).orEmpty().uppercase(Locale.US)
+                state = if (maybeState in setOf("LISTEN", "ESTABLISHED", "TIME_WAIT", "CLOSE_WAIT", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2")) {
+                    maybeState
+                } else if (proto.startsWith("UDP")) "UNCONN" else ""
+                val pm = netstatProcRegex.find(raw)
+                procName = if (pm != null) "${pm.groupValues[2]}(pid=${pm.groupValues[1]})" else ""
+            } else {
+                // ss -tunap layout: Netid State Recv-Q Send-Q Local Peer [Process]
+                val rawState = cols[1].uppercase(Locale.US)
+                state = if (rawState == "ESTAB") "ESTABLISHED" else rawState
+                localEp = cols[4]
+                remEp = cols.getOrNull(5).orEmpty()
+                val pm = ssProcRegex.find(raw)
+                procName = if (pm != null) "${pm.groupValues[1]}(pid=${pm.groupValues[2]})" else ""
+            }
+
             val (lAddr, lPort) = splitEndpoint(localEp)
             val (rAddr, rPort) = splitEndpoint(remEp)
-            val procMatch = procRegex.find(raw)
-            val procName = if (procMatch != null) "${procMatch.groupValues[1]}(pid=${procMatch.groupValues[2]})" else ""
             if (lPort > 0) {
                 out += KernelSocketEntry(
                     protocol = proto,
@@ -294,7 +320,7 @@ object PrivilegedKernelBridge {
                     localPort = lPort,
                     remoteAddr = rAddr,
                     remotePort = rPort,
-                    state = if (state == "ESTAB") "ESTABLISHED" else state,
+                    state = state,
                     processName = procName
                 )
             }
@@ -311,14 +337,27 @@ object PrivilegedKernelBridge {
         return "$b0.$b1.$b2.$b3"
     }
 
-    private fun decodeProcHexIpv6(hex: String): String {
+    fun decodeProcHexIpv6(hex: String): String {
         if (hex.length != 32) return hex
-        if (hex == "00000000000000000000000000000000") return "::"
-        if (hex == "00000000000000000000000001000000") return "::1"
-        if (hex.startsWith("0000000000000000FFFF0000", ignoreCase = true)) {
-            return "::ffff:" + decodeProcHexIpv4(hex.substring(24, 32))
+        // Linux /proc/net/tcp6 prints 4 x 32-bit words in little-endian host byte order on ARM/x86 Android
+        val bytes = ByteArray(16)
+        for (w in 0 until 4) {
+            val off = w * 8
+            val b0 = hex.substring(off + 6, off + 8).toIntOrNull(16) ?: return hex
+            val b1 = hex.substring(off + 4, off + 6).toIntOrNull(16) ?: return hex
+            val b2 = hex.substring(off + 2, off + 4).toIntOrNull(16) ?: return hex
+            val b3 = hex.substring(off, off + 2).toIntOrNull(16) ?: return hex
+            bytes[w * 4] = b0.toByte()
+            bytes[w * 4 + 1] = b1.toByte()
+            bytes[w * 4 + 2] = b2.toByte()
+            bytes[w * 4 + 3] = b3.toByte()
         }
-        return hex.chunked(4).joinToString(":")
+        return runCatching {
+            val addr = java.net.InetAddress.getByAddress(bytes).hostAddress.orEmpty()
+            if (addr == "0:0:0:0:0:0:0:0") "::"
+            else if (addr == "0:0:0:0:0:0:0:1") "::1"
+            else addr
+        }.getOrDefault(hex)
     }
 
     private fun tcpStateName(code: Int): String = when (code) {
@@ -344,16 +383,47 @@ object PrivilegedKernelBridge {
         return addr to port
     }
 
+    /**
+     * Drains subprocess stdout/stderr concurrently BEFORE waitFor() to prevent Linux 64 KB pipe-buffer
+     * deadlocks on verbose root commands (e.g. `ip route show table all`, `ss -tunap`) and closes all FDs.
+     */
     private fun runShellBounded(cmd: List<String>, timeoutMs: Long): String {
         return runCatching {
             val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                return ""
+            val maxBytes = 64 * 1024
+            val captured = java.io.ByteArrayOutputStream()
+            val readerThread = Thread {
+                runCatching {
+                    val buf = ByteArray(4096)
+                    proc.inputStream.use { inp ->
+                        while (true) {
+                            val r = inp.read(buf)
+                            if (r <= 0) break
+                            val remaining = maxBytes - captured.size()
+                            if (remaining > 0) {
+                                captured.write(buf, 0, minOf(r, remaining))
+                            }
+                            // Continue draining excess bytes so child never deadlocks on full pipe!
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
             }
-            val text = proc.inputStream.bufferedReader().use { it.readText() }
-            text.take(64 * 1024)
+            try {
+                val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                }
+                readerThread.join(300L)
+                captured.toString("UTF-8")
+            } finally {
+                runCatching { proc.outputStream.close() }
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.errorStream.close() }
+                proc.destroy()
+            }
         }.getOrDefault("")
     }
 }

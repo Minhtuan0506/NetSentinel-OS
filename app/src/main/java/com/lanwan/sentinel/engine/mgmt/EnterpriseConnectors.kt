@@ -77,9 +77,10 @@ object EnterpriseConnectors {
                 val ip = o["ip"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val mac = o["mac"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val ver = o["version"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val state = if ((o["state"]?.jsonPrimitive?.intOrNull ?: 0) == 1) "ONLINE" else "OFFLINE"
+                val isOnlineState = (o["state"]?.jsonPrimitive?.intOrNull ?: 0) == 1
+                val state = if (isOnlineState) "ONLINE" else "OFFLINE"
                 lines += "[$state] AP/SW $name • $ip • $mac • fw $ver"
-                if (ip.isNotBlank()) leases += DhcpLeaseEntry(ip, mac, name, "unifi-device")
+                if (ip.isNotBlank()) leases += DhcpLeaseEntry(ip, mac, name, if (isOnlineState) "unifi-online" else "offline")
             }
 
             for (el in staArr.take(40)) {
@@ -154,15 +155,20 @@ object EnterpriseConnectors {
     private fun tryLogin(urlStr: String, jsonBody: String, allowSelfSigned: Boolean): String? {
         return runCatching {
             val conn = openConn(urlStr, "POST", allowSelfSigned)
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val cookies = conn.headerFields["Set-Cookie"] ?: conn.headerFields["set-cookie"]
-            conn.disconnect()
-            if (code in 200..299 && !cookies.isNullOrEmpty()) {
-                cookies.joinToString("; ") { it.substringBefore(";") }
-            } else null
+            try {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val cookies = conn.headerFields.entries
+                    .firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }
+                    ?.value
+                if (code in 200..299 && !cookies.isNullOrEmpty()) {
+                    cookies.joinToString("; ") { it.substringBefore(";") }
+                } else null
+            } finally {
+                conn.disconnect()
+            }
         }.getOrNull()
     }
 

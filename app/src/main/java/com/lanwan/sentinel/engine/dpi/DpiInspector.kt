@@ -329,6 +329,12 @@ object DpiInspector {
 
         val qType = PacketCodec.readU16(data, pos)
         pos += 4
+        // Skip any remaining questions (qdCount > 1) before reading Answer RRs
+        for (qi in 1 until qdCount) {
+            val extra = readDnsName(data, pos) ?: return null
+            pos = extra.second + 4
+            if (pos > data.size) return null
+        }
 
         val answerIps = mutableListOf<String>()
         if (isResponse && anCount in 1..32) {
@@ -370,7 +376,16 @@ object DpiInspector {
 
     fun buildDnsBlockedResponse(query: ByteArray): ByteArray? {
         if (query.size < 12) return null
-        val resp = query.copyOf()
+        val qdCount = PacketCodec.readU16(query, 4).coerceIn(1, 16)
+        var qEnd = 12
+        for (i in 0 until qdCount) {
+            val nameRes = readDnsName(query, qEnd) ?: break
+            val next = nameRes.second + 4
+            if (next > query.size) break
+            qEnd = next
+        }
+        // Truncate trailing EDNS0 OPT/additional records cleanly so strict resolvers never reject ARCOUNT=0 with trailing bytes!
+        val resp = query.copyOf(qEnd.coerceIn(12, query.size))
         // QR=1 (response), preserve RD, set RA=1, RCODE=3 (NXDOMAIN)
         val reqFlags = PacketCodec.readU16(query, 2)
         val rdBit = reqFlags and 0x0100

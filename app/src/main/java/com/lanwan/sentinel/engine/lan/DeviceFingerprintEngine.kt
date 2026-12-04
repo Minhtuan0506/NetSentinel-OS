@@ -265,7 +265,7 @@ object DeviceFingerprintEngine {
         if (!locationUrl.startsWith("http://", ignoreCase = true)) return null
         return runCatching {
             val u = URL(locationUrl)
-            if (!PacketCodec.isPrivateOrLanIp(u.host)) return null
+            if (!PacketCodec.isLanNonLoopbackIp(u.host)) return null
             val conn = (u.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
@@ -318,14 +318,14 @@ object DeviceFingerprintEngine {
         var name = ""
         var hardware = ""
         for (token in scopesText.split(Regex("\\s+"))) {
-            val lower = token.lowercase()
-            when {
-                lower.contains("onvif.org/name/") -> {
-                    name = java.net.URLDecoder.decode(token.substringAfter("name/"), "UTF-8").trim()
-                }
-                lower.contains("onvif.org/hardware/") -> {
-                    hardware = java.net.URLDecoder.decode(token.substringAfter("hardware/"), "UTF-8").trim()
-                }
+            val nameMatch = Regex("""onvif\.org/name/(.+)""", RegexOption.IGNORE_CASE).find(token)
+            val hwMatch = Regex("""onvif\.org/hardware/(.+)""", RegexOption.IGNORE_CASE).find(token)
+            if (nameMatch != null) {
+                name = runCatching { java.net.URLDecoder.decode(nameMatch.groupValues[1], "UTF-8") }
+                    .getOrDefault(nameMatch.groupValues[1]).trim()
+            } else if (hwMatch != null) {
+                hardware = runCatching { java.net.URLDecoder.decode(hwMatch.groupValues[1], "UTF-8") }
+                    .getOrDefault(hwMatch.groupValues[1]).trim()
             }
         }
         return name to hardware
@@ -339,14 +339,18 @@ object DeviceFingerprintEngine {
             Socket().use { sock ->
                 sock.connect(InetSocketAddress(ip, port), timeoutMs)
                 sock.soTimeout = timeoutMs
-                val req = "GET / HTTP/1.0\r\nHost: $ip\r\nUser-Agent: NetSentinelOS/1.6\r\nConnection: close\r\n\r\n"
+                val req = "GET / HTTP/1.0\r\nHost: $ip\r\nUser-Agent: NetSentinelOS/2.5\r\nConnection: close\r\n\r\n"
                 sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                 sock.getOutputStream().flush()
                 val buf = ByteArray(4096)
                 var total = 0
                 val inp = sock.getInputStream()
                 while (total < buf.size) {
-                    val r = inp.read(buf, total, buf.size - total)
+                    val r = try {
+                        inp.read(buf, total, buf.size - total)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        break
+                    }
                     if (r <= 0) break
                     total += r
                 }
@@ -437,9 +441,10 @@ object DeviceFingerprintEngine {
                     sock.getOutputStream().flush()
                     val br = BufferedReader(InputStreamReader(sock.getInputStream()))
                     val lines = mutableListOf<String>()
-                    repeat(4) {
-                        val l = br.readLine() ?: return@repeat
-                        if (l.isNotBlank()) lines += l.trim()
+                    for (i in 0 until 6) {
+                        val l = runCatching { br.readLine() }.getOrNull() ?: break
+                        if (l.isEmpty()) break
+                        lines += l.trim()
                     }
                     lines.joinToString(" | ").take(120)
                 } else {
@@ -492,7 +497,7 @@ object DeviceFingerprintEngine {
      * Apple AirPlay (:7000/info), and LG webOS (:3000) strictly over LAN.
      */
     fun probeSmartTvIdentity(ip: String, openPorts: Set<Int>): SmartTvIdentity? {
-        if (!PacketCodec.isPrivateOrLanIp(ip)) return null
+        if (!PacketCodec.isLanNonLoopbackIp(ip)) return null
         if (8001 in openPorts) {
             fetchLanText("http://$ip:8001/api/v2/")?.let { body ->
                 parseSamsungTvJson(8001, body)?.let { return it }
@@ -521,32 +526,46 @@ object DeviceFingerprintEngine {
                 )
             }
         }
+        // Only classify :3000/:3001 as LG webOS after REAL wire verification (prevents misclassifying Grafana/Node/AdGuard/Routers!)
         if (3000 in openPorts || 3001 in openPorts) {
-            return SmartTvIdentity(
-                port = if (3000 in openPorts) 3000 else 3001,
-                friendlyName = "LG webOS Smart TV",
-                vendor = "LG Electronics",
-                modelName = "LG webOS TV",
-                osHint = "LG webOS Smart TV",
-                detailNote = "webOS Smart TV WebSocket/Control API"
-            )
+            val p = if (3000 in openPorts) 3000 else 3001
+            val h = if (p == 3000) probeHttpIdentity(ip, 3000, timeoutMs = 400) else null
+            val tls = if (p == 3001) probeTlsCertificateIdentity(ip, 3001, timeoutMs = 450) else null
+            val looksWebOs = (h != null && (h.serverHeader.contains("webOS", true) || h.serverHeader.contains("LGE", true) || h.title.contains("webOS", true))) ||
+                (tls != null && (tls.organization.contains("LG", true) || tls.commonName.contains("webOS", true) || tls.commonName.contains("LGE", true)))
+            if (looksWebOs) {
+                return SmartTvIdentity(
+                    port = p,
+                    friendlyName = "LG webOS Smart TV",
+                    vendor = "LG Electronics",
+                    modelName = "LG webOS TV",
+                    osHint = "LG webOS Smart TV",
+                    detailNote = "Verified LG webOS API on port $p"
+                )
+            }
         }
         if (6466 in openPorts || 6467 in openPorts) {
-            return SmartTvIdentity(
-                port = if (6466 in openPorts) 6466 else 6467,
-                friendlyName = "Android TV / Google TV",
-                vendor = "Android TV",
-                modelName = "Android TV / Smart Box",
-                osHint = "Android TV / Google TV",
-                detailNote = "Android TV Remote v2 Service"
-            )
+            val p = if (6466 in openPorts) 6466 else 6467
+            val reachable = runCatching {
+                Socket().use { s -> s.connect(InetSocketAddress(ip, p), 350); true }
+            }.getOrDefault(false)
+            if (reachable) {
+                return SmartTvIdentity(
+                    port = p,
+                    friendlyName = "Android TV / Google TV",
+                    vendor = "Android TV",
+                    modelName = "Android TV / Smart Box",
+                    osHint = "Android TV / Google TV",
+                    detailNote = "Verified Android TV Remote v2 Service (:$p)"
+                )
+            }
         }
         return null
     }
 
     private fun fetchLanText(urlStr: String): String? = runCatching {
         val u = URL(urlStr)
-        if (!PacketCodec.isPrivateOrLanIp(u.host)) return null
+        if (!PacketCodec.isLanNonLoopbackIp(u.host)) return null
         val conn = (u.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             instanceFollowRedirects = false

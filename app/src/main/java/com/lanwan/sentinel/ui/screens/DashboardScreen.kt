@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.SentinelApplication
+import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.model.AlertSeverity
 import com.lanwan.sentinel.model.BottleneckOrigin
 import com.lanwan.sentinel.model.CommandRiskLevel
@@ -57,6 +58,7 @@ fun DashboardScreen(
     onInstallApk: (java.io.File) -> Unit,
     onAnalyzeAlertWithAi: (SecurityAlert) -> Unit,
     onOpenPacketsSubTab: () -> Unit = {},
+    onOpenWanSubTab: () -> Unit = { onNavigateTab(MainNavTab.WAN_TOOLS) },
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit = { _, run -> run() }
 ) {
     val p = LocalHyperPalette.current
@@ -64,7 +66,11 @@ fun DashboardScreen(
     var lastCrashLog by remember { mutableStateOf(SentinelApplication.instance.readLastCrashReport()) }
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
+    val otaDownloading by vm.otaDownloading.collectAsState()
     val otaProgress by vm.otaDownloadProgress.collectAsState()
+    val aiBusy by vm.aiBusy.collectAsState()
+    val routers by vm.repo.routers.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val localNet by vm.repo.localNetwork.collectAsState()
     val wan by vm.repo.wanTelemetry.collectAsState()
     val devices by vm.repo.devices.collectAsState()
@@ -186,7 +192,10 @@ fun DashboardScreen(
                             HyperBadge("Cập nhật Online v${upd.versionName}", HyperColors.HyperBlue)
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                upd.releaseNotes.ifBlank { "Có phiên bản mới từ soc.tuannguyenminh.com" },
+                                upd.releaseNotes.ifBlank {
+                                    val host = NetworkContextManager.extractHost(vpsConfig.baseUrl).ifBlank { "soc.tuannguyenminh.com" }
+                                    "Có phiên bản mới từ $host"
+                                },
                                 color = p.textSecondary,
                                 fontSize = 12.sp,
                                 maxLines = 2,
@@ -195,22 +204,35 @@ fun DashboardScreen(
                         }
                         Spacer(Modifier.width(10.dp))
                         HyperPrimaryButton(
-                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật",
+                            text = when {
+                                !otaDownloading -> "Cập nhật"
+                                otaProgress < 0f -> "Đang tải..."
+                                else -> "${(otaProgress * 100).toInt()}%"
+                            },
                             icon = Icons.Rounded.SystemUpdateAlt,
                             compact = true,
-                            enabled = !otaBusy,
+                            enabled = !otaBusy && !otaDownloading,
                             onClick = { vm.downloadAndInstallOta(onInstallApk) }
                         )
                     }
-                    if (otaBusy) {
+                    if (otaDownloading) {
                         Spacer(Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { otaProgress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(50))
-                        )
+                        if (otaProgress < 0f) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { otaProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                            )
+                        }
                     }
                 }
             }
@@ -297,7 +319,10 @@ fun DashboardScreen(
                             )
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.padding(top = 4.dp)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(top = 4.dp)
                             ) {
                                 HyperBadge("$onlineCount Online", Color.White, onDarkSurface = true)
                                 HyperBadge("${wifiScan.accessPoints.size} AP", Color.White, onDarkSurface = true)
@@ -520,17 +545,25 @@ fun DashboardScreen(
                         )
                         if (verdict.suggestedRouterActions.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
+                            val hasMatchingRouter = remember(routers, localNet, activeProfileId) {
+                                vm.repo.findMatchingRouterForCurrentNetwork() != null
+                            }
                             verdict.suggestedRouterActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED }.take(2).forEach { act ->
+                                val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasMatchingRouter
                                 HyperPrimaryButton(
                                     text = "Chạy Router: ${act.description}",
                                     icon = Icons.Rounded.PlayArrow,
                                     accentColor = HyperColors.HyperIndigo,
                                     compact = true,
-                                    enabled = !routerActionBusy,
+                                    enabled = !routerActionBusy && canRun,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(top = 4.dp),
                                     onClick = {
+                                        if (!canRun) {
+                                            vm.postToast("Chưa có tài khoản Router cho mạng hiện tại — thêm trong Thiết bị -> Router & Site.")
+                                            return@HyperPrimaryButton
+                                        }
                                         val run = { vm.executeAiRouterAction(act) }
                                         if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
                                             onRequestBiometricGate("Xác thực chạy lệnh Router: ${act.description}", run)
@@ -553,8 +586,8 @@ fun DashboardScreen(
                                         .fillMaxWidth()
                                         .padding(top = 4.dp),
                                     onClick = {
-                                        vm.repo.addFirewallRule(rule.type, rule.value, "[AI Guardian] ${rule.reason}")
-                                        vm.postToast("Đã chặn ${rule.value} trên DPI Firewall!")
+                                        val ok = vm.repo.addFirewallRule(rule.type, rule.value, "[AI Guardian] ${rule.reason}")
+                                        vm.postToast(if (ok) "Đã chặn ${rule.value} trên DPI Firewall!" else "Luật chặn ${rule.value} không hợp lệ hoặc đã tồn tại")
                                     }
                                 )
                             }
@@ -584,7 +617,7 @@ fun DashboardScreen(
                         text = if (aiConfig.isConfigured) {
                             "Bấm 'Quét 360° + AI' để gom toàn bộ dữ liệu LAN, Wi-Fi RF, DPI, Router & WAN cho AI kết luận tức thì và bật cảnh báo tự động."
                         } else {
-                            "Điền API Key cho URL sẵn có (https://9r.nobihome.vn/v1) để kích hoạt AI Guardian tự động quan sát toàn mạng và bắn thông báo khi có bất thường."
+                            "Điền API Key cho URL sẵn có (${aiConfig.baseUrl.ifBlank { "https://9r.nobihome.vn/v1" }}) để kích hoạt AI Guardian tự động quan sát toàn mạng và bắn thông báo khi có bất thường."
                         },
                         color = p.textSecondary,
                         fontSize = 12.sp,
@@ -1031,7 +1064,9 @@ fun DashboardScreen(
                     )
                     HyperControlTile(
                         title = "VPS Sync",
-                        subtitle = if (vpsConfig.isConfigured) "soc.tuannguyenminh.com" else "Cấu hình đồng bộ VPS",
+                        subtitle = if (vpsConfig.isConfigured) {
+                            NetworkContextManager.extractHost(vpsConfig.baseUrl).ifBlank { vpsConfig.baseUrl }
+                        } else "Cấu hình đồng bộ VPS",
                         icon = Icons.Rounded.CloudSync,
                         active = vpsConfig.isConfigured && vpsConfig.lastSyncMs > 0L,
                         accentColor = HyperColors.HyperCyan,
@@ -1185,8 +1220,7 @@ fun DashboardScreen(
                         compact = true,
                         onClick = {
                             val next = if (vpnMode == VpnInspectionMode.FULL_DPI) VpnInspectionMode.DNS_GUARD else VpnInspectionMode.FULL_DPI
-                            vm.repo.setVpnMode(next)
-                            vm.postToast("Đã chuyển sang: ${next.labelVi} (tắt/bật lại DPI Shield để áp dụng)")
+                            vm.setVpnModeAndNotify(next)
                         }
                     )
                 }
@@ -1232,7 +1266,7 @@ fun DashboardScreen(
                 HyperCard(
                     modifier = Modifier.weight(1f),
                     padding = 14.dp,
-                    onClick = { onNavigateTab(MainNavTab.WAN_TOOLS) }
+                    onClick = onOpenWanSubTab
                 ) {
                     Icon(Icons.Rounded.Public, null, tint = HyperColors.HyperCyan, modifier = Modifier.size(22.dp))
                     Spacer(Modifier.height(6.dp))
@@ -1287,10 +1321,15 @@ fun DashboardScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Box(Modifier.size(8.dp).clip(CircleShape).background(c))
                             HyperBadge(alert.category.labelVi, c)
                         }
+                        Spacer(Modifier.width(6.dp))
                         Text(formatTimestamp(alert.timestampMs), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                     }
                     Spacer(Modifier.height(6.dp))
@@ -1298,10 +1337,11 @@ fun DashboardScreen(
                     Text(alert.detail, color = p.textSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(8.dp))
                     HyperTonalButton(
-                        text = "AI phân tích cảnh báo này",
+                        text = if (aiBusy) "AI đang phân tích..." else "AI phân tích cảnh báo này",
                         icon = Icons.Rounded.AutoAwesome,
                         accentColor = HyperColors.HyperIndigo,
                         compact = true,
+                        enabled = !aiBusy,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onAnalyzeAlertWithAi(alert) }
                     )

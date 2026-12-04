@@ -11,9 +11,13 @@ import java.net.InetAddress
  */
 object WakeOnLanSender {
 
+    private val HEX_OCTET_REGEX = Regex("^[0-9A-F]{2}$")
+
     fun buildMagicPacket(mac: String): ByteArray {
         val hexParts = mac.trim().uppercase().replace("-", ":").split(":")
-        require(hexParts.size == 6) { "Địa chỉ MAC không hợp lệ: $mac" }
+        require(hexParts.size == 6 && hexParts.all { HEX_OCTET_REGEX.matches(it) }) {
+            "Địa chỉ MAC không hợp lệ: $mac"
+        }
         val macBytes = ByteArray(6) { idx ->
             hexParts[idx].toInt(16).toByte()
         }

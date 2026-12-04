@@ -15,6 +15,7 @@ import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
+import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
 import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
@@ -50,29 +51,53 @@ class BackgroundWatchdogService : Service() {
             return START_NOT_STICKY
         }
         startWatchdog()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
-    private fun startWatchdog() {
-        if (loopJob?.isActive == true) return
-        val repo = SentinelApplication.instance.repository
+    private fun startForegroundSafe(): Boolean {
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else 0
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildForegroundNotification("Đang giám sát LAN/WAN & chống xâm nhập 24/7"),
-            fgsType
-        )
+        return try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildForegroundNotification("Đang giám sát LAN/WAN & chống xâm nhập 24/7"),
+                fgsType
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun notifyVpnResetIfRunning(repo: com.lanwan.sentinel.data.SentinelRepository) {
+        if (!repo.vpnRunning.value) return
+        runCatching {
+            val resetIntent = Intent(this, NetSentinelVpnService::class.java).apply {
+                action = NetSentinelVpnService.ACTION_RESET_NETWORK_STATE
+            }
+            startService(resetIntent)
+        }
+    }
+
+    private fun startWatchdog() {
+        val repo = SentinelApplication.instance.repository
+        if (!startForegroundSafe()) {
+            repo.setWatchdogRunning(false)
+            stopSelf()
+            return
+        }
+        if (loopJob?.isActive == true) return
         repo.setWatchdogRunning(true)
 
         loopJob = scope.launch {
             var tick = 0
             while (isActive) {
-                runCatching {
+                try {
                     val snap = LocalNetworkInfoProvider.readSnapshot(applicationContext)
                     val switched = repo.updateLocalNetwork(snap)
+                    if (switched) notifyVpnResetIfRunning(repo)
                     val epoch = repo.currentProfileEpoch()
 
                     // Check WAN reachability
@@ -83,11 +108,14 @@ class BackgroundWatchdogService : Service() {
                             category = AlertCategory.WAN_OUTAGE,
                             title = "Watchdog: Mất kết nối WAN (1.1.1.1 không phản hồi)",
                             detail = "LAN ${snap.localIp} vẫn kết nối nhưng không ra được Internet qua Gateway ${snap.gatewayIp}.",
-                            targetIp = "1.1.1.1"
+                            targetIp = "1.1.1.1",
+                            expectedEpoch = epoch
                         )
-                        postSystemAlertNotification(
+                        postAlertNotification(
+                            this@BackgroundWatchdogService,
                             "Cảnh báo Mất kết nối WAN!",
-                            "Gateway ${snap.gatewayIp} không thể truy cập Internet (1.1.1.1 timeout)."
+                            "Gateway ${snap.gatewayIp} không thể truy cập Internet (1.1.1.1 timeout).",
+                            NOTIF_WAN_OUTAGE
                         )
                     }
 
@@ -103,150 +131,167 @@ class BackgroundWatchdogService : Service() {
                     ) {
                         val gwSig = DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
                         if (epoch == repo.currentProfileEpoch()) {
-                            repo.reconcileActiveProfileWithHardwareAndWan(
+                            val hwSwitched = repo.reconcileActiveProfileWithHardwareAndWan(
                                 gatewaySig = gwSig,
                                 wan = repo.wanTelemetry.value,
                                 snapshot = snap,
                                 expectedEpoch = epoch
                             )
+                            if (hwSwitched) notifyVpnResetIfRunning(repo)
                             if (23 in gwSig.openMgmtPorts) {
-                                postSystemAlertNotification(
+                                postAlertNotification(
+                                    this@BackgroundWatchdogService,
                                     "Cảnh báo bảo mật Router (${gwSig.friendlyRouterLabel.ifBlank { snap.gatewayIp }})",
-                                    "Phát hiện cục phát đang mở cổng Telnet 23 không mã hóa."
+                                    "Phát hiện cục phát đang mở cổng Telnet 23 không mã hóa.",
+                                    NOTIF_ROUTER_TELNET
                                 )
                             }
                         }
                     }
-                    if (epoch != repo.currentProfileEpoch()) return@runCatching
-
-                    // Recompute cross-layer correlation report
-                    val corr = repo.recomputeCorrelation()
-                    if (corr.evilTwinCount > 0) {
-                        postSystemAlertNotification(
-                            "KHẨN CẤP: Phát hiện Evil Twin Wi-Fi!",
-                            "Có ${corr.evilTwinCount} AP giả mạo SSID '${snap.wifiSsid}' hạ cấp bảo mật trong vùng phủ sóng."
-                        )
-                    }
-
-                    // Autonomous AI Guardian Whole-Network Observer (triggers only on posture changes or CRITICAL incidents)
-                    val observerCfg = repo.aiAutoObserver.value
-                    val aiCfg = repo.aiConfig.value
-                    val latestForensics = repo.lastForensicsReport.value
-                    val fp = AiAutoSentinelEngine.computePostureFingerprint(
-                        localNet = snap,
-                        devices = repo.devices.value,
-                        alerts = repo.alerts.value,
-                        correlation = corr,
-                        dlpStats = repo.dlpStats.value,
-                        wan = repo.wanTelemetry.value,
-                        forensics = latestForensics
-                    )
-                    if (AiAutoSentinelEngine.shouldTriggerAutoAnalysis(observerCfg, aiCfg, fp, corr)) {
-                        val riskyPkts = repo.packets.value.filter {
-                            it.action != PacketAction.ALLOWED ||
-                                it.risk.weight >= RiskLevel.MEDIUM.weight ||
-                                it.protocol == PacketProtocol.SYSLOG
+                    if (epoch == repo.currentProfileEpoch()) {
+                        // Recompute cross-layer correlation report
+                        val corr = repo.recomputeCorrelation()
+                        if (corr.evilTwinCount > 0) {
+                            postAlertNotification(
+                                this@BackgroundWatchdogService,
+                                "KHẨN CẤP: Phát hiện Evil Twin Wi-Fi!",
+                                "Có ${corr.evilTwinCount} AP giả mạo SSID '${snap.wifiSsid}' hạ cấp bảo mật trong vùng phủ sóng.",
+                                NOTIF_EVIL_TWIN
+                            )
                         }
-                        val redacted = AiNetworkAnalyzer.buildRedactedSnapshot(
-                            siteName = repo.activeSite()?.name.orEmpty(),
+
+                        // Autonomous AI Guardian Whole-Network Observer (triggers only on posture changes or CRITICAL incidents)
+                        val observerCfg = repo.aiAutoObserver.value
+                        val aiCfg = repo.aiConfig.value
+                        val latestForensics = repo.lastForensicsReport.value
+                        val fp = AiAutoSentinelEngine.computePostureFingerprint(
                             localNet = snap,
-                            wan = repo.wanTelemetry.value,
-                            wifiScan = repo.wifiScan.value,
-                            roamingHistory = repo.roamingHistory.value,
-                            correlation = corr,
                             devices = repo.devices.value,
                             alerts = repo.alerts.value,
+                            correlation = corr,
                             dlpStats = repo.dlpStats.value,
-                            recentRiskyPackets = riskyPkts,
-                            pingTargets = repo.pingTargets.value,
-                            mikrotikRest = null,
-                            mikrotikBinary = null,
-                            enterpriseConnector = null,
-                            savedRouters = repo.routers.value,
-                            activeProfileId = repo.activeProfileId.value,
-                            activeProfileName = repo.activeProfile()?.name.orEmpty(),
+                            wan = repo.wanTelemetry.value,
                             forensics = latestForensics
                         )
-                        val reason = if (corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.evilTwinCount > 0) {
-                            "Phát hiện sự cố CRITICAL / Evil Twin trên mạng"
-                        } else {
-                            "Thay đổi trạng thái an ninh LAN/WAN định kỳ"
-                        }
-                        val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
-                            config = aiCfg,
-                            mode = AiAnalysisMode.SOC_DIAGNOSIS,
-                            snapshotText = redacted,
-                            history = emptyList(),
-                            customQuestion = AiAutoSentinelEngine.buildAutonomousObserverPrompt(reason),
-                            advanced = repo.aiAdvancedSettings.value
-                        )
-                        if (aiRes.success) {
-                            val fallbackSev = when {
-                                corr.findings.any { it.severity == AlertSeverity.CRITICAL } -> AlertSeverity.CRITICAL
-                                corr.findings.any { it.severity == AlertSeverity.HIGH } -> AlertSeverity.HIGH
-                                corr.findings.isNotEmpty() -> AlertSeverity.WARNING
-                                else -> AlertSeverity.INFO
+                        if (AiAutoSentinelEngine.shouldTriggerAutoAnalysis(observerCfg, aiCfg, fp, corr)) {
+                            val riskyPkts = repo.packets.value.filter {
+                                it.action != PacketAction.ALLOWED ||
+                                    it.risk.weight >= RiskLevel.MEDIUM.weight ||
+                                    it.protocol == PacketProtocol.SYSLOG
                             }
-                            val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(
-                                aiText = aiRes.content,
-                                modelUsed = aiRes.modelUsed,
-                                fallbackSeverity = fallbackSev
+                            val redacted = AiNetworkAnalyzer.buildRedactedSnapshot(
+                                siteName = repo.activeSite()?.name.orEmpty(),
+                                localNet = snap,
+                                wan = repo.wanTelemetry.value,
+                                wifiScan = repo.wifiScan.value,
+                                roamingHistory = repo.roamingHistory.value,
+                                correlation = corr,
+                                devices = repo.devices.value,
+                                alerts = repo.alerts.value,
+                                dlpStats = repo.dlpStats.value,
+                                recentRiskyPackets = riskyPkts,
+                                pingTargets = repo.pingTargets.value,
+                                mikrotikRest = null,
+                                mikrotikBinary = null,
+                                enterpriseConnector = null,
+                                savedRouters = repo.routers.value,
+                                activeProfileId = repo.activeProfileId.value,
+                                activeProfileName = repo.activeProfile()?.name.orEmpty(),
+                                forensics = latestForensics,
+                                meshReport = repo.lastMeshReport.value,
+                                deepAudit = repo.lastDeepAuditReport.value
                             )
-                            if (epoch != repo.currentProfileEpoch()) return@runCatching
-                            repo.updateAiExecutiveVerdict(verdict, expectedEpoch = epoch)
-                            repo.updateAiAutoObserver(
-                                observerCfg.copy(
-                                    lastObservedFingerprint = fp,
-                                    lastRunEpochMs = System.currentTimeMillis()
-                                )
+                            val reason = if (corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.evilTwinCount > 0) {
+                                "Phát hiện sự cố CRITICAL / Evil Twin trên mạng"
+                            } else {
+                                "Thay đổi trạng thái an ninh LAN/WAN định kỳ"
+                            }
+                            val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
+                                config = aiCfg,
+                                mode = AiAnalysisMode.SOC_DIAGNOSIS,
+                                snapshotText = redacted,
+                                history = emptyList(),
+                                customQuestion = AiAutoSentinelEngine.buildAutonomousObserverPrompt(reason),
+                                advanced = repo.aiAdvancedSettings.value
                             )
-                            repo.appendAiMessage(
-                                role = "assistant",
-                                content = "**[AI Guardian Tự động • ${verdict.severity.labelVi}]** ${verdict.headline}\n\n${verdict.summary}\n\n**Ưu tiên #1:** ${verdict.immediateAction}",
-                                modeLabel = "AI Auto-Observer • ${aiRes.latencyMs}ms",
-                                modelUsed = aiRes.modelUsed,
-                                suggestedRules = verdict.suggestedRules,
-                                suggestedRouterActions = verdict.suggestedRouterActions,
-                                expectedEpoch = epoch
-                            )
-                            if (observerCfg.notifyOnHighRisk &&
-                                (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL)
-                            ) {
-                                repo.addAlert(
-                                    severity = verdict.severity,
-                                    category = AlertCategory.VULNERABILITY,
-                                    title = "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
-                                    detail = verdict.immediateAction
+                            if (aiRes.success && epoch == repo.currentProfileEpoch()) {
+                                val fallbackSev = when {
+                                    corr.findings.any { it.severity == AlertSeverity.CRITICAL } -> AlertSeverity.CRITICAL
+                                    corr.findings.any { it.severity == AlertSeverity.HIGH } -> AlertSeverity.HIGH
+                                    corr.findings.isNotEmpty() -> AlertSeverity.WARNING
+                                    else -> AlertSeverity.INFO
+                                }
+                                val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(
+                                    aiText = aiRes.content,
+                                    modelUsed = aiRes.modelUsed,
+                                    fallbackSeverity = fallbackSev
                                 )
-                                postSystemAlertNotification(
-                                    "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
-                                    verdict.immediateAction
+                                repo.updateAiExecutiveVerdict(verdict, expectedEpoch = epoch)
+                                // Merge onto latest config so we never overwrite user edits made during LLM call
+                                val latestObserverCfg = repo.aiAutoObserver.value
+                                repo.updateAiAutoObserver(
+                                    latestObserverCfg.copy(
+                                        lastObservedFingerprint = fp,
+                                        lastRunEpochMs = System.currentTimeMillis()
+                                    )
                                 )
+                                repo.appendAiMessage(
+                                    role = "assistant",
+                                    content = "**[AI Guardian Tự động • ${verdict.severity.labelVi}]** ${verdict.headline}\n\n${verdict.summary}\n\n**Ưu tiên #1:** ${verdict.immediateAction}",
+                                    modeLabel = "AI Auto-Observer • ${aiRes.latencyMs}ms",
+                                    modelUsed = aiRes.modelUsed,
+                                    suggestedRules = verdict.suggestedRules,
+                                    suggestedRouterActions = verdict.suggestedRouterActions,
+                                    expectedEpoch = epoch
+                                )
+                                if (latestObserverCfg.notifyOnHighRisk &&
+                                    (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL)
+                                ) {
+                                    repo.addAlert(
+                                        severity = verdict.severity,
+                                        category = AlertCategory.VULNERABILITY,
+                                        title = "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
+                                        detail = verdict.immediateAction,
+                                        expectedEpoch = epoch
+                                    )
+                                    postAlertNotification(
+                                        this@BackgroundWatchdogService,
+                                        "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
+                                        verdict.immediateAction,
+                                        NOTIF_AI_GUARDIAN
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    // Auto-sync redacted telemetry to VPS if enabled
-                    val vpsCfg = repo.vpsConfig.value
-                    if (vpsCfg.isConfigured && vpsCfg.autoSyncOnWatchdog && tick % 2 == 0) {
-                        val res = VpsSyncClient.pushRedactedTelemetry(
-                            config = vpsCfg,
-                            siteName = repo.activeSite()?.name.orEmpty(),
-                            localNet = snap,
-                            wan = repo.wanTelemetry.value,
-                            correlation = corr,
-                            devices = repo.devices.value,
-                            alerts = repo.alerts.value,
-                            wifiScan = repo.wifiScan.value
-                        )
-                        repo.updateVpsConfig(
-                            vpsCfg.copy(
-                                lastSyncMs = System.currentTimeMillis(),
-                                lastSyncStatus = res.message
+                        // Auto-sync redacted telemetry to VPS if enabled
+                        val vpsCfg = repo.vpsConfig.value
+                        if (vpsCfg.isConfigured && vpsCfg.autoSyncOnWatchdog && tick % 2 == 0) {
+                            val res = VpsSyncClient.pushRedactedTelemetry(
+                                config = vpsCfg,
+                                siteName = repo.activeSite()?.name.orEmpty(),
+                                localNet = snap,
+                                wan = repo.wanTelemetry.value,
+                                correlation = corr,
+                                devices = repo.devices.value,
+                                alerts = repo.alerts.value,
+                                wifiScan = repo.wifiScan.value
                             )
-                        )
+                            val latestVps = repo.vpsConfig.value
+                            if (latestVps.apiToken.isNotBlank()) {
+                                repo.updateVpsConfig(
+                                    latestVps.copy(
+                                        lastSyncMs = System.currentTimeMillis(),
+                                        lastSyncStatus = res.message
+                                    )
+                                )
+                            }
+                        }
                     }
                     tick++
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
                 }
                 delay(60_000L)
             }
@@ -290,6 +335,10 @@ class BackgroundWatchdogService : Service() {
         const val ACTION_START = "com.lanwan.sentinel.WATCHDOG_START"
         const val ACTION_STOP = "com.lanwan.sentinel.WATCHDOG_STOP"
         private const val NOTIFICATION_ID = 4103
+        private const val NOTIF_WAN_OUTAGE = 5201
+        private const val NOTIF_ROUTER_TELNET = 5202
+        private const val NOTIF_EVIL_TWIN = 5203
+        private const val NOTIF_AI_GUARDIAN = 5204
         private val sharedNotifSeq = AtomicInteger(5600)
 
         fun postAlertNotification(

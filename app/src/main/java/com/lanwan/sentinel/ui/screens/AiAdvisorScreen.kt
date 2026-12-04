@@ -40,6 +40,7 @@ import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import java.io.File
+import kotlin.math.roundToInt
 
 @Composable
 fun AiAdvisorScreen(
@@ -90,10 +91,15 @@ private fun AiAnalysisChatTab(
     val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
     val statusNote by vm.aiStatusNote.collectAsState()
 
+    val profileRouters = remember(routers, activeProfileId) {
+        routers
+            .filter { activeProfileId.isBlank() || it.networkProfileId.isBlank() || it.networkProfileId == activeProfileId }
+            .sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
+    }
     var selectedMode by remember { mutableStateOf(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX) }
     var customQuestion by remember { mutableStateOf("") }
-    var selectedRouterId by remember(routers, activeProfileId, localNet.gatewayIp) {
-        mutableStateOf(vm.repo.findMatchingRouterForCurrentNetwork()?.id ?: routers.firstOrNull()?.id)
+    var selectedRouterId by remember(profileRouters, activeProfileId, localNet.gatewayIp) {
+        mutableStateOf(vm.repo.findMatchingRouterForCurrentNetwork()?.id ?: profileRouters.firstOrNull()?.id)
     }
     var confirmClearChat by remember { mutableStateOf(false) }
 
@@ -221,7 +227,7 @@ private fun AiAnalysisChatTab(
                             enabled = !fullSweepBusy && !aiBusy,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
-                                vm.runAiAutopilotRequest("Điều tra phần chìm toàn bộ 9 tầng (Wi-Fi Mesh/Roaming, Smart TV/Box/Camera/IoT, Bufferbloat, MTU, IPv6, Double NAT/CGNAT, DNS Hijack, Gateway/Router/LAN), chủ động gọi công cụ xác minh trực tiếp nếu cần, tự xử lý lỗi an toàn và kiểm chứng lại kết quả thực tế")
+                                vm.runAiAutopilotRequest("Điều tra phần chìm toàn bộ 10 tầng (Lỗ hổng thực chiến 12 giao thức, UPnP NAT/Modem ONT/Kernel, Wi-Fi Mesh/Roaming, Smart TV/Box/Camera/IoT, Bufferbloat, MTU, IPv6, Double NAT/CGNAT, DNS Hijack, Gateway/Router/LAN), chủ động gọi công cụ xác minh trực tiếp nếu cần, tự xử lý lỗi an toàn và kiểm chứng lại kết quả thực tế")
                             }
                         )
                         HyperTonalButton(
@@ -421,7 +427,7 @@ private fun AiAnalysisChatTab(
                         Column {
                             Text("Bảo mật Zero-Secret • Chưa có báo cáo AI", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
                             Text(
-                                "Toàn bộ mật khẩu Router/SSH/Camera và API Key được lọc sạch trước khi gửi. Bấm 'Quét 360° & AI Quan sát toàn mạng' để bắt đầu.",
+                                "Toàn bộ mật khẩu Router/SSH/Camera và API Key được lọc sạch trước khi gửi. Bấm 'AI Apex Toàn diện' hoặc 'Quét 360° & AI SOC Verdict nhanh' ở trên để bắt đầu.",
                                 color = p.textSecondary,
                                 fontSize = 12.sp,
                                 modifier = Modifier.padding(top = 3.dp)
@@ -486,7 +492,7 @@ private fun AiAnalysisChatTab(
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
                         )
-                        if (routers.isNotEmpty()) {
+                        if (profileRouters.isNotEmpty()) {
                             Spacer(Modifier.height(4.dp))
                             Row(
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -494,7 +500,7 @@ private fun AiAnalysisChatTab(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text("Router đích:", color = p.textMuted, fontSize = 11.sp)
-                                routers.forEach { r ->
+                                profileRouters.forEach { r ->
                                     FilterChip(
                                         selected = selectedRouterId == r.id,
                                         onClick = { selectedRouterId = r.id },
@@ -504,7 +510,7 @@ private fun AiAnalysisChatTab(
                             }
                         } else {
                             Text(
-                                "Chưa lưu Router trong mục Thiết bị -> Router & Site (vẫn chạy được lệnh DPI cục bộ).",
+                                "Chưa lưu Router cho Profile mạng hiện tại (Thiết bị -> Router & Site). Vẫn chạy được lệnh DPI cục bộ.",
                                 color = HyperColors.HyperAmber,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(top = 3.dp)
@@ -516,7 +522,7 @@ private fun AiAnalysisChatTab(
                                 AiRouterActionCard(
                                     action = act,
                                     busy = routerActionBusy,
-                                    hasRouter = routers.isNotEmpty() || act.target == RouterCommandTarget.LOCAL_DPI_RULE,
+                                    hasRouter = profileRouters.isNotEmpty() || act.target == RouterCommandTarget.LOCAL_DPI_RULE,
                                     onExecute = {
                                         val run = { vm.executeAiRouterAction(act, selectedRouterId) }
                                         if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
@@ -706,8 +712,11 @@ fun AiSettingsAndVaultTab(
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaStatus by vm.otaStatus.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
+    val otaChecking by vm.otaChecking.collectAsState()
+    val otaDownloading by vm.otaDownloading.collectAsState()
     val otaProgress by vm.otaDownloadProgress.collectAsState()
     val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
+    val routers by vm.repo.routers.collectAsState()
     val vpnMode by vm.repo.vpnMode.collectAsState()
     val dlpThreshold by vm.repo.dlpThresholdMb.collectAsState()
     val watchdogRunning by vm.repo.watchdogRunning.collectAsState()
@@ -900,8 +909,9 @@ fun AiSettingsAndVaultTab(
                 }
                 if (advSettings.enableLiveToolCalling) {
                     var roundsSlider by remember(advSettings.maxToolRounds) { mutableFloatStateOf(advSettings.maxToolRounds.toFloat()) }
+                    val snappedRounds = roundsSlider.roundToInt().coerceIn(1, 8)
                     Text(
-                        "Số vòng gọi công cụ tối đa (21 công cụ APEX): ${roundsSlider.toInt()} vòng",
+                        "Số vòng gọi công cụ tối đa (21 công cụ APEX): $snappedRounds vòng",
                         color = p.textSecondary,
                         fontSize = 11.5.sp,
                         modifier = Modifier.padding(top = 4.dp)
@@ -909,7 +919,7 @@ fun AiSettingsAndVaultTab(
                     Slider(
                         value = roundsSlider,
                         onValueChange = { roundsSlider = it },
-                        onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxToolRounds = roundsSlider.toInt().coerceIn(1, 8))) },
+                        onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxToolRounds = roundsSlider.roundToInt().coerceIn(1, 8))) },
                         valueRange = 1f..8f,
                         steps = 6
                     )
@@ -982,7 +992,7 @@ fun AiSettingsAndVaultTab(
                     valueRange = 0.0f..1.0f
                 )
 
-                val snappedMaxTok = ((maxTokSlider.toInt() / 512) * 512).coerceIn(1024, 16384)
+                val snappedMaxTok = ((maxTokSlider / 512f).roundToInt() * 512).coerceIn(1024, 16384)
                 Text(
                     "Độ dài câu trả lời tối đa (Max Tokens): $snappedMaxTok",
                     color = p.textPrimary,
@@ -992,12 +1002,13 @@ fun AiSettingsAndVaultTab(
                 Slider(
                     value = maxTokSlider,
                     onValueChange = { maxTokSlider = it },
-                    onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxTokens = snappedMaxTok)) },
+                    onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxTokens = ((maxTokSlider / 512f).roundToInt() * 512).coerceIn(1024, 16384))) },
                     valueRange = 1024f..16384f
                 )
 
+                val snappedTurns = turnsSlider.roundToInt().coerceIn(0, 16)
                 Text(
-                    "Trí nhớ ngữ cảnh hội thoại: ${turnsSlider.toInt()} lượt",
+                    "Trí nhớ ngữ cảnh hội thoại: $snappedTurns lượt",
                     color = p.textPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
@@ -1005,7 +1016,7 @@ fun AiSettingsAndVaultTab(
                 Slider(
                     value = turnsSlider,
                     onValueChange = { turnsSlider = it },
-                    onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(historyTurns = turnsSlider.toInt())) },
+                    onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(historyTurns = turnsSlider.roundToInt().coerceIn(0, 16))) },
                     valueRange = 0f..16f
                 )
 
@@ -1031,7 +1042,7 @@ fun AiSettingsAndVaultTab(
                             advSettings.copy(
                                 temperature = tempSlider,
                                 maxTokens = snappedMaxTok,
-                                historyTurns = turnsSlider.toInt(),
+                                historyTurns = snappedTurns,
                                 customSystemPrompt = customPromptText.trim()
                             )
                         )
@@ -1077,24 +1088,34 @@ fun AiSettingsAndVaultTab(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = p.border)
                 Text("Tùy chỉnh Tường lửa & Watchdog nhanh:", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     VpnInspectionMode.entries.forEach { m ->
                         FilterChip(
                             selected = vpnMode == m,
-                            onClick = { vm.repo.setVpnMode(m) },
+                            onClick = { vm.setVpnModeAndNotify(m) },
                             label = { Text(m.labelVi, fontSize = 11.5.sp) }
                         )
                     }
                 }
-                Text("Ngưỡng cảnh báo rò rỉ dữ liệu WAN (DLP): ${dlpSlider.toInt()} MB", color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 6.dp))
+                Text("Ngưỡng cảnh báo rò rỉ dữ liệu WAN (DLP): ${dlpSlider.roundToInt()} MB", color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 6.dp))
                 Slider(
                     value = dlpSlider,
                     onValueChange = { dlpSlider = it },
-                    onValueChangeFinished = { vm.repo.setDlpThresholdMb(dlpSlider.toInt()) },
+                    onValueChangeFinished = { vm.repo.setDlpThresholdMb(dlpSlider.roundToInt()) },
                     valueRange = 5f..500f
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Bật Watchdog giám sát chạy nền 24/7", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text(
+                        "Bật Watchdog giám sát chạy nền 24/7",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
                     Switch(checked = watchdogRunning, onCheckedChange = { vm.toggleWatchdogService() })
                 }
             }
@@ -1147,10 +1168,12 @@ fun AiSettingsAndVaultTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Tự đồng bộ định kỳ khi bật Watchdog", color = p.textSecondary, fontSize = 12.sp)
-                    Switch(checked = vpsAutoSync, onCheckedChange = {
-                        vpsAutoSync = it
-                        vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, it)
+                    Text("Tự đồng bộ định kỳ khi bật Watchdog", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
+                    Switch(checked = vpsAutoSync, onCheckedChange = { next ->
+                        if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, next)) {
+                            vpsAutoSync = next
+                        }
                     })
                 }
                 Spacer(Modifier.height(10.dp))
@@ -1205,7 +1228,11 @@ fun AiSettingsAndVaultTab(
                     val pendingOta = otaUpdate
                     if (pendingOta != null) {
                         HyperPrimaryButton(
-                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cài v${pendingOta.versionName}",
+                            text = when {
+                                otaDownloading && otaProgress >= 0f -> "${(otaProgress * 100).toInt()}%"
+                                otaDownloading -> "Đang tải..."
+                                else -> "Cài v${pendingOta.versionName}"
+                            },
                             icon = Icons.Rounded.SystemUpdateAlt,
                             compact = true,
                             enabled = !otaBusy,
@@ -1213,7 +1240,7 @@ fun AiSettingsAndVaultTab(
                         )
                     } else {
                         HyperTonalButton(
-                            text = if (otaBusy) "Đang kiểm..." else "Kiểm tra OTA",
+                            text = if (otaChecking) "Đang kiểm..." else "Kiểm tra OTA",
                             icon = Icons.Rounded.Update,
                             compact = true,
                             enabled = !otaBusy,
@@ -1221,22 +1248,31 @@ fun AiSettingsAndVaultTab(
                         )
                     }
                 }
-                if (otaBusy && otaProgress > 0f) {
+                if (otaDownloading) {
                     Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { otaProgress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(50))
-                    )
+                    if (otaProgress < 0f) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { otaProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(50))
+                        )
+                    }
                 }
             }
         }
 
         // 3. App Hardening & Hardware Keystore Vault Card
         item {
-            val vaultSummary = remember(aiConfig, vpsConfig) { vm.repo.vault.vaultStatusSummary() }
+            val vaultSummary = remember(aiConfig, vpsConfig, routers) { vm.repo.vault.vaultStatusSummary() }
             var confirmWipeVault by remember { mutableStateOf(false) }
             HyperCard {
                 Text("Kho Mã hóa & Bảo mật Ứng dụng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -1269,7 +1305,15 @@ fun AiSettingsAndVaultTab(
                         Text("Yêu cầu BiometricPrompt hoặc mã PIN máy trước khi hiện/xóa API Key & mật khẩu Router.", color = p.textSecondary, fontSize = 11.5.sp)
                     }
                     Spacer(Modifier.width(8.dp))
-                    Switch(checked = bioLock, onCheckedChange = { vm.repo.setBiometricLock(it) })
+                    Switch(checked = bioLock, onCheckedChange = { next ->
+                        if (!next && bioLock) {
+                            onRequestBiometricGate("Xác thực để tắt Khóa Vân tay / PIN bảo vệ Kho Mã hóa") {
+                                vm.repo.setBiometricLock(false)
+                            }
+                        } else {
+                            vm.repo.setBiometricLock(next)
+                        }
+                    })
                 }
 
                 Spacer(Modifier.height(12.dp))

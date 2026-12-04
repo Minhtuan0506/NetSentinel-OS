@@ -53,13 +53,13 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["serverVersion"], "2.3.0")
+        self.assertEqual(body["serverVersion"], "2.5.1")
         self.assertFalse(body["apkAvailable"])
 
         m = self.client.get("/api/v1/sentinel/update.json")
         self.assertEqual(m.status_code, 200)
         mj = m.json()
-        self.assertEqual(mj["versionCode"], 16)
+        self.assertEqual(mj["versionCode"], 19)
         self.assertEqual(mj["apkUrl"], "https://soc.example.test/downloads/NetSentinelOS.apk")
 
     def test_02_apk_sha256_cache_and_invalidation(self):
@@ -117,9 +117,18 @@ class VpsSocServerTestSuite(unittest.TestCase):
         r_arr = self.client.post("/api/v1/sentinel/snapshots", content="[1,2,3]", headers=self.auth)
         self.assertEqual(r_arr.status_code, 400)
 
-        # Oversized (>512KB) -> 413
+        # Oversized (>512KB) -> 413 (including streaming generator body with no Content-Length)
         r_big = self.client.post("/api/v1/sentinel/snapshots", content=b"{" + b" " * (513 * 1024) + b"}", headers=self.auth)
         self.assertEqual(r_big.status_code, 413)
+
+        def chunked_big_body():
+            yield b'{"pad":"'
+            for _ in range(90):
+                yield b"A" * 8192
+            yield b'"}'
+
+        r_stream_big = self.client.post("/api/v1/sentinel/snapshots", content=chunked_big_body(), headers=self.auth)
+        self.assertEqual(r_stream_big.status_code, 413)
 
         # Malformed healthScore string MUST NOT throw HTTP 500
         r_str_score = self.client.post(
@@ -178,6 +187,9 @@ class VpsSocServerTestSuite(unittest.TestCase):
             {"type": "BLOCK_DOMAIN", "value": "a" * 181},
             {"type": "BLOCK_DOMAIN", "value": "evil.com\nX-Injected: 1"},
             {"type": "BLOCK_IP", "value": "10.0.0.1 10.0.0.2"},
+            {"type": "BLOCK_IP", "value": "0.0.0.0/0"},
+            {"type": "BLOCK_IP", "value": "10.0.0.0/7"},
+            {"type": "BLOCK_IP", "value": "not-an-ip"},
             {"type": "BLOCK_PORT", "value": "0"},
             {"type": "BLOCK_PORT", "value": "70000"},
             {"type": "BLOCK_PORT", "value": "500-100"},

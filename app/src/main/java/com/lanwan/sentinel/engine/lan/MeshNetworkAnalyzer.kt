@@ -158,7 +158,10 @@ object MeshNetworkAnalyzer {
             roamingHistory.any { it.ssid.equals(targetSsid, ignoreCase = true) }
 
         val connectedNode = nodes.firstOrNull { it.isCurrentConnected }
-        val connectedRssi = connectedNode?.bestRssiDbm ?: localNet.rssiDbm.takeIf { it < 0 } ?: 0
+        val connectedRadioRssi = connectedNode?.radios?.firstOrNull {
+            it.isCurrentAp || (connectedBssidNorm.isNotBlank() && OuiDatabase.normalizeMac(it.bssid) == connectedBssidNorm)
+        }?.rssiDbm
+        val connectedRssi = connectedRadioRssi ?: localNet.rssiDbm.takeIf { it < 0 } ?: connectedNode?.bestRssiDbm ?: 0
         val strongestNode = validNodes.maxByOrNull { it.bestRssiDbm }
         val strongestRssi = strongestNode?.bestRssiDbm ?: 0
 
@@ -170,12 +173,26 @@ object MeshNetworkAnalyzer {
         } else 0
         val stickyDetected = stickyDelta >= 12 && connectedRssi <= -68
 
-        // Count self-interference where >=2 mesh nodes share the exact same 2.4GHz or overlapping 5GHz channel
+        // Count self-interference per overlapping radio pair across distinct mesh nodes using true frequency-span overlap (2.4/5/6GHz)
         var overlapCount = 0
-        val ch24Used = validNodes.flatMap { n -> n.radios.filter { it.band == "2.4 GHz" && it.channel > 0 }.map { it.channel }.distinct() }
-        val ch5Used = validNodes.flatMap { n -> n.radios.filter { it.band == "5 GHz" && it.channel > 0 }.map { it.channel }.distinct() }
-        overlapCount += ch24Used.groupingBy { it }.eachCount().values.sumOf { if (it > 1) it - 1 else 0 }
-        overlapCount += ch5Used.groupingBy { it }.eachCount().values.sumOf { if (it > 1) it - 1 else 0 }
+        for (i in validNodes.indices) {
+            for (j in i + 1 until validNodes.size) {
+                val rA = validNodes[i].radios
+                val rB = validNodes[j].radios
+                for (a in rA) {
+                    for (b in rB) {
+                        val overlaps = if (a.band != b.band) false
+                        else if (a.frequencyMhz > 0 && b.frequencyMhz > 0) {
+                            val span = ((a.channelWidthMhz.coerceAtLeast(20) + b.channelWidthMhz.coerceAtLeast(20)) / 2)
+                            abs(a.frequencyMhz - b.frequencyMhz) < span
+                        } else if (a.channel > 0 && b.channel > 0) {
+                            if (a.band == "2.4 GHz") abs(a.channel - b.channel) <= 3 else a.channel == b.channel
+                        } else false
+                        if (overlaps) overlapCount++
+                    }
+                }
+            }
+        }
 
         val rogueCount = nodes.count { it.suspectedRogue }
         val weakNodes = validNodes.filter { it.bestRssiDbm in -120..-78 }
@@ -267,12 +284,13 @@ object MeshNetworkAnalyzer {
         if (a == b) return true
         // Case 1: Same OUI (top 24 bits) and sequential lower 24 bits within maxDelta
         if ((a ushr 24) == (b ushr 24) && abs(a - b) <= maxDelta.toLong()) return true
-        // Case 2: Virtual BSSID masking first octet (lower 40 bits within maxDelta and upper byte differs only in local/multi-BSSID bits)
+        // Case 2: Virtual BSSID masking first octet (supports universal+LAA AND dual-LAA multi-BSSID slots on Deco/UniFi/Omada/OpenWrt)
         val lowA = a and 0x00FFFFFFFFFFL
         val lowB = b and 0x00FFFFFFFFFFL
         val topA = (a ushr 40).toInt()
         val topB = (b ushr 40).toInt()
-        if (abs(lowA - lowB) <= maxDelta.toLong() && ((topA xor topB) and 0x01) == 0 && (topA and 0x02) != (topB and 0x02)) {
+        val eitherLocallyAdmin = ((topA and 0x02) != 0) || ((topB and 0x02) != 0)
+        if (abs(lowA - lowB) <= maxDelta.toLong() && ((topA xor topB) and 0x01) == 0 && eitherLocallyAdmin) {
             return true
         }
         return false

@@ -3,8 +3,10 @@ package com.lanwan.sentinel.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -104,11 +106,13 @@ private fun SimpleAiAutopilotContent(
     val routerActionBusy by vm.routerActionBusy.collectAsState()
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
+    val otaDownloading by vm.otaDownloading.collectAsState()
     val otaProgress by vm.otaDownloadProgress.collectAsState()
 
     var lastCrashLog by remember { mutableStateOf(SentinelApplication.instance.readLastCrashReport()) }
     var userRequest by remember { mutableStateOf("") }
     var showTechDetails by remember { mutableStateOf(false) }
+    var confirmCleanWorkspace by remember { mutableStateOf(false) }
 
     val onlineCount = devices.count { it.isOnline }
 
@@ -137,22 +141,35 @@ private fun SimpleAiAutopilotContent(
                         }
                         Spacer(Modifier.width(10.dp))
                         HyperPrimaryButton(
-                            text = if (otaBusy) "${(otaProgress * 100).toInt()}%" else "Cập nhật",
+                            text = when {
+                                !otaDownloading -> "Cập nhật"
+                                otaProgress < 0f -> "Đang tải..."
+                                else -> "${(otaProgress * 100).toInt()}%"
+                            },
                             icon = Icons.Rounded.SystemUpdateAlt,
                             compact = true,
-                            enabled = !otaBusy,
+                            enabled = !otaBusy && !otaDownloading,
                             onClick = { vm.downloadAndInstallOta(onInstallApk) }
                         )
                     }
-                    if (otaBusy) {
+                    if (otaDownloading) {
                         Spacer(Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { otaProgress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(50))
-                        )
+                        if (otaProgress < 0f) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(50))
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { otaProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(50))
+                            )
+                        }
                     }
                 }
             }
@@ -215,7 +232,7 @@ private fun SimpleAiAutopilotContent(
                             icon = Icons.Rounded.CleaningServices,
                             compact = true,
                             modifier = Modifier.weight(1f),
-                            onClick = { vm.resetCurrentNetworkWorkspace() }
+                            onClick = { confirmCleanWorkspace = true }
                         )
                     }
                 }
@@ -325,7 +342,7 @@ private fun SimpleAiAutopilotContent(
                             color = Color.White.copy(alpha = 0.18f),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .clickable { vm.resetCurrentNetworkWorkspace() }
+                                .clickable { confirmCleanWorkspace = true }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -339,7 +356,10 @@ private fun SimpleAiAutopilotContent(
                     }
 
                     Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         HyperBadge("$onlineCount thiết bị", Color.White, onDarkSurface = true)
                         HyperBadge("${wifiScan.accessPoints.size} Wi-Fi", Color.White, onDarkSurface = true)
                         HyperBadge(
@@ -528,12 +548,36 @@ private fun SimpleAiAutopilotContent(
                         }
                     },
                     onApproveRule = { rule ->
-                        vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
-                        vm.postToast("Đã bật chặn ${rule.value} thành công!")
+                        val ok = vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
+                        vm.postToast(if (ok) "Đã bật chặn ${rule.value} thành công!" else "Luật chặn ${rule.value} không hợp lệ hoặc đã tồn tại")
                     }
                 )
             }
         }
+    }
+
+    if (confirmCleanWorkspace) {
+        AlertDialog(
+            onDismissRequest = { confirmCleanWorkspace = false },
+            title = { Text("Dọn sạch dữ liệu mạng hiện tại?") },
+            text = {
+                Text("Thao tác này sẽ xóa toàn bộ danh sách thiết bị, cảnh báo, lịch sử chat AI và báo cáo cũ của Profile mạng đang mở để quét mới lại từ đầu. Các Profile mạng khác vẫn được giữ nguyên.")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa & Quét lại",
+                    accentColor = HyperColors.HyperAmber,
+                    compact = true,
+                    onClick = {
+                        confirmCleanWorkspace = false
+                        vm.resetCurrentNetworkWorkspace()
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCleanWorkspace = false }) { Text("Hủy") }
+            }
+        )
     }
 }
 
@@ -561,12 +605,17 @@ private fun FinalPlainResultCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 HyperBadge("Kết quả: ${report.status.labelVi}", statusColor)
                 if (report.rootCauseConfidencePct > 0) {
                     HyperBadge("Tin cậy ${report.rootCauseConfidencePct}%", HyperColors.HyperBlue)
                 }
             }
+            Spacer(Modifier.width(6.dp))
             Text(
                 text = formatTimestamp(report.generatedAtMs),
                 color = p.textMuted,
@@ -640,6 +689,7 @@ private fun FinalPlainResultCard(
         // Section B: Found Issues & Easy Step-by-Step Fix
         Spacer(Modifier.height(12.dp))
         if (report.foundIssues.isEmpty()) {
+            val trulySafe = report.status == SimpleHealthStatus.AN_TOAN
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -649,9 +699,18 @@ private fun FinalPlainResultCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Rounded.ThumbUp, null, tint = HyperColors.HyperEmerald, modifier = Modifier.size(20.dp))
+                Icon(
+                    if (trulySafe) Icons.Rounded.ThumbUp else Icons.Rounded.Info,
+                    null,
+                    tint = if (trulySafe) HyperColors.HyperEmerald else statusColor,
+                    modifier = Modifier.size(20.dp)
+                )
                 Text(
-                    "Không phát hiện lỗi nguy hiểm nào trong ${report.devicesChecked} thiết bị đã kiểm tra.",
+                    if (trulySafe) {
+                        "Không phát hiện lỗi nguy hiểm nào trong ${report.devicesChecked} thiết bị đã kiểm tra."
+                    } else {
+                        "Chưa tách mục lỗi riêng, nhưng trạng thái mạng đang ở mức '${report.status.labelVi}' — vui lòng xem tóm tắt ở trên."
+                    },
                     color = p.textPrimary,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium

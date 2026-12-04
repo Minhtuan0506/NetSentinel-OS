@@ -18,6 +18,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.data.OuiDatabase
@@ -491,7 +493,10 @@ private fun PingToolView(vm: MainViewModel, defaultHost: String) {
                 }
                 if (history.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         HyperBadge("Avg ${if (valid.isEmpty()) "-" else "${valid.average().toInt()}ms"}", HyperColors.HyperBlue)
                         HyperBadge("Min ${valid.minOrNull() ?: "-"}ms", HyperColors.HyperEmerald)
                         HyperBadge("Max ${valid.maxOrNull() ?: "-"}ms", HyperColors.HyperAmber)
@@ -638,8 +643,17 @@ private fun DnsDigToolView(vm: MainViewModel) {
         result?.let { r ->
             item {
                 HyperCard {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("${r.domain} (${r.recordType}) @ ${r.server}", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${r.domain} (${r.recordType}) @ ${r.server}",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
                         HyperBadge("${r.rcode} • ${r.rttMs}ms", if (r.rcode == "NOERROR") HyperColors.HyperEmerald else HyperColors.HyperCrimson)
                     }
                     if (r.error != null) Text(r.error, color = HyperColors.HyperCrimson, fontSize = 12.sp)
@@ -758,9 +772,22 @@ private fun SubnetCalculatorView(defaultCidr: String) {
 @Composable
 private fun CalcRow(k: String, v: String) {
     val p = LocalHyperPalette.current
-    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
         Text(k, color = p.textMuted, fontSize = 12.sp)
-        Text(v, color = p.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = v,
+            color = p.textPrimary,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -788,7 +815,10 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
                     OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, modifier = Modifier.weight(1f), singleLine = true)
                     OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("Port") }, modifier = Modifier.width(88.dp), singleLine = true)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp)
+                ) {
                     FilterChip(selected = !isUdp, onClick = { isUdp = false }, label = { Text("TCP") })
                     FilterChip(selected = isUdp, onClick = { isUdp = true }, label = { Text("UDP") })
                     FilterChip(selected = !isHex, onClick = { isHex = false }, label = { Text("ASCII") })
@@ -914,9 +944,10 @@ private fun OuiLookupToolView() {
         }
         items(allVendors.take(60), key = { it.first }) { (prefix, label) ->
             HyperCard(padding = 11.dp, cornerRadius = 14.dp) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text(prefix, color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                    Text(label, color = p.textPrimary, fontSize = 12.sp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(label, color = p.textPrimary, fontSize = 12.sp, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
                 }
             }
         }

@@ -100,7 +100,7 @@ class MainActivity : FragmentActivity() {
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
         val bm = BiometricManager.from(this)
         if (bm.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
-            onSuccess()
+            onError("Thiết bị chưa cài khóa màn hình / vân tay — hãy thiết lập PIN/Vân tay trong Cài đặt Android để dùng Khóa bảo mật")
             return
         }
         val executor = ContextCompat.getMainExecutor(this)
@@ -140,6 +140,7 @@ private fun NetSentinelRoot(
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
     val darkTheme by vm.repo.darkTheme.collectAsState()
     val appMode by vm.repo.appMode.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val devices by vm.repo.devices.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
@@ -148,11 +149,40 @@ private fun NetSentinelRoot(
     var consumerTab by remember { mutableStateOf(ConsumerNavTab.HOME) }
     var showConsumerBrowser by remember { mutableStateOf(false) }
     var aiModeTab by remember { mutableIntStateOf(0) }
+    var monitorSubTab by remember { mutableIntStateOf(0) }
+    var settingsSubTab by remember { mutableIntStateOf(0) }
     var selectedDeviceIp by remember { mutableStateOf<String?>(null) }
+    var pendingInstallApk by remember { mutableStateOf<File?>(null) }
+
+    LaunchedEffect(activeProfileId) {
+        selectedDeviceIp = null
+    }
 
     fun openDeviceDetail(ip: String) {
         vm.prepareForDeviceDetail(ip)
         selectedDeviceIp = ip
+    }
+
+    fun launchApkInstallerIntent(apkFile: File) {
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(intent)
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pending = pendingInstallApk
+        pendingInstallApk = null
+        if (pending != null && pending.exists() &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx.packageManager.canRequestPackageInstalls())
+        ) {
+            runCatching { launchApkInstallerIntent(pending) }
+                .onFailure { vm.postToast("Lỗi mở trình cài đặt APK: ${it.message}") }
+        }
     }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -231,56 +261,32 @@ private fun NetSentinelRoot(
     fun installDownloadedApk(apkFile: File) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.packageManager.canRequestPackageInstalls()) {
-                vm.postToast("Hãy bật 'Cho phép cài từ nguồn này' cho NetSentinel OS rồi bấm Cập nhật lại!")
+                pendingInstallApk = apkFile
+                vm.postToast("Hãy bật 'Cho phép cài từ nguồn này' rồi quay lại — trình cài đặt sẽ tự mở!")
                 val permIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:${ctx.packageName}")
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                ctx.startActivity(permIntent)
+                )
+                unknownSourcesLauncher.launch(permIntent)
                 return
             }
-            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            ctx.startActivity(intent)
+            launchApkInstallerIntent(apkFile)
         } catch (e: Exception) {
             vm.postToast("Lỗi mở trình cài đặt APK: ${e.message}")
         }
     }
 
     val activeDeviceIp = selectedDeviceIp
-    BackHandler(enabled = activeDeviceIp != null) {
-        selectedDeviceIp = null
-    }
-    if (activeDeviceIp != null) {
-        DeviceDetailScreen(
-            deviceIp = activeDeviceIp,
-            vm = vm,
-            onBack = { selectedDeviceIp = null },
-            onDiagnoseWithAi = { dev ->
-                vm.diagnoseSpecificDeviceWithAi(dev)
-                selectedDeviceIp = null
-                aiModeTab = 1
-                currentTab = MainNavTab.AI_SOC
-            },
-            onOpenInAiBrowser = { url ->
-                vm.openInAdminBrowser(url)
-                selectedDeviceIp = null
-                currentTab = MainNavTab.BROWSER
-            }
-        )
-        return
-    }
-
     val unackedAlerts = alerts.count { !it.acknowledged }
     val unknownOnlineCount = devices.count { it.isOnline && !it.isTrusted }
 
-    BackHandler(enabled = appMode == AppExperienceMode.SIMPLE && !showConsumerBrowser && consumerTab != ConsumerNavTab.HOME) {
+    BackHandler(enabled = activeDeviceIp != null) {
+        selectedDeviceIp = null
+    }
+    BackHandler(enabled = activeDeviceIp == null && appMode == AppExperienceMode.SIMPLE && !showConsumerBrowser && consumerTab != ConsumerNavTab.HOME) {
         consumerTab = ConsumerNavTab.HOME
     }
-    BackHandler(enabled = appMode == AppExperienceMode.IT_PRO && currentTab != MainNavTab.DASHBOARD) {
+    BackHandler(enabled = activeDeviceIp == null && appMode == AppExperienceMode.IT_PRO && currentTab != MainNavTab.DASHBOARD) {
         currentTab = MainNavTab.DASHBOARD
     }
 
@@ -291,15 +297,37 @@ private fun NetSentinelRoot(
                 hostState = snackbarHostState,
                 modifier = Modifier
                     .navigationBarsPadding()
-                    .padding(bottom = 92.dp)
+                    .imePadding()
+                    .padding(bottom = if (activeDeviceIp != null) 16.dp else 92.dp)
             )
         }
     ) { innerPadding ->
+        if (activeDeviceIp != null) {
+            DeviceDetailScreen(
+                deviceIp = activeDeviceIp,
+                vm = vm,
+                onBack = { selectedDeviceIp = null },
+                onDiagnoseWithAi = { dev ->
+                    vm.diagnoseSpecificDeviceWithAi(dev)
+                    selectedDeviceIp = null
+                    aiModeTab = 1
+                    currentTab = MainNavTab.AI_SOC
+                },
+                onOpenInAiBrowser = { url ->
+                    vm.openInAdminBrowser(url)
+                    selectedDeviceIp = null
+                    currentTab = MainNavTab.BROWSER
+                }
+            )
+            return@Scaffold
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(p.background)
                 .padding(top = innerPadding.calculateTopPadding())
+                .imePadding()
         ) {
             if (appMode == AppExperienceMode.SIMPLE) {
                 BackHandler(enabled = showConsumerBrowser) {
@@ -396,7 +424,11 @@ private fun NetSentinelRoot(
                     NetworkProfileStrip(
                         vm = vm,
                         simpleMode = false,
-                        onSwitchToSimpleMode = { vm.setAppExperienceMode(AppExperienceMode.SIMPLE) }
+                        onSwitchToSimpleMode = {
+                            consumerTab = ConsumerNavTab.HOME
+                            showConsumerBrowser = false
+                            vm.setAppExperienceMode(AppExperienceMode.SIMPLE)
+                        }
                     )
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -407,7 +439,10 @@ private fun NetSentinelRoot(
                                 onSelectModeTab = { aiModeTab = it },
                                 onRequestBiometricGate = onRequestBiometric,
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
-                                onOpenSettingsTab = { currentTab = MainNavTab.WAN_TOOLS },
+                                onOpenSettingsTab = {
+                                    settingsSubTab = 0
+                                    currentTab = MainNavTab.WAN_TOOLS
+                                },
                                 onOpenBrowserTab = { currentTab = MainNavTab.BROWSER }
                             )
                             MainNavTab.BROWSER -> AdminBrowserScreen(
@@ -421,9 +456,18 @@ private fun NetSentinelRoot(
                             )
                             MainNavTab.DASHBOARD -> MonitorCenterContainer(
                                 vm = vm,
+                                subTab = monitorSubTab,
+                                onSelectSubTab = { monitorSubTab = it },
                                 onToggleVpnRequest = { toggleVpnWithConsent() },
                                 onShareFile = { shareExportFile(it) },
-                                onNavigateTab = { currentTab = it },
+                                onNavigateTab = { tab ->
+                                    if (tab == MainNavTab.WAN_TOOLS) settingsSubTab = 0
+                                    currentTab = tab
+                                },
+                                onOpenWanSubTab = {
+                                    settingsSubTab = 1
+                                    currentTab = MainNavTab.WAN_TOOLS
+                                },
                                 onSelectDevice = { ip -> openDeviceDetail(ip) },
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
                                 onRequestBiometricGate = onRequestBiometric,
@@ -435,6 +479,8 @@ private fun NetSentinelRoot(
                             )
                             MainNavTab.WAN_TOOLS -> SettingsAndToolsContainer(
                                 vm = vm,
+                                subTab = settingsSubTab,
+                                onSelectSubTab = { settingsSubTab = it },
                                 onRequestBiometricGate = onRequestBiometric,
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
                                 onShareFile = { shareExportFile(it) }
@@ -495,21 +541,23 @@ private fun LiveIslandHeaderBar(
 @Composable
 private fun MonitorCenterContainer(
     vm: MainViewModel,
+    subTab: Int,
+    onSelectSubTab: (Int) -> Unit,
     onToggleVpnRequest: () -> Unit,
     onShareFile: (String) -> Unit,
     onNavigateTab: (MainNavTab) -> Unit,
+    onOpenWanSubTab: () -> Unit,
     onSelectDevice: (String) -> Unit,
     onInstallApk: (File) -> Unit,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onAnalyzeAlertWithAi: (com.lanwan.sentinel.model.SecurityAlert) -> Unit
 ) {
-    var subTab by remember { mutableIntStateOf(0) }
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
             HyperSegmentedTabs(
                 tabs = listOf("Tổng quan NOC", "Gói tin • Firewall • IDS"),
                 selectedIndex = subTab,
-                onSelect = { subTab = it }
+                onSelect = onSelectSubTab
             )
         }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -519,11 +567,12 @@ private fun MonitorCenterContainer(
                     onToggleVpnRequest = onToggleVpnRequest,
                     onShareFile = onShareFile,
                     onNavigateTab = onNavigateTab,
+                    onOpenWanSubTab = onOpenWanSubTab,
                     onSelectDevice = onSelectDevice,
                     onInstallApk = onInstallApk,
                     onRequestBiometricGate = onRequestBiometricGate,
                     onAnalyzeAlertWithAi = onAnalyzeAlertWithAi,
-                    onOpenPacketsSubTab = { subTab = 1 }
+                    onOpenPacketsSubTab = { onSelectSubTab(1) }
                 )
             } else {
                 PacketDpiScreen(
@@ -540,17 +589,18 @@ private fun MonitorCenterContainer(
 @Composable
 private fun SettingsAndToolsContainer(
     vm: MainViewModel,
+    subTab: Int,
+    onSelectSubTab: (Int) -> Unit,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onInstallApk: (File) -> Unit,
     onShareFile: (String) -> Unit
 ) {
-    var subTab by remember { mutableIntStateOf(0) }
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
             HyperSegmentedTabs(
                 tabs = listOf("Tùy chỉnh AI & App", "WAN / Tốc độ", "Công cụ IT"),
                 selectedIndex = subTab,
-                onSelect = { subTab = it }
+                onSelect = onSelectSubTab
             )
         }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
