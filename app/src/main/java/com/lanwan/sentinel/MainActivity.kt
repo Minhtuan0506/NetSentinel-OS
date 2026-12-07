@@ -255,7 +255,7 @@ private fun NetSentinelRoot(
     var settingsSubTab by rememberSaveable { mutableIntStateOf(0) }
     var selectedDeviceIp by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingVpnConsentMode by remember { mutableStateOf<VpnInspectionMode?>(null) }
+    var pendingVpnConsentMode by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(activeProfileId) {
         selectedDeviceIp = null
@@ -308,7 +308,9 @@ private fun NetSentinelRoot(
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { res ->
-        val desiredMode = pendingVpnConsentMode
+        val desiredMode = pendingVpnConsentMode?.let { name ->
+            runCatching { VpnInspectionMode.valueOf(name) }.getOrNull()
+        }
         pendingVpnConsentMode = null
         if (res.resultCode == Activity.RESULT_OK) {
             if (desiredMode != null) {
@@ -439,7 +441,7 @@ private fun NetSentinelRoot(
             if (ev.requestVpnConsent) {
                 val prep = VpnService.prepare(ctx)
                 if (prep != null) {
-                    pendingVpnConsentMode = ev.desiredVpnMode
+                    pendingVpnConsentMode = ev.desiredVpnMode?.name
                     vpnPermissionLauncher.launch(prep)
                 } else {
                     ev.desiredVpnMode?.let { vm.setVpnModeAndNotify(it) }
@@ -485,7 +487,7 @@ private fun NetSentinelRoot(
         } else {
             val prepIntent = VpnService.prepare(ctx)
             if (prepIntent != null) {
-                pendingVpnConsentMode = preferredMode
+                pendingVpnConsentMode = preferredMode?.name
                 vpnPermissionLauncher.launch(prepIntent)
             } else {
                 if (preferredMode != null) {

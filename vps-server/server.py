@@ -556,7 +556,7 @@ def add_policy(rule: PolicyRuleIn) -> Dict[str, Any]:
     if (
         rtype not in {"BLOCK_IP", "BLOCK_DOMAIN", "BLOCK_PORT"}
         or not val
-        or len(val) > 180
+        or len(val) > 253
         or any(ord(c) < 32 or ord(c) == 127 for c in val)
     ):
         raise HTTPException(status_code=400, detail="Invalid rule type or value")
@@ -622,11 +622,15 @@ def download_apk(request: Request):
         "X-Content-Type-Options": "nosniff",
     }
     if request.method == "HEAD":
+        try:
+            apk_size = APK_PATH.stat().st_size
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="APK chưa được tải lên /data/NetSentinelOS.apk")
         return Response(
             status_code=200,
             headers={
                 "Content-Type": "application/vnd.android.package-archive",
-                "Content-Length": str(APK_PATH.stat().st_size),
+                "Content-Length": str(apk_size),
                 "Content-Disposition": f'attachment; filename="{filename}"',
                 **common_headers,
             },
@@ -642,8 +646,13 @@ def download_apk(request: Request):
 @app.get("/", response_class=HTMLResponse)
 def web_dashboard() -> HTMLResponse:
     meta = load_release_meta()
-    apk_exists = APK_PATH.exists()
-    size_mb = f"{APK_PATH.stat().st_size / (1024 * 1024):.2f} MB" if apk_exists else "N/A"
+    try:
+        apk_size_bytes = APK_PATH.stat().st_size
+        apk_exists = True
+        size_mb = f"{apk_size_bytes / (1024 * 1024):.2f} MB"
+    except FileNotFoundError:
+        apk_exists = False
+        size_mb = "N/A"
     sha_full = _sanitize_sha256(meta.get("sha256"))
     sha_short = sha_full[:24] + "..." if sha_full else "N/A"
     safe_sha_full = html.escape(sha_full, quote=True)

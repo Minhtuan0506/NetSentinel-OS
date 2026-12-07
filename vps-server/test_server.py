@@ -442,11 +442,14 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertIn(429, statuses, f"Expected 429 rate limiting after repeated auth failures, got {statuses}")
 
     def test_11_android_aligned_policy_validation(self):
-        # Valid Android-aligned port lists (semicolon + comma + ranges) and RFC domains
+        # Valid Android-aligned port lists (semicolon + comma + ranges) and RFC domains (up to 253 chars)
+        long_valid_domain = ("a" * 50 + ".") * 4 + "example.com"  # 215 chars (<= 253)
+        long_invalid_domain = ("a" * 50 + ".") * 5 + "com"  # 258 chars (> 253)
         for ok_case in [
             {"type": "BLOCK_PORT", "value": "22; 8080-8090", "reason": "Semicolon ports"},
             {"type": "BLOCK_DOMAIN", "value": "*.sub-1.evil-domain.org", "reason": "Valid wildcard"},
             {"type": "BLOCK_DOMAIN", "value": "xn--example-9db.com", "reason": "Punycode domain"},
+            {"type": "BLOCK_DOMAIN", "value": long_valid_domain, "reason": "Valid 215-char RFC domain"},
         ]:
             r = self.client.post("/api/v1/sentinel/policy", json=ok_case, headers=self.auth)
             self.assertEqual(r.status_code, 200, f"Expected 200 for {ok_case}, got {r.text}")
@@ -457,6 +460,7 @@ class VpsSocServerTestSuite(unittest.TestCase):
             {"type": "BLOCK_DOMAIN", "value": "-leading-hyphen.com"},
             {"type": "BLOCK_DOMAIN", "value": "double..dot.com"},
             {"type": "BLOCK_DOMAIN", "value": "localhost"},
+            {"type": "BLOCK_DOMAIN", "value": long_invalid_domain},
             {"type": "BLOCK_IP", "value": "0.0.0.0"},
             {"type": "BLOCK_IP", "value": "0.1.2.3/8"},
             {"type": "BLOCK_PORT", "value": "80,"},
@@ -464,6 +468,47 @@ class VpsSocServerTestSuite(unittest.TestCase):
         ]:
             r = self.client.post("/api/v1/sentinel/policy", json=bad_case, headers=self.auth)
             self.assertEqual(r.status_code, 400, f"Expected 400 for {bad_case}, got {r.status_code}")
+
+    def test_12_apk_stat_file_not_found_guard_in_head_and_dashboard(self):
+        apk_bytes = b"PK\x03\x04StatRaceTest" * 128
+        apk_path = self.data_dir / "NetSentinelOS.apk"
+        apk_path.write_bytes(apk_bytes)
+        real_sha = hashlib.sha256(apk_bytes).hexdigest()
+
+        # 1. Simulate TOCTOU race in HEAD: exists() succeeds and load_release_meta() hashes APK,
+        #    then APK_PATH.stat() inside the HEAD handler raises FileNotFoundError -> must return 404 (not 500)
+        orig_exists = Path.exists
+        orig_stat = Path.stat
+        head_stat_calls = {"n": 0}
+
+        def force_apk_exists(p, *args, **kwargs):
+            if p == self.srv.APK_PATH:
+                return True
+            return orig_exists(p, *args, **kwargs)
+
+        def disappearing_head_stat(p, *args, **kwargs):
+            if p == self.srv.APK_PATH:
+                head_stat_calls["n"] += 1
+                raise FileNotFoundError("Simulated APK swap race during HEAD")
+            return orig_stat(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "exists", autospec=True, side_effect=force_apk_exists), \
+                mock.patch.object(Path, "stat", autospec=True, side_effect=disappearing_head_stat):
+            r_head = self.client.head("/downloads/NetSentinelOS.apk")
+            self.assertEqual(r_head.status_code, 404, "HEAD must return 404 (not 500) on FileNotFoundError")
+            self.assertGreaterEqual(head_stat_calls["n"], 1, "HEAD test must reach the APK_PATH.stat() guard")
+
+        # 2. Simulate race in dashboard GET /: APK_PATH.stat() raises FileNotFoundError after load_release_meta()
+        def disappearing_dash_stat(p, *args, **kwargs):
+            if p == self.srv.APK_PATH:
+                raise FileNotFoundError("Simulated APK swap race during dashboard")
+            return orig_stat(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", autospec=True, side_effect=disappearing_dash_stat):
+            r_dash = self.client.get("/")
+            self.assertEqual(r_dash.status_code, 200, "Dashboard must return 200 (not 500) on FileNotFoundError")
+            self.assertIn("Chưa upload APK", r_dash.text)
+            self.assertIn(real_sha[:24], r_dash.text)
 
 
 if __name__ == "__main__":

@@ -208,6 +208,7 @@ object MeshNetworkAnalyzer {
             matchedDeviceByGroup[mainGroupIdx] = gwDevice
         }
 
+        val nonRogueCount = rogueFlags.count { !it }
         // Build preliminary nodes, sort Main Router -> index 0, THEN number satellites cleanly (#1, #2, ...)
         val preliminary = contexts.mapIndexed { idx, ctx ->
             val matchedDev = matchedDeviceByGroup[idx]
@@ -216,7 +217,7 @@ object MeshNetworkAnalyzer {
             val tempRole = when {
                 suspectedRogue -> "AP Nghi giả mạo (Rogue)"
                 isMain -> "Node Chính (Main Router)"
-                contexts.size == 1 -> "AP Đơn (Single Router)"
+                nonRogueCount == 1 -> "AP Đơn (Single Router)"
                 else -> "SATELLITE_PENDING"
             }
 

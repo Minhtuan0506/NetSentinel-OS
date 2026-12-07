@@ -269,13 +269,21 @@ class DeepOffensiveAuditTest {
         )
         assertTrue(fallback.foundIssues.any { it.title.contains("ADB 5555") && it.severity == AlertSeverity.CRITICAL })
 
-        // Verify new APEX v2.5 ReAct tools parse cleanly
+        // Verify hardened v2.6 defensive ReAct tools parse cleanly
         val calls = AiNetworkAnalyzer.extractAiToolCalls(
-            "[AI_TOOL:FULL_NETWORK_SIEGE|all]\n[AI_TOOL:DEEP_HOST_AUDIT|192.168.1.45]\n[AI_TOOL:CUSTOM_PORT_SCAN|192.168.1.1|1-1024]\n[AI_TOOL:UPNP_NAT_DUMP|gateway]\n[AI_TOOL:SNMP_ARP_HARVEST|192.168.1.1]\n[AI_TOOL:KERNEL_SYS_PROBE|full]"
+            "[AI_TOOL:DEFENSIVE_POSTURE_AUDIT|all]\n[AI_TOOL:HOST_SERVICE_DIAGNOSTIC|192.168.1.45]\n[AI_TOOL:CUSTOM_PORT_SCAN|192.168.1.1|1-1024]\n[AI_TOOL:UPNP_NAT_DUMP|gateway]\n[AI_TOOL:SNMP_ARP_HARVEST|192.168.1.1]\n[AI_TOOL:KERNEL_SYS_PROBE|full]"
         )
         assertEquals(6, calls.size)
-        assertEquals("FULL_NETWORK_SIEGE", calls[0].toolName)
+        assertEquals("DEFENSIVE_POSTURE_AUDIT", calls[0].toolName)
+        assertEquals("HOST_SERVICE_DIAGNOSTIC", calls[1].toolName)
+        assertEquals("192.168.1.45", calls[1].arg1)
         assertEquals("CUSTOM_PORT_SCAN", calls[2].toolName)
         assertEquals("1-1024", calls[2].arg2)
+
+        // Removed / unknown tool names MUST be rejected by extractAiToolCalls
+        val rejected = AiNetworkAnalyzer.extractAiToolCalls(
+            "[AI_TOOL:FULL_NETWORK_SIEGE|all]\n[AI_TOOL:DEEP_HOST_AUDIT|192.168.1.45]\n[AI_TOOL:UNKNOWN_FAKE_TOOL|1.2.3.4]"
+        )
+        assertTrue("Unknown/removed tool names must be rejected by extractAiToolCalls", rejected.isEmpty())
     }
 }

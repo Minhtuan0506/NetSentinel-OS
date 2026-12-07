@@ -6,6 +6,7 @@ import com.lanwan.sentinel.model.WanTelemetry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -247,13 +248,22 @@ object WanMonitorEngine {
                 ?: continue
 
             val isTimeExceeded = line.contains("time to live exceeded", ignoreCase = true) ||
-                line.contains("time exceeded", ignoreCase = true)
+                line.contains("time exceeded", ignoreCase = true) ||
+                line.contains("ttl exceeded", ignoreCase = true)
             val isErrorReply = isTimeExceeded ||
                 line.contains("unreachable", ignoreCase = true) ||
                 line.contains("packet filtered", ignoreCase = true) ||
-                line.contains("redirect", ignoreCase = true)
+                line.contains("redirect", ignoreCase = true) ||
+                line.contains("communication prohibited", ignoreCase = true) ||
+                line.contains("prohibited", ignoreCase = true) ||
+                line.contains("frag needed", ignoreCase = true) ||
+                line.contains("fragmentation needed", ignoreCase = true) ||
+                line.contains("source quench", ignoreCase = true) ||
+                line.contains("parameter problem", ignoreCase = true)
             val isEchoReply = !isErrorReply &&
-                (line.contains("bytes from", ignoreCase = true) || line.contains("icmp_seq", ignoreCase = true))
+                (line.contains("bytes from", ignoreCase = true) ||
+                    (line.contains("icmp_seq", ignoreCase = true) &&
+                        (line.contains("ttl=", ignoreCase = true) || PING_TIME_REGEX.containsMatchIn(line))))
 
             val timeMatch = PING_TIME_REGEX.find(line)
             val rtt = timeMatch?.groupValues?.get(1)?.toDoubleOrNull()?.toLong()?.coerceAtLeast(1L) ?: safeElapsed
@@ -381,6 +391,7 @@ object WanMonitorEngine {
                     }
                     os.flush()
                 }
+                currentCoroutineContext().ensureActive()
                 val code = conn.responseCode
                 runCatching { (if (code in 200..299) conn.inputStream else conn.errorStream)?.close() }
                 val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)

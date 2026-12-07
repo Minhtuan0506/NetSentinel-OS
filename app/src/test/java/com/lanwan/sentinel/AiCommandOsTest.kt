@@ -409,18 +409,29 @@ class AiCommandOsTest {
         assertTrue(AiNetworkAnalyzer.isRetryableModelError("AI trả về phản hồi rỗng"))
         assertFalse(AiNetworkAnalyzer.isRetryableModelError("Chưa nhập API Key AI"))
 
-        // Data contracts
-        val probe = AiModelProbeCandidate(modelId = "gpt-4o", ok = true, latencyMs = 142L)
-        val fbResult = AiModelFallbackResult(
-            success = true,
-            selectedModel = "gpt-4o",
-            testedCandidates = listOf(probe),
-            latencyMs = 150L
+        // Real behavioral verification: reasoning model priority (no substring false positives) & Retry-After overflow guard
+        assertTrue(AiNetworkAnalyzer.isReasoningModel("o1-mini"))
+        assertTrue(AiNetworkAnalyzer.isReasoningModel("openai/o3-mini"))
+        assertTrue(AiNetworkAnalyzer.isReasoningModel("o4-mini"))
+        assertTrue(AiNetworkAnalyzer.isReasoningModel("gpt-5"))
+        assertFalse(AiNetworkAnalyzer.isReasoningModel("cohere-proto1"))
+        assertFalse(AiNetworkAnalyzer.isReasoningModel("llama-3.1-turbo3"))
+        assertFalse(AiNetworkAnalyzer.isReasoningModel("my-model-v04"))
+        val rankedModels = AiNetworkAnalyzer.parseModelsResponse(
+            """{"data":[{"id":"cohere-proto1"},{"id":"qwen-2.5-72b"},{"id":"openai/o3-mini"},{"id":"my-model-v04"},{"id":"o1-mini"}]}"""
         )
-        assertTrue(fbResult.success)
-        assertEquals("gpt-4o", fbResult.selectedModel)
-        assertEquals(1, fbResult.testedCandidates.size)
-        assertEquals("", fbResult.testedCandidates[0].error)
+        assertEquals(
+            "Tier-0 reasoning models must rank before Tier-1 qwen, and substring 'o1'/'o4' must NOT jump to Tier-0",
+            listOf("o1-mini", "openai/o3-mini", "qwen-2.5-72b", "cohere-proto1", "my-model-v04"),
+            rankedModels
+        )
+        assertEquals(0L, AiNetworkAnalyzer.parseRetryAfterMs("0"))
+        assertEquals(0L, AiNetworkAnalyzer.parseRetryAfterMs("-10"))
+        assertEquals(2000L, AiNetworkAnalyzer.parseRetryAfterMs("2"))
+        assertEquals(2500L, AiNetworkAnalyzer.parseRetryAfterMs("120"))
+        assertEquals(2500L, AiNetworkAnalyzer.parseRetryAfterMs(Long.MAX_VALUE.toString()))
+        assertNull(AiNetworkAnalyzer.parseRetryAfterMs("invalid"))
+        assertNull(AiNetworkAnalyzer.parseRetryAfterMs(null))
 
         // Clean error handling (no crash) for HTTP scheme, blank API key, missing model, refused HTTPS port
         val httpRes = AiNetworkAnalyzer.probeAndSelectWorkingModel(
@@ -465,11 +476,12 @@ class AiCommandOsTest {
                 baseUrl = "https://127.0.0.1:$unusedLocalPort/v1",
                 apiKey = "sk-test",
                 selectedModel = "gpt-4o",
-                availableModels = listOf("gpt-4o", "claude-sonnet-4")
+                availableModels = listOf("gpt-4o", "claude-sonnet-4", "gpt-4o")
             )
         )
         assertFalse(probeRefused.success)
-        assertEquals(2, probeRefused.testedCandidates.size)
+        assertEquals("", probeRefused.selectedModel)
+        assertEquals(listOf("gpt-4o", "claude-sonnet-4"), probeRefused.testedCandidates.map { it.modelId })
         assertTrue(probeRefused.testedCandidates.all { !it.ok && it.error.isNotBlank() })
     }
 

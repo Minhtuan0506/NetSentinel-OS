@@ -4,7 +4,12 @@ import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
+import com.lanwan.sentinel.engine.lan.MeshNetworkAnalyzer
+import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
+import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
+import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.*
+import com.lanwan.sentinel.ui.MainViewModel
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -510,6 +515,21 @@ class SuperpowersTask1AiTest {
         val redosHeadline = "[HEADLINE:" + "[[a]".repeat(28) + "!"
         val redosSummary = "[SUMMARY:" + "[[a]".repeat(28) + "!"
         val redosAdvice = "[ADVICE:" + "[[a]".repeat(28) + "!"
+        val deeplyNestedTags = "[HEADLINE:".repeat(400) + "leaf" + "]".repeat(400)
+
+        // Warm up <clinit> and JIT paths so cold class-loading never skews O(n) latency measurement
+        AiUserReportParser.parseFinalUserReport(
+            aiText = "[STATUS:AN_TOAN]\n[HEADLINE:Warmup]",
+            userRequest = "warmup",
+            modelUsed = "warmup",
+            autoFixedItems = emptyList(),
+            pendingActions = emptyList(),
+            pendingRules = emptyList(),
+            devicesChecked = 0,
+            wifiApsChecked = 0
+        )
+        AiUserReportParser.stripAllControlTags("[HEADLINE:Warmup]")
+        AiAutoSentinelEngine.parseExecutiveVerdict("[SEVERITY:INFO]\n[HEADLINE:Warmup]", "warmup")
 
         val t0 = System.nanoTime()
         AiUserReportParser.parseFinalUserReport(
@@ -533,9 +553,11 @@ class SuperpowersTask1AiTest {
             wifiApsChecked = 0
         )
         AiUserReportParser.stripAllControlTags(redosLarge)
+        val nestedTagsResult = AiUserReportParser.scanControlTags(deeplyNestedTags, setOf("HEADLINE"))
         AiAutoSentinelEngine.parseExecutiveVerdict(redosHeadline, "test")
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
 
+        assertEquals("Deeply nested tags must prune to single top-level tag", 1, nestedTagsResult.size)
         assertTrue("Bracket-tag parsing/stripping must be linear O(n) (< 100ms), took ${elapsedMs}ms", elapsedMs < 100L)
 
         // Scanner must stop at \r/\n (never swallow subsequent line tags into an unclosed tag)
@@ -1431,6 +1453,118 @@ class SuperpowersTask1AiTest {
             val pass2Closes = Regex("</untrusted_telemetry>").findAll(pass2UserPrompt).count()
             assertEquals("Pass 2 user prompt must have exactly 2 opening <untrusted_telemetry> blocks (toolAuditBlock + snapshot)", 2, pass2Opens)
             assertEquals("Pass 2 user prompt must have exactly 2 closing </untrusted_telemetry> blocks (strictly balanced)", 2, pass2Closes)
+        }
+    }
+
+    @Test
+    fun test_23_task7_polish_regressions() = runTest {
+        // 1. activeAdvanced refreshed via AI_MODEL_* propagates into Pass 2 system prompt
+        val pass2SysPrompts = CopyOnWriteArrayList<String>()
+        val turn = AtomicInteger(0)
+        withLocalHttpsServer(handler = { req ->
+            when (turn.incrementAndGet()) {
+                1 -> LocalHttpResponse(200, """{"choices":[{"message":{"content":"[AI_TOOL:AI_MODEL_CONFIGURE|temperature=0.3]"}}]}""")
+                2 -> LocalHttpResponse(200, """{"choices":[{"message":{"content":"Done pass 1 [READY_FOR_SYNTHESIS]"}}]}""")
+                else -> {
+                    val reqObj = Json.parseToJsonElement(req.body) as JsonObject
+                    val sysMsg = (reqObj["messages"] as JsonArray).first().jsonObject["content"]?.jsonPrimitive?.content.orEmpty()
+                    pass2SysPrompts += sysMsg
+                    LocalHttpResponse(200, """{"choices":[{"message":{"content":"[STATUS:AN_TOAN]\n[HEADLINE:OK]\n[SUMMARY:OK]"}}]}""")
+                }
+            }
+        }) { baseUrl ->
+            val cfg = AiProviderConfig(baseUrl = baseUrl, apiKey = "sk-test", selectedModel = "gpt-4o")
+            var currentAdv = AiAdvancedSettings(
+                reasoningDepth = AiReasoningDepth.DEEP,
+                enableLiveToolCalling = true,
+                maxToolRounds = 2,
+                autoFallbackEnabled = false,
+                customSystemPrompt = "INITIAL_POLICY_MARKER"
+            )
+            val res = AiNetworkAnalyzer.runTwoPassDeepInvestigation(
+                config = cfg,
+                snapshotText = "LAN OK",
+                userRequest = "Check activeAdvanced propagation",
+                autoFixEnabled = false,
+                advanced = currentAdv,
+                onExecuteTool = { _ ->
+                    currentAdv = currentAdv.copy(
+                        persona = AiPersona.SOC_HUNTER,
+                        customSystemPrompt = "UPDATED_PASS2_POLICY_MARKER"
+                    )
+                    true to "Updated AI advanced config"
+                },
+                currentConfigProvider = { cfg to currentAdv }
+            )
+            assertTrue("Two-pass investigation must succeed: ${res.error}", res.success)
+            assertEquals(1, pass2SysPrompts.size)
+            assertTrue(
+                "Pass 2 system prompt must use refreshed activeAdvanced customSystemPrompt",
+                pass2SysPrompts[0].contains("UPDATED_PASS2_POLICY_MARKER")
+            )
+            assertFalse(
+                "Pass 2 system prompt must not retain stale initial customSystemPrompt",
+                pass2SysPrompts[0].contains("INITIAL_POLICY_MARKER")
+            )
+        }
+
+        // 2. WebViewAiBridge DOM_SNAPSHOT_JS secretRe redacts wifi_key / wep_key without false positives on keyboard/monkey
+        val reMatch = Regex("""var secretRe = /(.+)/i;""").find(WebViewAiBridge.DOM_SNAPSHOT_JS)
+        assertNotNull("secretRe must exist in DOM_SNAPSHOT_JS", reMatch)
+        val secretRegex = Regex(reMatch!!.groupValues[1], RegexOption.IGNORE_CASE)
+        assertTrue("wifi_key must match secretRe", secretRegex.containsMatchIn("wifi_key"))
+        assertTrue("wep_key must match secretRe", secretRegex.containsMatchIn("wep_key"))
+        assertTrue("ssh_key_1 must match secretRe", secretRegex.containsMatchIn("ssh_key_1"))
+        assertTrue("bare key must match secretRe", secretRegex.containsMatchIn("key"))
+        assertFalse("keyboard must NOT false-positive secretRe", secretRegex.containsMatchIn("keyboard"))
+        assertFalse("monkey must NOT false-positive secretRe", secretRegex.containsMatchIn("monkey"))
+
+        // 3. WanMonitorEngine.parseTraceroutePingOutput rejects uncommon ICMP error replies
+        val icmpErrors = listOf(
+            "PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.\nFrom 10.0.0.1 icmp_seq=1 Communication prohibited\n--- 1.1.1.1 ping statistics ---",
+            "PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.\nFrom 10.0.0.1 icmp_seq=1 Frag needed and DF set (mtu = 1480)\n--- 1.1.1.1 ping statistics ---",
+            "PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.\nFrom 10.0.0.1 icmp_seq=1 TTL exceeded\n--- 1.1.1.1 ping statistics ---"
+        )
+        icmpErrors.forEach { sample ->
+            val (hopIp, meta) = WanMonitorEngine.parseTraceroutePingOutput(sample, "1.1.1.1", 8L)
+            assertEquals("10.0.0.1", hopIp)
+            assertFalse("Uncommon ICMP error must NOT set reached=true: $sample", meta.second)
+        }
+
+        // 4. PortVulnerabilityScanner port 3001 uses word-boundary \bLG\b
+        assertEquals("LG webOS TV SSL", PortVulnerabilityScanner.classifyOpenPort(3001, "TLS Cert: LG Electronics").service)
+        assertEquals("LG webOS TV SSL", PortVulnerabilityScanner.classifyOpenPort(3001, "webOS-Server").service)
+        assertEquals("HTTPS / Web App (3001)", PortVulnerabilityScanner.classifyOpenPort(3001, "Algolia API Server").service)
+        assertEquals("HTTPS / Web App (3001)", PortVulnerabilityScanner.classifyOpenPort(3001, "Belgium-Node").service)
+
+        // 5. MeshNetworkAnalyzer counts non-rogue APs when deciding "AP Đơn (Single Router)"
+        val singleWithRogue = MeshNetworkAnalyzer.analyzeMeshTopology(
+            localNet = LocalNetworkSnapshot(isConnected = true, wifiSsid = "HomeWiFi", gatewayMac = "AA:BB:CC:DD:EE:FF"),
+            wifiScan = WifiScanSnapshot(
+                accessPoints = listOf(
+                    WifiApRecord("HomeWiFi", "04:18:D6:10:20:30", "Ubiquiti", -50, 5180, 36, "5 GHz", 80, "[WPA2-PSK-CCMP][FT/PSK]", "WPA2-PSK", false, true),
+                    WifiApRecord("HomeWiFi", "DE:AD:BE:EF:00:01", "Unknown", -45, 2412, 1, "2.4 GHz", 20, "[ESS]", "OPEN", true, false)
+                )
+            ),
+            devices = emptyList()
+        )
+        assertEquals(1, singleWithRogue.nodeCount)
+        assertEquals(1, singleWithRogue.rogueMeshCount)
+        val legitNode = singleWithRogue.nodes.first { !it.suspectedRogue }
+        assertEquals("AP Đơn (Single Router)", legitNode.role)
+
+        // 6. MainViewModel.evaluateLiveToolAuthority normalizes api_key= / apiKey = in isWipe check
+        listOf("api_key=", "apiKey = ", "api_key = null", "api-key = ''").forEach { spec ->
+            val gate = MainViewModel.evaluateLiveToolAuthority(
+                toolName = "AI_MODEL_CONFIGURE",
+                arg1 = spec,
+                arg2 = "",
+                arg3 = "",
+                authority = AiAuthorityLevel.FULL_AUTOPILOT,
+                autoFixEnabled = true
+            )
+            assertEquals("Expected REQUIRE_EXPLICIT_CONFIRM for '$spec'", MainViewModel.LiveToolAuthorityDecision.REQUIRE_EXPLICIT_CONFIRM, gate.decision)
+            assertEquals("Expected CLEAR_API_KEY action for '$spec'", "CLEAR_API_KEY", gate.confirmAction)
         }
     }
 }

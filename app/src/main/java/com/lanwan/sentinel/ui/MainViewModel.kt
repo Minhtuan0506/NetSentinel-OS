@@ -6638,6 +6638,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private val EXPERIENCE_IT_PRO_TOKENS = setOf("IT_PRO", "IT", "PRO", "ADVANCED", "EXPERT", "ENGINEER")
         private val EXPERIENCE_SIMPLE_TOKENS = setOf("SIMPLE", "CONSUMER", "BASIC", "EASY", "NORMAL")
         private val TOKEN_SPLIT_REGEX = Regex("[^A-Za-z0-9_]+")
+        private val API_KEY_NORMALIZE_REGEX = Regex("""[\s_-]+""")
         private val SERVICE_ENABLE_ALLOWLIST = setOf("ON", "START", "TRUE", "1", "ENABLE")
         private val ROUTER_SERVICE_DEFAULT_PORTS = mapOf(
             "telnet" to 23,
@@ -6812,7 +6813,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 "AI_MODEL_CONFIGURE" -> {
                     val raw = listOf(arg1, arg2, arg3).filter { it.isNotBlank() }.joinToString(",")
-                    val isWipe = raw.lowercase().contains("apikey=") &&
+                    val normalizedRaw = raw.lowercase().replace(API_KEY_NORMALIZE_REGEX, "")
+                    val isWipe = normalizedRaw.contains("apikey=") &&
                         AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.AI_MODEL_CONFIGURE, "CONFIGURE", raw).safetyReason.contains("Xóa trắng")
                     enforceClassification(
                         AiAppCommandTarget.AI_MODEL_CONFIGURE,

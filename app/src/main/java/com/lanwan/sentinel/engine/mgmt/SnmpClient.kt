@@ -80,7 +80,7 @@ object SnmpClient {
                 sock.send(DatagramPacket(pkt, pkt.size, addr, port))
                 val buf = ByteArray(8192)
                 val deadlineNs = System.nanoTime() + safeTimeoutMs.toLong() * 1_000_000L
-                while (System.nanoTime() < deadlineNs) {
+                while ((deadlineNs - System.nanoTime()) > 0L) {
                     val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(1)
                     sock.soTimeout = remainingMs
                     val dp = DatagramPacket(buf, buf.size)
@@ -134,7 +134,7 @@ object SnmpClient {
                         sock.send(DatagramPacket(pkt, pkt.size, addr, port))
                         val deadlineNs = System.nanoTime() + safeTimeoutMs.toLong() * 1_000_000L
                         try {
-                            while (System.nanoTime() < deadlineNs) {
+                            while ((deadlineNs - System.nanoTime()) > 0L) {
                                 val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(1)
                                 sock.soTimeout = remainingMs
                                 val dp = DatagramPacket(buf, buf.size)

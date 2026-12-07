@@ -35,10 +35,20 @@ object AiUserReportParser {
 
     private val MULTI_NEWLINE_REGEX = Regex("""\n{3,}""")
 
+    private class TagSpan(
+        val start: Int,
+        val endExclusive: Int,
+        val tag: String,
+        val payloadStart: Int,
+        val payloadEnd: Int
+    )
+
     /**
      * Strict O(n) single-pass stack scanner for balanced `[TAG:payload]` directives.
      * Supports arbitrary nested `[...]` and resets at `\r`/`\n` so malformed/unclosed brackets
      * can never backtrack exponentially (ReDoS-proof) or swallow tags on subsequent lines.
+     * Defers payload substring extraction until after top-level pruning so deeply nested tags
+     * never cause O(k*n) quadratic allocations.
      */
     internal fun scanControlTags(
         text: String,
@@ -48,7 +58,7 @@ object AiUserReportParser {
         if (text.isEmpty()) return emptyList()
         var openStack = IntArray(64)
         var top = 0
-        val matched = mutableListOf<ParsedBracketTag>()
+        val matched = mutableListOf<TagSpan>()
         val readyToken = "READY_FOR_SYNTHESIS"
 
         for (i in text.indices) {
@@ -69,7 +79,7 @@ object AiUserReportParser {
                             i - contentStart == readyToken.length &&
                             text.regionMatches(contentStart, readyToken, 0, readyToken.length, ignoreCase = true)
                         ) {
-                            matched += ParsedBracketTag(openIdx, i + 1, readyToken, "")
+                            matched += TagSpan(openIdx, i + 1, readyToken, i, i)
                             continue
                         }
                         var colonIdx = -1
@@ -88,25 +98,28 @@ object AiUserReportParser {
                         }
                         if (colonIdx > contentStart) {
                             val tagName = text.substring(contentStart, colonIdx).uppercase()
-                            if (tagName in allowedTags) {
-                                val payload = text.substring(colonIdx + 1, i)
-                                if (payload.isNotEmpty()) {
-                                    matched += ParsedBracketTag(openIdx, i + 1, tagName, payload)
-                                }
+                            val payloadStart = colonIdx + 1
+                            if (tagName in allowedTags && i > payloadStart) {
+                                matched += TagSpan(openIdx, i + 1, tagName, payloadStart, i)
                             }
                         }
                     }
                 }
             }
         }
-        if (matched.size <= 1) return matched
-        matched.sortWith(compareBy<ParsedBracketTag> { it.start }.thenByDescending { it.endExclusive })
+        if (matched.isEmpty()) return emptyList()
+        if (matched.size > 1) {
+            matched.sortWith(compareBy<TagSpan> { it.start }.thenByDescending { it.endExclusive })
+        }
         val topLevel = ArrayList<ParsedBracketTag>(matched.size)
         var maxEnd = -1
-        for (tag in matched) {
-            if (tag.start >= maxEnd) {
-                topLevel += tag
-                maxEnd = tag.endExclusive
+        for (span in matched) {
+            if (span.start >= maxEnd) {
+                val payload = if (span.payloadStart < span.payloadEnd) {
+                    text.substring(span.payloadStart, span.payloadEnd)
+                } else ""
+                topLevel += ParsedBracketTag(span.start, span.endExclusive, span.tag, payload)
+                maxEnd = span.endExclusive
             }
         }
         return topLevel

@@ -90,11 +90,23 @@ class ProtocolAndSecurityEnginesTest {
         assertEquals(PacketCodec.PROTO_UDP, ip.protocol)
         // RFC 1071 checksum over header including checksum field must equal 0
         assertEquals(0, PacketCodec.computeChecksum(udpPkt, 0, 20))
+        // Transport checksum round-trip on even-length UDP payload (14 bytes) must equal 0
+        assertEquals(0, PacketCodec.computeTransportChecksum(src, dst, PacketCodec.PROTO_UDP, udpPkt, 20, udpPkt.size - 20))
 
         val udp = PacketCodec.parseUdp(udpPkt, ip)!!
         assertEquals(51234, udp.srcPort)
         assertEquals(53, udp.dstPort)
         assertEquals("HELLO_SENTINEL", String(udpPkt, udp.payloadOffset, udp.payloadLength))
+
+        // Transport checksum round-trip on odd-length UDP payload (15 bytes) must also equal 0
+        val oddUdpPayload = "HELLO_SENTINEL!".toByteArray()
+        assertEquals(1, oddUdpPayload.size % 2)
+        val udpOddPkt = PacketCodec.buildIpv4UdpPacket(src, 51235, dst, 53, oddUdpPayload, id = 43)
+        val udpOddIp = PacketCodec.parseIpv4(udpOddPkt)!!
+        assertEquals(0, PacketCodec.computeChecksum(udpOddPkt, 0, 20))
+        assertEquals(0, PacketCodec.computeTransportChecksum(src, dst, PacketCodec.PROTO_UDP, udpOddPkt, 20, udpOddPkt.size - 20))
+        val udpOdd = PacketCodec.parseUdp(udpOddPkt, udpOddIp)!!
+        assertEquals("HELLO_SENTINEL!", String(udpOddPkt, udpOdd.payloadOffset, udpOdd.payloadLength))
 
         val tcpPkt = PacketCodec.buildIpv4TcpPacket(
             srcIp = dst,
@@ -108,11 +120,35 @@ class ProtocolAndSecurityEnginesTest {
         )
         val tcpIp = PacketCodec.parseIpv4(tcpPkt)!!
         assertEquals(0, PacketCodec.computeChecksum(tcpPkt, 0, 20))
+        assertEquals(0, PacketCodec.computeTransportChecksum(dst, src, PacketCodec.PROTO_TCP, tcpPkt, 20, tcpPkt.size - 20))
         val tcp = PacketCodec.parseTcp(tcpPkt, tcpIp)!!
         assertTrue(tcp.isSyn && tcp.isAck)
         assertEquals(24, tcp.headerLength)
         assertEquals(1000L, tcp.seqNum)
         assertEquals(2001L, tcp.ackNum)
+
+        // Transport checksum round-trip on BOTH even (16B) and odd (17B) TCP payloads must equal 0
+        val evenTcpPayload = "GET / HTTP/1.1\r\n".toByteArray()
+        assertEquals(0, evenTcpPayload.size % 2)
+        val tcpEvenPkt = PacketCodec.buildIpv4TcpPacket(
+            srcIp = src, srcPort = 54321, dstIp = dst, dstPort = 80,
+            seqNum = 10L, ackNum = 20L, flags = PacketCodec.TCP_ACK or PacketCodec.TCP_PSH,
+            payload = evenTcpPayload
+        )
+        assertEquals(0, PacketCodec.computeChecksum(tcpEvenPkt, 0, 20))
+        assertEquals(0, PacketCodec.computeTransportChecksum(src, dst, PacketCodec.PROTO_TCP, tcpEvenPkt, 20, tcpEvenPkt.size - 20))
+
+        val oddTcpPayload = "GET /a HTTP/1.1\r\n".toByteArray()
+        assertEquals(1, oddTcpPayload.size % 2)
+        val tcpOddPkt = PacketCodec.buildIpv4TcpPacket(
+            srcIp = src, srcPort = 54321, dstIp = dst, dstPort = 80,
+            seqNum = 26L, ackNum = 20L, flags = PacketCodec.TCP_ACK or PacketCodec.TCP_PSH,
+            payload = oddTcpPayload
+        )
+        assertEquals(0, PacketCodec.computeChecksum(tcpOddPkt, 0, 20))
+        assertEquals(0, PacketCodec.computeTransportChecksum(src, dst, PacketCodec.PROTO_TCP, tcpOddPkt, 20, tcpOddPkt.size - 20))
+        val tcpOddParsed = PacketCodec.parseTcp(tcpOddPkt, PacketCodec.parseIpv4(tcpOddPkt)!!)!!
+        assertEquals(oddTcpPayload.size, tcpOddParsed.payloadLength)
     }
 
     @Test
@@ -427,18 +463,55 @@ class ProtocolAndSecurityEnginesTest {
         )
         assertEquals(5, ota.versionCode)
         assertEquals("1.4.0", ota.versionName)
+        val riskyCamWithSecrets = riskyCam.copy(
+            openPorts = listOf(
+                PortFinding(
+                    port = 554,
+                    protocol = "TCP",
+                    service = "RTSP Camera",
+                    banner = "RTSP/1.0 Basic realm=cam password=CamBannerSecret99!",
+                    risk = RiskLevel.HIGH,
+                    note = "token=PortNoteSecret77"
+                )
+            )
+        )
+        val reportWithSecrets = report.copy(
+            findings = report.findings + CorrelatedFinding(
+                id = "f-secret",
+                severity = AlertSeverity.HIGH,
+                title = "Router Admin Leak",
+                detail = "Router https://admin:RouterVaultPass88@192.168.1.1/rest api_key=sk-live-secret-555"
+            )
+        )
+        val alertsWithSecrets = listOf(
+            SecurityAlert(
+                id = "a-secret",
+                severity = AlertSeverity.HIGH,
+                category = AlertCategory.EXFILTRATION_DLP,
+                title = "HTTP Cleartext Credential",
+                detail = "GET /login?password=SuperUserPass42&token=tok_secret_12345 Authorization: Bearer eyJhbGciOi.secretPayload.sig",
+                sourceIp = "192.168.1.64"
+            )
+        )
         val vpsJson = VpsSyncClient.buildRedactedTelemetryJson(
             agentName = "IT-Admin-Phone",
             siteName = "HQ",
             localNet = LocalNetworkSnapshot(localIp = "192.168.1.50"),
             wan = WanTelemetry(publicIp = "1.2.3.4"),
-            correlation = report,
-            devices = listOf(riskyCam),
-            alerts = emptyList(),
+            correlation = reportWithSecrets,
+            devices = listOf(riskyCamWithSecrets),
+            alerts = alertsWithSecrets,
             wifiScan = wifiWithEvilTwin
         )
         assertTrue(vpsJson.contains("\"schema\":\"netsentinel-v1.2\""))
-        assertFalse(vpsJson.contains("password"))
+        assertFalse("Port banner secret must never leak to VPS JSON", vpsJson.contains("CamBannerSecret99!"))
+        assertFalse("Port note secret must never leak to VPS JSON", vpsJson.contains("PortNoteSecret77"))
+        assertFalse("Router URI password must be redacted in VPS JSON", vpsJson.contains("RouterVaultPass88"))
+        assertFalse("Router API key must be redacted in VPS JSON", vpsJson.contains("sk-live-secret-555"))
+        assertFalse("Alert query password must be redacted in VPS JSON", vpsJson.contains("SuperUserPass42"))
+        assertFalse("Alert query token must be redacted in VPS JSON", vpsJson.contains("tok_secret_12345"))
+        assertFalse("Alert Bearer token must be redacted in VPS JSON", vpsJson.contains("eyJhbGciOi.secretPayload.sig"))
+        assertTrue("Inline secrets must be replaced with [REDACTED]", vpsJson.contains("[REDACTED]"))
 
         val polRules = VpsSyncClient.parsePolicyRules("""{"rules":[{"type":"BLOCK_DOMAIN","value":"*.malware.test","reason":"VPS Policy"}]}""")
         assertEquals(1, polRules.size)
@@ -465,8 +538,8 @@ class ProtocolAndSecurityEnginesTest {
         PacketCodec.writeU16(dnsLoop, 4, 1) // QDCOUNT=1
         dnsLoop[12] = 0xC0.toByte()
         dnsLoop[13] = 0x0C.toByte()
-        // Should terminate cleanly due to guard <= 64
-        DpiInspector.parseDnsPacket(dnsLoop)
+        // Should terminate cleanly due to guard <= 64 and explicitly return null
+        assertNull("Infinite DNS compression pointer loop must return null", DpiInspector.parseDnsPacket(dnsLoop))
 
         // 3. Truncated / hostile TLS record
         assertNull(DpiInspector.extractTlsSni(byteArrayOf(0x16, 0x03, 0x01, 0x7F, 0xFF.toByte()) + ByteArray(45)))

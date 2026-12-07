@@ -50,7 +50,7 @@ object AiNetworkAnalyzer {
         "whisper", "moderation", "rerank", "realtime", "audio", "transcribe"
     )
 
-    private val TIER0_CHAT_FAMILIES = listOf("claude", "gpt-4", "gpt-5", "gemini", "o1", "o3", "o4")
+    private val TIER0_CHAT_FAMILIES = listOf("claude", "gpt-4", "gpt-5", "gemini")
     private val TIER1_CHAT_FAMILIES = listOf("deepseek", "llama", "qwen", "mistral", "mixtral", "grok", "sonnet", "opus", "haiku", "chat")
 
     private val ANTI_PROMPT_INJECTION_RULE =
@@ -126,18 +126,19 @@ object AiNetworkAnalyzer {
         return REASONING_MODEL_REGEX.containsMatchIn(normalized)
     }
 
-    private fun chatModelPriority(modelId: String): Int {
+    internal fun chatModelPriority(modelId: String): Int {
         val low = modelId.lowercase()
-        if (TIER0_CHAT_FAMILIES.any { low.contains(it) }) return 0
+        if (isReasoningModel(modelId) || TIER0_CHAT_FAMILIES.any { low.contains(it) }) return 0
         if (TIER1_CHAT_FAMILIES.any { low.contains(it) }) return 1
         return 2
     }
 
-    private fun parseRetryAfterMs(headerVal: String?): Long? {
+    internal fun parseRetryAfterMs(headerVal: String?): Long? {
         val clean = headerVal?.trim().orEmpty()
         if (clean.isEmpty()) return null
         val seconds = clean.toLongOrNull() ?: return null
-        return (seconds.coerceAtLeast(0L) * 1000L).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+        val maxSeconds = (MAX_RETRY_BACKOFF_MS / 1000L) + 1L
+        return (seconds.coerceIn(0L, maxSeconds) * 1000L).coerceAtMost(MAX_RETRY_BACKOFF_MS)
     }
 
     data class AiCallResult(
@@ -162,7 +163,7 @@ object AiNetworkAnalyzer {
      *   [AI_TOOL:RENAME_DEVICE|192.168.1.45|Samsung Smart TV Phòng Khách]
      *   [AI_TOOL:BLOCK_FIREWALL|BLOCK_IP|192.168.1.99|Máy lạ dùng chùa]
      */
-    fun extractAiToolCalls(aiText: String, knownToolsOnly: Boolean = false): List<AiToolCall> {
+    fun extractAiToolCalls(aiText: String, knownToolsOnly: Boolean = true): List<AiToolCall> {
         val tags = AiUserReportParser.scanControlTags(aiText, allowedTags = setOf("AI_TOOL"))
         val out = mutableListOf<AiToolCall>()
         for (tag in tags) {
@@ -717,9 +718,10 @@ object AiNetworkAnalyzer {
             return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI — hãy quét danh sách model trước")
         }
 
-        var temp = advanced.temperature.toDouble().coerceIn(0.0, 1.0)
-        var maxTok = advanced.maxTokens.coerceIn(512, 16384)
-        var autoFallbackEnabled = advanced.autoFallbackEnabled
+        var activeAdvanced = advanced
+        var temp = activeAdvanced.temperature.toDouble().coerceIn(0.0, 1.0)
+        var maxTok = activeAdvanced.maxTokens.coerceIn(512, 16384)
+        var autoFallbackEnabled = activeAdvanced.autoFallbackEnabled
         val tStart = System.nanoTime()
 
         var activeConfig = config
@@ -885,6 +887,7 @@ object AiNetworkAnalyzer {
                 if (ok && call.toolName.startsWith("AI_MODEL_") && currentConfigProvider != null) {
                     val (refreshedCfg, refreshedAdv) = currentConfigProvider.invoke()
                     activeConfig = refreshedCfg
+                    activeAdvanced = refreshedAdv
                     temp = refreshedAdv.temperature.toDouble().coerceIn(0.0, 1.0)
                     maxTok = refreshedAdv.maxTokens.coerceIn(512, 16384)
                     autoFallbackEnabled = refreshedAdv.autoFallbackEnabled
@@ -931,7 +934,7 @@ object AiNetworkAnalyzer {
         // PASS 2: Cross-Verification + Action Generation + Everyday Plain-Vietnamese Synthesis
         currentCoroutineContext().ensureActive()
         onStageUpdate("Vòng 2/3 • AI Command OS đang kiểm chứng chéo kết luận & xuất giải pháp tối ưu...")
-        val pass2Sys = buildSystemPrompt(AiAnalysisMode.USER_FRIENDLY_AUTOPILOT, advanced)
+        val pass2Sys = buildSystemPrompt(AiAnalysisMode.USER_FRIENDLY_AUTOPILOT, activeAdvanced)
         val toolAuditBlock = if (executedToolRecords.isNotEmpty()) {
             buildString {
                 appendLine("=== CÁC CÔNG CỤ AI ĐÃ CHỦ ĐỘNG GỌI TRỰC TIẾP (${executedToolRecords.size}) ===")

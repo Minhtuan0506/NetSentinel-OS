@@ -30,6 +30,25 @@ object VpsSyncClient {
     private const val MAX_RETRIES = 2
     private const val BASE_BACKOFF_MS = 200L
 
+    private val SECRET_KV_REGEX = Regex(
+        """(?i)\b(password|passwd|pwd|passphrase|psk|secret|token|api[_-]?key|access[_-]?key|auth[_-]?key|community)\s*[:=]\s*("[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,\]\}"']+)"""
+    )
+    private val AUTH_HEADER_SECRET_REGEX = Regex(
+        """(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"""
+    )
+    private val URI_CRED_REGEX = Regex(
+        """(?i)\b(https?|rtsp|ftp|ssh)://[^/\s:@]+:[^/\s@]+@"""
+    )
+
+    internal fun redactInlineSecrets(raw: String, maxLen: Int): String {
+        if (raw.isEmpty() || maxLen <= 0) return ""
+        val window = raw.take(maxLen + 256)
+        var cleaned = URI_CRED_REGEX.replace(window, "$1://[REDACTED]@")
+        cleaned = AUTH_HEADER_SECRET_REGEX.replace(cleaned, "$1 [REDACTED]")
+        cleaned = SECRET_KV_REGEX.replace(cleaned, "$1=[REDACTED]")
+        return cleaned.take(maxLen)
+    }
+
     data class VpsCallResult(
         val ok: Boolean,
         val message: String,
@@ -154,8 +173,8 @@ object VpsSyncClient {
         put("schema", "netsentinel-v1.2")
         put("clientVersion", CLIENT_VERSION)
         put("timestampMs", System.currentTimeMillis())
-        put("agentName", agentName.trim().ifBlank { "Android-SOC-Admin" }.take(80))
-        put("siteName", siteName.trim().ifBlank { "Default Site" }.take(80))
+        put("agentName", redactInlineSecrets(agentName.trim().ifBlank { "Android-SOC-Admin" }, 80))
+        put("siteName", redactInlineSecrets(siteName.trim().ifBlank { "Default Site" }, 80))
         put("networkProfileId", networkProfileId.trim().take(64))
         put("networkKey", networkKey.trim().take(160))
         put("healthScore", correlation.healthScore)
@@ -166,7 +185,7 @@ object VpsSyncClient {
             put("subnetCidr", localNet.subnetCidr.take(64))
             put("gatewayIp", localNet.gatewayIp.take(64))
             put("gatewayMac", localNet.gatewayMac.take(32))
-            put("ssid", localNet.wifiSsid.take(64))
+            put("ssid", redactInlineSecrets(localNet.wifiSsid, 64))
         }
         putJsonObject("wan") {
             put("publicIp", wan.publicIp.take(64))
@@ -184,8 +203,8 @@ object VpsSyncClient {
                 addJsonObject {
                     put("ip", d.ip.take(64))
                     put("mac", d.mac.take(32))
-                    put("name", d.displayName.take(maxTextLen))
-                    put("vendor", d.vendor.take(maxTextLen))
+                    put("name", redactInlineSecrets(d.displayName, maxTextLen))
+                    put("vendor", redactInlineSecrets(d.vendor, maxTextLen))
                     put("category", d.category.name)
                     put("online", d.isOnline)
                     put("trusted", d.isTrusted)
@@ -198,8 +217,8 @@ object VpsSyncClient {
             correlation.findings.take(maxFindings).forEach { f ->
                 addJsonObject {
                     put("severity", f.severity.name)
-                    put("title", f.title.take(maxTextLen))
-                    put("detail", f.detail.take(maxTextLen * 2))
+                    put("title", redactInlineSecrets(f.title, maxTextLen))
+                    put("detail", redactInlineSecrets(f.detail, maxTextLen * 2))
                 }
             }
         }
@@ -209,8 +228,8 @@ object VpsSyncClient {
                     put("timestampMs", a.timestampMs)
                     put("severity", a.severity.name)
                     put("category", a.category.name)
-                    put("title", a.title.take(maxTextLen))
-                    put("detail", a.detail.take(maxTextLen * 2))
+                    put("title", redactInlineSecrets(a.title, maxTextLen))
+                    put("detail", redactInlineSecrets(a.detail, maxTextLen * 2))
                     put("sourceIp", a.sourceIp.take(64))
                 }
             }

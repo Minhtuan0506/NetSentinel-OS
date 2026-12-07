@@ -248,7 +248,7 @@ object SshClientManager {
             channel.connect(safeTimeoutMs)
 
             val deadlineNs = System.nanoTime() + safeTimeoutMs.toLong() * 1_000_000L
-            while (!channel.isClosed && System.nanoTime() < deadlineNs) {
+            while (!channel.isClosed && (deadlineNs - System.nanoTime()) > 0L) {
                 delay(50)
             }
 

@@ -40,7 +40,7 @@ object WebViewAiBridge {
             function attrEsc(v) {
               return String(v || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
             }
-            var secretRe = /(pass(word|phrase)?|pwd|psk|secret|token|wpa.*key|pre[-_ ]?shared|api[-_ ]?key|auth[-_ ]?key|\bkey\b)/i;
+            var secretRe = /(pass(word|phrase)?|pwd|psk|secret|token|wpa.*key|pre[-_ ]?shared|api[-_ ]?key|auth[-_ ]?key|(?:^|[^a-z])key(?:$|[^a-z]))/i;
             function collectDocs(win, acc) {
               try {
                 if (win && win.document) acc.push(win.document);
