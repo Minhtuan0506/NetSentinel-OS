@@ -128,18 +128,18 @@ object DeviceFingerprintEngine {
             var mcastSock: MulticastSocket? = null
             var joinedGroup = false
             val sock: DatagramSocket = runCatching {
-                MulticastSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(5353))
-                    if (lanIf != null) runCatching { networkInterface = lanIf }
+                MulticastSocket(null).also { ms ->
+                    mcastSock = ms
+                    ms.reuseAddress = true
+                    ms.bind(InetSocketAddress(5353))
+                    if (lanIf != null) runCatching { ms.networkInterface = lanIf }
                     if (lanIf != null) {
-                        joinGroup(InetSocketAddress(group, 5353), lanIf)
+                        ms.joinGroup(InetSocketAddress(group, 5353), lanIf)
                     } else {
                         @Suppress("DEPRECATION")
-                        joinGroup(group)
+                        ms.joinGroup(group)
                     }
                     joinedGroup = true
-                    mcastSock = this
                 }
             }.getOrElse {
                 runCatching { mcastSock?.close() }
@@ -506,17 +506,35 @@ object DeviceFingerprintEngine {
         return m?.groupValues?.get(1)?.trim()?.trim('"').orEmpty()
     }
 
+    private val RTSP_401_STATUS_REGEX = Regex("""RTSP/\d\.\d\s+401\b""", RegexOption.IGNORE_CASE)
+
     /**
      * Strictly distinguishes confirmed unauthenticated RTSP live streams (DESCRIBE 200 OK with SDP v=0 / m=video)
      * from routine RFC 2326 OPTIONS 200 OK capability responses (which authenticated cameras also return!).
+     * Matches RTSP 401 status explicitly so unrelated "401" digits (e.g. Content-Length: 401) never suppress real hits.
      */
     fun isConfirmedUnauthRtspBanner(rtspBanner: String): Boolean {
         if (rtspBanner.isBlank()) return false
         if (!rtspBanner.contains("200 OK", ignoreCase = true)) return false
-        if (rtspBanner.contains("401", ignoreCase = true)) return false
+        if (RTSP_401_STATUS_REGEX.containsMatchIn(rtspBanner)) return false
         val hasSdp = rtspBanner.contains("v=0", ignoreCase = true) ||
             rtspBanner.contains("m=video", ignoreCase = true)
         return hasSdp
+    }
+
+    /**
+     * Prepends confirmed `DESCRIBE 200 OK SDP` marker before `OPTIONS` summary so long `OPTIONS` headers
+     * never truncate away positive unauthenticated stream evidence.
+     */
+    fun combineRtspProbeBanner(optionsSummary: String, describeSdp: String, maxLen: Int = 140): String {
+        val cleanOpt = optionsSummary.trim()
+        val cleanDesc = describeSdp.trim()
+        val combined = when {
+            cleanDesc.isNotBlank() && cleanOpt.isNotBlank() -> "$cleanDesc | $cleanOpt"
+            cleanDesc.isNotBlank() -> cleanDesc
+            else -> cleanOpt
+        }
+        return combined.take(maxLen)
     }
 
     /**
@@ -560,20 +578,12 @@ object DeviceFingerprintEngine {
                             total += r
                         }
                         val text = if (total > 0) String(buf, 0, total, Charsets.ISO_8859_1) else ""
-                        if (text.contains("200 OK", ignoreCase = true) &&
-                            !text.contains("401", ignoreCase = true) &&
-                            (text.contains("v=0", ignoreCase = true) || text.contains("m=video", ignoreCase = true))
-                        ) {
+                        if (isConfirmedUnauthRtspBanner(text)) {
                             "DESCRIBE 200 OK SDP (v=0/m=video)"
                         } else ""
                     }
                 }.getOrDefault("")
-                val combined = if (describeSdp.isNotBlank()) {
-                    if (optionsSummary.isNotBlank()) "$optionsSummary | $describeSdp" else describeSdp
-                } else {
-                    optionsSummary
-                }
-                combined.take(140)
+                combineRtspProbeBanner(optionsSummary, describeSdp, maxLen = 140)
             } else {
                 Socket().use { sock ->
                     sock.connect(InetSocketAddress(ip, port), timeoutMs)
@@ -682,13 +692,54 @@ object DeviceFingerprintEngine {
         }.getOrNull()
     }
 
+    private val WORKSTATION_HINT_REGEX = Regex(
+        """(?i)(macbook|imac|macmini|macpro|mac\s*studio|mac\d+,\d+|macos|os\s*x|darwin|workstation|desktop-|laptop-|openssh|samba|windows)"""
+    )
+    private val APPLE_TV_MODEL_REGEX = Regex("""(?i)(AppleTV\d+,\d+|Apple\s*TV|tvOS)""")
+
+    fun looksLikeWorkstationHint(hintText: String): Boolean =
+        hintText.isNotBlank() && WORKSTATION_HINT_REGEX.containsMatchIn(hintText)
+
+    /**
+     * Strictly verifies port 7000 AirPlay belongs to an Apple TV (explicit AppleTV/tvOS model)
+     * and NOT a macOS AirPlay Receiver (MacBook/iMac/Mac mini also serve `Server: AirTunes/...` on port 7000!).
+     */
+    fun parseAirPlay7000Identity(
+        httpIdentity: HttpIdentityResult?,
+        infoBody: String = "",
+        workstationHints: String = ""
+    ): SmartTvIdentity? {
+        if (looksLikeWorkstationHint(workstationHints)) return null
+        val combinedText = listOfNotNull(
+            httpIdentity?.serverHeader,
+            httpIdentity?.title,
+            infoBody
+        ).joinToString(" ")
+        if (combinedText.isBlank()) return null
+        if (looksLikeWorkstationHint(combinedText)) return null
+        val tvMatch = APPLE_TV_MODEL_REGEX.find(combinedText)?.groupValues?.get(1)?.trim().orEmpty()
+        if (tvMatch.isBlank()) return null
+        return SmartTvIdentity(
+            port = 7000,
+            friendlyName = "Apple TV",
+            vendor = "Apple",
+            modelName = tvMatch.take(48),
+            osHint = "Apple tvOS / AirPlay 2",
+            detailNote = "Verified Apple TV AirPlay :7000 ($tvMatch)"
+        )
+    }
+
     /**
      * Active Smart TV, Streaming Box & AirPlay/DIAL Identity Prober (v2.4):
      * Reads real local JSON/XML device info from Samsung Tizen (:8001/api/v2/),
      * Google Cast / Android TV (:8008/setup/eureka_info), Roku (:8060/query/device-info),
-     * Apple AirPlay (:7000/info), and LG webOS (:3000) strictly over LAN.
+     * Apple AirPlay (:7000/info), and LG webOS (:3000/:3001) strictly over LAN.
      */
-    fun probeSmartTvIdentity(ip: String, openPorts: Set<Int>): SmartTvIdentity? {
+    fun probeSmartTvIdentity(
+        ip: String,
+        openPorts: Set<Int>,
+        isLikelyWorkstation: Boolean = false
+    ): SmartTvIdentity? {
         if (!PacketCodec.isLanNonLoopbackIp(ip)) return null
         if (8001 in openPorts) {
             fetchLanText("http://$ip:8001/api/v2/")?.let { body ->
@@ -705,18 +756,10 @@ object DeviceFingerprintEngine {
                 parseRokuXml(8060, body)?.let { return it }
             }
         }
-        if (7000 in openPorts) {
+        if (7000 in openPorts && !isLikelyWorkstation && 22 !in openPorts && 445 !in openPorts && 3389 !in openPorts) {
             val h = probeHttpIdentity(ip, 7000, timeoutMs = 450)
-            if (h != null && (h.serverHeader.contains("AirTunes", true) || h.serverHeader.contains("AirPlay", true))) {
-                return SmartTvIdentity(
-                    port = 7000,
-                    friendlyName = "Apple TV / AirPlay",
-                    vendor = "Apple",
-                    modelName = h.serverHeader.take(48),
-                    osHint = "Apple tvOS / AirPlay 2",
-                    detailNote = "AirPlay HTTP/7000 (${h.serverHeader})"
-                )
-            }
+            val infoBody = fetchLanText("http://$ip:7000/info").orEmpty()
+            parseAirPlay7000Identity(h, infoBody)?.let { return it }
         }
         // Only classify :3000/:3001 as LG webOS after REAL wire verification (prevents misclassifying Grafana/Node/AdGuard/Routers!)
         // If HTTP 3000 does not confirm webOS and TLS 3001 is also open, fall back to checking TLS 3001.

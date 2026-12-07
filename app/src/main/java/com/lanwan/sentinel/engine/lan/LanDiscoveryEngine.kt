@@ -199,8 +199,23 @@ object LanDiscoveryEngine {
                             } else ""
 
                             // Active Smart TV / Streaming Box / Cast / AirPlay identity probe (Samsung, LG, Android TV, Roku, Apple TV)
+                            val preTvHintText = listOfNotNull(
+                                nb?.first,
+                                rdns,
+                                sshBanner,
+                                httpId?.serverHeader,
+                                httpId?.title,
+                                mdnsNames[host.ip]?.joinToString(" ")
+                            ).joinToString(" ")
+                            val isLikelyWorkstation = 22 in openPortNumbers || 445 in openPortNumbers || 3389 in openPortNumbers ||
+                                sshBanner.isNotBlank() ||
+                                DeviceFingerprintEngine.looksLikeWorkstationHint(preTvHintText)
                             val smartTvId = if (!isSelf && openPortNumbers.any { it in setOf(8001, 8008, 8060, 7000, 3000, 3001, 6466, 6467) }) {
-                                DeviceFingerprintEngine.probeSmartTvIdentity(host.ip, openPortNumbers)
+                                DeviceFingerprintEngine.probeSmartTvIdentity(
+                                    host.ip,
+                                    openPortNumbers,
+                                    isLikelyWorkstation = isLikelyWorkstation
+                                )
                             } else null
 
                             // Fast SNMPv2c identity probe (for gateways, infra, printers, or devices without clear identity)

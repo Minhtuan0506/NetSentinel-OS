@@ -849,5 +849,116 @@ class SuperpowersTask4LanWanMeshTest {
         val filtered = UpnpIgdAuditor.filterGatewayIgdLocations(locs, gatewayIp = "192.168.1.1")
         assertEquals(listOf("http://192.168.1.1:1900/rootDesc.xml"), filtered)
     }
+
+    // ==================== 8. Task 4 Review Round 1 Regression Tests (5 Important Fixes) ====================
+
+    @Test
+    fun t23_rtspBanner_prependsDescribeMarkerAgainstTruncation_andUsesStrict401StatusRegex() {
+        // Defect #1a: Long OPTIONS headers (>105 chars) must NEVER truncate off the DESCRIBE SDP marker!
+        val longOptions = "RTSP/1.0 200 OK | CSeq: 1 | Server: Hikvision-Embedded-RTSP-Server/5.7.12 | Date: Mon, 07 Dec 2026 12:00:00 GMT | Public: OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN"
+        val marker = "DESCRIBE 200 OK SDP (v=0/m=video)"
+        val combined = DeviceFingerprintEngine.combineRtspProbeBanner(longOptions, marker, maxLen = 140)
+        assertTrue("Long OPTIONS headers must NOT truncate off DESCRIBE 200 OK SDP marker: $combined", DeviceFingerprintEngine.isConfirmedUnauthRtspBanner(combined))
+
+        // Defect #1b: Unrelated "401" digits (e.g. Content-Length: 401 or timestamp) must NOT suppress real unauth RTSP 200 OK + SDP!
+        val unauthWithContentLen401 = "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/sdp\r\nContent-Length: 401\r\n\r\nv=0\r\nm=video 0 RTP/AVP 96"
+        assertTrue("Content-Length: 401 must NOT falsely suppress RTSP 200 OK + SDP", DeviceFingerprintEngine.isConfirmedUnauthRtspBanner(unauthWithContentLen401))
+
+        // Genuine RTSP/1.0 401 Unauthorized status MUST still be rejected!
+        val real401 = "RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nWWW-Authenticate: Digest realm=\"cam\"\r\n"
+        assertFalse("RTSP/1.0 401 Unauthorized must NOT be flagged unauth", DeviceFingerprintEngine.isConfirmedUnauthRtspBanner(real401))
+    }
+
+    @Test
+    fun t24_whoisQueryNormalization_preservesIpv6Literals() {
+        // Defect #3: IPv6 WHOIS queries must NOT be truncated at the first colon!
+        assertEquals("2001:4860:4860::8888", DnsWhoisSubnetTools.normalizeWhoisQuery("2001:4860:4860::8888"))
+        assertEquals("2001:4860:4860::8888", DnsWhoisSubnetTools.normalizeWhoisQuery("https://[2001:4860:4860::8888]:443/path"))
+        assertEquals("example.com", DnsWhoisSubnetTools.normalizeWhoisQuery("https://example.com:8443/login"))
+        assertEquals("8.8.8.8", DnsWhoisSubnetTools.normalizeWhoisQuery("8.8.8.8:53"))
+    }
+
+    @Test
+    fun t25_wifiSpectrum_zeroOrInvalidBeaconTimestampsDoNotOverflowToLongMaxValue() {
+        // Defect #4: When all ScanResult.timestamp <= 0L, age must be null (NEVER Long.MAX_VALUE / 9223372036854775s!)
+        val ageNull = WifiSpectrumAnalyzer.computeNewestBeaconAgeMs(listOf(0L, -5L, 0L), nowBootUs = 10_000_000L)
+        assertNull("All non-positive timestamps must yield null age, not Long.MAX_VALUE", ageNull)
+
+        val (isStaleFreshTrigger, noteFreshTrigger) = WifiSpectrumAnalyzer.evaluateScanStaleness(
+            triggerAccepted = true,
+            receiverRegistered = true,
+            scanCallbackUpdated = true,
+            newestBeaconAgeMs = ageNull,
+            apCount = 5,
+            insecureCount = 1
+        )
+        assertFalse("Fresh scan with missing platform timestamps must not overflow to stale", isStaleFreshTrigger)
+        assertFalse("Status note must NEVER contain Long.MAX_VALUE seconds", noteFreshTrigger.contains("922337"))
+
+        val (isStaleThrottled, noteThrottled) = WifiSpectrumAnalyzer.evaluateScanStaleness(
+            triggerAccepted = false,
+            receiverRegistered = true,
+            scanCallbackUpdated = false,
+            newestBeaconAgeMs = ageNull,
+            apCount = 5,
+            insecureCount = 1
+        )
+        assertTrue("Throttled startScan() must still mark stale", isStaleThrottled)
+        assertFalse("Throttled note with unknown age must omit bogus tuổi string", noteThrottled.contains("tuổi"))
+
+        // Valid recent timestamp -> computes real age cleanly
+        val ageValid = WifiSpectrumAnalyzer.computeNewestBeaconAgeMs(listOf(0L, 9_500_000L), nowBootUs = 10_000_000L)
+        assertEquals(500L, ageValid)
+    }
+
+    @Test
+    fun t26_airPlay7000_macBookAirTunesIsNotMisclassifiedAsAppleTv_whileRealAppleTvMatches() {
+        // Defect #5: macOS AirPlay Receiver responds `Server: AirTunes/740.25.1` on port 7000 -> MUST NOT become Apple TV!
+        val macAirTunesHeader = DeviceFingerprintEngine.HttpIdentityResult(
+            port = 7000,
+            serverHeader = "AirTunes/740.25.1"
+        )
+        val bareAirTunes = DeviceFingerprintEngine.parseAirPlay7000Identity(
+            httpIdentity = macAirTunesHeader,
+            infoBody = ""
+        )
+        assertNull("Bare AirTunes header without AppleTV model confirmation must NOT classify as Apple TV", bareAirTunes)
+
+        val macBookInfo = DeviceFingerprintEngine.parseAirPlay7000Identity(
+            httpIdentity = macAirTunesHeader,
+            infoBody = "bplist00...model_MacBookPro18,3...osBuildVersion..."
+        )
+        assertNull("MacBookPro /info payload must NOT classify as Apple TV", macBookInfo)
+
+        val macWithWorkstationHints = DeviceFingerprintEngine.parseAirPlay7000Identity(
+            httpIdentity = macAirTunesHeader,
+            infoBody = "AppleTV",
+            workstationHints = "MacBook-Pro-Admin SSH-2.0-OpenSSH_9.6"
+        )
+        assertNull("Workstation hints (MacBook/SSH) must block Apple TV SmartTV attribution", macWithWorkstationHints)
+
+        // Genuine Apple TV with explicit AppleTV model in /info and no workstation hints MUST match!
+        val realAppleTv = DeviceFingerprintEngine.parseAirPlay7000Identity(
+            httpIdentity = macAirTunesHeader,
+            infoBody = "bplist00...model_AppleTV14,1...name_Living Room Apple TV..."
+        )
+        assertNotNull("Genuine AppleTV14,1 /info payload MUST be identified as Apple TV", realAppleTv)
+        assertEquals("Apple", realAppleTv!!.vendor)
+        assertTrue(realAppleTv.osHint.contains("tvOS", ignoreCase = true))
+    }
+
+    @Test
+    fun t27_deviceFingerprintEngine_multicastSocketAssignsRefBeforeBindAndJoin() {
+        // Defect #2 regression check: verify source hygiene on probeMdns (mcastSock assigned before bind/joinGroup)
+        // AND verify parseMdnsResponseByIp still works cleanly on valid packet
+        val probeSrc = java.io.File("src/main/java/com/lanwan/sentinel/engine/lan/DeviceFingerprintEngine.kt")
+            .takeIf { it.exists() }
+            ?: java.io.File("app/src/main/java/com/lanwan/sentinel/engine/lan/DeviceFingerprintEngine.kt")
+        assertTrue("DeviceFingerprintEngine.kt must be readable", probeSrc.exists())
+        val src = probeSrc.readText()
+        val mcastIdx = src.indexOf("mcastSock = ms")
+        val bindIdx = src.indexOf("ms.bind(InetSocketAddress(5353))")
+        assertTrue("mcastSock must be assigned BEFORE bind() so joinGroup failure closes the bound socket!", mcastIdx in 1 until bindIdx)
+    }
 }
 

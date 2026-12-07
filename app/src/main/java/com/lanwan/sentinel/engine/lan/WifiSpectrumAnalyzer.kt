@@ -108,11 +108,7 @@ object WifiSpectrumAnalyzer {
 
             val now = System.currentTimeMillis()
             val nowBootUs = runCatching { SystemClock.elapsedRealtimeNanos() / 1000L }.getOrDefault(0L)
-            val newestBeaconAgeMs = if (nowBootUs > 0L && rawResults.isNotEmpty()) {
-                rawResults.minOfOrNull { sr ->
-                    if (sr.timestamp > 0L) ((nowBootUs - sr.timestamp) / 1000L).coerceAtLeast(0L) else Long.MAX_VALUE
-                } ?: Long.MAX_VALUE
-            } else 0L
+            val newestBeaconAgeMs = computeNewestBeaconAgeMs(rawResults.map { it.timestamp }, nowBootUs)
 
             val aps = rawResults.map { sr ->
                 val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -178,13 +174,14 @@ object WifiSpectrumAnalyzer {
             val dedupedAps = deduplicateAccessPoints(aps)
 
             val analysis = analyzeChannelOverlap(dedupedAps)
-            val isStale = !triggerAccepted || (receiverRegistered && !scanCallbackUpdated && newestBeaconAgeMs > 15_000L) || newestBeaconAgeMs > 30_000L
-            val ageSec = (newestBeaconAgeMs / 1000L).coerceAtLeast(0L)
-            val note = when {
-                dedupedAps.isEmpty() -> "Android trả về 0 AP (kiểm tra đã bật Wi-Fi và Dịch vụ Vị trí/GPS trên máy chưa)."
-                isStale -> "Đang hiển thị dữ liệu Wi-Fi cache từ Android (${if (ageSec > 0) "tuổi ${ageSec}s, " else ""}giới hạn tần suất quét 4 lần/2 phút) — ${dedupedAps.size} AP."
-                else -> "Quét trực tiếp thành công: ${dedupedAps.size} AP (${dedupedAps.count { it.isInsecure }} AP bảo mật yếu/Mở)."
-            }
+            val (isStale, note) = evaluateScanStaleness(
+                triggerAccepted = triggerAccepted,
+                receiverRegistered = receiverRegistered,
+                scanCallbackUpdated = scanCallbackUpdated,
+                newestBeaconAgeMs = newestBeaconAgeMs,
+                apCount = dedupedAps.size,
+                insecureCount = dedupedAps.count { it.isInsecure }
+            )
 
             WifiScanSnapshot(
                 scannedAtMs = now,
@@ -197,6 +194,40 @@ object WifiSpectrumAnalyzer {
                 recommended5Channel = analysis.third
             )
         }
+
+    fun computeNewestBeaconAgeMs(timestampsUs: List<Long>, nowBootUs: Long): Long? {
+        if (nowBootUs <= 0L || timestampsUs.isEmpty()) return null
+        return timestampsUs
+            .mapNotNull { ts -> if (ts > 0L) ((nowBootUs - ts) / 1000L).coerceAtLeast(0L) else null }
+            .minOrNull()
+    }
+
+    fun evaluateScanStaleness(
+        triggerAccepted: Boolean,
+        receiverRegistered: Boolean,
+        scanCallbackUpdated: Boolean,
+        newestBeaconAgeMs: Long?,
+        apCount: Int,
+        insecureCount: Int
+    ): Pair<Boolean, String> {
+        val isStale = !triggerAccepted || (
+            newestBeaconAgeMs != null && (
+                (receiverRegistered && !scanCallbackUpdated && newestBeaconAgeMs > 15_000L) ||
+                    newestBeaconAgeMs > 30_000L
+                )
+            )
+        val agePart = newestBeaconAgeMs
+            ?.let { (it / 1000L).coerceAtLeast(0L) }
+            ?.takeIf { it > 0L }
+            ?.let { "tuổi ${it}s, " }
+            .orEmpty()
+        val note = when {
+            apCount == 0 -> "Android trả về 0 AP (kiểm tra đã bật Wi-Fi và Dịch vụ Vị trí/GPS trên máy chưa)."
+            isStale -> "Đang hiển thị dữ liệu Wi-Fi cache từ Android (${agePart}giới hạn tần suất quét 4 lần/2 phút) — $apCount AP."
+            else -> "Quét trực tiếp thành công: $apCount AP ($insecureCount AP bảo mật yếu/Mở)."
+        }
+        return isStale to note
+    }
 
     /**
      * Deduplicates repeated BSSID beacons returned by Android WifiManager, keeping the strongest RSSI entry.

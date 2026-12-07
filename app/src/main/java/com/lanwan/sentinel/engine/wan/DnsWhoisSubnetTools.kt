@@ -292,13 +292,25 @@ object DnsWhoisSubnetTools {
         return true
     }
 
+    fun normalizeWhoisQuery(query: String): String {
+        val stripped = query.trim()
+            .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+            .substringBefore("/")
+            .substringBefore("?")
+            .substringBefore("#")
+            .trim()
+        if (stripped.startsWith("[")) {
+            val closeIdx = stripped.indexOf(']')
+            if (closeIdx > 1) return stripped.substring(1, closeIdx).trim()
+        }
+        // Preserve bare IPv6 literals (2+ colons, e.g. 2001:4860:4860::8888); strip :port only on single-colon host:port
+        if (stripped.count { it == ':' } >= 2) return stripped
+        return stripped.substringBefore(":").trim()
+    }
+
     suspend fun whoisLookup(query: String): Result<String> = withContext(Dispatchers.IO) {
         try {
-            val clean = query.trim()
-                .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
-                .substringBefore("/")
-                .substringBefore(":")
-                .trim()
+            val clean = normalizeWhoisQuery(query)
             val ianaText = queryWhoisServer("whois.iana.org", clean)
             val refer = Regex("(?i)^refer:\\s*(\\S+)", RegexOption.MULTILINE).find(ianaText)?.groupValues?.get(1)?.trim()
             if (!refer.isNullOrBlank() && isSafeWhoisReferHost(refer)) {
