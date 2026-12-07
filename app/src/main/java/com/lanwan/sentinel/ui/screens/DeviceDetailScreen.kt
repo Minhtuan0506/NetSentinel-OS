@@ -513,12 +513,13 @@ private fun DeviceWebAdminTab(
     var committedLoadedUrl by remember(ip, defaultPort) { mutableStateOf("") }
     var allowSelfSignedLan by remember(ip, defaultPort) { mutableStateOf(false) }
     var canGoBack by remember(ip, defaultPort) { mutableStateOf(false) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webViewRef by remember(ip, defaultPort) { mutableStateOf<WebView?>(null) }
     var pendingSslTofu by remember(ip, defaultPort) { mutableStateOf<PendingSslTofuRequest?>(null) }
     val approvedSslFingerprints = remember(ip, defaultPort) { mutableStateMapOf<String, String>() }
 
     val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
     val latestCommittedUrl by rememberUpdatedState(committedLoadedUrl)
+    val latestOnToast by rememberUpdatedState(onToast)
 
     BackHandler(enabled = canGoBack) {
         webViewRef?.goBack()
@@ -602,123 +603,122 @@ private fun DeviceWebAdminTab(
                 .clip(RoundedCornerShape(18.dp))
                 .background(Color.White)
         ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        settings.builtInZoomControls = true
-                        settings.displayZoomControls = false
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        val wvInstance = this
-                        CookieManager.getInstance().apply {
-                            setAcceptCookie(true)
-                            setAcceptThirdPartyCookies(wvInstance, false)
-                        }
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val target = request?.url?.toString().orEmpty()
-                                val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
-                                if (!WebViewSecurityPolicy.shouldAllowNavigationUrl(target, committed, enforceAllowlist = false)) {
-                                    onToast("Đã chặn liên kết không hỗ trợ (chỉ cho phép http/https)")
-                                    return true
-                                }
-                                return false
+            key(ip, defaultPort) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            settings.builtInZoomControls = true
+                            settings.displayZoomControls = false
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            val wvInstance = this
+                            CookieManager.getInstance().apply {
+                                setAcceptCookie(true)
+                                setAcceptThirdPartyCookies(wvInstance, false)
                             }
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                if (!url.isNullOrBlank()) {
-                                    committedLoadedUrl = url
-                                    urlInput = url
-                                }
-                                canGoBack = view?.canGoBack() == true
-                            }
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                if (!url.isNullOrBlank()) {
-                                    committedLoadedUrl = url
-                                    urlInput = url
-                                }
-                                canGoBack = view?.canGoBack() == true
-                            }
-                            @SuppressLint("WebViewClientOnReceivedSslError")
-                            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
-                                val host = WebViewSecurityPolicy.extractHost(error?.url?.takeIf { it.isNotBlank() } ?: committed)
-                                val isUntrusted = error?.primaryError == SslError.SSL_UNTRUSTED
-                                val (sha256, certDetail) = WebViewSecurityPolicy.extractSslCertFingerprint(error)
-                                when (
-                                    WebViewSecurityPolicy.evaluateSslError(
-                                        errorUrl = error?.url,
-                                        committedUrl = committed,
-                                        isUntrustedError = isUntrusted,
-                                        allowSelfSignedLan = latestAllowSelfSigned,
-                                        approvedFingerprints = approvedSslFingerprints,
-                                        certFingerprint = sha256
-                                    )
-                                ) {
-                                    WebViewSecurityPolicy.SslDecision.PROCEED -> {
-                                        if (host.isNotBlank() && sha256.isNotBlank()) {
-                                            approvedSslFingerprints[host] = sha256
-                                        }
-                                        handler?.proceed()
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val target = request?.url?.toString().orEmpty()
+                                    val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
+                                    if (!WebViewSecurityPolicy.shouldAllowNavigationUrl(target, committed, enforceAllowlist = false)) {
+                                        latestOnToast("Đã chặn liên kết không hỗ trợ (chỉ cho phép http/https)")
+                                        return true
                                     }
-                                    WebViewSecurityPolicy.SslDecision.PROMPT_TOFU -> {
-                                        val existing = pendingSslTofu
-                                        if (existing != null &&
-                                            existing.host.equals(host, ignoreCase = true) &&
-                                            existing.sha256Fingerprint.equals(sha256, ignoreCase = true)
-                                        ) {
-                                            if (handler != null) {
-                                                pendingSslTofu = existing.copy(handlers = existing.handlers + handler)
+                                    return false
+                                }
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    if (!url.isNullOrBlank()) {
+                                        committedLoadedUrl = url
+                                        urlInput = url
+                                    }
+                                    canGoBack = view?.canGoBack() == true
+                                }
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    if (!url.isNullOrBlank()) {
+                                        committedLoadedUrl = url
+                                        urlInput = url
+                                    }
+                                    canGoBack = view?.canGoBack() == true
+                                }
+                                @SuppressLint("WebViewClientOnReceivedSslError")
+                                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                                    val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
+                                    val host = WebViewSecurityPolicy.extractHost(error?.url?.takeIf { it.isNotBlank() } ?: committed)
+                                    val isUntrusted = error?.primaryError == SslError.SSL_UNTRUSTED
+                                    val (sha256, certDetail) = WebViewSecurityPolicy.extractSslCertFingerprint(error)
+                                    when (
+                                        WebViewSecurityPolicy.evaluateSslError(
+                                            errorUrl = error?.url,
+                                            committedUrl = committed,
+                                            isUntrustedError = isUntrusted,
+                                            allowSelfSignedLan = latestAllowSelfSigned,
+                                            approvedFingerprints = approvedSslFingerprints,
+                                            certFingerprint = sha256
+                                        )
+                                    ) {
+                                        WebViewSecurityPolicy.SslDecision.PROCEED -> {
+                                            handler?.proceed()
+                                        }
+                                        WebViewSecurityPolicy.SslDecision.PROMPT_TOFU -> {
+                                            val existing = pendingSslTofu
+                                            if (existing != null &&
+                                                existing.host.equals(host, ignoreCase = true) &&
+                                                existing.sha256Fingerprint.equals(sha256, ignoreCase = true)
+                                            ) {
+                                                if (handler != null) {
+                                                    pendingSslTofu = existing.copy(handlers = existing.handlers + handler)
+                                                }
+                                            } else if (existing != null) {
+                                                handler?.cancel()
+                                            } else {
+                                                pendingSslTofu = PendingSslTofuRequest(
+                                                    host = host,
+                                                    url = error?.url ?: committed,
+                                                    sha256Fingerprint = sha256,
+                                                    certDetail = certDetail,
+                                                    fingerprintChanged = approvedSslFingerprints.containsKey(host),
+                                                    handlers = listOfNotNull(handler)
+                                                )
                                             }
-                                        } else if (existing != null) {
+                                        }
+                                        WebViewSecurityPolicy.SslDecision.CANCEL -> {
                                             handler?.cancel()
-                                        } else {
-                                            pendingSslTofu = PendingSslTofuRequest(
-                                                host = host,
-                                                url = error?.url ?: committed,
-                                                sha256Fingerprint = sha256,
-                                                certDetail = certDetail,
-                                                fingerprintChanged = approvedSslFingerprints.containsKey(host),
-                                                handlers = listOfNotNull(handler)
-                                            )
+                                            val isLan = PacketCodec.isLanNonLoopbackIp(host)
+                                            val msg = when {
+                                                !isLan -> "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
+                                                sha256.isBlank() -> "Chặn chứng chỉ SSL trên LAN ($host — không đọc được dấu vân tay SHA-256)"
+                                                else -> "Chặn chứng chỉ SSL lỗi nghiêm trọng trên LAN ($host — hết hạn/sai tên miền/không hợp lệ)"
+                                            }
+                                            latestOnToast(msg)
                                         }
-                                    }
-                                    WebViewSecurityPolicy.SslDecision.CANCEL -> {
-                                        handler?.cancel()
-                                        val isLan = PacketCodec.isLanNonLoopbackIp(host)
-                                        val msg = if (!isLan) {
-                                            "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
-                                        } else {
-                                            "Chặn chứng chỉ SSL lỗi nghiêm trọng trên LAN ($host — hết hạn/sai tên miền/không hợp lệ)"
-                                        }
-                                        onToast(msg)
                                     }
                                 }
                             }
+                            webViewRef = this
+                            if (WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialTargetUrl)) {
+                                loadUrl(initialTargetUrl)
+                            }
                         }
-                        webViewRef = this
-                        if (WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialTargetUrl)) {
-                            loadUrl(initialTargetUrl)
-                        }
+                    },
+                    onRelease = { wv ->
+                        wv.stopLoading()
+                        wv.onPause()
+                        wv.webViewClient = WebViewClient()
+                        wv.webChromeClient = null
+                        wv.removeAllViews()
+                        wv.destroy()
+                        if (webViewRef === wv) webViewRef = null
                     }
-                },
-                onRelease = { wv ->
-                    wv.stopLoading()
-                    wv.onPause()
-                    wv.webViewClient = WebViewClient()
-                    wv.webChromeClient = null
-                    wv.removeAllViews()
-                    wv.destroy()
-                    if (webViewRef === wv) webViewRef = null
-                }
-            )
+                )
+            }
         }
     }
 

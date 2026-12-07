@@ -279,9 +279,10 @@ class SuperpowersTask6UiHelpersTest {
             )
         )
 
-        // 7. LAN host + SSL_UNTRUSTED + user opted into allowSelfSignedLan=true + first sight -> PROCEED (and caller pins)
+        // 7. LAN host + SSL_UNTRUSTED + allowSelfSignedLan=true + UNSEEN cert -> MUST still PROMPT_TOFU (NEVER silent PROCEED!)
         assertEquals(
-            WebViewSecurityPolicy.SslDecision.PROCEED,
+            "First contact on unseen LAN self-signed cert MUST prompt TOFU even when allowSelfSignedLan=true (guards v2.6.0 upgrades)",
+            WebViewSecurityPolicy.SslDecision.PROMPT_TOFU,
             WebViewSecurityPolicy.evaluateSslError(
                 errorUrl = "https://192.168.1.1/",
                 committedUrl = "https://192.168.1.1/",
@@ -289,6 +290,32 @@ class SuperpowersTask6UiHelpersTest {
                 allowSelfSignedLan = true,
                 approvedFingerprints = emptyMap(),
                 certFingerprint = fp1
+            )
+        )
+
+        // 8. Blank / unreadable certificate fingerprint -> ALWAYS CANCEL (never prompt or proceed without verifiable SHA-256!)
+        assertEquals(
+            "Blank fingerprint MUST fail closed with CANCEL",
+            WebViewSecurityPolicy.SslDecision.CANCEL,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = true,
+                approvedFingerprints = mapOf("192.168.1.1" to fp1),
+                certFingerprint = ""
+            )
+        )
+        assertEquals(
+            "Whitespace fingerprint MUST fail closed with CANCEL",
+            WebViewSecurityPolicy.SslDecision.CANCEL,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = false,
+                approvedFingerprints = emptyMap(),
+                certFingerprint = "   "
             )
         )
     }

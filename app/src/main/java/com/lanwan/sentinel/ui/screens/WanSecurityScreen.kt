@@ -36,16 +36,15 @@ fun WanSecurityScreen(
     val localNet by vm.repo.localNetwork.collectAsState()
     val wan by vm.repo.wanTelemetry.collectAsState()
     val pingTargets by vm.repo.pingTargets.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val slaMonitoring by vm.slaMonitoring.collectAsState()
     val speedBusy by vm.speedTestBusy.collectAsState()
+    val exportingReport by vm.exportReportBusy.collectAsState()
     val sslResult by vm.sslAuditResult.collectAsState()
     val sslBusy by vm.sslBusy.collectAsState()
 
     var customSlaHost by remember { mutableStateOf("") }
     var sslHost by remember { mutableStateOf("cloudflare.com") }
     var sslPort by remember { mutableStateOf("443") }
-    var exportingReport by remember(activeProfileId) { mutableStateOf(false) }
     val sslPortValid = remember(sslPort) {
         sslPort.isBlank() || RouterProfileFormHelper.isValidTcpUdpPort(sslPort)
     }
@@ -95,11 +94,9 @@ fun WanSecurityScreen(
                     enabled = !exportingReport,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        exportingReport = true
-                        vm.exportAuditReportAsync { file ->
-                            exportingReport = false
-                            onShareFile(file.absolutePath)
-                        }
+                        vm.exportAuditReportAsync(
+                            onReady = { file -> onShareFile(file.absolutePath) }
+                        )
                     }
                 )
             }

@@ -138,6 +138,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _speedTestBusy = MutableStateFlow(false)
     val speedTestBusy: StateFlow<Boolean> = _speedTestBusy.asStateFlow()
 
+    private val _exportReportBusy = MutableStateFlow(false)
+    val exportReportBusy: StateFlow<Boolean> = _exportReportBusy.asStateFlow()
+
     private val _slaMonitoring = MutableStateFlow(false)
     val slaMonitoring: StateFlow<Boolean> = _slaMonitoring.asStateFlow()
 
@@ -321,6 +324,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var hostAuditJob: Job? = null
     private var portScanJob: Job? = null
     private var speedTestJob: Job? = null
+    private var exportReportJob: Job? = null
     private var mikrotikRestJob: Job? = null
     private var mikrotikBinaryJob: Job? = null
     private var sshJob: Job? = null
@@ -508,6 +512,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             speedTestJob?.cancel()
             speedTestJob = null
             _speedTestBusy.value = false
+        }
+        if (!exportReportJob.isOrContainsJob(callerJob)) {
+            exportReportJob?.cancel()
+            exportReportJob = null
+            _exportReportBusy.value = false
         }
         if (!slaJob.isOrContainsJob(callerJob)) {
             slaJob?.cancel()
@@ -3530,13 +3539,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             alerts = repo.alerts.value
         )
 
-    fun exportAuditReportAsync(onReady: (File) -> Unit) {
-        launchProfileJob { epoch ->
-            val file = withContext(Dispatchers.IO) { exportAuditReportFile() }
-            if (epoch == repo.currentProfileEpoch()) {
-                onReady(file)
+    fun exportAuditReportAsync(
+        onReady: (File) -> Unit,
+        onFinished: () -> Unit = {}
+    ) {
+        if (_exportReportBusy.value) return
+        val newJob = launchProfileJob(start = CoroutineStart.LAZY) { epoch ->
+            _exportReportBusy.value = true
+            try {
+                val res = runSuspendCatching {
+                    withContext(Dispatchers.IO) { exportAuditReportFile() }
+                }
+                res.fold(
+                    onSuccess = { file ->
+                        if (epoch == repo.currentProfileEpoch()) {
+                            onReady(file)
+                        }
+                    },
+                    onFailure = { err ->
+                        postToast("Lỗi xuất báo cáo: ${err.message ?: "không thể ghi tệp"}")
+                    }
+                )
+            } finally {
+                if (exportReportJob === currentCoroutineContext()[Job]) {
+                    exportReportJob = null
+                    _exportReportBusy.value = false
+                }
+                onFinished()
             }
         }
+        exportReportJob?.cancel()
+        exportReportJob = newJob
+        newJob.start()
     }
 
     fun clearPingToolLog() {
@@ -6440,6 +6474,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         hostAuditJob?.cancel()
         portScanJob?.cancel()
         speedTestJob?.cancel()
+        exportReportJob?.cancel()
         mikrotikRestJob?.cancel()
         mikrotikBinaryJob?.cancel()
         sshJob?.cancel()
