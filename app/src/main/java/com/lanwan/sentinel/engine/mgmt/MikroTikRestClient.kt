@@ -2,6 +2,7 @@ package com.lanwan.sentinel.engine.mgmt
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.model.AiAppCommandTarget
 import com.lanwan.sentinel.model.DhcpLeaseEntry
 import com.lanwan.sentinel.model.MikroTikRestSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -217,6 +218,23 @@ object MikroTikRestClient {
         }
     }
 
+    suspend fun fetchDnsServers(
+        baseUrl: String,
+        username: String,
+        password: String,
+        allowSelfSignedLan: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
+        if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
+        val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
+        val auth = buildBasicAuth(username, password)
+        runCatching {
+            val dnsJson = requestJson("GET", "$cleanBase/rest/ip/dns", auth, null, allowSelfSignedLan)
+            val obj = parseFirstObject(dnsJson)
+            obj.optString("servers", "").trim()
+        }
+    }
+
     suspend fun configureSecureDns(
         baseUrl: String,
         username: String,
@@ -381,11 +399,108 @@ object MikroTikRestClient {
         if (blockedWritePaths.any { lowerPath == it || lowerPath.startsWith("$it/") }) {
             return@withContext Result.failure(SecurityException("Chặn bảo vệ: không cho phép gọi endpoint phá hủy '$cleanPath'"))
         }
+        if (!RouterAutomationEngine.isAllowlistedMikroTikRestWrite(cleanPath)) {
+            return@withContext Result.failure(SecurityException("Chặn bảo vệ: đường dẫn RouterOS REST '$cleanPath' không nằm trong danh sách quản trị phòng thủ được phép"))
+        }
         val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
         val auth = buildBasicAuth(username, password)
         runCatching {
             val resp = requestJson(normMethod, "$cleanBase$cleanPath", auth, jsonBody, allowSelfSignedLan)
             if (resp.isBlank()) "OK ($normMethod $cleanPath)" else resp.take(260)
+        }
+    }
+
+    /**
+     * Executes explicitly user-confirmed high-risk RouterOS REST operations
+     * (`ROUTER_REBOOT`, `ROUTER_FACTORY_RESET`, `ROUTER_WIFI_PASSWORD_CHANGE`).
+     * Never reachable from `executeRestWrite` (which keeps `blockedWritePaths` locked down).
+     */
+    suspend fun executeConfirmedHighRiskAction(
+        baseUrl: String,
+        username: String,
+        password: String,
+        actionType: AiAppCommandTarget,
+        payload: String = "",
+        allowSelfSignedLan: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
+        if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
+        val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
+        val auth = buildBasicAuth(username, password)
+
+        when (actionType) {
+            AiAppCommandTarget.ROUTER_REBOOT -> runCatching {
+                requestJson("POST", "$cleanBase/rest/system/reboot", auth, "{}", allowSelfSignedLan)
+                "Đã gửi lệnh khởi động lại RouterOS (/rest/system/reboot) theo xác nhận của bạn."
+            }
+
+            AiAppCommandTarget.ROUTER_FACTORY_RESET -> runCatching {
+                val body = JSONObject().apply {
+                    put("no-defaults", "yes")
+                }.toString()
+                requestJson("POST", "$cleanBase/rest/system/reset-configuration", auth, body, allowSelfSignedLan)
+                "Đã gửi lệnh khôi phục cài đặt gốc RouterOS (/rest/system/reset-configuration) theo xác nhận của bạn."
+            }
+
+            AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE -> runCatching {
+                val hasScope = payload.contains("::")
+                val targetName = if (hasScope) payload.substringBefore("::").trim() else ""
+                val newPass = (if (hasScope) payload.substringAfter("::") else payload).trim()
+                require(newPass.length in 8..63) {
+                    "Mật khẩu Wi-Fi WPA2/WPA3 phải dài từ 8 đến 63 ký tự"
+                }
+                require(!newPass.any { it == '\r' || it == '\n' }) {
+                    "Mật khẩu Wi-Fi không được chứa ký tự xuống dòng"
+                }
+
+                // Try RouterOS v7 Wi-Fi Wave2/CAPsMAN (/rest/interface/wifi/security) first, fallback to legacy wireless security-profiles
+                val wave2Result = runCatching {
+                    val secJson = requestJson("GET", "$cleanBase/rest/interface/wifi/security", auth, null, allowSelfSignedLan)
+                    val arr = JSONArray(secJson)
+                    var id: String? = null
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val nm = o.optString("name")
+                        if (targetName.isNotBlank() && nm.equals(targetName, ignoreCase = true)) {
+                            id = o.optString(".id")
+                            break
+                        }
+                        if (id == null) id = o.optString(".id")
+                    }
+                    val targetId = id?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("No wifi security profile")
+                    val patch = JSONObject().apply { put("passphrase", newPass) }.toString()
+                    requestJson("PATCH", "$cleanBase/rest/interface/wifi/security/$targetId", auth, patch, allowSelfSignedLan)
+                    "Đã đổi mật khẩu Wi-Fi (Wave2 security .id=$targetId) thành công trên MikroTik REST!"
+                }
+                wave2Result.getOrElse {
+                    val legacyJson = requestJson("GET", "$cleanBase/rest/interface/wireless/security-profiles", auth, null, allowSelfSignedLan)
+                    val arr = JSONArray(legacyJson)
+                    var id: String? = null
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val nm = o.optString("name")
+                        if ((targetName.isNotBlank() && nm.equals(targetName, ignoreCase = true)) ||
+                            (targetName.isBlank() && nm.equals("default", ignoreCase = true))
+                        ) {
+                            id = o.optString(".id")
+                            break
+                        }
+                        if (id == null) id = o.optString(".id")
+                    }
+                    val targetId = id?.takeIf { it.isNotBlank() }
+                        ?: throw IllegalStateException("Không tìm thấy security-profile Wi-Fi trên RouterOS")
+                    val patch = JSONObject().apply {
+                        put("wpa2-pre-shared-key", newPass)
+                        put("wpa-pre-shared-key", newPass)
+                    }.toString()
+                    requestJson("PATCH", "$cleanBase/rest/interface/wireless/security-profiles/$targetId", auth, patch, allowSelfSignedLan)
+                    "Đã đổi mật khẩu Wi-Fi (security-profile .id=$targetId) thành công trên MikroTik REST!"
+                }
+            }
+
+            else -> Result.failure(
+                IllegalArgumentException("Thao tác '${actionType.name}' không thuộc nhóm lệnh RouterOS rủi ro cao được hỗ trợ")
+            )
         }
     }
 
@@ -406,7 +521,7 @@ object MikroTikRestClient {
             readTimeout = READ_TIMEOUT_MS
             setRequestProperty("Authorization", authHeader)
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "NetSentinelOS/1.6")
+            setRequestProperty("User-Agent", "NetSentinelOS/2.6")
             if (jsonBody != null && method in setOf("POST", "PUT", "PATCH")) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")

@@ -1,7 +1,9 @@
 package com.lanwan.sentinel.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -9,6 +11,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,8 +27,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.BuildConfig
+import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.model.AiAnalysisMode
+import com.lanwan.sentinel.model.AiAppCommand
 import com.lanwan.sentinel.model.AiAuthorityLevel
+import com.lanwan.sentinel.model.AiCommandAuditEntry
 import com.lanwan.sentinel.model.AiPersona
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.AiReasoningDepth
@@ -90,6 +96,9 @@ private fun AiAnalysisChatTab(
     val liveToolEvents by vm.liveAiToolEvents.collectAsState()
     val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
     val statusNote by vm.aiStatusNote.collectAsState()
+    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsState()
+    val aiCommandAuditLogs by vm.repo.aiCommandAuditLogs.collectAsState()
+    val appCommandBusy by vm.appCommandBusy.collectAsState()
 
     val profileRouters = remember(routers, activeProfileId) {
         routers
@@ -102,13 +111,14 @@ private fun AiAnalysisChatTab(
         mutableStateOf(vm.repo.findMatchingRouterForCurrentNetwork()?.id ?: profileRouters.firstOrNull()?.id)
     }
     var confirmClearChat by remember { mutableStateOf(false) }
+    var showModelQuickPicker by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Autonomous AI Guardian Control + 6-Sensor Coverage Card
+        // 1. AI Command OS Master Console Header + 10-Sensor Coverage Card
         item {
             HyperCard {
                 Row(
@@ -118,7 +128,7 @@ private fun AiAnalysisChatTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "AI Guardian • Quan sát 24/7",
+                            "AI Command OS • Master Console",
                             color = p.textPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
@@ -150,6 +160,43 @@ private fun AiAnalysisChatTab(
                             aiAutoObserver.enabled -> HyperColors.HyperEmerald
                             else -> HyperColors.HyperIndigo
                         }
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AssistChip(
+                        onClick = {
+                            if (aiConfig.availableModels.isNotEmpty()) showModelQuickPicker = true
+                            else if (!aiConfig.isConfigured) onGoSettings()
+                            else vm.runAiModelDiagnosticsAndFallback()
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.Psychology, null, Modifier.size(15.dp)) },
+                        label = {
+                            Text(
+                                text = "Model: ${aiConfig.selectedModel.ifBlank { "Chưa chọn" }}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                    HyperTonalButton(
+                        text = "Auto-Probe Model",
+                        icon = Icons.Rounded.NetworkCheck,
+                        accentColor = HyperColors.HyperEmerald,
+                        compact = true,
+                        enabled = !aiBusy && !appCommandBusy && !fullSweepBusy,
+                        onClick = { vm.runAiModelDiagnosticsAndFallback() }
+                    )
+                    HyperBadge(
+                        text = advSettings.authorityLevel.labelVi,
+                        color = HyperColors.HyperIndigo
                     )
                 }
 
@@ -257,9 +304,12 @@ private fun AiAnalysisChatTab(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         listOf(
-                            Triple("Tổng Kiểm Toán (Full Siege)", Icons.Rounded.GppBad, "Gọi FULL_NETWORK_SIEGE, UPNP_NAT_DUMP, SNMP_ARP_HARVEST, UPSTREAM_MODEM_PROBE và KERNEL_SYS_PROBE kiểm toán toàn bộ hệ thống không chừa lỗ hổng nào (ADB 5555, RTSP Camera, SMBv1/Signing, Redis/MQTT/Docker/VNC, UPnP NAT ẩn, Modem GPON/ONT ẩn, Kernel/Root) và đưa phương án khóa cứng triệt để."),
+                            Triple("Tối ưu & Probe Model AI", Icons.Rounded.Psychology, "Gọi AI_MODEL_INSPECT, AI_MODEL_SCAN và AI_MODEL_AUTO_FALLBACK để kiểm tra sức khỏe API AI, dò độ trễ các model khả dụng, chọn model nhanh ổn định nhất và báo cáo kết quả."),
+                            Triple("Kiểm soát App & VPN", Icons.Rounded.Tune, "Gọi APP_GET_STATE kiểm tra toàn bộ trạng thái ứng dụng (VPN DPI, Watchdog 24/7, Collector, AI Observer, SLA Monitor, Profile & VPS), bật các lớp bảo vệ cần thiết và tối ưu thông số an toàn."),
+                            Triple("Mở & Dò Web Modem", Icons.Rounded.Language, "Gọi MODEM_WEB_INSPECT và APP_OPEN_MODEM_BROWSER để kiểm tra giao diện quản trị Web Modem/Router hiện tại, rà soát cấu hình Wi-Fi/DNS/bảo mật và đề xuất chỉnh sửa an toàn."),
+                            Triple("Kiểm Toán Phòng Thủ 10 Tầng", Icons.Rounded.Shield, "Gọi DEFENSIVE_POSTURE_AUDIT, UPNP_NAT_DUMP, SNMP_ARP_HARVEST, UPSTREAM_MODEM_PROBE và KERNEL_SYS_PROBE kiểm toán tư thế phòng thủ toàn hệ thống trên thiết bị thuộc sở hữu (cổng dịch vụ mở, cấu hình bảo mật, UPnP NAT, Modem GPON/ONT, Kernel/Root) và đưa phương án khóa cứng an toàn."),
                             Triple("Kiểm toán Mesh", Icons.Rounded.WifiTethering, "Gọi INSPECT_MESH và AUDIT_GATEWAY kiểm toán toàn bộ hệ thống Wi-Fi Mesh, bắt Sticky Client, trùng kênh Backhaul, 802.11r/k/v và lập kế hoạch kênh tối ưu."),
-                            Triple("Săn Smart TV & IoT", Icons.Rounded.Tv, "Kiểm tra không bỏ sót mọi Smart TV, TV Box, Camera, Loa thông minh trong LAN; gọi DEEP_HOST_AUDIT và INSPECT_DEVICE_HTTP kiểm tra ADB 5555, RTSP/ONVIF lộ và khóa lỗ hổng."),
+                            Triple("Săn Smart TV & IoT", Icons.Rounded.Tv, "Kiểm tra không bỏ sót mọi Smart TV, TV Box, Camera, Loa thông minh trong LAN; gọi HOST_SERVICE_DIAGNOSTIC và INSPECT_DEVICE_HTTP kiểm tra cấu hình dịch vụ, cổng ADB 5555, RTSP/ONVIF và đề xuất khóa cứng an toàn."),
                             Triple("Chống Lag QoS", Icons.Rounded.Speed, "Chẩn đoán sâu Bufferbloat, Path-MTU, DNS và đề xuất cấu hình QoS/SQM/Simple Queue + DNS tối ưu nhất cho game & họp video."),
                             Triple("Đặt tên sạch LAN", Icons.Rounded.DriveFileRenameOutline, "Dựa trên bằng chứng OUI, mDNS, SmartTV-API, UPnP và HTTP Banner, gọi RENAME_DEVICE đặt tên tiếng Việt gọn gàng, chuẩn xác cho mọi thiết bị chưa có tên đẹp."),
                             Triple("Khóa Zero-Trust", Icons.Rounded.Shield, "Rà soát toàn bộ máy lạ, dịch vụ Telnet/FTP/SNMP public/SMB/RDP và sinh lệnh chặn [ROUTER_CMD:...] + [RULE:...] chặt chẽ nhất.")
@@ -299,12 +349,12 @@ private fun AiAnalysisChatTab(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            "AI Live Tool-Calling (${liveToolEvents.size} công cụ đã gọi trực tiếp)",
+                            "AI Live Tool-Calling (${liveToolEvents.size} công cụ đã gọi • 38 tools)",
                             color = HyperColors.HyperIndigo,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.5.sp
                         )
-                        liveToolEvents.takeLast(6).forEach { ev ->
+                        liveToolEvents.takeLast(8).forEach { ev ->
                             val badgeCol = if (ev.success) HyperColors.HyperEmerald else HyperColors.HyperAmber
                             Text(
                                 text = "#${ev.step} [${ev.toolName}${if (ev.target.isNotBlank()) " ${ev.target}" else ""}] (${ev.durationMs}ms): ${ev.summary}",
@@ -344,6 +394,25 @@ private fun AiAnalysisChatTab(
                         Text("→ ${verdict.immediateAction}", color = HyperColors.HyperBlue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 2.dp))
                     }
                 }
+            }
+        }
+
+        // 1B. High-Risk Confirmation Gate Section (Destructive / Credential operations)
+        if (pendingHighRiskCommands.isNotEmpty()) {
+            item {
+                HighRiskGateSectionCard(
+                    commands = pendingHighRiskCommands,
+                    busy = appCommandBusy,
+                    onApprove = { cmd ->
+                        val run = { vm.approveHighRiskCommand(cmd) }
+                        if (bioLock) {
+                            onRequestBiometricGate("Xác thực duyệt thao tác HIGH_IMPACT: ${cmd.target.labelVi}", run)
+                        } else {
+                            run()
+                        }
+                    },
+                    onReject = { cmd -> vm.rejectHighRiskCommand(cmd) }
+                )
             }
         }
 
@@ -484,6 +553,33 @@ private fun AiAnalysisChatTab(
                     } else {
                         HyperRichMarkdownView(markdown = msg.content)
                     }
+                    if (msg.suggestedAppCommands.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Lệnh Điều khiển App & Model AI đề xuất (${msg.suggestedAppCommands.size}):",
+                            color = HyperColors.HyperBlue,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            msg.suggestedAppCommands.filter { it.riskLevel != CommandRiskLevel.BLOCKED }.forEach { cmd ->
+                                AiAppCommandCard(
+                                    command = cmd,
+                                    busy = appCommandBusy,
+                                    onExecute = {
+                                        val run = { vm.executeAiAppCommand(cmd) }
+                                        if (cmd.requiresExplicitConfirm && bioLock) {
+                                            onRequestBiometricGate("Xác thực chạy lệnh: ${cmd.target.labelVi}", run)
+                                        } else {
+                                            run()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+
                     if (msg.suggestedRouterActions.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         Text(
@@ -598,6 +694,54 @@ private fun AiAnalysisChatTab(
                 }
             }
         }
+
+        // 5. AI Command Audit Log & 1-Tap Undo
+        if (aiCommandAuditLogs.isNotEmpty()) {
+            item {
+                AiCommandAuditLogCard(
+                    entries = aiCommandAuditLogs.take(10),
+                    totalCount = aiCommandAuditLogs.size,
+                    onUndo = { entryId -> vm.undoAiCommandAuditEntry(entryId) }
+                )
+            }
+        }
+    }
+
+    if (showModelQuickPicker) {
+        AlertDialog(
+            onDismissRequest = { showModelQuickPicker = false },
+            title = { Text("Chọn nhanh Model AI") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(aiConfig.availableModels) { m ->
+                        val selected = m == aiConfig.selectedModel
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) HyperColors.HyperBlue.copy(alpha = 0.14f) else p.surfaceSubtle,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    vm.selectAiModelQuick(m)
+                                    showModelQuickPicker = false
+                                }
+                        ) {
+                            Text(
+                                text = m,
+                                color = if (selected) HyperColors.HyperBlue else p.textPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showModelQuickPicker = false }) { Text("Đóng") }
+            }
+        )
     }
 
     if (confirmClearChat) {
@@ -621,6 +765,237 @@ private fun AiAnalysisChatTab(
                 TextButton(onClick = { confirmClearChat = false }) { Text("Hủy") }
             }
         )
+    }
+}
+
+@Composable
+private fun HighRiskGateSectionCard(
+    commands: List<AiAppCommand>,
+    busy: Boolean,
+    onApprove: (AiAppCommand) -> Unit,
+    onReject: (AiAppCommand) -> Unit
+) {
+    val p = LocalHyperPalette.current
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color(0xFFFF6B00).copy(alpha = if (p.isDark) 0.14f else 0.08f),
+        border = BorderStroke(1.5.dp, Color(0xFFFF6B00).copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.Security, null, tint = Color(0xFFFF6B00), modifier = Modifier.size(20.dp))
+                    Text(
+                        "Cổng Xác nhận Rủi ro cao (${commands.size})",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp
+                    )
+                }
+                HyperBadge("HIGH_IMPACT", Color(0xFFFF6B00))
+            }
+
+            commands.forEach { cmd ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(p.surface)
+                        .border(1.dp, Color(0xFFFF6B00).copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                        .padding(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        HyperBadge(cmd.target.subsystem.labelVi, HyperColors.HyperIndigo)
+                        HyperBadge("HIGH_IMPACT", Color(0xFFFF6B00))
+                    }
+                    Text(cmd.target.labelVi, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(cmd.description, color = p.textSecondary, fontSize = 12.sp)
+                    if (cmd.payload.isNotBlank()) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "${cmd.action} -> ${cmd.payload}",
+                                color = Color(0xFFFCA5A5),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    }
+                    if (cmd.safetyReason.isNotBlank()) {
+                        Text("⚠ ${cmd.safetyReason}", color = HyperColors.HyperCrimson, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (cmd.rollbackHint.isNotBlank()) {
+                        Text("Rollback: ${cmd.rollbackHint}", color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperPrimaryButton(
+                            text = "Duyệt & Thực thi",
+                            icon = Icons.Rounded.CheckCircle,
+                            accentColor = Color(0xFFFF6B00),
+                            compact = true,
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onApprove(cmd) }
+                        )
+                        HyperOutlineButton(
+                            text = "Từ chối",
+                            accentColor = HyperColors.HyperCrimson,
+                            compact = true,
+                            enabled = !busy,
+                            onClick = { onReject(cmd) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiAppCommandCard(
+    command: AiAppCommand,
+    busy: Boolean,
+    onExecute: () -> Unit
+) {
+    val p = LocalHyperPalette.current
+    val riskTint = when (command.riskLevel) {
+        CommandRiskLevel.SAFE -> HyperColors.HyperEmerald
+        CommandRiskLevel.MODERATE -> HyperColors.HyperAmber
+        CommandRiskLevel.HIGH_IMPACT -> Color(0xFFFF6B00)
+        CommandRiskLevel.BLOCKED -> HyperColors.HyperCrimson
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(p.surfaceSubtle)
+            .border(1.dp, riskTint.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(11.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            HyperBadge(command.target.subsystem.labelVi, HyperColors.HyperBlue)
+            HyperBadge(command.riskLevel.labelVi, riskTint)
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            AiCommandOsEngine.toPlainVietnameseAppCommandLabel(command),
+            color = p.textPrimary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 12.5.sp
+        )
+        if (command.description.isNotBlank()) {
+            Text(command.description, color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 2.dp))
+        }
+        if (command.safetyReason.isNotBlank()) {
+            Text(command.safetyReason, color = riskTint, fontSize = 10.5.sp, modifier = Modifier.padding(top = 3.dp))
+        }
+        if (command.rollbackHint.isNotBlank()) {
+            Text(
+                "Hoàn tác: ${command.rollbackHint}",
+                color = p.textMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        HyperPrimaryButton(
+            text = if (command.requiresExplicitConfirm) "Đưa vào Cổng Xác nhận" else "Thực thi ngay",
+            icon = Icons.Rounded.PlayArrow,
+            accentColor = if (command.requiresExplicitConfirm) Color(0xFFFF6B00) else HyperColors.HyperBlue,
+            compact = true,
+            enabled = !busy && command.riskLevel != CommandRiskLevel.BLOCKED,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onExecute
+        )
+    }
+}
+
+@Composable
+private fun AiCommandAuditLogCard(
+    entries: List<AiCommandAuditEntry>,
+    totalCount: Int,
+    onUndo: (String) -> Unit
+) {
+    val p = LocalHyperPalette.current
+    HyperCard(padding = 14.dp) {
+        Text(
+            "Nhật ký AI Command OS & Hoàn tác ($totalCount)",
+            color = p.textPrimary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 14.sp
+        )
+        Spacer(Modifier.height(8.dp))
+        entries.forEach { entry ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(p.surfaceSubtle)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        HyperBadge(entry.subsystem.labelVi, HyperColors.HyperIndigo)
+                        HyperBadge(
+                            text = if (entry.autoExecuted) "TỰ ĐỘNG" else "THỦ CÔNG",
+                            color = if (entry.autoExecuted) HyperColors.HyperCyan else HyperColors.HyperBlue
+                        )
+                        HyperBadge(
+                            text = if (entry.success) "OK" else "LỖI",
+                            color = if (entry.success) HyperColors.HyperEmerald else HyperColors.HyperCrimson
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(formatTimestamp(entry.timestampMs), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                }
+                Text(
+                    "${entry.commandName}${if (entry.targetLabel.isNotBlank()) " • ${entry.targetLabel}" else ""}",
+                    color = p.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.5.sp
+                )
+                Text(entry.summary, color = p.textSecondary, fontSize = 11.5.sp)
+                if (entry.rollbackHint.isNotBlank()) {
+                    Text(
+                        "Rollback: ${entry.rollbackHint}",
+                        color = HyperColors.HyperBlue,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp
+                    )
+                }
+                if (entry.undone) {
+                    HyperBadge("ĐÃ HOÀN TÁC", p.textMuted)
+                } else if (entry.undoToken.isNotBlank()) {
+                    HyperTonalButton(
+                        text = "Hoàn tác",
+                        icon = Icons.AutoMirrored.Rounded.Undo,
+                        accentColor = HyperColors.HyperAmber,
+                        compact = true,
+                        onClick = { onUndo(entry.id) }
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -911,7 +1286,7 @@ fun AiSettingsAndVaultTab(
                     var roundsSlider by remember(advSettings.maxToolRounds) { mutableFloatStateOf(advSettings.maxToolRounds.toFloat()) }
                     val snappedRounds = roundsSlider.roundToInt().coerceIn(1, 8)
                     Text(
-                        "Số vòng gọi công cụ tối đa (21 công cụ APEX): $snappedRounds vòng",
+                        "Số vòng gọi công cụ tối đa (38 công cụ Command OS): $snappedRounds vòng",
                         color = p.textSecondary,
                         fontSize = 11.5.sp,
                         modifier = Modifier.padding(top = 4.dp)
@@ -922,16 +1297,6 @@ fun AiSettingsAndVaultTab(
                         onValueChangeFinished = { vm.updateAiAdvancedSettings(advSettings.copy(maxToolRounds = roundsSlider.roundToInt().coerceIn(1, 8))) },
                         valueRange = 1f..8f,
                         steps = 6
-                    )
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Tự động chạy Kiểm toán Thực chiến (12 giao thức • UPnP • ONT • Kernel)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text("Tự đào sâu lỗ hổng ADB/SMB/RTSP/Redis/MQTT, cổng NAT ẩn & tầng Kernel trong mỗi lần AI quét sâu.", color = p.textSecondary, fontSize = 11.sp)
-                    }
-                    Switch(
-                        checked = advSettings.enableAggressiveAudit,
-                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(enableAggressiveAudit = it)) }
                     )
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1054,23 +1419,23 @@ fun AiSettingsAndVaultTab(
 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("AI tự điền cấu hình trên Trình duyệt Web Router", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text("Tự điền/chọn ô trên trang Router/Modem khi bật Toàn quyền tối đa.", color = p.textSecondary, fontSize = 11.sp)
-                    }
-                    Switch(
-                        checked = advSettings.browserAiAutoDrive,
-                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(browserAiAutoDrive = it)) }
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
                         Text("Trình duyệt giả lập Máy tính (Desktop Mode)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         Text("Hiển thị đầy đủ trang quản trị TP-Link, VNPT, MikroTik, Hikvision.", color = p.textSecondary, fontSize = 11.sp)
                     }
                     Switch(
                         checked = advSettings.browserDesktopMode,
                         onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(browserDesktopMode = it)) }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Tự động chuyển Model AI dự phòng khi model hiện tại lỗi", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("Khi model đang chọn lỗi (404/429/5xx), tự dò sang model khỏe trong danh sách đã quét.", color = p.textSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = advSettings.autoFallbackEnabled,
+                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(autoFallbackEnabled = it)) }
                     )
                 }
                 Spacer(Modifier.height(6.dp))

@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.BuildConfig
+import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
@@ -312,6 +313,9 @@ fun ConsumerHomeScreen(
     val aiConfig by vm.repo.aiConfig.collectAsState()
     val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
+    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsState()
+    val appCommandBusy by vm.appCommandBusy.collectAsState()
+    val aiBusy by vm.aiBusy.collectAsState()
     val fullSweepBusy by vm.fullSweepBusy.collectAsState()
     val autopilotProgress by vm.autopilotProgress.collectAsState()
     val routerActionBusy by vm.routerActionBusy.collectAsState()
@@ -618,15 +622,39 @@ fun ConsumerHomeScreen(
             }
         }
 
+        // HIGH-RISK APPROVAL GATE CARD (Destructive/Credential operations ALWAYS require explicit user confirmation)
+        if (pendingHighRiskCommands.isNotEmpty()) {
+            item {
+                ConsumerHighRiskConfirmCard(
+                    commands = pendingHighRiskCommands,
+                    busy = appCommandBusy,
+                    onApprove = { cmd ->
+                        val run = { vm.approveHighRiskCommand(cmd) }
+                        if (bioLock) {
+                            onRequestBiometricGate(
+                                "Xác nhận thao tác quan trọng: ${AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)}",
+                                run
+                            )
+                        } else {
+                            run()
+                        }
+                    },
+                    onReject = { cmd -> vm.rejectHighRiskCommand(cmd) }
+                )
+            }
+        }
+
         // BLOCK 3 (When available): ULTRA-CLEAR PLAIN-VIETNAMESE AI RESULT CARD
         val report = finalReport
         if (report != null) {
             item {
+                val highRiskIds = remember(pendingHighRiskCommands) { pendingHighRiskCommands.map { it.id }.toSet() }
                 ConsumerFinalAnswerCard(
                     report = report,
                     hasMatchingRouter = hasMatchingRouter,
-                    routerActionBusy = routerActionBusy,
+                    routerActionBusy = routerActionBusy || appCommandBusy,
                     showTechDetails = showTechDetails,
+                    pendingHighRiskIds = highRiskIds,
                     onToggleTechDetails = { showTechDetails = !showTechDetails },
                     onApproveAction = { act ->
                         val run = { vm.executeAiRouterAction(act) }
@@ -639,6 +667,17 @@ fun ConsumerHomeScreen(
                     onApproveRule = { rule ->
                         vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
                         vm.postToast("Đã bật chặn ${rule.value} thành công!")
+                    },
+                    onExecuteAppCommand = { cmd ->
+                        val run = { vm.executeAiAppCommand(cmd) }
+                        if (cmd.requiresExplicitConfirm && bioLock) {
+                            onRequestBiometricGate(
+                                "Xác nhận thao tác quan trọng: ${AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)}",
+                                run
+                            )
+                        } else {
+                            run()
+                        }
                     },
                     onOpenModemBrowser = onOpenModemBrowser
                 )
@@ -669,6 +708,20 @@ fun ConsumerHomeScreen(
                         onClick = { vm.runAiAutopilotRequest("Kiểm tra toàn bộ Smart TV, Camera và cục Wi-Fi Mesh trong nhà có ổn định và an toàn không") },
                         leadingIcon = { Icon(Icons.Rounded.Tv, null, Modifier.size(15.dp)) },
                         label = { Text("Kiểm tra TV & Wi-Fi", fontSize = 12.sp) }
+                    )
+                    AssistChip(
+                        enabled = !aiBusy && !appCommandBusy,
+                        onClick = {
+                            if (!aiConfig.isConfigured) onOpenSettingsTab()
+                            else vm.runAiModelDiagnosticsAndFallback()
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.Psychology, null, Modifier.size(15.dp)) },
+                        label = { Text("Kiểm tra Model AI", fontSize = 12.sp) }
+                    )
+                    AssistChip(
+                        onClick = onOpenModemBrowser,
+                        leadingIcon = { Icon(Icons.Rounded.Language, null, Modifier.size(15.dp)) },
+                        label = { Text("Mở Modem Wi-Fi", fontSize = 12.sp) }
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -752,14 +805,114 @@ private fun CompactEverydayPill(
 }
 
 @Composable
+private fun ConsumerHighRiskConfirmCard(
+    commands: List<AiAppCommand>,
+    busy: Boolean,
+    onApprove: (AiAppCommand) -> Unit,
+    onReject: (AiAppCommand) -> Unit
+) {
+    val p = LocalHyperPalette.current
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = HyperColors.HyperAmber.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+        border = BorderStroke(1.5.dp, HyperColors.HyperAmber.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.WarningAmber, null, tint = HyperColors.HyperAmber, modifier = Modifier.size(22.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Cần bạn xác nhận trước khi thực hiện (${commands.size})",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.5.sp
+                    )
+                    Text(
+                        "AI không bao giờ tự chạy thao tác ảnh hưởng lớn nếu chưa có sự đồng ý của bạn.",
+                        color = p.textSecondary,
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+
+            commands.forEach { cmd ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(p.surface)
+                        .border(1.dp, p.border, RoundedCornerShape(16.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd),
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.5.sp
+                    )
+                    if (cmd.description.isNotBlank()) {
+                        Text(cmd.description, color = p.textSecondary, fontSize = 12.sp)
+                    }
+                    if (cmd.safetyReason.isNotBlank()) {
+                        Text(
+                            text = "⚠ Ảnh hưởng: ${cmd.safetyReason}",
+                            color = HyperColors.HyperCrimson,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (cmd.rollbackHint.isNotBlank()) {
+                        Text(
+                            text = "Cách khôi phục: ${cmd.rollbackHint}",
+                            color = HyperColors.HyperBlue,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        HyperPrimaryButton(
+                            text = "Xác nhận thực hiện",
+                            icon = Icons.Rounded.CheckCircle,
+                            accentColor = HyperColors.HyperAmber,
+                            compact = true,
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onApprove(cmd) }
+                        )
+                        HyperOutlineButton(
+                            text = "Bỏ qua",
+                            compact = true,
+                            enabled = !busy,
+                            onClick = { onReject(cmd) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ConsumerFinalAnswerCard(
     report: AiFinalUserReport,
     hasMatchingRouter: Boolean,
     routerActionBusy: Boolean,
     showTechDetails: Boolean,
+    pendingHighRiskIds: Set<String> = emptySet(),
     onToggleTechDetails: () -> Unit,
     onApproveAction: (AiRouterAction) -> Unit,
     onApproveRule: (AiSuggestedRule) -> Unit,
+    onExecuteAppCommand: (AiAppCommand) -> Unit = {},
     onOpenModemBrowser: () -> Unit
 ) {
     val p = LocalHyperPalette.current
@@ -780,6 +933,15 @@ private fun ConsumerFinalAnswerCard(
         }
         Spacer(Modifier.height(8.dp))
         Text(report.headline, color = p.textPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 16.sp, lineHeight = 22.sp)
+        if (report.modelUsedStatus.isNotBlank()) {
+            Text(
+                text = "Model AI: ${report.modelUsedStatus}",
+                color = HyperColors.HyperCyan,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 3.dp)
+            )
+        }
         if (report.plainSummary.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             Text(report.plainSummary, color = p.textSecondary, fontSize = 13.sp, lineHeight = 19.sp)
@@ -889,11 +1051,25 @@ private fun ConsumerFinalAnswerCard(
         }
 
         val executablePending = report.pendingActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED }
-        if (executablePending.isNotEmpty() || report.pendingRules.isNotEmpty()) {
+        val extraAppCmds = report.pendingAppCommands.filter {
+            it.riskLevel != CommandRiskLevel.BLOCKED && it.id !in pendingHighRiskIds
+        }
+        if (executablePending.isNotEmpty() || report.pendingRules.isNotEmpty() || extraAppCmds.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))
             Text("Bấm để xử lý ngay:", color = HyperColors.HyperIndigo, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
             Spacer(Modifier.height(6.dp))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                extraAppCmds.forEach { cmd ->
+                    HyperPrimaryButton(
+                        text = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd),
+                        icon = Icons.Rounded.AutoAwesome,
+                        accentColor = if (cmd.requiresExplicitConfirm) HyperColors.HyperAmber else HyperColors.HyperIndigo,
+                        compact = true,
+                        enabled = !routerActionBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onExecuteAppCommand(cmd) }
+                    )
+                }
                 executablePending.forEach { act ->
                     val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasMatchingRouter
                     HyperPrimaryButton(
@@ -1249,6 +1425,7 @@ fun ConsumerSettingsScreen(
     val aiBusy by vm.aiBusy.collectAsState()
     val aiStatusNote by vm.aiStatusNote.collectAsState()
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
     val autoProfileSwitch by vm.repo.autoProfileSwitchEnabled.collectAsState()
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaStatus by vm.otaStatus.collectAsState()
@@ -1361,17 +1538,63 @@ fun ConsumerSettingsScreen(
                         )
                     }
                 }
-                if (aiConfig.selectedModel.isNotBlank()) {
-                    Text(
-                        "Đang dùng AI: ${aiConfig.selectedModel}",
-                        color = HyperColors.HyperBlue,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 6.dp)
-                    )
+                if (aiConfig.selectedModel.isNotBlank() || aiConfig.isConfigured) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Model đang dùng: ${aiConfig.selectedModel.ifBlank { "Chưa chọn" }}",
+                                color = HyperColors.HyperBlue,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp
+                            )
+                            Text(
+                                "Trạng thái: ${aiConfig.lastTestStatus} • Dự phòng tự động: ${if (advSettings.autoFallbackEnabled) "BẬT" else "TẮT"}",
+                                color = p.textSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        HyperTonalButton(
+                            text = "Kiểm tra Model",
+                            icon = Icons.Rounded.NetworkCheck,
+                            compact = true,
+                            enabled = !aiBusy,
+                            onClick = { vm.runAiModelDiagnosticsAndFallback() }
+                        )
+                    }
                 }
                 if (aiStatusNote.isNotBlank()) {
                     Text(aiStatusNote, color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 4.dp))
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Tự động chuyển Model AI dự phòng khi lỗi",
+                            color = p.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            "Nếu model đang dùng bị quá tải hoặc lỗi, tự dò sang model khác đang chạy tốt.",
+                            color = p.textSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = advSettings.autoFallbackEnabled,
+                        onCheckedChange = { vm.updateAiAdvancedSettings(advSettings.copy(autoFallbackEnabled = it)) }
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(

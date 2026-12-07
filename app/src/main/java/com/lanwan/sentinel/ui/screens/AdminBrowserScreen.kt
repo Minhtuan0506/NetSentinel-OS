@@ -39,7 +39,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
-import com.lanwan.sentinel.model.AiAuthorityLevel
 import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.WebDomAction
@@ -95,6 +94,7 @@ fun AdminBrowserScreen(
     var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var runningWebBatch by remember { mutableStateOf(false) }
+    var pendingHighRiskWebDialog by remember { mutableStateOf<Pair<WebDomAction, List<WebDomAction>>?>(null) }
     val uiScope = rememberCoroutineScope()
 
     val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
@@ -140,8 +140,12 @@ fun AdminBrowserScreen(
     }
 
     fun executeWebActionInBrowser(action: WebDomAction) {
+        if (!WebViewAiBridge.isAllowlistedWebAction(action, urlInput)) {
+            vm.postToast("Thao tác DOM bị chặn bởi bộ lọc an toàn")
+            return
+        }
         val wv = webViewRef ?: return
-        val js = WebViewAiBridge.buildActionExecutionJs(action)
+        val js = WebViewAiBridge.buildActionExecutionJs(action, currentPageUrl = urlInput)
         wv.evaluateJavascript(js) { res ->
             val clean = res?.trim('"')?.replace("\\\"", "\"").orEmpty()
             vm.postToast("${action.description}: $clean")
@@ -153,13 +157,34 @@ fun AdminBrowserScreen(
         uiScope.launch {
             runningWebBatch = true
             try {
-                actions.forEachIndexed { idx, op ->
+                for (idx in actions.indices) {
+                    val op = actions[idx]
+                    if (!WebViewAiBridge.isAllowlistedWebAction(op, urlInput)) {
+                        vm.postToast("Thao tác DOM bị chặn bởi bộ lọc an toàn")
+                        continue
+                    }
+                    if (WebViewAiBridge.isHighRiskWebAction(op)) {
+                        pendingHighRiskWebDialog = op to actions.drop(idx + 1)
+                        return@launch
+                    }
                     executeWebActionInBrowser(op)
                     if (idx < actions.lastIndex) delay(180L)
                 }
             } finally {
                 runningWebBatch = false
             }
+        }
+    }
+
+    fun requestOrRunWebAction(action: WebDomAction) {
+        if (!WebViewAiBridge.isAllowlistedWebAction(action, urlInput)) {
+            vm.postToast("Thao tác DOM bị chặn bởi bộ lọc an toàn")
+            return
+        }
+        if (WebViewAiBridge.isHighRiskWebAction(action)) {
+            pendingHighRiskWebDialog = action to emptyList()
+        } else {
+            executeWebActionInBrowser(action)
         }
     }
 
@@ -172,9 +197,7 @@ fun AdminBrowserScreen(
         wv.evaluateJavascript(WebViewAiBridge.DOM_SNAPSHOT_JS) { raw ->
             val snap = WebViewAiBridge.parseDomSnapshotJson(raw.orEmpty())
             val effectiveSnap = if (snap.url.isBlank()) snap.copy(url = urlInput, title = pageTitle) else snap
-            vm.runBrowserAiAssist(effectiveSnap, goal) { autoOps ->
-                executeWebActionsSequentially(autoOps)
-            }
+            vm.runBrowserAiAssist(effectiveSnap, goal)
         }
     }
 
@@ -409,10 +432,9 @@ fun AdminBrowserScreen(
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.5.sp
                     )
-                    val autoDriveActive = advSettings.browserAiAutoDrive && advSettings.authorityLevel == AiAuthorityLevel.FULL_AUTOPILOT
                     HyperBadge(
-                        if (autoDriveActive) "Tự điền: BẬT" else "Hỏi duyệt",
-                        if (autoDriveActive) HyperColors.HyperEmerald else HyperColors.HyperAmber
+                        "Đề xuất an toàn",
+                        HyperColors.HyperAmber
                     )
                 }
 
@@ -458,13 +480,14 @@ fun AdminBrowserScreen(
                 if (webActions.isNotEmpty()) {
                     Text("Thao tác trực tiếp trên trang Web (${webActions.size}):", color = HyperColors.HyperBlue, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     webActions.forEach { act ->
+                        val isHighRisk = WebViewAiBridge.isHighRiskWebAction(act)
                         HyperTonalButton(
-                            text = "${act.type.labelVi}: ${act.description}",
-                            icon = Icons.Rounded.TouchApp,
-                            accentColor = HyperColors.HyperBlue,
+                            text = "${if (isHighRisk) "⚠ " else ""}${act.type.labelVi}: ${act.description}",
+                            icon = if (isHighRisk) Icons.Rounded.WarningAmber else Icons.Rounded.TouchApp,
+                            accentColor = if (isHighRisk) HyperColors.HyperAmber else HyperColors.HyperBlue,
                             compact = true,
                             modifier = Modifier.fillMaxWidth(),
-                            onClick = { executeWebActionInBrowser(act) }
+                            onClick = { requestOrRunWebAction(act) }
                         )
                     }
                 }
@@ -616,5 +639,83 @@ fun AdminBrowserScreen(
                 }
             }
         }
+    }
+
+    pendingHighRiskWebDialog?.let { (riskAct, remainingBatch) ->
+        AlertDialog(
+            onDismissRequest = {
+                pendingHighRiskWebDialog = null
+                vm.postToast("Đã hủy thao tác Web rủi ro cao: ${riskAct.description}")
+            },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = HyperColors.HyperAmber)
+                    Text("Xác nhận thao tác Web rủi ro cao", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "${riskAct.type.labelVi}: ${riskAct.description}",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.5.sp
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = p.surfaceSubtle,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Phần tử đích: ${riskAct.selectorOrTarget}" +
+                                if (riskAct.value.isNotBlank() && riskAct.type.name != "FILL") "\nGiá trị: ${riskAct.value}" else "",
+                            color = p.textSecondary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(8.dp)
+                        )
+                    }
+                    Text(
+                        text = "⚠ Cảnh báo hoàn tác: Thao tác này có thể thay đổi mật khẩu Wi-Fi/Admin hoặc khởi động lại/khôi phục gốc Modem/Router, làm ngắt kết nối mạng tạm thời. Hãy đảm bảo bạn nhớ mật khẩu mới hoặc đã sao lưu cấu hình.",
+                        color = HyperColors.HyperCrimson,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    if (remainingBatch.isNotEmpty()) {
+                        Text(
+                            text = "Còn ${remainingBatch.size} bước phía sau sẽ chạy tiếp sau khi bạn xác nhận.",
+                            color = HyperColors.HyperBlue,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xác nhận thực hiện",
+                    icon = Icons.Rounded.CheckCircle,
+                    accentColor = HyperColors.HyperAmber,
+                    compact = true,
+                    onClick = {
+                        pendingHighRiskWebDialog = null
+                        executeWebActionInBrowser(riskAct)
+                        if (remainingBatch.isNotEmpty()) {
+                            executeWebActionsSequentially(remainingBatch)
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingHighRiskWebDialog = null
+                        vm.postToast("Đã hủy thao tác Web rủi ro cao: ${riskAct.description}")
+                    }
+                ) {
+                    Text("Bỏ qua / Hủy")
+                }
+            }
+        )
     }
 }

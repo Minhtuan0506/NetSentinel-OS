@@ -69,7 +69,9 @@ object AiUserReportParser {
         forensics: DeepForensicsReport? = null,
         verifiedAfterFixItems: List<String> = emptyList(),
         overallScore: Int = 100,
-        aiToolHistory: List<AiToolExecutionRecord> = emptyList()
+        aiToolHistory: List<AiToolExecutionRecord> = emptyList(),
+        pendingAppCommands: List<AiAppCommand> = emptyList(),
+        modelUsedStatus: String = ""
     ): AiFinalUserReport {
         val statusTag = Regex("""\[STATUS:(AN_TOAN|CAN_CHU_Y|NGUY_HIEM)\]""", RegexOption.IGNORE_CASE)
             .find(aiText)?.groupValues?.get(1)?.uppercase()
@@ -185,7 +187,9 @@ object AiUserReportParser {
             verifiedAfterFixItems = verifiedAfterFixItems,
             aiToolHistory = aiToolHistory,
             rootCauseConfidencePct = confidence,
-            overallScore = overallScore.coerceIn(0, 100)
+            overallScore = overallScore.coerceIn(0, 100),
+            pendingAppCommands = pendingAppCommands,
+            modelUsedStatus = modelUsedStatus
         )
     }
 
@@ -475,7 +479,7 @@ object AiUserReportParser {
     }
 
     fun stripAllControlTags(text: String): String = text
-        .replace(Regex("""\[(?:STATUS|CONFIDENCE|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\[(?:STATUS|CONFIDENCE|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|APP_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\[READY_FOR_SYNTHESIS\]""", RegexOption.IGNORE_CASE), "")
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
@@ -493,7 +497,15 @@ object AiUserReportParser {
                 val confirm = nonBlocked.filter { it !in auto }
                 auto to confirm
             }
-            AiAuthorityLevel.FULL_AUTOPILOT -> nonBlocked to emptyList()
+            AiAuthorityLevel.FULL_AUTOPILOT -> {
+                val auto = nonBlocked.filter {
+                    it.riskLevel != CommandRiskLevel.HIGH_IMPACT &&
+                        it.target != RouterCommandTarget.SSH_CLI &&
+                        it.target != RouterCommandTarget.MIKROTIK_REST
+                }
+                val confirm = nonBlocked.filter { it !in auto }
+                auto to confirm
+            }
         }
     }
 

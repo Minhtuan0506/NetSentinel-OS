@@ -435,7 +435,7 @@ data class AiAdvancedSettings(
     val persona: AiPersona = AiPersona.AUTOPILOT_COMMANDER,
     val enableLiveToolCalling: Boolean = true,
     val maxToolRounds: Int = 5,
-    val enableAggressiveAudit: Boolean = true,
+    val enableAggressiveAudit: Boolean = false,
     val autoRenameDiscoveredDevices: Boolean = false,
     val temperature: Float = 0.15f,
     val maxTokens: Int = 4096,
@@ -443,8 +443,9 @@ data class AiAdvancedSettings(
     val customSystemPrompt: String = "",
     val browserDesktopMode: Boolean = true,
     val browserAllowSelfSignedLan: Boolean = true,
-    val browserAiAutoDrive: Boolean = true,
-    val autoBackupBeforeRouterWrite: Boolean = true
+    val browserAiAutoDrive: Boolean = false,
+    val autoBackupBeforeRouterWrite: Boolean = true,
+    val autoFallbackEnabled: Boolean = true
 )
 
 @Serializable
@@ -493,7 +494,10 @@ data class AiRouterAction(
     val description: String,
     val rollbackHint: String = "",
     val riskLevel: CommandRiskLevel = CommandRiskLevel.MODERATE,
-    val safetyReason: String = ""
+    val safetyReason: String = "",
+    val sessionId: String = "",
+    val profileId: String = "",
+    val profileEpoch: Long = 0L
 )
 
 @Serializable
@@ -516,7 +520,8 @@ data class AiMessage(
     val modelUsed: String = "",
     val content: String,
     val suggestedRules: List<AiSuggestedRule> = emptyList(),
-    val suggestedRouterActions: List<AiRouterAction> = emptyList()
+    val suggestedRouterActions: List<AiRouterAction> = emptyList(),
+    val suggestedAppCommands: List<AiAppCommand> = emptyList()
 )
 
 // ==================== WI-FI RF & CHANNEL OVERLAP ====================
@@ -743,7 +748,9 @@ data class AiFinalUserReport(
     val verifiedAfterFixItems: List<String> = emptyList(),
     val aiToolHistory: List<AiToolExecutionRecord> = emptyList(),
     val rootCauseConfidencePct: Int = 0,
-    val overallScore: Int = 100
+    val overallScore: Int = 100,
+    val pendingAppCommands: List<AiAppCommand> = emptyList(),
+    val modelUsedStatus: String = ""
 )
 
 @Serializable
@@ -755,7 +762,8 @@ data class AiExecutiveVerdict(
     val immediateAction: String = "",
     val modelUsed: String = "",
     val suggestedRules: List<AiSuggestedRule> = emptyList(),
-    val suggestedRouterActions: List<AiRouterAction> = emptyList()
+    val suggestedRouterActions: List<AiRouterAction> = emptyList(),
+    val suggestedAppCommands: List<AiAppCommand> = emptyList()
 )
 
 data class SensorCoverageItem(
@@ -1080,7 +1088,9 @@ data class NetworkProfile(
     val configBackups: List<ConfigBackupRecord> = emptyList(),
     val customBookmarks: List<String> = emptyList(),
     val localFirewallRules: List<FirewallRule> = emptyList(),
-    val customSlaTargets: List<PingTargetStats> = emptyList()
+    val customSlaTargets: List<PingTargetStats> = emptyList(),
+    val aiCommandAuditLogs: List<AiCommandAuditEntry> = emptyList(),
+    val pendingHighRiskCommands: List<AiAppCommand> = emptyList()
 )
 
 data class NetworkSwitchNotice(
@@ -1094,4 +1104,119 @@ data class NetworkSwitchNotice(
     val profileName: String = "",
     val isManualSwitch: Boolean = false,
     val disambiguatedByWanIp: Boolean = false
+)
+
+// ==================== AI COMMAND OS MODELS (v2.6.0) ====================
+
+@Serializable
+enum class AiCommandSubsystem(val labelVi: String) {
+    AI_MODEL("AI Model & Provider"),
+    APP_CONTROL("Điều khiển Ứng dụng"),
+    PROFILE_SITE("Hồ sơ & Site Công ty"),
+    SECURITY_VPN("VPN, Firewall & Bảo mật"),
+    NETWORK_AUDIT("Kiểm toán & Sửa lỗi Mạng"),
+    MODEM_ROUTER("Modem Web & Router CLI/API")
+}
+
+@Serializable
+enum class AiAppCommandTarget(val labelVi: String, val subsystem: AiCommandSubsystem) {
+    // AI Model Management
+    AI_MODEL_SCAN("Quét danh sách Model AI", AiCommandSubsystem.AI_MODEL),
+    AI_MODEL_SELECT("Chuyển Model AI", AiCommandSubsystem.AI_MODEL),
+    AI_MODEL_TEST("Kiểm tra kết nối AI API", AiCommandSubsystem.AI_MODEL),
+    AI_MODEL_CONFIGURE("Cài đặt thông số/Provider AI", AiCommandSubsystem.AI_MODEL),
+    AI_MODEL_AUTO_FALLBACK("Tự động dò & dự phòng Model AI", AiCommandSubsystem.AI_MODEL),
+
+    // App Modules & Settings Control
+    APP_SET_EXPERIENCE_MODE("Chuyển chế độ Phổ thông / Kỹ sư IT", AiCommandSubsystem.APP_CONTROL),
+    APP_NAVIGATE("Điều hướng màn hình ứng dụng", AiCommandSubsystem.APP_CONTROL),
+    APP_OPEN_MODEM_BROWSER("Mở Trình duyệt Quản trị Modem/Router", AiCommandSubsystem.MODEM_ROUTER),
+    APP_VPN_CONTROL("Điều khiển DPI Firewall VPN", AiCommandSubsystem.SECURITY_VPN),
+    APP_WATCHDOG_CONTROL("Bật/Tắt Watchdog 24/7", AiCommandSubsystem.APP_CONTROL),
+    APP_COLLECTOR_CONTROL("Bật/Tắt Syslog/NetFlow Collector", AiCommandSubsystem.APP_CONTROL),
+    APP_AI_OBSERVER_CONTROL("Bật/Tắt AI Tự động quan sát nền", AiCommandSubsystem.APP_CONTROL),
+    APP_SLA_MONITOR_CONTROL("Điều khiển SLA Ping Monitor", AiCommandSubsystem.APP_CONTROL),
+    APP_THEME_CONTROL("Đổi giao diện Sáng / Tối", AiCommandSubsystem.APP_CONTROL),
+    APP_AUTO_PROFILE_SWITCH("Bật/Tắt Tự động chuyển Profile mạng", AiCommandSubsystem.PROFILE_SITE),
+    APP_DLP_THRESHOLD("Cài đặt ngưỡng cảnh báo DLP (MB)", AiCommandSubsystem.SECURITY_VPN),
+    APP_FIREWALL_RULE("Thêm/Bật/Tắt luật DPI Firewall", AiCommandSubsystem.SECURITY_VPN),
+    APP_SLA_TARGET("Thêm/Xóa mục tiêu đo SLA", AiCommandSubsystem.APP_CONTROL),
+    APP_VPS_SYNC("Đồng bộ / Kiểm tra VPS SOC & OTA", AiCommandSubsystem.APP_CONTROL),
+
+    // Network Profile & Company Site Control
+    PROFILE_SWITCH("Chuyển Network Profile", AiCommandSubsystem.PROFILE_SITE),
+    PROFILE_CREATE("Tạo Network Profile mới", AiCommandSubsystem.PROFILE_SITE),
+    PROFILE_RENAME("Đổi tên Network Profile", AiCommandSubsystem.PROFILE_SITE),
+    SITE_MANAGE("Tạo / Chọn Company Site", AiCommandSubsystem.PROFILE_SITE),
+
+    // High-Risk / Destructive Operations (ALWAYS Confirmation-Gated)
+    ROUTER_REBOOT("Khởi động lại Router / Modem", AiCommandSubsystem.MODEM_ROUTER),
+    ROUTER_FACTORY_RESET("Khôi phục cài đặt gốc Router", AiCommandSubsystem.MODEM_ROUTER),
+    ROUTER_WIFI_PASSWORD_CHANGE("Đổi mật khẩu Wi-Fi / Admin Router", AiCommandSubsystem.MODEM_ROUTER),
+    PROFILE_DELETE("Xóa Network Profile", AiCommandSubsystem.PROFILE_SITE),
+    PROFILE_RESET_DATA("Xóa sạch dữ liệu mạng của Profile", AiCommandSubsystem.PROFILE_SITE),
+    WIPE_CREDENTIALS("Xóa sạch API Key & mật khẩu Keystore", AiCommandSubsystem.SECURITY_VPN),
+    DISABLE_SECURITY_SHIELD("Tắt FLAG_SECURE hoặc Khóa sinh trắc học", AiCommandSubsystem.SECURITY_VPN)
+}
+
+@Serializable
+data class AiAppCommand(
+    val id: String = "",
+    val target: AiAppCommandTarget,
+    val action: String,
+    val payload: String,
+    val description: String,
+    val rollbackHint: String = "",
+    val undoPayload: String = "",
+    val riskLevel: CommandRiskLevel = CommandRiskLevel.SAFE,
+    val requiresExplicitConfirm: Boolean = false,
+    val safetyReason: String = "",
+    val sessionId: String = "",
+    val profileId: String = "",
+    val profileEpoch: Long = 0L,
+    val targetRouterId: String = ""
+)
+
+@Serializable
+data class AiCommandAuditEntry(
+    val id: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val profileId: String = "",
+    val subsystem: AiCommandSubsystem,
+    val commandName: String,
+    val targetLabel: String,
+    val summary: String,
+    val success: Boolean,
+    val riskLevel: CommandRiskLevel = CommandRiskLevel.SAFE,
+    val autoExecuted: Boolean = false,
+    val requiresConfirm: Boolean = false,
+    val rollbackHint: String = "",
+    val undoToken: String = "",
+    val undone: Boolean = false,
+    val durationMs: Long = 0L
+)
+
+data class AiUiEvent(
+    val tabName: String = "",
+    val subTab: Int? = null,
+    val browserUrl: String? = null,
+    val experienceMode: AppExperienceMode? = null,
+    val requestVpnConsent: Boolean = false,
+    val desiredVpnMode: VpnInspectionMode? = null,
+    val nonce: Long = System.nanoTime()
+)
+
+data class AiModelProbeCandidate(
+    val modelId: String,
+    val ok: Boolean,
+    val latencyMs: Long,
+    val error: String = ""
+)
+
+data class AiModelFallbackResult(
+    val success: Boolean,
+    val selectedModel: String = "",
+    val testedCandidates: List<AiModelProbeCandidate> = emptyList(),
+    val latencyMs: Long = 0L,
+    val error: String = ""
 )

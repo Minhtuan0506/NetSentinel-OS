@@ -53,14 +53,21 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["serverVersion"], "2.5.2")
+        self.assertEqual(body["serverVersion"], "2.6.0")
+        self.assertEqual(body["latestVersion"], "2.6.0-ai-command-os")
+        self.assertEqual(body["latestVersionCode"], 21)
         self.assertFalse(body["apkAvailable"])
 
         m = self.client.get("/api/v1/sentinel/update.json")
         self.assertEqual(m.status_code, 200)
         mj = m.json()
-        self.assertEqual(mj["versionCode"], 20)
+        self.assertEqual(mj["versionCode"], 21)
+        self.assertEqual(mj["versionName"], "2.6.0-ai-command-os")
         self.assertEqual(mj["apkUrl"], "https://soc.example.test/downloads/NetSentinelOS.apk")
+        self.assertTrue(isinstance(mj.get("releaseNotes"), str) and mj["releaseNotes"].strip())
+        self.assertTrue(isinstance(mj.get("changelog"), str) and mj["changelog"].strip())
+        self.assertEqual(mj["releaseNotes"], mj["changelog"])
+        self.assertIn("v2.6.0 AI Command OS", mj["releaseNotes"])
 
     def test_02_apk_sha256_cache_and_invalidation(self):
         apk_path = self.data_dir / "NetSentinelOS.apk"
@@ -242,6 +249,11 @@ class VpsSocServerTestSuite(unittest.TestCase):
         r_get = self.client.get("/downloads/NetSentinelOS.apk")
         self.assertEqual(r_get.status_code, 200)
         self.assertEqual(r_get.content, apk_bytes)
+
+        # Both releaseNotes & changelog stay synchronized when only one is supplied
+        mj = self.client.get("/api/v1/sentinel/update.json").json()
+        self.assertEqual(mj["releaseNotes"], "Safe notes <img src=x onerror=alert(2)>")
+        self.assertEqual(mj["changelog"], mj["releaseNotes"])
 
         # Dashboard HTML must escape <script> and <img> while exposing v2.3.0 UI controls
         r_html = self.client.get("/")

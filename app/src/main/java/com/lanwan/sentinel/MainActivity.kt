@@ -39,6 +39,7 @@ import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lanwan.sentinel.model.AppExperienceMode
+import com.lanwan.sentinel.model.VpnInspectionMode
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.HyperCapsuleBottomBar
 import com.lanwan.sentinel.ui.components.HyperIslandHeader
@@ -153,6 +154,7 @@ private fun NetSentinelRoot(
     var settingsSubTab by remember { mutableIntStateOf(0) }
     var selectedDeviceIp by remember { mutableStateOf<String?>(null) }
     var pendingInstallApk by remember { mutableStateOf<File?>(null) }
+    var pendingVpnConsentMode by remember { mutableStateOf<VpnInspectionMode?>(null) }
 
     LaunchedEffect(activeProfileId) {
         selectedDeviceIp = null
@@ -188,7 +190,12 @@ private fun NetSentinelRoot(
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { res ->
+        val desiredMode = pendingVpnConsentMode
+        pendingVpnConsentMode = null
         if (res.resultCode == Activity.RESULT_OK) {
+            if (desiredMode != null) {
+                vm.setVpnModeAndNotify(desiredMode)
+            }
             vm.startVpnService()
             vm.postToast("Đã kích hoạt DPI Firewall Shield!")
         } else {
@@ -220,6 +227,84 @@ private fun NetSentinelRoot(
         if (currentMsg != null) {
             snackbarHostState.showSnackbar(currentMsg)
             vm.consumeToast()
+        }
+    }
+
+    LaunchedEffect(vm) {
+        vm.uiEvents.collect { ev ->
+            if (ev.requestVpnConsent) {
+                val prep = VpnService.prepare(ctx)
+                if (prep != null) {
+                    pendingVpnConsentMode = ev.desiredVpnMode
+                    vpnPermissionLauncher.launch(prep)
+                } else {
+                    ev.desiredVpnMode?.let { vm.setVpnModeAndNotify(it) }
+                    vm.startVpnService()
+                }
+            }
+
+            if (ev.experienceMode != null) {
+                vm.setAppExperienceMode(ev.experienceMode)
+                if (ev.experienceMode == AppExperienceMode.SIMPLE && ev.tabName.isBlank() && ev.browserUrl.isNullOrBlank()) {
+                    showConsumerBrowser = false
+                }
+            }
+
+            val effectiveMode = ev.experienceMode ?: vm.repo.appMode.value
+
+            if (!ev.browserUrl.isNullOrBlank()) {
+                vm.openInAdminBrowser(ev.browserUrl)
+                selectedDeviceIp = null
+                if (effectiveMode == AppExperienceMode.SIMPLE) {
+                    showConsumerBrowser = true
+                } else {
+                    currentTab = MainNavTab.BROWSER
+                }
+            }
+
+            if (ev.tabName.isNotBlank()) {
+                selectedDeviceIp = null
+                if (effectiveMode == AppExperienceMode.SIMPLE) {
+                    when (ev.tabName.uppercase()) {
+                        "HOME" -> {
+                            showConsumerBrowser = false
+                            consumerTab = ConsumerNavTab.HOME
+                        }
+                        "DEVICES" -> {
+                            showConsumerBrowser = false
+                            consumerTab = ConsumerNavTab.DEVICES
+                        }
+                        "SETTINGS" -> {
+                            showConsumerBrowser = false
+                            consumerTab = ConsumerNavTab.SETTINGS
+                        }
+                        "MODEM_BROWSER", "BROWSER" -> {
+                            showConsumerBrowser = true
+                        }
+                    }
+                } else {
+                    when (ev.tabName.uppercase()) {
+                        "AI_SOC", "HOME" -> {
+                            currentTab = MainNavTab.AI_SOC
+                            ev.subTab?.let { aiModeTab = it.coerceIn(0, 1) }
+                        }
+                        "BROWSER", "MODEM_BROWSER" -> {
+                            currentTab = MainNavTab.BROWSER
+                        }
+                        "DEVICES" -> {
+                            currentTab = MainNavTab.DEVICES
+                        }
+                        "DASHBOARD" -> {
+                            currentTab = MainNavTab.DASHBOARD
+                            ev.subTab?.let { monitorSubTab = it.coerceIn(0, 1) }
+                        }
+                        "WAN_TOOLS", "SETTINGS" -> {
+                            currentTab = MainNavTab.WAN_TOOLS
+                            ev.subTab?.let { settingsSubTab = it.coerceIn(0, 2) }
+                        }
+                    }
+                }
+            }
         }
     }
 

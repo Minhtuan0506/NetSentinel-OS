@@ -29,6 +29,80 @@ object RouterAutomationEngine {
         Regex("""\berase\s+startup-config\b""", RegexOption.IGNORE_CASE)
     )
 
+    private val SSH_HARD_FORBIDDEN_CHARS_REGEX = Regex("""[;|`><\r\n\u0000]|\|\||\$\(""")
+    private val FORBIDDEN_SSH_BINARIES_REGEX = Regex(
+        """(?i)(?:^|[\s/;|&`$(])(?:rm|mkfs(?:\.[a-z0-9_]+)?|dd|curl|wget|nc|netcat|sh|bash|ash|dash|python[0-9.]*|perl|chmod|chown)(?=$|[\s;|&`$(])"""
+    )
+    private val READ_ONLY_FORBIDDEN_REGEX = Regex("""[;|&`><\r\n\u0000]|\$\(""")
+    private val READ_ONLY_MUTATING_VERB_REGEX = Regex(
+        """(?i)(?:^|\s)(?:set|add|remove|delete|del|disable|enable|reset|reboot|shutdown|poweroff|commit|rm|mv|cp|chmod|chown|kill|pkill|passwd|write|erase|reload|configure|edit|iptables\s+-[ADIFRN]|nft\s+(?:add|delete|flush))(?:\s|$|=)"""
+    )
+    private val READ_ONLY_ALLOWLIST_PATTERNS = listOf(
+        Regex("""^cat\s+/(?:etc/openwrt_release|tmp/dhcp\.leases|proc/net/[a-zA-Z0-9_.-]+|proc/uptime|proc/meminfo)$""", RegexOption.IGNORE_CASE),
+        Regex("""^/(?:ip\s+(?:arp|route|address|dns|dhcp-server\s+lease|firewall\s+(?:filter|nat|address-list)|service|neighbor)|interface(?:\s+(?:wireless|wifi))?(?:\s+registration-table)?|system\s+resource|log)\s+print(?:\s+(?:where|detail|count-only)\b[^;|&`$<>\r\n]*)?$""", RegexOption.IGNORE_CASE),
+        Regex("""^/export\s+hide-sensitive$""", RegexOption.IGNORE_CASE),
+        Regex("""^show\s+(?:ip\s+(?:route|arp|interface\s+brief)|interfaces|version|arp|mac\s+address-table|lldp\s+neighbors)$""", RegexOption.IGNORE_CASE),
+        Regex("""^uci\s+show(?:\s+(?:network|wireless|firewall|dhcp|system))?$""", RegexOption.IGNORE_CASE),
+        Regex("""^ip\s+(?:addr|route|neigh|link|rule)(?:\s+show)?$""", RegexOption.IGNORE_CASE),
+        Regex("""^iwinfo(?:\s+[a-zA-Z0-9._-]+(?:\s+(?:info|assoclist|scan))?)?$""", RegexOption.IGNORE_CASE),
+        Regex("""^iw\s+dev(?:\s+[a-zA-Z0-9._-]+\s+(?:link|station\s+dump))?$""", RegexOption.IGNORE_CASE),
+        Regex("""^(?:ss|netstat)\s+-[a-zA-Z0-9]+$""", RegexOption.IGNORE_CASE),
+        Regex("""^(?:uname(?:\s+-[a-zA-Z]+)?|uptime|free(?:\s+-[a-zA-Z]+)?|df(?:\s+-[a-zA-Z]+)?)$""", RegexOption.IGNORE_CASE),
+        Regex("""^iptables\s+-(?:L|S)(?:\s+[a-zA-Z0-9_-]+)?(?:\s+-n(?:\s+-v)?)?$""", RegexOption.IGNORE_CASE),
+        Regex("""^nft\s+list\s+(?:ruleset|tables)$""", RegexOption.IGNORE_CASE),
+        Regex("""^(?:logread(?:\s+-l\s+\d+)?|dmesg(?:\s+-T)?)$""", RegexOption.IGNORE_CASE)
+    )
+    private val OPENWRT_UCI_ALLOWLIST_REGEX = Regex(
+        """^uci set (firewall|wireless|network|dhcp)\.[A-Za-z0-9_.@\[\]-]+=[^;&|`$><\r\n]+(?:\s*&&\s*uci commit(?:\s+(firewall|wireless|network|dhcp))?(?:\s*&&\s*(?:wifi reload|/etc/init\.d/firewall reload))?)?$"""
+    )
+    private val MIKROTIK_CLI_ALLOWLIST_REGEX = Regex(
+        """^/(?:ip\s+(?:firewall\s+(?:address-list|filter|nat)|service|dns|dhcp-server\s+lease)|queue\s+simple|interface\s+(?:wireless|wifi))\s+(?:add|remove|set|enable|disable|print)(?:\s+[^;|&`$<>\r\n]+)?$"""
+    )
+
+    private val SAFE_REST_PATH_REGEX = Regex("^/rest/[a-zA-Z0-9/_.*-]+$")
+    private val ALLOWED_MIKROTIK_REST_WRITE_PREFIXES = listOf(
+        "/rest/ip/firewall/address-list",
+        "/rest/ip/firewall/filter",
+        "/rest/ip/firewall/nat",
+        "/rest/ip/dns/set",
+        "/rest/ip/service",
+        "/rest/queue/simple",
+        "/rest/ip/dhcp-server/lease",
+        "/rest/interface/wireless",
+        "/rest/interface/wifi"
+    )
+
+    fun isSafeReadOnlyDiagnosticCommand(rawCmd: String): Boolean {
+        val cmd = rawCmd.trim()
+        if (cmd.isEmpty() || cmd.length > 200) return false
+        if (READ_ONLY_FORBIDDEN_REGEX.containsMatchIn(cmd)) return false
+        if (READ_ONLY_MUTATING_VERB_REGEX.containsMatchIn(cmd)) return false
+        return READ_ONLY_ALLOWLIST_PATTERNS.any { it.matches(cmd) }
+    }
+
+    fun isAllowlistedSshAdminCommand(rawCmd: String): Boolean {
+        val cmd = rawCmd.trim()
+        if (cmd.isEmpty() || cmd.length > 512) return false
+        if (SSH_HARD_FORBIDDEN_CHARS_REGEX.containsMatchIn(cmd)) return false
+        if (destructivePatterns.any { it.containsMatchIn(cmd) }) return false
+        if (FORBIDDEN_SSH_BINARIES_REGEX.containsMatchIn(cmd)) return false
+        return isSafeReadOnlyDiagnosticCommand(cmd) ||
+            OPENWRT_UCI_ALLOWLIST_REGEX.matches(cmd) ||
+            MIKROTIK_CLI_ALLOWLIST_REGEX.matches(cmd)
+    }
+
+    fun isAllowlistedMikroTikRestWrite(restPath: String): Boolean {
+        val trimmed = restPath.trim()
+        if (trimmed.isEmpty() || trimmed.contains("..") || trimmed.contains('%')) return false
+        val rawPath = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+        val cleanPath = rawPath.replace(Regex("/+"), "/")
+        if (!SAFE_REST_PATH_REGEX.matches(cleanPath)) return false
+        val lowerPath = cleanPath.lowercase()
+        return ALLOWED_MIKROTIK_REST_WRITE_PREFIXES.any { prefix ->
+            lowerPath == prefix || lowerPath.startsWith("$prefix/")
+        }
+    }
+
     /**
      * Parses AI directives of the form:
      *   [ROUTER_CMD:MIKROTIK_DISABLE_SERVICE|DISABLE|telnet|Tắt Telnet cổng 23|/ip service set telnet disabled=no]
@@ -121,10 +195,21 @@ object RouterAutomationEngine {
                 CommandRiskLevel.MODERATE to "Mở NAT Port Forward từ WAN vào LAN — kiểm tra kỹ bảo mật đích."
             RouterCommandTarget.MIKROTIK_WIFI_CONFIG ->
                 CommandRiskLevel.MODERATE to "Thay đổi cấu hình kênh/SSID Wi-Fi trên Router (có thể ngắt Wi-Fi 2–5 giây)."
-            RouterCommandTarget.MIKROTIK_REST ->
-                CommandRiskLevel.HIGH_IMPACT to "Gọi trực tiếp RouterOS REST API ($action) — kiểm tra kỹ payload & rollback."
-            RouterCommandTarget.SSH_CLI ->
-                CommandRiskLevel.HIGH_IMPACT to "Thực thi lệnh CLI qua SSH — hệ thống sẽ sao lưu cấu hình trước khi chạy."
+            RouterCommandTarget.MIKROTIK_REST -> {
+                val pathPart = payload.substringBefore("::").trim()
+                if (!isAllowlistedMikroTikRestWrite(pathPart)) {
+                    CommandRiskLevel.BLOCKED to "Chặn tự động: đường dẫn REST API '$pathPart' không nằm trong danh sách quản trị phòng thủ được phép!"
+                } else {
+                    CommandRiskLevel.HIGH_IMPACT to "Gọi trực tiếp RouterOS REST API ($action) — kiểm tra kỹ payload & rollback."
+                }
+            }
+            RouterCommandTarget.SSH_CLI -> {
+                if (!isAllowlistedSshAdminCommand(payload)) {
+                    CommandRiskLevel.BLOCKED to "Chặn tự động: lệnh SSH không nằm trong danh sách quản trị phòng thủ được phép!"
+                } else {
+                    CommandRiskLevel.HIGH_IMPACT to "Thực thi lệnh CLI qua SSH — hệ thống sẽ sao lưu cấu hình trước khi chạy."
+                }
+            }
         }
     }
 
@@ -539,6 +624,9 @@ object RouterAutomationEngine {
                     return Result.failure(IllegalStateException("Hãy chọn Router kiểu 'MikroTik REST HTTPS' để chạy lệnh REST API"))
                 }
                 val pathPart = cmd.payload.substringBefore("::").trim()
+                if (!isAllowlistedMikroTikRestWrite(pathPart)) {
+                    return Result.failure(SecurityException("Chặn bảo vệ: đường dẫn RouterOS REST '$pathPart' không nằm trong danh sách quản trị được phép!"))
+                }
                 val jsonPart = cmd.payload.substringAfter("::", "").trim().ifBlank { null }
                 MikroTikRestClient.executeRestWrite(
                     baseUrl = router.urlOrHost,
@@ -552,6 +640,9 @@ object RouterAutomationEngine {
             }
 
             RouterCommandTarget.SSH_CLI -> {
+                if (!isAllowlistedSshAdminCommand(cmd.payload)) {
+                    return Result.failure(SecurityException("Chặn bảo vệ: lệnh SSH không nằm trong danh sách quản trị phòng thủ được phép!"))
+                }
                 val sshPort = if (router.connectorType == RouterConnectorType.SSH_CLI || router.connectorType == RouterConnectorType.OPENWRT_SSH) {
                     router.port
                 } else 22

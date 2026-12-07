@@ -235,10 +235,27 @@ class BackgroundWatchdogService : Service() {
                                     corr.findings.isNotEmpty() -> AlertSeverity.WARNING
                                     else -> AlertSeverity.INFO
                                 }
-                                val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(
+                                val rawVerdict = AiAutoSentinelEngine.parseExecutiveVerdict(
                                     aiText = aiRes.content,
                                     modelUsed = aiRes.modelUsed,
                                     fallbackSeverity = fallbackSev
+                                )
+                                val activeProfId = repo.activeProfileId.value
+                                val verdict = rawVerdict.copy(
+                                    suggestedRouterActions = rawVerdict.suggestedRouterActions.map { act ->
+                                        act.copy(
+                                            sessionId = repo.sessionId,
+                                            profileId = activeProfId,
+                                            profileEpoch = epoch
+                                        )
+                                    },
+                                    suggestedAppCommands = rawVerdict.suggestedAppCommands.map { cmd ->
+                                        cmd.copy(
+                                            sessionId = repo.sessionId,
+                                            profileId = activeProfId,
+                                            profileEpoch = epoch
+                                        )
+                                    }
                                 )
                                 repo.updateAiExecutiveVerdict(verdict, expectedEpoch = epoch)
                                 // Merge onto latest config so we never overwrite user edits made during LLM call
@@ -256,6 +273,7 @@ class BackgroundWatchdogService : Service() {
                                     modelUsed = aiRes.modelUsed,
                                     suggestedRules = verdict.suggestedRules,
                                     suggestedRouterActions = verdict.suggestedRouterActions,
+                                    suggestedAppCommands = verdict.suggestedAppCommands,
                                     expectedEpoch = epoch
                                 )
                                 if (latestObserverCfg.notifyOnHighRisk &&

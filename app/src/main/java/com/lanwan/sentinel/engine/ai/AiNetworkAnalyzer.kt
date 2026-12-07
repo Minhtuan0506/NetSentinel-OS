@@ -39,6 +39,7 @@ object AiNetworkAnalyzer {
         val suggestedRules: List<AiSuggestedRule> = emptyList(),
         val suggestedRouterActions: List<AiRouterAction> = emptyList(),
         val suggestedWebActions: List<WebDomAction> = emptyList(),
+        val suggestedAppCommands: List<AiAppCommand> = emptyList(),
         val error: String? = null,
         val deepDossier: String = "",
         val toolHistory: List<AiToolExecutionRecord> = emptyList()
@@ -92,7 +93,7 @@ object AiNetworkAnalyzer {
                 readTimeout = 20_000
                 setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
+                setRequestProperty("User-Agent", "NetSentinelOS/2.6")
             }
             try {
                 val code = conn.responseCode
@@ -151,7 +152,7 @@ object AiNetworkAnalyzer {
             model = chosenModel,
             systemPrompt = "You are a network diagnostics verifier. Reply in 1 short Vietnamese sentence confirming ready.",
             history = emptyList(),
-            userPrompt = "Ping kiểm tra kết nối NetSentinel OS v2.5."
+            userPrompt = "Ping kiểm tra kết nối NetSentinel OS v2.6."
         )
         val elapsed = (System.nanoTime() - t0) / 1_000_000L
         if (probeRes.success) {
@@ -164,24 +165,187 @@ object AiNetworkAnalyzer {
         }
     }
 
+    /**
+     * Probes the active model and up to 3 fallback candidates (fetching /models if needed)
+     * and returns the first model that responds cleanly.
+     */
+    suspend fun probeAndSelectWorkingModel(
+        config: AiProviderConfig,
+        preferredCandidates: List<String> = emptyList()
+    ): AiModelFallbackResult = withContext(Dispatchers.IO) {
+        val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
+        if (!validation.ok) {
+            return@withContext AiModelFallbackResult(false, error = validation.error)
+        }
+        if (config.apiKey.isBlank()) {
+            return@withContext AiModelFallbackResult(false, error = "Chưa nhập API Key AI")
+        }
+        val t0 = System.nanoTime()
+        val discovered = if (config.availableModels.isEmpty() && preferredCandidates.isEmpty()) {
+            fetchAvailableModels(config.baseUrl, config.apiKey).getOrDefault(emptyList())
+        } else {
+            config.availableModels
+        }
+        val candidates = (listOf(config.selectedModel) + preferredCandidates + discovered)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(4)
+
+        if (candidates.isEmpty()) {
+            return@withContext AiModelFallbackResult(
+                success = false,
+                error = "Không tìm thấy Model AI khả dụng từ nhà cung cấp."
+            )
+        }
+
+        val tested = mutableListOf<AiModelProbeCandidate>()
+        var winner = ""
+        var lastErr = ""
+        for (candidate in candidates) {
+            currentCoroutineContext().ensureActive()
+            val probe = sendChatCompletion(
+                baseUrl = config.baseUrl,
+                apiKey = config.apiKey,
+                model = candidate,
+                systemPrompt = "Reply OK in 3 words.",
+                history = emptyList(),
+                userPrompt = "Ping NetSentinel OS v2.6.",
+                temperature = 0.0,
+                maxTokens = 32
+            )
+            tested += AiModelProbeCandidate(
+                modelId = candidate,
+                ok = probe.success,
+                latencyMs = probe.latencyMs,
+                error = probe.error.orEmpty()
+            )
+            if (probe.success) {
+                winner = candidate
+                break
+            } else {
+                lastErr = probe.error.orEmpty()
+            }
+        }
+        val totalMs = (System.nanoTime() - t0) / 1_000_000L
+        AiModelFallbackResult(
+            success = winner.isNotBlank(),
+            selectedModel = winner,
+            testedCandidates = tested,
+            latencyMs = totalMs,
+            error = if (winner.isNotBlank()) "" else lastErr.ifBlank { "Không có Model AI nào phản hồi thành công" }
+        )
+    }
+
+    internal fun isRetryableModelError(error: String?): Boolean {
+        if (error.isNullOrBlank()) return false
+        val low = error.lowercase()
+        val codes = listOf("(400)", "(404)", "(429)", "(500)", "(502)", "(503)", "http 400", "http 404", "http 429", "http 500", "http 502", "http 503")
+        if (codes.any { low.contains(it) }) return true
+        val modelTokens = listOf("model", "phản hồi rỗng", "rate limit", "overloaded", "unavailable", "does not exist", "not found")
+        return modelTokens.any { low.contains(it) }
+    }
+
+    /**
+     * Executes `/chat/completions` with automatic `/models` discovery (if `selectedModel` is blank)
+     * and up to 3 fallback model retries on HTTP 400/404/429/500/502/503 or model-unavailable errors.
+     */
+    suspend fun sendChatCompletionWithAutoFallback(
+        config: AiProviderConfig,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        userPrompt: String,
+        temperature: Double = 0.15,
+        maxTokens: Int = 4096,
+        autoFallbackEnabled: Boolean = true,
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> }
+    ): AiCallResult {
+        var discoveredModels = config.availableModels
+        var primaryModel = config.selectedModel.trim()
+        if (primaryModel.isBlank()) {
+            if (discoveredModels.isEmpty() && autoFallbackEnabled) {
+                discoveredModels = fetchAvailableModels(config.baseUrl, config.apiKey).getOrDefault(emptyList())
+            }
+            primaryModel = discoveredModels.firstOrNull().orEmpty()
+            if (primaryModel.isBlank()) {
+                return AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
+            }
+            if (config.selectedModel.isBlank()) {
+                onModelSwitched("", primaryModel, "Tự động chọn model khả dụng từ /models")
+            }
+        }
+
+        val firstRes = sendChatCompletion(
+            baseUrl = config.baseUrl,
+            apiKey = config.apiKey,
+            model = primaryModel,
+            systemPrompt = systemPrompt,
+            history = history,
+            userPrompt = userPrompt,
+            temperature = temperature,
+            maxTokens = maxTokens
+        )
+        if (firstRes.success || !autoFallbackEnabled || !isRetryableModelError(firstRes.error)) {
+            return firstRes
+        }
+
+        if (discoveredModels.isEmpty()) {
+            discoveredModels = fetchAvailableModels(config.baseUrl, config.apiKey).getOrDefault(emptyList())
+        }
+        val fallbacks = discoveredModels
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.equals(primaryModel, ignoreCase = true) }
+            .distinct()
+            .take(3)
+
+        if (fallbacks.isEmpty()) return firstRes
+
+        for (fbModel in fallbacks) {
+            currentCoroutineContext().ensureActive()
+            val fbRes = sendChatCompletion(
+                baseUrl = config.baseUrl,
+                apiKey = config.apiKey,
+                model = fbModel,
+                systemPrompt = systemPrompt,
+                history = history,
+                userPrompt = userPrompt,
+                temperature = temperature,
+                maxTokens = maxTokens
+            )
+            if (fbRes.success) {
+                onModelSwitched(primaryModel, fbModel, firstRes.error ?: "Model '$primaryModel' lỗi")
+                return fbRes
+            }
+        }
+        return firstRes
+    }
+
     suspend fun analyzeSnapshot(
         config: AiProviderConfig,
         mode: AiAnalysisMode,
         snapshotText: String,
         history: List<AiMessage> = emptyList(),
         customQuestion: String = "",
-        advanced: AiAdvancedSettings = AiAdvancedSettings()
+        advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> },
+        appStateSummary: String = ""
     ): AiCallResult = withContext(Dispatchers.IO) {
         val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
         if (!validation.ok) return@withContext AiCallResult(false, "", error = validation.error)
         if (config.apiKey.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key trong tab Cài đặt -> Tùy chỉnh AI")
-        val model = config.selectedModel.ifBlank { config.availableModels.firstOrNull().orEmpty() }
-        if (model.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
+        if (!advanced.autoFallbackEnabled && config.selectedModel.isBlank() && config.availableModels.isEmpty()) {
+            return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
+        }
 
         val systemPrompt = buildSystemPrompt(mode, advanced)
         val userPrompt = buildString {
             appendLine("=== SNAPSHOT TƯƠNG QUAN LAN / WAN / WI-FI / DPI (ĐÃ ẨN MẬT KHẨU & KEY) ===")
             appendLine(snapshotText.take(32_000))
+            if (appStateSummary.isNotBlank()) {
+                appendLine()
+                appendLine("=== TRẠNG THÁI ỨNG DỤNG & MODEL AI HIỆN TẠI ===")
+                appendLine(appStateSummary.take(4000))
+            }
             if (customQuestion.isNotBlank()) {
                 appendLine()
                 appendLine("=== YÊU CẦU CỤ THỂ CỦA NGƯỜI DÙNG / QUẢN TRỊ VIÊN ===")
@@ -199,24 +363,26 @@ object AiNetworkAnalyzer {
             )
         } else emptyList()
 
-        val res = sendChatCompletion(
-            baseUrl = config.baseUrl,
-            apiKey = config.apiKey,
-            model = model,
+        val res = sendChatCompletionWithAutoFallback(
+            config = config,
             systemPrompt = systemPrompt,
             history = recentTurns,
             userPrompt = userPrompt,
             temperature = advanced.temperature.toDouble().coerceIn(0.0, 1.0),
-            maxTokens = advanced.maxTokens.coerceIn(512, 16384)
+            maxTokens = advanced.maxTokens.coerceIn(512, 16384),
+            autoFallbackEnabled = advanced.autoFallbackEnabled,
+            onModelSwitched = onModelSwitched
         )
         if (res.success) {
             val rules = extractSuggestedRules(res.content)
             val routerActions = RouterAutomationEngine.extractRouterActions(res.content)
             val webActions = WebViewAiBridge.extractWebActions(res.content)
+            val appCmds = AiCommandOsEngine.extractAppCommands(res.content)
             res.copy(
                 suggestedRules = rules,
                 suggestedRouterActions = routerActions,
-                suggestedWebActions = webActions
+                suggestedWebActions = webActions,
+                suggestedAppCommands = appCmds
             )
         } else {
             res
@@ -226,23 +392,25 @@ object AiNetworkAnalyzer {
     /**
      * Live AI Co-Pilot for the Built-in Enterprise Router/Modem/Camera Admin Browser.
      * Inspects the password-redacted DOM of the open web page + network telemetry and returns
-     * clear instructions plus executable [WEB_ACTION:...] & [ROUTER_CMD:...] directives.
+     * clear instructions plus executable [WEB_ACTION:...], [ROUTER_CMD:...] & [APP_CMD:...] directives.
      */
     suspend fun analyzeWebAdminPage(
         config: AiProviderConfig,
         page: WebPageSnapshot,
         networkContext: String,
         userGoal: String,
-        advanced: AiAdvancedSettings = AiAdvancedSettings()
+        advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> }
     ): AiCallResult = withContext(Dispatchers.IO) {
         val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
         if (!validation.ok) return@withContext AiCallResult(false, "", error = validation.error)
         if (config.apiKey.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key AI trong tab Cài đặt")
-        val model = config.selectedModel.ifBlank { config.availableModels.firstOrNull().orEmpty() }
-        if (model.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
+        if (!advanced.autoFallbackEnabled && config.selectedModel.isBlank() && config.availableModels.isEmpty()) {
+            return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
+        }
 
         val sysPrompt = buildString {
-            appendLine("Bạn là Trợ lý AI Chuyên gia Cấu hình Giao diện Web Router / Modem / Switch / Camera / NAS (VNPT iGate, Viettel ZTE/Huawei, MikroTik WebFig, TP-Link, DrayTek, UniFi, OpenWrt LuCI, Hikvision, Dahua, Synology, Proxmox) tích hợp trực tiếp trong Trình duyệt nội bộ NetSentinel OS.")
+            appendLine("Bạn là Trợ lý AI Chuyên gia Cấu hình Giao diện Web Router / Modem / Switch / Camera / NAS (VNPT iGate, Viettel ZTE/Huawei, MikroTik WebFig, TP-Link, DrayTek, UniFi, OpenWrt LuCI, Hikvision, Dahua, Synology, Proxmox) tích hợp trực tiếp trong Trình duyệt nội bộ NetSentinel OS v2.6.")
             appendLine("Trả lời bằng tiếng Việt RÕ RÀNG, DỄ HIỂU, giải thích ngắn gọn trang hiện tại là thiết bị/mục nào, các thông số đang thấy có lỗi/rủi ro gì, và hướng dẫn cách chỉnh tốt nhất.")
             appendLine("ĐỂ TỰ ĐỘNG ĐIỀN / CHỌN / BẤM TRỰC TIẾP TRÊN TRANG WEB ĐANG MỞ, hãy xuất các thẻ ĐÚNG ĐỊNH DẠNG sau (dùng chính xác selector trong danh sách INPUTS/BUTTONS đã đọc được):")
             appendLine("  [WEB_ACTION:FILL|<css_selector_hoac_name>|<gia_tri>|<mô tả tiếng Việt dễ hiểu>]")
@@ -250,7 +418,7 @@ object AiNetworkAnalyzer {
             appendLine("  [WEB_ACTION:TOGGLE|<css_selector_hoac_name>|<true|false>|<mô tả>]")
             appendLine("  [WEB_ACTION:CLICK|<css_selector_hoac_chu_tren_nut>||<mô tả>]")
             appendLine("  [WEB_ACTION:NAVIGATE|<url_day_du>||<mô tả>]")
-            appendLine("Nếu tác vụ làm trực tiếp qua API Router tốt hơn, có thể kèm [ROUTER_CMD:...]. TUYỆT ĐỐI không xuất lệnh reset mặc định hay tắt nguồn thiết bị.")
+            appendLine("Nếu tác vụ làm trực tiếp qua API Router hoặc điều khiển App tốt hơn, có thể kèm [ROUTER_CMD:...] hoặc [APP_CMD:...]. TUYỆT ĐỐI không tự ý reset mặc định hay tắt nguồn thiết bị nếu người dùng không yêu cầu.")
             if (advanced.customSystemPrompt.isNotBlank()) {
                 appendLine("\nQUY TẮC RIÊNG CỦA NGƯỜI DÙNG: ${advanced.customSystemPrompt.trim()}")
             }
@@ -278,35 +446,34 @@ object AiNetworkAnalyzer {
             appendLine(userGoal.ifBlank { "Đọc trang quản trị hiện tại, nhận diện model thiết bị, chỉ ra các lỗi cấu hình kém an toàn/tối ưu và đề xuất thao tác chỉnh sửa trực tiếp." })
         }
 
-        val res = sendChatCompletion(
-            baseUrl = config.baseUrl,
-            apiKey = config.apiKey,
-            model = model,
+        val res = sendChatCompletionWithAutoFallback(
+            config = config,
             systemPrompt = sysPrompt,
             history = emptyList(),
             userPrompt = usrPrompt,
             temperature = advanced.temperature.toDouble().coerceIn(0.0, 1.0),
-            maxTokens = advanced.maxTokens.coerceIn(512, 16384)
+            maxTokens = advanced.maxTokens.coerceIn(512, 16384),
+            autoFallbackEnabled = advanced.autoFallbackEnabled,
+            onModelSwitched = onModelSwitched
         )
         if (res.success) {
             res.copy(
-                suggestedWebActions = WebViewAiBridge.extractWebActions(res.content),
+                suggestedWebActions = WebViewAiBridge.extractWebActions(res.content, currentPageUrl = page.url),
                 suggestedRouterActions = RouterAutomationEngine.extractRouterActions(res.content),
-                suggestedRules = extractSuggestedRules(res.content)
+                suggestedRules = extractSuggestedRules(res.content),
+                suggestedAppCommands = AiCommandOsEngine.extractAppCommands(res.content)
             )
         } else res
     }
 
     /**
-     * APEX Multi-Stage Agentic Deep Network Investigator & Live ReAct Tool-Calling Engine (v2.4):
+     * AI Command OS Multi-Stage Agentic Deep Network Investigator & Live ReAct Tool-Calling Engine (v2.6):
      *  - Pass 1 (Live ReAct Multi-Turn Investigation, up to `advanced.maxToolRounds` rounds):
-     *    AI inspects the full 10-sensor + Mesh + Smart TV snapshot and can actively invoke REAL on-device
-     *    network/audit/control tools via `[AI_TOOL:...]` (SCAN_PORTS, AUDIT_GATEWAY, INSPECT_MESH,
-     *    INSPECT_DEVICE_HTTP, DNS_DIG, PING_HOST, TRACEROUTE, RENAME_DEVICE, TRUST_DEVICE, WAKE_LAN,
-     *    BLOCK_FIREWALL, ROUTER_READ) — receiving genuine real-time telemetry back before concluding!
+     *    AI inspects the full 10-sensor + App State + AI Model + Mesh + Smart TV snapshot and can actively invoke
+     *    ALL 38 unified tools across 6 subsystems via `[AI_TOOL:...]` — receiving genuine real-time telemetry back!
      *  - Pass 2 (Cross-Audit & Synthesis): Audits the full dossier + live tool findings, emits safe
-     *    `[ROUTER_CMD:...]` & `[RULE:...]` directives, and renders a crystal-clear result for both
-     *    everyday users and IT engineers.
+     *    `[ROUTER_CMD:...]`, `[APP_CMD:...]`, & `[RULE:...]` directives, and renders a crystal-clear result
+     *    for both everyday users and IT engineers.
      */
     suspend fun runTwoPassDeepInvestigation(
         config: AiProviderConfig,
@@ -314,6 +481,8 @@ object AiNetworkAnalyzer {
         userRequest: String,
         autoFixEnabled: Boolean,
         advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> },
+        appStateSummary: String = "",
         onExecuteTool: (suspend (AiToolCall) -> Pair<Boolean, String>)? = null,
         onToolRecorded: (AiToolExecutionRecord) -> Unit = {},
         onStageUpdate: (String) -> Unit = {}
@@ -321,9 +490,7 @@ object AiNetworkAnalyzer {
         val validation = SecurityConfigValidator.validateAiProvider(config.baseUrl, config.apiKey, config.selectedModel)
         if (!validation.ok) return@withContext AiCallResult(false, "", error = validation.error)
         if (config.apiKey.isBlank()) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key AI")
-
-        val model = config.selectedModel.ifBlank { config.availableModels.firstOrNull().orEmpty() }
-        if (model.isBlank()) {
+        if (!advanced.autoFallbackEnabled && config.selectedModel.isBlank() && config.availableModels.isEmpty()) {
             return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI — hãy quét danh sách model trước")
         }
 
@@ -331,16 +498,24 @@ object AiNetworkAnalyzer {
         val maxTok = advanced.maxTokens.coerceIn(512, 16384)
         val tStart = System.nanoTime()
 
+        var activeConfig = config
+        val trackingModelSwitch: (String, String, String) -> Unit = { oldM, newM, reason ->
+            activeConfig = activeConfig.copy(selectedModel = newM)
+            onModelSwitched(oldM, newM, reason)
+        }
+
         // FAST depth runs 1 compact forensic pass; DEEP & ARCHITECT run full APEX ReAct + Cross-Audit
         if (advanced.reasoningDepth == AiReasoningDepth.FAST) {
-            onStageUpdate("AI đang phân tích nhanh dữ liệu chuyên sâu...")
+            onStageUpdate("AI Command OS đang phân tích nhanh dữ liệu chuyên sâu...")
             val single = analyzeSnapshot(
-                config = config,
+                config = activeConfig,
                 mode = AiAnalysisMode.USER_FRIENDLY_AUTOPILOT,
                 snapshotText = snapshotText,
                 history = emptyList(),
                 customQuestion = AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled),
-                advanced = advanced
+                advanced = advanced,
+                onModelSwitched = trackingModelSwitch,
+                appStateSummary = appStateSummary
             )
             return@withContext single
         }
@@ -348,45 +523,17 @@ object AiNetworkAnalyzer {
         val toolsEnabled = advanced.enableLiveToolCalling && onExecuteTool != null
         val maxRounds = if (toolsEnabled) advanced.maxToolRounds.coerceIn(1, 8) else 1
         val personaLine = personaDirective(advanced.persona)
-        val toolCatalog = if (toolsEnabled) {
-            """
-            
-            BẠN CÓ QUYỀN GỌI TRỰC TIẾP 21 CÔNG CỤ ĐO, KIỂM TOÁN LỖ HỔNG & ĐIỀU KHIỂN THỰC TẾ TRÊN ĐIỆN THOẠI (APEX ReAct v2.5):
-            Đừng đoán mò hay dừng ở bề nổi! Nếu cần đào sâu lỗ hổng giao thức thực chiến, mở khóa toàn bộ bảng ARP/UPnP/Modem ẩn/Kernel hoặc quét cổng mở rộng trước khi kết luận, hãy xuất 1–4 thẻ sau (KHÔNG giải thích dài dòng khi gọi tool):
-              [AI_TOOL:FULL_NETWORK_SIEGE|all] — Chạy Tổng Kiểm Toán Toàn Hệ Thống (Kernel/Root + UPnP NAT Dump + SNMP ARP Router + Săn Modem ONT ẩn + Kiểm chứng lỗ hổng 12 giao thức trên tối đa 16 máy).
-              [AI_TOOL:DEEP_HOST_AUDIT|<ip>] — Kiểm chứng lỗ hổng thực chiến 12 giao thức trên 1 thiết bị (ADB 5555 CNXN, SMBv1/Signing, Redis, MQTT ẩn danh, Docker 2375, FTP anon, Telnet, RTSP Camera, DNS CHAOS, HTTP /.env/.git, TLS Cert, SNMP).
-              [AI_TOOL:CUSTOM_PORT_SCAN|<ip>|<1-1024|80,443,8000-8100|top|tv|cam>] — Quét dải cổng tùy chỉnh hoặc toàn bộ cổng chuẩn 1–1024 trên 1 máy.
-              [AI_TOOL:UPNP_NAT_DUMP|gateway] — Truy vấn SOAP UPnP IGD để liệt kê TOÀN BỘ cổng NAT đang mở từ Internet vào LAN + IP WAN & tốc độ đồng bộ ISP.
-              [AI_TOOL:SNMP_ARP_HARVEST|<ip_router_hoac_gateway>] — Dò SNMP (public/private/community/admin) & kéo toàn bộ bảng ARP (IP -> MAC thật) + bảng định tuyến từ Router/Switch.
-              [AI_TOOL:UPSTREAM_MODEM_PROBE|auto] — Săn Modem nhà mạng GPON/ONT ẩn phía trước (Double-NAT hop 2, 192.168.100.1 / 192.168.1.1 / 192.168.0.1) và kiểm toán cổng TR-069/Telnet/Web.
-              [AI_TOOL:KERNEL_SYS_PROBE|full] — Khai thác tầng Kernel/Root Android (ip neigh IPv4/IPv6, ip route table all, sockets /proc/net & ss -tunap, Wi-Fi PHY iw, Private DNS, System HTTP Proxy).
-              [AI_TOOL:SCAN_LAN|full] — Quét lại toàn bộ mạng LAN (tối đa 512 IP + mDNS/SSDP/ONVIF/SNMP ARP).
-              [AI_TOOL:SCAN_PORTS|<ip>|<ENTERPRISE_TOP|SMART_TV_IOT_MESH|CAMERA_NVR|ROUTER_INFRA|FULL_WELL_KNOWN_1024>] — Quét sâu cổng & banner trên 1 thiết bị.
-              [AI_TOOL:AUDIT_GATEWAY|<ip>] — Dò dấu vân tay TLS SHA-256, HTTP Title, SSH, SNMP, TR-069, UPnP của Gateway hoặc Node Mesh.
-              [AI_TOOL:INSPECT_MESH|full] — Quét & phân tích cụm Wi-Fi Mesh (Node chính/vệ tinh, Sticky Client, trùng kênh backhaul, 802.11r/k/v, Rogue Mesh).
-              [AI_TOOL:INSPECT_DEVICE_HTTP|<ip>|<port>] — Đọc trực tiếp API/HTTP của Smart TV (Samsung :8001, Chromecast :8008, Roku :8060, AirPlay :7000) hoặc Web Admin.
-              [AI_TOOL:RUN_FORENSICS|full] — Chạy lại đo đa tầng 5 nhịp, Bufferbloat, Path-MTU, IPv6 leak, DNS Hijack.
-              [AI_TOOL:DNS_DIG|<domain>|<A|AAAA|TXT|MX>|<dns_server>] — Truy vấn DNS thực tế theo RFC 1035.
-              [AI_TOOL:PING_HOST|<ip_hoac_domain>] — Đo 4 nhịp độ trễ/jitter/mất gói tới 1 máy/server cụ thể.
-              [AI_TOOL:TRACEROUTE|<ip_hoac_domain>] — Theo vết đường định tuyến từng hop.
-              [AI_TOOL:RENAME_DEVICE|<ip>|<Tên gọn gàng VD: TV Samsung Phòng Khách>] — Tự đặt tên hiển thị cho thiết bị đã nhận diện rõ.
-              [AI_TOOL:TRUST_DEVICE|<ip>|<true|false>] — Đánh dấu tin cậy / nghi ngờ thiết bị.
-              [AI_TOOL:WAKE_LAN|<mac>] — Gửi gói Magic Packet bật máy tính/NAS từ xa.
-              [AI_TOOL:BLOCK_FIREWALL|<BLOCK_IP|BLOCK_DOMAIN|BLOCK_PORT>|<giá_trị>|<lý_do>] — Áp dụng ngay luật chặn trên DPI Firewall cục bộ.
-              [AI_TOOL:ROUTER_READ|<lệnh_xem_chỉ_đọc>] — Đọc thêm trạng thái thực tế từ Router đã lưu (không thay đổi cấu hình).
-            Khi đã có đủ bằng chứng gói tin thực tế ở đủ 10 tầng, KHÔNG xuất thêm [AI_TOOL:...] nữa mà viết thẳng Hồ sơ Điều tra kèm thẻ [READY_FOR_SYNTHESIS] ở cuối.
-            """.trimIndent()
-        } else ""
+        val toolCatalog = if (toolsEnabled) AiCommandOsEngine.buildToolCatalogPrompt() else ""
 
-        // PASS 1: Under-the-Surface 10-Layer Omniscient Forensic + Active Exploit Audit + Live ReAct Tool Loop
-        onStageUpdate("Vòng 1/3 • AI Apex đang điều tra 10 tầng (Lỗ hổng thực chiến • UPnP • Kernel • Mesh • TV)...")
+        // PASS 1: Under-the-Surface 10-Layer Omniscient Forensic + App & AI Model Command OS + Live ReAct Tool Loop
+        onStageUpdate("Vòng 1/3 • AI Command OS đang điều tra 10 tầng & trạng thái App/Model (38 công cụ)...")
         val pass1Sys = """
-            Bạn là Chuyên gia Điều tra Sự cố Mạng & Kiểm toán An ninh Red/Blue Team bậc Principal (APEX Omniscient Network AI v2.5).
+            Bạn là Bộ điều khiển Trung tâm Toàn app & Chuyên gia Phòng thủ An ninh Mạng Blue Team (NetSentinel AI Command OS v2.6).
             $personaLine
-            Nhiệm vụ ở VÒNG 1 là ĐIỀU TRA MẠNH TAY TOÀN BỘ PHẦN CHÌM KHÔNG BỎ SÓT — TUYỆT ĐỐI KHÔNG trả lời hời hợt hay chung chung.
-            Hãy mổ xẻ TOÀN BỘ 10 TẦNG dựa trên bằng chứng gói tin đo thực tế trong Snapshot, Deep Audit, Mesh Report & Forensics:
-            1. **Tầng Lỗ hổng Giao thức Thực chiến (CVSS + Wire Proof)**: Xác minh & báo cáo mọi lỗ hổng thật đã đo được (ADB 5555 không mật khẩu, Camera RTSP xem tự do, SMBv1/SMB Signing tắt, Redis/MQTT/Docker/VNC/FTP ẩn danh, Telnet 23, HTTP Basic/lộ /.env/.git, TLS lỗi thời/hết hạn, SNMP community mặc định).
-            2. **Tầng Lỗ hổng NAT Ẩn (UPnP IGD), Modem GPON/ONT Phía Trước & Tầng Kernel/Root**: Liệt kê mọi cổng WAN->LAN đang mở qua UPnP, Modem nhà mạng ẩn sau Double-NAT (TR-069/Telnet), bảng ARP thu từ SNMP Router, trạng thái Root/Sockets/Private DNS/System HTTP Proxy.
+            Nhiệm vụ ở VÒNG 1 là CHẨN ĐOÁN TOÀN DIỆN TƯ THẾ PHÒNG THỦ 10 TẦNG TRÊN THIẾT BỊ THUỘC SỞ HỮU — đồng thời chủ động kiểm tra/tối ưu Model AI, dịch vụ App, Profile/Site, Modem Web & Router theo danh sách cho phép nếu yêu cầu liên quan.
+            Hãy phân tích TOÀN BỘ 10 TẦNG dựa trên bằng chứng đo đạc thực tế trong Snapshot, Deep Audit, Mesh Report, Forensics & Trạng thái App/Model:
+            1. **Tầng Phơi nhiễm Dịch vụ & Cấu hình An toàn (Defensive Posture Audit)**: Kiểm tra các cấu hình thiếu an toàn đã đo được (ADB 5555 không mật khẩu, Camera RTSP thiếu xác thực, SMBv1/SMB Signing tắt, Redis/MQTT/Docker/VNC/FTP ẩn danh, Telnet 23, HTTP Basic/lộ cấu hình, TLS lỗi thời/hết hạn, SNMP community mặc định).
+            2. **Tầng Phơi nhiễm NAT (UPnP IGD), Modem GPON/ONT Phía Trước & Tầng Kernel/OS**: Liệt kê mọi cổng WAN->LAN đang mở qua UPnP, Modem nhà mạng ẩn sau Double-NAT (TR-069/Telnet), bảng ARP thu từ SNMP Router, trạng thái Kernel/Sockets/Private DNS/System HTTP Proxy.
             3. **Tầng Wi-Fi Mesh & Roaming**: Cụm Mesh (Node chính/vệ tinh, dải sóng 2.4/5/6GHz, ghép IP LAN, Sticky Client, trùng kênh Backhaul, 802.11r/k/v, Rogue Mesh).
             4. **Tầng Smart TV, Box, Camera & Mọi Thiết bị LAN**: Không bỏ sót bất kỳ TV (Samsung/LG/Sony/Android TV/Apple TV/Roku), Camera (RTSP/ONVIF), NAS, PC, Điện thoại hay máy lạ nào.
             5. **Tầng Khoanh vùng Nút cổ chai (Latency / Jitter / Loss)**: So sánh Gateway vs DNS vs 1.1.1.1/8.8.8.8.
@@ -394,19 +541,24 @@ object AiNetworkAnalyzer {
             7. **Tầng Path-MTU & IPv6 Dual-Stack Leak**: Kiểm tra phân mảnh PPPoE/MSS Clamping và IPv6 đi vòng ngoài DPI IPv4.
             8. **Tầng Định tuyến ẩn (Double NAT / CGNAT / Captive Portal / HTTPS)**.
             9. **Tầng DNS & Sóng Wi-Fi RF**: So sánh DNS nội bộ vs 1.1.1.1, NXDOMAIN hijack, chồng kênh & kênh tối ưu.
-            10. **Tầng Khắc phục Khép kín & Độ tin cậy**: Chấm độ tin cậy 0..100%, đưa lệnh khắc phục chuẩn xác cho từng thiết bị/Router kèm Rollback.
-            QUY TẮC SẮT: Mọi nhận định phải trích dẫn số liệu/bằng chứng gói tin đo thực tế. Không bịa bất kỳ IP/Model/lỗ hổng nào.$toolCatalog
+            10. **Tầng Điều khiển App, AI Model & Khắc phục Khép kín**: Kiểm tra Model AI, VPN/Watchdog/Collector/Observer/Profile/Site và đưa lệnh khắc phục chuẩn xác kèm Rollback.
+            QUY TẮC SẮT: Mọi nhận định phải trích dẫn số liệu/bằng chứng đo thực tế. Không bịa bất kỳ IP/Model/lỗ hổng nào.$toolCatalog
         """.trimIndent()
 
-        val initialPass1User = """
-            === HỒ SƠ ĐO ĐẠC THỰC TẾ (10 CẢM BIẾN FORENSICS + MESH + SMART TV + LAN/WAN) ===
-            $snapshotText
-
-            === YÊU CẦU TỪ NGƯỜI DÙNG ===
-            ${userRequest.ifBlank { "Kiểm tra toàn bộ mạng (bao gồm Mesh Wi-Fi, Smart TV, Camera và mọi thiết bị), đào sâu mọi lỗi ẩn không chừa lớp nào, chủ động dùng công cụ xác minh nếu cần và đưa hướng xử lý triệt để nhất." }}
-
-            Hãy phân tích sâu theo đủ 10 tầng ở trên (tối đa ~900 từ). Nếu cần kiểm tra trực tiếp 1 thiết bị/Mesh/cổng/DNS cụ thể, hãy gọi [AI_TOOL:...].
-        """.trimIndent()
+        val initialPass1User = buildString {
+            appendLine("=== HỒ SƠ ĐO ĐẠC THỰC TẾ (10 CẢM BIẾN FORENSICS + MESH + SMART TV + LAN/WAN) ===")
+            appendLine(snapshotText)
+            if (appStateSummary.isNotBlank()) {
+                appendLine()
+                appendLine("=== TRẠNG THÁI ỨNG DỤNG & MODEL AI HIỆN TẠI ===")
+                appendLine(appStateSummary.take(4000))
+            }
+            appendLine()
+            appendLine("=== YÊU CẦU TỪ NGƯỜI DÙNG ===")
+            appendLine(userRequest.ifBlank { "Kiểm tra toàn bộ mạng (bao gồm Mesh Wi-Fi, Smart TV, Camera và mọi thiết bị), kiểm tra trạng thái AI Model & dịch vụ bảo vệ App, đào sâu mọi lỗi ẩn không chừa lớp nào, chủ động dùng công cụ xác minh nếu cần và đưa hướng xử lý triệt để nhất." })
+            appendLine()
+            append("Hãy phân tích sâu theo đủ 10 tầng ở trên (tối đa ~900 từ). Nếu cần kiểm tra/điều khiển trực tiếp 1 thiết bị/Model/App/Modem/Mesh/DNS cụ thể, hãy gọi [AI_TOOL:...].")
+        }
 
         val reactHistory = mutableListOf<Pair<String, String>>()
         val executedToolRecords = mutableListOf<AiToolExecutionRecord>()
@@ -421,15 +573,15 @@ object AiNetworkAnalyzer {
             if (round > 1) {
                 onStageUpdate("Vòng 1/3 (Bước $round/$maxRounds) • AI đang đối chiếu kết quả đo sống vừa thu về...")
             }
-            pass1Res = sendChatCompletion(
-                baseUrl = config.baseUrl,
-                apiKey = config.apiKey,
-                model = model,
+            pass1Res = sendChatCompletionWithAutoFallback(
+                config = activeConfig,
                 systemPrompt = pass1Sys,
                 history = reactHistory,
                 userPrompt = currentUserMsg,
                 temperature = (temp * 0.8).coerceIn(0.05, 0.5),
-                maxTokens = minOf(maxTok, 3072)
+                maxTokens = minOf(maxTok, 3072),
+                autoFallbackEnabled = advanced.autoFallbackEnabled,
+                onModelSwitched = trackingModelSwitch
             )
             if (!pass1Res.success) {
                 return@withContext pass1Res.copy(toolHistory = executedToolRecords)
@@ -490,15 +642,15 @@ object AiNetworkAnalyzer {
             if (round == maxRounds) {
                 currentCoroutineContext().ensureActive()
                 onStageUpdate("Vòng 1/3 (Tổng hợp cuối) • AI đang chốt hồ sơ điều tra 10 tầng từ kết quả đo sống...")
-                val finalConsolidate = sendChatCompletion(
-                    baseUrl = config.baseUrl,
-                    apiKey = config.apiKey,
-                    model = model,
+                val finalConsolidate = sendChatCompletionWithAutoFallback(
+                    config = activeConfig,
                     systemPrompt = pass1Sys,
                     history = reactHistory,
                     userPrompt = "$currentUserMsg\nKHÔNG gọi thêm [AI_TOOL:...] nữa. Hãy chốt Hồ sơ Điều tra 10 tầng đầy đủ nhất kèm [READY_FOR_SYNTHESIS].",
                     temperature = (temp * 0.8).coerceIn(0.05, 0.5),
-                    maxTokens = minOf(maxTok, 3072)
+                    maxTokens = minOf(maxTok, 3072),
+                    autoFallbackEnabled = advanced.autoFallbackEnabled,
+                    onModelSwitched = trackingModelSwitch
                 )
                 if (finalConsolidate.success) {
                     pass1Res = finalConsolidate
@@ -508,7 +660,7 @@ object AiNetworkAnalyzer {
 
         // PASS 2: Cross-Verification + Action Generation + Everyday Plain-Vietnamese Synthesis
         currentCoroutineContext().ensureActive()
-        onStageUpdate("Vòng 2/3 • AI đang kiểm chứng chéo kết luận & xuất giải pháp tối ưu...")
+        onStageUpdate("Vòng 2/3 • AI Command OS đang kiểm chứng chéo kết luận & xuất giải pháp tối ưu...")
         val pass2Sys = buildSystemPrompt(AiAnalysisMode.USER_FRIENDLY_AUTOPILOT, advanced)
         val toolAuditBlock = if (executedToolRecords.isNotEmpty()) {
             buildString {
@@ -524,29 +676,37 @@ object AiNetworkAnalyzer {
         } else ""
 
         val cleanedPass1 = AiUserReportParser.stripAllControlTags(pass1Res.content)
-        val pass2User = """
-            === HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (10 TẦNG + CÔNG CỤ SỐNG) ===
-            ${cleanedPass1.take(7500).ifBlank { "(Vòng 1 đã thực thi công cụ đo trực tiếp — xem dữ liệu đo sống bên dưới)" }}
+        val pass2User = buildString {
+            appendLine("=== HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (10 TẦNG + CÔNG CỤ SỐNG) ===")
+            appendLine(cleanedPass1.take(7500).ifBlank { "(Vòng 1 đã thực thi công cụ đo trực tiếp — xem dữ liệu đo sống bên dưới)" })
+            appendLine()
+            if (toolAuditBlock.isNotBlank()) {
+                appendLine(toolAuditBlock)
+            }
+            if (appStateSummary.isNotBlank()) {
+                appendLine("=== TRẠNG THÁI ỨNG DỤNG & MODEL AI ===")
+                appendLine(appStateSummary.take(3000))
+                appendLine()
+            }
+            appendLine("=== TÓM TẮT DỮ LIỆU GỐC ĐỂ KIỂM CHỨNG ===")
+            appendLine(snapshotText.take(6500))
+            appendLine()
+            appendLine("=== NHIỆM VỤ VÒNG 2 (KIỂM CHỨNG CHÉO & TRẢ KẾT QUẢ KINH ĐIỂN) ===")
+            appendLine("1. Kiểm chứng lại toàn bộ kết luận ở Vòng 1 xem có bỏ sót lỗi ẩn nào không (Wi-Fi Mesh / Sticky Client / Backhaul, Smart TV mở ADB 5555, Bufferbloat, Path-MTU, IPv6 Leak, Double NAT, CGNAT, DNS chậm/hijack, Wi-Fi trùng kênh, Modem mở Telnet/TR-069/BasicAuth/SNMP, Camera/PC lộ cổng, thiết bị lạ, nút cổ chai Wi-Fi vs Nhà mạng, cấu hình Model AI / dịch vụ bảo vệ App).")
+            appendLine("2. Chuyển hóa TOÀN BỘ kết quả sâu sắc đó thành báo cáo tiếng Việt ĐỜI THƯỜNG CỰC KỲ DỄ HIỂU cho người không biết kỹ thuật, theo đúng cấu trúc thẻ [STATUS:...], [CONFIDENCE:0..100], [HEADLINE:...], [SUMMARY:...], [ISSUE:...], [ADVICE:...].")
+            appendLine("3. Nếu cần điều khiển App, Model AI, Profile/Site hoặc mở trình duyệt Modem, xuất kèm thẻ [APP_CMD:TARGET|ACTION|PAYLOAD|MÔ_TẢ|ROLLBACK].")
+            append("4. ${AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled)}")
+        }
 
-            $toolAuditBlock
-            === TÓM TẮT DỮ LIỆU GỐC ĐỂ KIỂM CHỨNG ===
-            ${snapshotText.take(6500)}
-
-            === NHIỆM VỤ VÒNG 2 (KIỂM CHỨNG CHÉO & TRẢ KẾT QUẢ KINH ĐIỂN) ===
-            1. Kiểm chứng lại toàn bộ kết luận ở Vòng 1 xem có bỏ sót lỗi ẩn nào không (Wi-Fi Mesh / Sticky Client / Backhaul, Smart TV mở ADB 5555, Bufferbloat, Path-MTU, IPv6 Leak, Double NAT, CGNAT, DNS chậm/hijack, Wi-Fi trùng kênh, Modem mở Telnet/TR-069/BasicAuth/SNMP, Camera/PC lộ cổng, thiết bị lạ, nút cổ chai Wi-Fi vs Nhà mạng).
-            2. Chuyển hóa TOÀN BỘ kết quả sâu sắc đó thành báo cáo tiếng Việt ĐỜI THƯỜNG CỰC KỲ DỄ HIỂU cho người không biết kỹ thuật, theo đúng cấu trúc thẻ [STATUS:...], [CONFIDENCE:0..100], [HEADLINE:...], [SUMMARY:...], [ISSUE:...], [ADVICE:...].
-            3. ${AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled)}
-        """.trimIndent()
-
-        val pass2Res = sendChatCompletion(
-            baseUrl = config.baseUrl,
-            apiKey = config.apiKey,
-            model = model,
+        val pass2Res = sendChatCompletionWithAutoFallback(
+            config = activeConfig,
             systemPrompt = pass2Sys,
             history = emptyList(),
             userPrompt = pass2User,
             temperature = temp,
-            maxTokens = maxTok
+            maxTokens = maxTok,
+            autoFallbackEnabled = advanced.autoFallbackEnabled,
+            onModelSwitched = trackingModelSwitch
         )
 
         val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
@@ -555,6 +715,7 @@ object AiNetworkAnalyzer {
                 latencyMs = totalLatency,
                 suggestedRules = extractSuggestedRules(pass2Res.content),
                 suggestedRouterActions = RouterAutomationEngine.extractRouterActions(pass2Res.content),
+                suggestedAppCommands = AiCommandOsEngine.extractAppCommands(pass2Res.content),
                 deepDossier = pass1Res.content,
                 toolHistory = executedToolRecords
             )
@@ -564,6 +725,7 @@ object AiNetworkAnalyzer {
                 latencyMs = totalLatency,
                 suggestedRules = extractSuggestedRules(pass1Res.content),
                 suggestedRouterActions = RouterAutomationEngine.extractRouterActions(pass1Res.content),
+                suggestedAppCommands = AiCommandOsEngine.extractAppCommands(pass1Res.content),
                 deepDossier = pass1Res.content,
                 toolHistory = executedToolRecords
             )
@@ -615,7 +777,7 @@ object AiNetworkAnalyzer {
                 setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
+                setRequestProperty("User-Agent", "NetSentinelOS/2.6")
             }
             try {
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
@@ -770,23 +932,25 @@ object AiNetworkAnalyzer {
                 appendLine("  [ROUTER_CMD:MIKROTIK_NAT_PORT_FORWARD|ADD|<tcp|udp>:<wanPort>:<lanIp>:<lanPort>|<mô tả>|<rollback>]")
                 appendLine("  [ROUTER_CMD:MIKROTIK_WIFI_CONFIG|SET|<wlan1>::<SSID>::<freq_or_auto>|<mô tả>|<rollback>]")
                 appendLine("  [ROUTER_CMD:MIKROTIK_DHCP_STATIC|ADD|<ip>::<mac>::<ten>|<mô tả>|<rollback>]")
+                appendLine()
+                appendLine(AiCommandOsEngine.buildAppCommandPromptBlock())
                 append(customPolicyBlock)
             }
         }
         val baseRules = """
-            Bạn là Kiến trúc sư Trưởng về Hạ tầng Mạng & An ninh SOC (Principal Network Architect & CCIE/MikroTik/SOC Specialist) tích hợp trực tiếp trong NetSentinel OS v2.5.
+            Bạn là Bộ điều khiển Trung tâm AI Command OS & Kiến trúc sư Trưởng Hạ tầng Mạng SOC (NetSentinel OS v2.6).
             $personaLine
             $depthHint
             $authorityHint
             Trình bày bằng tiếng Việt kỹ thuật chuẩn xác, sắc bén, có cấu trúc rõ ràng dùng tiêu đề ###, in đậm **...**, gạch đầu dòng và khối lệnh ```...```.
             NGUYÊN TẮC CỐT LÕI:
-            - Chỉ kết luận dựa trên bằng chứng đo được thực tế trong Snapshot (IP, MAC, Model, OS, Banner cổng, mDNS/UPnP/ONVIF/SNMP/TLS, RouterOS log, Wi-Fi RF, DPI/DLP). TUYỆT ĐỐI không bịa IP/MAC/Model/lỗ hổng.
-            - Luôn nêu rõ: (1) Thiết bị chính xác bị ảnh hưởng (Tên/Model + IP), (2) Bằng chứng lỗi thực tế, (3) Nguyên nhân gốc, (4) Khuyến nghị tốt nhất theo chuẩn doanh nghiệp (Best Practice), (5) Cách Fix từng bước chính xác nhất + lệnh kiểm tra sau khi fix + lệnh Rollback nếu sai.
+            - Chỉ kết luận dựa trên bằng chứng đo được thực tế trong Snapshot (IP, MAC, Model, OS, Banner cổng, mDNS/UPnP/ONVIF/SNMP/TLS, RouterOS log, Wi-Fi RF, DPI/DLP, Trạng thái App & Model AI). TUYỆT ĐỐI không bịa IP/MAC/Model/lỗ hổng.
+            - Luôn nêu rõ: (1) Thiết bị/Phân hệ bị ảnh hưởng (Tên/Model + IP), (2) Bằng chứng lỗi thực tế, (3) Nguyên nhân gốc, (4) Khuyến nghị tốt nhất theo chuẩn doanh nghiệp (Best Practice), (5) Cách Fix từng bước chính xác nhất + lệnh kiểm tra sau khi fix + lệnh Rollback nếu sai.
             - Để áp dụng chặn trên DPI Firewall cục bộ:
               [RULE:BLOCK_IP|<ip_hoac_cidr>|<lý_do>]
               [RULE:BLOCK_DOMAIN|<domain_hoac_wildcard>|<lý_do>]
               [RULE:BLOCK_PORT|<port>|<lý_do>]
-            - Để AI CẤU HÌNH TRỰC TIẾP LÊN ROUTER (MikroTik REST/API/SSH hoặc OpenWrt/Cisco/Linux SSH — KHÔNG xuất lệnh reset/reboot/xóa toàn bộ):
+            - Để AI CẤU HÌNH PHÒNG THỦ CÓ ĐỊNH KIỂU LÊN ROUTER (chỉ xuất thẻ [ROUTER_CMD:MIKROTIK_*] có định kiểu hoặc [ROUTER_CMD:LOCAL_DPI_RULE] — KHÔNG tự ý reset/reboot trừ khi người dùng yêu cầu qua [APP_CMD:...]):
               [ROUTER_CMD:MIKROTIK_DISABLE_SERVICE|DISABLE|<telnet|ftp|www|api>|<mô_tả>|<lệnh_rollback>]
               [ROUTER_CMD:MIKROTIK_BLOCK_IP|ADD|<ip_hoac_cidr>|<mô_tả>|<lệnh_rollback>]
               [ROUTER_CMD:MIKROTIK_DNS_HARDEN|SET|<1.1.1.1,8.8.8.8>|<mô_tả>|<lệnh_rollback>]
@@ -796,8 +960,8 @@ object AiNetworkAnalyzer {
               [ROUTER_CMD:MIKROTIK_NAT_PORT_FORWARD|ADD|<tcp|udp>:<wanPort>:<lanIp>:<lanPort>|<mô_tả>|<lệnh_rollback>]
               [ROUTER_CMD:MIKROTIK_WIFI_CONFIG|SET|<iface>::<ssid>::<freq_or_auto>|<mô_tả>|<lệnh_rollback>]
               [ROUTER_CMD:MIKROTIK_DHCP_STATIC|ADD|<ip>::<mac>::<ten>|<mô_tả>|<lệnh_rollback>]
-              [ROUTER_CMD:MIKROTIK_REST|<POST|PUT|PATCH>|</rest/...>::<json_body>|<mô_tả>|<lệnh_rollback>]
-              [ROUTER_CMD:SSH_CLI|EXEC|<lệnh_cli_an_toàn>|<mô_tả>|<lệnh_rollback>]$customPolicyBlock
+              [ROUTER_CMD:LOCAL_DPI_RULE|<BLOCK_IP|BLOCK_DOMAIN|BLOCK_PORT>|<gia_tri>|<mô_tả>|<lệnh_rollback>]
+            ${AiCommandOsEngine.buildAppCommandPromptBlock()}$customPolicyBlock
         """.trimIndent()
 
         val specific = when (mode) {

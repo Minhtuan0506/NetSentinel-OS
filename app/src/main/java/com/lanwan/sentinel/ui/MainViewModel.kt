@@ -7,12 +7,14 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.VpnService
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
+import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
@@ -38,15 +40,23 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
@@ -153,7 +163,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _deepAuditBusy = MutableStateFlow(false)
     val deepAuditBusy: StateFlow<Boolean> = _deepAuditBusy.asStateFlow()
 
-    private val _deepAuditStatus = MutableStateFlow("Sẵn sàng Kiểm toán Lỗ hổng Thực chiến (12 giao thức • UPnP • SNMP ARP • ONT Ẩn • Kernel)")
+    private val _deepAuditStatus = MutableStateFlow("Sẵn sàng Kiểm Toán Tư Thế Phòng Thủ (Kernel • UPnP NAT • Gateway TLS/HTTP • Port Posture)")
     val deepAuditStatus: StateFlow<String> = _deepAuditStatus.asStateFlow()
 
     private val _hostAuditBusy = MutableStateFlow(false)
@@ -250,6 +260,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _browserLastSnapshot = MutableStateFlow<WebPageSnapshot?>(null)
     val browserLastSnapshot: StateFlow<WebPageSnapshot?> = _browserLastSnapshot.asStateFlow()
 
+    private val _uiEvents = MutableSharedFlow<AiUiEvent>(extraBufferCapacity = 8)
+    val uiEvents: SharedFlow<AiUiEvent> = _uiEvents.asSharedFlow()
+
+    private val _appCommandBusy = MutableStateFlow(false)
+    val appCommandBusy: StateFlow<Boolean> = _appCommandBusy.asStateFlow()
+
+    private data class AiConfigSnapshot(
+        val profileId: String,
+        val sessionId: String,
+        val aiConfig: AiProviderConfig,
+        val advancedSettings: AiAdvancedSettings
+    )
+
+    @Volatile
+    private var lastHandledProfileEpoch: Long = repo.currentProfileEpoch()
+
+    private val aiConfigSnapshots = ConcurrentHashMap<String, AiConfigSnapshot>()
+
     private var slaJob: Job? = null
     private var pingToolJob: Job? = null
     private var lanScanJob: Job? = null
@@ -267,6 +295,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
+        viewModelScope.launch {
+            repo.activeProfileId.collect {
+                val curEpoch = repo.currentProfileEpoch()
+                if (curEpoch != lastHandledProfileEpoch) {
+                    handleProfileTransition(repo.localNetwork.value, cancelLanScan = false, cancelFullSweep = false)
+                }
+            }
+        }
         registerLiveNetworkObserver()
         refreshNetworkAndWan(autoScanIfSwitched = true)
         checkOtaUpdate(silent = true)
@@ -331,6 +367,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelFullSweep: Boolean = true,
         cancelRefreshJob: Boolean = false
     ) {
+        lastHandledProfileEpoch = repo.currentProfileEpoch()
         if (cancelRefreshJob) {
             refreshNetworkJobRef.getAndSet(null)?.cancel()
             networkChangeDebounceJobRef.getAndSet(null)?.cancel()
@@ -381,7 +418,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (cancelFullSweep) _autopilotProgress.value = 0f
         _scanStatus.value = "Sẵn sàng quét toàn bộ LAN"
         if (cancelFullSweep) _fullSweepStatus.value = "Sẵn sàng để AI kiểm tra & xử lý mạng"
-        _deepAuditStatus.value = "Sẵn sàng Kiểm toán Lỗ hổng Thực chiến (12 giao thức • UPnP • SNMP ARP • ONT Ẩn • Kernel)"
+        _deepAuditStatus.value = "Sẵn sàng Kiểm Toán Tư Thế Phòng Thủ (Kernel • UPnP NAT • Gateway TLS/HTTP • Port Posture)"
         _aiStatusNote.value = ""
         lastDetailDeviceIp = ""
 
@@ -409,6 +446,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _browserWebActions.value = emptyList()
         _browserRouterActions.value = emptyList()
         _browserLastSnapshot.value = null
+        _appCommandBusy.value = false
         if (newSnap.isConnected && !newSnap.transportType.equals("CELLULAR", ignoreCase = true) && newSnap.gatewayIp.isNotBlank()) {
             _browserUrl.value = "http://${newSnap.gatewayIp}"
         }
@@ -1033,10 +1071,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     snapshotText = snapshot,
                     history = priorHistory,
                     customQuestion = customQuestion,
-                    advanced = repo.aiAdvancedSettings.value
+                    advanced = repo.aiAdvancedSettings.value,
+                    onModelSwitched = { oldM, newM, reason ->
+                        handleAiModelAutoSwitched(oldM, newM, reason, epoch)
+                    },
+                    appStateSummary = buildRedactedAppStateSummary()
                 )
                 if (epoch == repo.currentProfileEpoch()) {
                     if (res.success) {
+                        val primaryRouterId = repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
+                        val stampedRouterActions = res.suggestedRouterActions.map { stampRouterActionIdentity(it, epoch) }
+                        val stampedAppCmds = res.suggestedAppCommands.map { cmd ->
+                            stampCommandIdentity(cmd, epoch, if (cmd.target in ROUTER_HIGH_RISK_TARGETS) primaryRouterId else "")
+                        }
                         val displayContent = AiUserReportParser.stripAllControlTags(res.content).ifBlank { res.content }
                         repo.appendAiMessage(
                             role = "assistant",
@@ -1044,11 +1091,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             modeLabel = "${mode.labelVi} • ${res.latencyMs}ms",
                             modelUsed = res.modelUsed,
                             suggestedRules = res.suggestedRules,
-                            suggestedRouterActions = res.suggestedRouterActions,
+                            suggestedRouterActions = stampedRouterActions,
+                            suggestedAppCommands = stampedAppCmds,
                             expectedEpoch = epoch
                         )
                         val extras = buildList {
-                            if (res.suggestedRouterActions.isNotEmpty()) add("${res.suggestedRouterActions.size} lệnh Router")
+                            if (stampedAppCmds.isNotEmpty()) add("${stampedAppCmds.size} lệnh App/AI")
+                            if (stampedRouterActions.isNotEmpty()) add("${stampedRouterActions.size} lệnh Router")
                             if (res.suggestedRules.isNotEmpty()) add("${res.suggestedRules.size} luật DPI")
                         }.joinToString(", ")
                         _aiStatusNote.value = "Phân tích xong (${res.latencyMs}ms • ${res.modelUsed})" +
@@ -1177,31 +1226,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     deepAudit = repo.lastDeepAuditReport.value
                 )
                 val adv = repo.aiAdvancedSettings.value
+                val epoch = repo.currentProfileEpoch()
                 val res = AiNetworkAnalyzer.analyzeWebAdminPage(
                     config = cfg,
                     page = snapshot,
                     networkContext = netCtx,
                     userGoal = userGoal,
-                    advanced = adv
-                )
-                if (res.success) {
-                    _browserAiReply.value = AiUserReportParser.stripAllControlTags(res.content)
-                    _browserWebActions.value = res.suggestedWebActions
-                    _browserRouterActions.value = res.suggestedRouterActions
-                    // In FULL_AUTOPILOT + browserAiAutoDrive, auto-fill/select/toggle form fields (keep final submit safe or driven)
-                    if (adv.browserAiAutoDrive && adv.authorityLevel == AiAuthorityLevel.FULL_AUTOPILOT && res.suggestedWebActions.isNotEmpty()) {
-                        val safeDomOps = res.suggestedWebActions.filter {
-                            it.type == WebDomActionType.FILL || it.type == WebDomActionType.SELECT || it.type == WebDomActionType.TOGGLE
-                        }
-                        if (safeDomOps.isNotEmpty()) {
-                            onAutoDriveWebActions(safeDomOps)
-                            postToast("AI đã tự điền ${safeDomOps.size} trường cấu hình trên trang — kiểm tra rồi bấm Áp dụng!")
-                        } else {
-                            postToast("AI đã phân tích xong trang (${res.suggestedWebActions.size} thao tác sẵn sàng)")
-                        }
-                    } else {
-                        postToast("AI đã đọc xong trang (${res.latencyMs}ms)")
+                    advanced = adv,
+                    onModelSwitched = { oldM, newM, reason ->
+                        handleAiModelAutoSwitched(oldM, newM, reason, epoch)
                     }
+                )
+                if (epoch != repo.currentProfileEpoch()) return@launch
+                if (res.success) {
+                    val primaryRouterId = repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
+                    val allowlistedWebActions = res.suggestedWebActions.filter {
+                        WebViewAiBridge.isAllowlistedWebAction(it, snapshot.url)
+                    }
+                    val stampedRouterActions = res.suggestedRouterActions.map { stampRouterActionIdentity(it, epoch) }
+                    _browserAiReply.value = AiUserReportParser.stripAllControlTags(res.content)
+                    _browserWebActions.value = allowlistedWebActions
+                    _browserRouterActions.value = stampedRouterActions
+                    if (res.suggestedAppCommands.isNotEmpty()) {
+                        val (autoAppRaw, confirmAppRaw) = AiCommandOsEngine.splitAppCommandsByAuthority(res.content, adv.authorityLevel)
+                        val autoApp = autoAppRaw.map { cmd ->
+                            stampCommandIdentity(cmd, epoch, if (cmd.target in ROUTER_HIGH_RISK_TARGETS) primaryRouterId else "")
+                        }
+                        val confirmApp = confirmAppRaw.map { cmd ->
+                            stampCommandIdentity(cmd, epoch, if (cmd.target in ROUTER_HIGH_RISK_TARGETS) primaryRouterId else "")
+                        }
+                        confirmApp.filter { it.requiresExplicitConfirm }.forEach { cmd ->
+                            repo.enqueuePendingHighRiskCommand(cmd, expectedEpoch = epoch)
+                        }
+                        if (adv.authorityLevel != AiAuthorityLevel.ADVISORY_ONLY) {
+                            autoApp.forEach { cmd ->
+                                executeAiAppCommandInternal(cmd, epoch, autoExecuted = true)
+                            }
+                        }
+                    }
+                    // Zero browser auto-drive: ALWAYS present allowlisted suggestions for explicit user tap only.
+                    postToast(
+                        if (allowlistedWebActions.isNotEmpty()) {
+                            "AI đã đọc xong trang (${res.latencyMs}ms • ${allowlistedWebActions.size} thao tác đề xuất — bấm từng thao tác để chạy)"
+                        } else {
+                            "AI đã đọc xong trang (${res.latencyMs}ms)"
+                        }
+                    )
                 } else {
                     _browserAiReply.value = "Lỗi gọi AI: ${res.error}"
                     postToast("Lỗi AI Trình duyệt: ${res.error}")
@@ -1223,6 +1293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cleanRequest = userRequest.trim().ifBlank { "Kiểm tra toàn bộ mạng, tìm lỗi và xử lý giúp tôi" }
         fullSweepJob?.cancel()
         fullSweepJob = viewModelScope.launch {
+            val autopilotStartedAtMs = System.currentTimeMillis()
             _fullSweepBusy.value = true
             _autopilotProgress.value = 0.08f
             try {
@@ -1261,7 +1332,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _autopilotProgress.value = 0.62f
                 _fullSweepStatus.value = "Đang đo độ trễ đa tầng, kiểm tra Double NAT/DNS & dò phần cứng cục phát..."
                 val (updatedWan, gwSigQuick) = coroutineScope {
-                    val wanJob = async { WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value) }
+                    val wanJob = async { WanMonitorEngine.fetchPublicWanInfo(WanTelemetry()) }
                     val gwJob = async {
                         if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true) && snap.gatewayIp.isNotBlank()) {
                             DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
@@ -1336,7 +1407,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     addAll(existingCustom)
                 }.distinctBy { it.host.lowercase() }
                 if (syncedTargets.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
-                    repo.updatePingTargets(syncedTargets)
+                    repo.updatePingTargets(syncedTargets, expectedEpoch = epoch)
                 }
 
                 // Auto-sync ONLY the saved Router matching the CURRENT connected LAN subnet/gateway
@@ -1406,18 +1477,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 repo.updateMeshReport(meshReport, expectedEpoch = epoch)
 
-                val deepAuditReport = if (repo.aiAdvancedSettings.value.enableAggressiveAudit) {
-                    _autopilotProgress.value = 0.76f
-                    val audit = ActiveServiceExploitAuditor.runFullSystemAudit(
-                        context = getApplication(),
-                        localNet = repo.localNetwork.value,
-                        devices = repo.devices.value,
-                        natPathSummary = forensicsReport.natPathSummary
-                    ) { st -> _fullSweepStatus.value = st }
-                    if (epoch != repo.currentProfileEpoch()) return@launch
-                    repo.updateDeepAuditReport(audit, expectedEpoch = epoch)
-                    audit
-                } else repo.lastDeepAuditReport.value
+                val deepAuditReport = repo.lastDeepAuditReport.value
 
                 val corr = repo.recomputeCorrelation()
                 val aiCfg = repo.aiConfig.value
@@ -1476,14 +1536,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
 
                 val advSettings = repo.aiAdvancedSettings.value
+                val executedToolsLog = mutableListOf<AiToolExecutionRecord>()
                 val aiRes = AiNetworkAnalyzer.runTwoPassDeepInvestigation(
                     config = aiCfg,
                     snapshotText = redacted,
                     userRequest = cleanRequest,
                     autoFixEnabled = autoFixOn,
                     advanced = advSettings,
+                    onModelSwitched = { oldM, newM, reason ->
+                        handleAiModelAutoSwitched(oldM, newM, reason, epoch)
+                    },
+                    appStateSummary = buildRedactedAppStateSummary(),
                     onExecuteTool = { call -> executeAiLiveTool(call, epoch) },
-                    onToolRecorded = { rec -> _liveAiToolEvents.value = _liveAiToolEvents.value + rec }
+                    onToolRecorded = { rec ->
+                        executedToolsLog += rec
+                        _liveAiToolEvents.value = _liveAiToolEvents.value + rec
+                    }
                 ) { stage ->
                     _fullSweepStatus.value = stage
                     if (stage.contains("Vòng 2")) _autopilotProgress.value = 0.89f
@@ -1494,24 +1562,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // 7. Authority-aware Autonomous Execution (ADVISORY_ONLY / SAFE_AUTO / FULL_AUTOPILOT!)
                     val autoFixedLog = mutableListOf<String>()
                     val succeededActions = mutableListOf<AiRouterAction>()
+                    val succeededAppCmds = mutableListOf<AiAppCommand>()
+                    val primaryRouterId = primaryRouter?.id.orEmpty()
                     val effectiveAuthority = if (!autoFixOn) AiAuthorityLevel.ADVISORY_ONLY else advSettings.authorityLevel
-                    val (autoExecActions, remainingActions) = AiUserReportParser.splitActionsByAuthority(aiRes.content, effectiveAuthority)
-                    val pendingActionsList = remainingActions.toMutableList()
+                    val (autoExecActionsRaw, remainingActionsRaw) = AiUserReportParser.splitActionsByAuthority(aiRes.content, effectiveAuthority)
+                    val (autoAppCmdsRaw, confirmAppCmdsRaw) = AiCommandOsEngine.splitAppCommandsByAuthority(aiRes.content, effectiveAuthority)
+                    val autoExecActions = autoExecActionsRaw.map { stampRouterActionIdentity(it, epoch) }
+                    val autoAppCmds = autoAppCmdsRaw.map { cmd ->
+                        stampCommandIdentity(cmd, epoch, if (cmd.target in ROUTER_HIGH_RISK_TARGETS) primaryRouterId else "")
+                    }
+                    val pendingActionsList = remainingActionsRaw.map { stampRouterActionIdentity(it, epoch) }.toMutableList()
                     val pendingRulesList = aiRes.suggestedRules.toMutableList()
+                    val pendingAppCmdsList = mutableListOf<AiAppCommand>()
+                    var prevRouterDnsServers: String? = null
+
+                    // High-risk/destructive [APP_CMD:...] ALWAYS go to pendingHighRiskCommands (never auto-executed!)
+                    confirmAppCmdsRaw.map { cmd ->
+                        stampCommandIdentity(cmd, epoch, if (cmd.target in ROUTER_HIGH_RISK_TARGETS) primaryRouterId else "")
+                    }.forEach { cmd ->
+                        if (cmd.requiresExplicitConfirm) {
+                            repo.enqueuePendingHighRiskCommand(cmd, expectedEpoch = epoch)
+                        }
+                        pendingAppCmdsList += cmd
+                    }
 
                     if (effectiveAuthority != AiAuthorityLevel.ADVISORY_ONLY) {
                         _autopilotProgress.value = 0.93f
                         _fullSweepStatus.value = if (effectiveAuthority == AiAuthorityLevel.FULL_AUTOPILOT) {
-                            "AI Toàn quyền đang tự cấu hình & xử lý lỗi giúp bạn..."
+                            "AI Command OS đang tự cấu hình & xử lý lỗi giúp bạn..."
                         } else {
                             "AI đang tự động xử lý các lỗi an toàn giúp bạn..."
                         }
                         for (rule in aiRes.suggestedRules) {
                             if (repo.addFirewallRule(rule.type, rule.value, "[AI Tự xử lý] ${rule.reason}")) {
                                 autoFixedLog += "Đã tự động bật chặn ${rule.value} (${rule.reason})"
+                                recordAiAudit(
+                                    subsystem = AiCommandSubsystem.SECURITY_VPN,
+                                    commandName = "APP_FIREWALL_RULE",
+                                    targetLabel = "${rule.type.name}:${rule.value}",
+                                    summary = "Tự động bật luật chặn ${rule.value} (${rule.reason})",
+                                    success = true,
+                                    riskLevel = CommandRiskLevel.SAFE,
+                                    autoExecuted = true,
+                                    rollbackHint = "Xóa/tắt luật '${rule.value}' trong Firewall & DLP",
+                                    undoToken = "APP_FIREWALL_RULE:${rule.value}",
+                                    epoch = epoch
+                                )
                             }
                         }
                         pendingRulesList.clear()
+
+                        // Auto-execute safe/moderate [APP_CMD:...] directives
+                        for (appCmd in autoAppCmds) {
+                            if (epoch != repo.currentProfileEpoch()) break
+                            val (okApp, msgApp) = executeAiAppCommandInternal(appCmd, epoch, autoExecuted = true)
+                            if (okApp) {
+                                succeededAppCmds += appCmd
+                                val friendly = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(appCmd)
+                                autoFixedLog += "Đã tự động thực hiện: $friendly ($msgApp)"
+                            } else {
+                                pendingAppCmdsList.add(0, appCmd)
+                            }
+                        }
 
                         // Auto-backup router config once before FULL_AUTOPILOT mutations when enabled
                         if (advSettings.autoBackupBeforeRouterWrite && primaryRouter != null && autoExecActions.any { it.target != RouterCommandTarget.LOCAL_DPI_RULE }) {
@@ -1525,8 +1637,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
 
+                        // Pre-mutation DNS snapshot before MIKROTIK_DNS_HARDEN on MikroTik REST HTTPS
+                        if (primaryRouter != null &&
+                            primaryRouter.connectorType == RouterConnectorType.MIKROTIK_REST_HTTPS &&
+                            autoExecActions.any { it.target == RouterCommandTarget.MIKROTIK_DNS_HARDEN }
+                        ) {
+                            prevRouterDnsServers = MikroTikRestClient.fetchDnsServers(
+                                baseUrl = primaryRouter.urlOrHost,
+                                username = primaryRouter.username,
+                                password = primaryRouter.password,
+                                allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                            ).getOrNull()
+                        }
+
                         for (act in autoExecActions) {
-                            if (epoch != repo.currentProfileEpoch()) break
+                            if (epoch != repo.currentProfileEpoch() || !isValidCurrentExecutionIdentity(act)) {
+                                pendingActionsList.add(0, act)
+                                continue
+                            }
                             if (act.target == RouterCommandTarget.LOCAL_DPI_RULE || primaryRouter != null) {
                                 val execRes = RouterAutomationEngine.executeAction(
                                     cmd = act,
@@ -1538,14 +1666,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         succeededActions += act
                                         val friendly = AiUserReportParser.toPlainVietnameseActionLabel(act)
                                         autoFixedLog += "Đã tự động thực hiện: $friendly"
+                                        val effectiveRollback = if (act.target == RouterCommandTarget.MIKROTIK_DNS_HARDEN && prevRouterDnsServers != null) {
+                                            "/ip dns set servers=${prevRouterDnsServers.ifBlank { "\"\"" }}"
+                                        } else act.rollbackHint
                                         repo.addRouterExecutionLog(
                                             routerName = primaryRouter?.name ?: "Tường lửa máy",
                                             commandSummary = "[AI ${effectiveAuthority.labelVi}] $friendly",
                                             success = true,
                                             output = out,
-                                            rollbackHint = act.rollbackHint,
+                                            rollbackHint = effectiveRollback,
                                             expectedEpoch = epoch
                                         )
+                                        if (act.target == RouterCommandTarget.LOCAL_DPI_RULE) {
+                                            recordAiAudit(
+                                                subsystem = AiCommandSubsystem.SECURITY_VPN,
+                                                commandName = "APP_FIREWALL_RULE",
+                                                targetLabel = "${act.action}:${act.payload}",
+                                                summary = "Tự động áp dụng luật DPI ${act.payload}",
+                                                success = true,
+                                                riskLevel = CommandRiskLevel.SAFE,
+                                                autoExecuted = true,
+                                                rollbackHint = act.rollbackHint,
+                                                undoToken = "APP_FIREWALL_RULE:${act.payload}",
+                                                epoch = epoch
+                                            )
+                                        }
                                     },
                                     onFailure = { err ->
                                         val friendly = AiUserReportParser.toPlainVietnameseActionLabel(act)
@@ -1566,24 +1711,122 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     } else {
                         pendingActionsList.addAll(0, autoExecActions)
+                        pendingAppCmdsList.addAll(0, autoAppCmds)
                     }
 
-                    // Stage 3: Closed-Loop Post-Fix Verification (re-probe ONLY actually succeeded actions!)
+                    // Stage 3: Closed-Loop Post-Fix Verification + Automatic Rollback on Post-Check Failure
                     val verifiedAfterFix = mutableListOf<String>()
-                    if (autoFixedLog.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
+                    val ranAiModelMutation = executedToolsLog.any {
+                        it.success && it.toolName in setOf("AI_MODEL_SELECT", "AI_MODEL_AUTO_FALLBACK", "AI_MODEL_CONFIGURE")
+                    } || succeededAppCmds.any {
+                        it.target in setOf(
+                            AiAppCommandTarget.AI_MODEL_SELECT,
+                            AiAppCommandTarget.AI_MODEL_AUTO_FALLBACK,
+                            AiAppCommandTarget.AI_MODEL_CONFIGURE
+                        )
+                    }
+                    val ranAppStateMutation = executedToolsLog.any { it.success && (it.toolName.startsWith("APP_") || it.toolName == "BLOCK_FIREWALL") } ||
+                        succeededAppCmds.isNotEmpty()
+                    if ((autoFixedLog.isNotEmpty() || ranAiModelMutation || ranAppStateMutation) && epoch == repo.currentProfileEpoch()) {
                         _autopilotProgress.value = 0.96f
                         _fullSweepStatus.value = "Vòng 3/3 • AI đang kiểm chứng thực tế sau khi xử lý..."
                         val executedTargets = succeededActions.map { it.target }.toSet()
-                        if (aiRes.suggestedRules.isNotEmpty() || RouterCommandTarget.LOCAL_DPI_RULE in executedTargets) {
+                        if (aiRes.suggestedRules.isNotEmpty() ||
+                            RouterCommandTarget.LOCAL_DPI_RULE in executedTargets ||
+                            succeededAppCmds.any { it.target == AiAppCommandTarget.APP_FIREWALL_RULE } ||
+                            executedToolsLog.any { it.success && it.toolName == "BLOCK_FIREWALL" }
+                        ) {
                             val activeValues = repo.rules.value.filter { it.enabled }.map { it.value.lowercase() }.toSet()
-                            val confirmedRules = aiRes.suggestedRules.count { it.value.lowercase() in activeValues }
-                            if (confirmedRules > 0) {
-                                verifiedAfterFix += "Đã xác nhận $confirmedRules luật chặn đang hoạt động trực tiếp trong bộ lọc tường lửa"
+                            val expectedRuleValues = buildSet {
+                                if (effectiveAuthority != AiAuthorityLevel.ADVISORY_ONLY) {
+                                    aiRes.suggestedRules.forEach { add(it.value.trim().lowercase()) }
+                                }
+                                succeededActions.filter { it.target == RouterCommandTarget.LOCAL_DPI_RULE }
+                                    .forEach { add(it.payload.trim().lowercase()) }
+                                succeededAppCmds.filter {
+                                    it.target == AiAppCommandTarget.APP_FIREWALL_RULE &&
+                                        !it.action.equals("TOGGLE", true) && !it.action.equals("DISABLE", true)
+                                }.forEach {
+                                    add(it.payload.trim().substringAfter("::", it.payload.trim()).trim().lowercase())
+                                }
+                                executedToolsLog.filter { it.success && it.toolName == "BLOCK_FIREWALL" }
+                                    .forEach {
+                                        val parts = it.target.trim().split(Regex("\\s+"))
+                                        val ruleVal = if (parts.size >= 2) parts[1] else it.target.trim()
+                                        if (ruleVal.isNotBlank()) add(ruleVal.lowercase())
+                                    }
+                            }.filter { it.isNotBlank() }
+                            val missingRules = expectedRuleValues.filter { it !in activeValues }
+                            if (missingRules.isNotEmpty()) {
+                                var rolledBackCount = 0
+                                for (missingVal in missingRules) {
+                                    val ruleAudit = repo.aiCommandAuditLogs.value.firstOrNull {
+                                        it.timestampMs >= autopilotStartedAtMs &&
+                                            !it.undone &&
+                                            it.commandName == "APP_FIREWALL_RULE" &&
+                                            it.undoToken.isNotBlank() &&
+                                            it.undoToken.substringAfter(":").equals(missingVal, ignoreCase = true)
+                                    }
+                                    if (ruleAudit != null) {
+                                        val (rbOk, _) = performRollbackByUndoToken(ruleAudit.undoToken)
+                                        if (rbOk) {
+                                            repo.markAiCommandAuditUndone(ruleAudit.id, expectedEpoch = epoch)
+                                            rolledBackCount++
+                                        }
+                                        recordAiAudit(
+                                            subsystem = AiCommandSubsystem.SECURITY_VPN,
+                                            commandName = "AUTO_ROLLBACK_FIREWALL_RULE",
+                                            targetLabel = missingVal,
+                                            summary = "Kiểm chứng luật DPI '$missingVal' không hoạt động sau áp dụng — ${if (rbOk) "đã tự động hoàn tác" else "hoàn tác thất bại"}",
+                                            success = rbOk,
+                                            riskLevel = CommandRiskLevel.SAFE,
+                                            autoExecuted = true,
+                                            epoch = epoch
+                                        )
+                                    }
+                                }
+                                verifiedAfterFix += "Phát hiện ${missingRules.size} luật DPI chưa kích hoạt đúng (${missingRules.joinToString()}) — đã tự động hoàn tác $rolledBackCount mục"
+                            } else {
+                                verifiedAfterFix += "Đã xác nhận ${expectedRuleValues.size} luật chặn DPI đang hoạt động trong bộ lọc tường lửa (tổng ${activeValues.size} luật bật)"
                             }
                         }
                         if (RouterCommandTarget.MIKROTIK_DNS_HARDEN in executedTargets) {
                             val (reDnsOk, reDnsNote) = WanMonitorEngine.verifyDnsIntegrity(snap.dnsServers.firstOrNull())
-                            verifiedAfterFix += "Kiểm chứng lại DNS sau tối ưu: ${if (reDnsOk) "Thông suốt ($reDnsNote)" else reDnsNote}"
+                            if (!reDnsOk && prevRouterDnsServers != null && primaryRouter != null && primaryRouter.connectorType == RouterConnectorType.MIKROTIK_REST_HTTPS) {
+                                val rbRes = MikroTikRestClient.configureSecureDns(
+                                    baseUrl = primaryRouter.urlOrHost,
+                                    username = primaryRouter.username,
+                                    password = primaryRouter.password,
+                                    serversCsv = prevRouterDnsServers,
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                )
+                                val rbOk = rbRes.isSuccess
+                                val rbSummary = if (rbOk) {
+                                    "Kiểm chứng DNS sau tối ưu thất bại ($reDnsNote) — Đã tự động hoàn tác DNS Router về '${prevRouterDnsServers.ifBlank { "ISP mặc định" }}'"
+                                } else {
+                                    "Kiểm chứng DNS thất bại ($reDnsNote) — Tự động hoàn tác DNS thất bại: ${rbRes.exceptionOrNull()?.message}"
+                                }
+                                recordAiAudit(
+                                    subsystem = AiCommandSubsystem.MODEM_ROUTER,
+                                    commandName = "AUTO_ROLLBACK_ROUTER_DNS",
+                                    targetLabel = prevRouterDnsServers.ifBlank { "default" },
+                                    summary = rbSummary,
+                                    success = rbOk,
+                                    riskLevel = CommandRiskLevel.MODERATE,
+                                    autoExecuted = true,
+                                    epoch = epoch
+                                )
+                                repo.addRouterExecutionLog(
+                                    routerName = primaryRouter.name,
+                                    commandSummary = "[AUTO-ROLLBACK] Khôi phục DNS Router",
+                                    success = rbOk,
+                                    output = rbSummary,
+                                    expectedEpoch = epoch
+                                )
+                                verifiedAfterFix += rbSummary
+                            } else {
+                                verifiedAfterFix += "Kiểm chứng lại DNS sau tối ưu: ${if (reDnsOk) "Thông suốt ($reDnsNote)" else reDnsNote}"
+                            }
                         }
                         val touchedRouterPorts = executedTargets.any {
                             it == RouterCommandTarget.MIKROTIK_DISABLE_SERVICE ||
@@ -1615,7 +1858,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                         }
+                        if (ranAiModelMutation && repo.aiConfig.value.isConfigured) {
+                            val postAiCfg = repo.aiConfig.value
+                            val modelTest = AiNetworkAnalyzer.testProviderConnection(postAiCfg)
+                            if (modelTest.success) {
+                                verifiedAfterFix += "Kiểm chứng lại Model AI (${postAiCfg.selectedModel}): Sẵn sàng (${modelTest.latencyMs}ms)"
+                            } else {
+                                val modelAudit = repo.aiCommandAuditLogs.value.firstOrNull {
+                                    it.timestampMs >= autopilotStartedAtMs &&
+                                        !it.undone &&
+                                        it.subsystem == AiCommandSubsystem.AI_MODEL &&
+                                        it.undoToken.isNotBlank()
+                                }
+                                if (modelAudit != null) {
+                                    val (rbOk, rbMsg) = performRollbackByUndoToken(modelAudit.undoToken)
+                                    if (rbOk) repo.markAiCommandAuditUndone(modelAudit.id, expectedEpoch = epoch)
+                                    val rbSummary = "Kiểm chứng Model AI (${postAiCfg.selectedModel}) thất bại (${modelTest.error}) — Tự động hoàn tác: $rbMsg"
+                                    recordAiAudit(
+                                        subsystem = AiCommandSubsystem.AI_MODEL,
+                                        commandName = "AUTO_ROLLBACK_AI_MODEL",
+                                        targetLabel = postAiCfg.selectedModel,
+                                        summary = rbSummary,
+                                        success = rbOk,
+                                        riskLevel = CommandRiskLevel.SAFE,
+                                        autoExecuted = true,
+                                        epoch = epoch
+                                    )
+                                    verifiedAfterFix += rbSummary
+                                } else {
+                                    verifiedAfterFix += "Kiểm chứng Model AI (${postAiCfg.selectedModel}): ${modelTest.error ?: "Cần kiểm tra lại"}"
+                                }
+                            }
+                        }
+                        if (ranAppStateMutation) {
+                            val failedAppCmds = succeededAppCmds.filter { cmd ->
+                                (cmd.target.subsystem == AiCommandSubsystem.APP_CONTROL ||
+                                    cmd.target in setOf(
+                                        AiAppCommandTarget.APP_VPN_CONTROL,
+                                        AiAppCommandTarget.APP_DLP_THRESHOLD,
+                                        AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH
+                                    )) && !verifyAppControlPostState(cmd)
+                            }
+                            for (failedCmd in failedAppCmds) {
+                                val appAudit = repo.aiCommandAuditLogs.value.firstOrNull {
+                                    it.timestampMs >= autopilotStartedAtMs &&
+                                        !it.undone &&
+                                        it.commandName == failedCmd.target.name &&
+                                        it.undoToken.isNotBlank()
+                                }
+                                if (appAudit != null) {
+                                    val (rbOk, rbMsg) = performRollbackByUndoToken(appAudit.undoToken)
+                                    if (rbOk) repo.markAiCommandAuditUndone(appAudit.id, expectedEpoch = epoch)
+                                    val rbSummary = "Kiểm chứng ${failedCmd.target.name} không đạt — Tự động hoàn tác: $rbMsg"
+                                    recordAiAudit(
+                                        subsystem = failedCmd.target.subsystem,
+                                        commandName = "AUTO_ROLLBACK_APP_CONTROL",
+                                        targetLabel = failedCmd.target.name,
+                                        summary = rbSummary,
+                                        success = rbOk,
+                                        riskLevel = CommandRiskLevel.SAFE,
+                                        autoExecuted = true,
+                                        epoch = epoch
+                                    )
+                                    verifiedAfterFix += rbSummary
+                                }
+                            }
+                            verifiedAfterFix += "Kiểm chứng trạng thái App: mode=${repo.appMode.value.name}, VPN=${repo.vpnRunning.value}, Watchdog=${repo.watchdogRunning.value}, Collector=${repo.collectorRunning.value}, AI-Observer=${repo.aiAutoObserver.value.enabled}, Profile=${repo.activeProfile()?.name ?: "-"}"
+                        }
                     }
+
+                    if (epoch != repo.currentProfileEpoch()) return@launch
 
                     val postCorr = repo.recomputeCorrelation()
                     val overallScore = minOf(repo.computeSecurityScore(), postCorr.healthScore).coerceIn(0, 100)
@@ -1625,6 +1937,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         else -> SimpleHealthStatus.AN_TOAN
                     }
 
+                    val activeCfgNow = repo.aiConfig.value
+                    val modelStatusStr = buildString {
+                        append(activeCfgNow.selectedModel.ifBlank { aiRes.modelUsed })
+                        if (activeCfgNow.lastTestStatus.isNotBlank()) append(" • ${activeCfgNow.lastTestStatus}")
+                    }
                     val finalReport = AiUserReportParser.parseFinalUserReport(
                         aiText = aiRes.content,
                         userRequest = cleanRequest,
@@ -1639,7 +1956,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         forensics = forensicsReport,
                         verifiedAfterFixItems = verifiedAfterFix,
                         overallScore = overallScore,
-                        aiToolHistory = aiRes.toolHistory
+                        aiToolHistory = aiRes.toolHistory,
+                        pendingAppCommands = pendingAppCmdsList.distinctBy { it.id },
+                        modelUsedStatus = modelStatusStr
                     )
                     repo.updateFinalUserReport(finalReport, expectedEpoch = epoch)
 
@@ -1660,7 +1979,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 ?: "Mạng ổn định, không cần thao tác thêm.",
                             modelUsed = aiRes.modelUsed,
                             suggestedRules = pendingRulesList,
-                            suggestedRouterActions = pendingActionsList
+                            suggestedRouterActions = pendingActionsList,
+                            suggestedAppCommands = pendingAppCmdsList.distinctBy { it.id }
                         ),
                         expectedEpoch = epoch
                     )
@@ -1672,6 +1992,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         modelUsed = aiRes.modelUsed,
                         suggestedRules = pendingRulesList,
                         suggestedRouterActions = pendingActionsList,
+                        suggestedAppCommands = pendingAppCmdsList.distinctBy { it.id },
                         expectedEpoch = epoch
                     )
 
@@ -1719,6 +2040,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_fullSweepBusy.value) return
         fullSweepJob?.cancel()
         fullSweepJob = viewModelScope.launch {
+            val autopilotStartedAtMs = System.currentTimeMillis()
             _fullSweepBusy.value = true
             try {
                 // 1. Local network snapshot
@@ -1753,7 +2075,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 // 4. WAN + DNS integrity + primary Router DHCP lease fusion (if configured)
                 _fullSweepStatus.value = "4/5 • Kiểm tra WAN, DNS Hijack & đồng bộ Router..."
-                val updatedWan = WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value)
+                val updatedWan = WanMonitorEngine.fetchPublicWanInfo(WanTelemetry())
                 val wanSwitched = repo.reconcileActiveProfileWithWan(updatedWan, snap, expectedEpoch = epoch)
                 if (wanSwitched) {
                     handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
@@ -1851,18 +2173,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 repo.updateForensicsReport(sweepForensics, expectedEpoch = epoch)
 
-                // 4.8 Full Active Deep Audit (guarded by enableAggressiveAudit setting)
-                val sweepDeepAudit = if (repo.aiAdvancedSettings.value.enableAggressiveAudit) {
-                    val audit = ActiveServiceExploitAuditor.runFullSystemAudit(
-                        context = getApplication(),
-                        localNet = snap,
-                        devices = repo.devices.value,
-                        natPathSummary = sweepForensics.natPathSummary
-                    ) { st -> _fullSweepStatus.value = "4/5 • $st" }
-                    if (epoch != repo.currentProfileEpoch()) return@launch
-                    repo.updateDeepAuditReport(audit, expectedEpoch = epoch)
-                    audit
-                } else repo.lastDeepAuditReport.value
+                // 4.8 Defensive posture report from latest profile state (never autonomous exploit probing)
+                val sweepDeepAudit = repo.lastDeepAuditReport.value
 
                 // 5. Cross-layer correlation + Autonomous AI Guardian Verdict
                 val corr = repo.recomputeCorrelation()
@@ -1904,7 +2216,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         snapshotText = redacted,
                         history = emptyList(),
                         customQuestion = prompt,
-                        advanced = repo.aiAdvancedSettings.value
+                        advanced = repo.aiAdvancedSettings.value,
+                        onModelSwitched = { oldM, newM, reason ->
+                            handleAiModelAutoSwitched(oldM, newM, reason, epoch)
+                        },
+                        appStateSummary = buildRedactedAppStateSummary()
                     )
                     if (epoch != repo.currentProfileEpoch()) return@launch
                     if (aiRes.success) {
@@ -1914,10 +2230,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             corr.findings.isNotEmpty() -> AlertSeverity.WARNING
                             else -> AlertSeverity.INFO
                         }
-                        val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(
+                        val rawVerdict = AiAutoSentinelEngine.parseExecutiveVerdict(
                             aiText = aiRes.content,
                             modelUsed = aiRes.modelUsed,
                             fallbackSeverity = fallbackSev
+                        )
+                        val primaryRouterId = primaryRouter?.id.orEmpty()
+                        val verdict = rawVerdict.copy(
+                            suggestedRouterActions = rawVerdict.suggestedRouterActions.map { stampRouterActionIdentity(it, epoch) },
+                            suggestedAppCommands = rawVerdict.suggestedAppCommands.map { cmd ->
+                                stampCommandIdentity(cmd, epoch, if (cmd.target in ROUTER_HIGH_RISK_TARGETS) primaryRouterId else "")
+                            }
                         )
                         val fp = AiAutoSentinelEngine.computePostureFingerprint(
                             localNet = repo.localNetwork.value,
@@ -1942,6 +2265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             modelUsed = aiRes.modelUsed,
                             suggestedRules = verdict.suggestedRules,
                             suggestedRouterActions = verdict.suggestedRouterActions,
+                            suggestedAppCommands = verdict.suggestedAppCommands,
                             expectedEpoch = epoch
                         )
                         if (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL) {
@@ -2028,7 +2352,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _routerActionBusy.value = true
             try {
+                val epoch = repo.currentProfileEpoch()
+                if (!isValidCurrentExecutionIdentity(action)) {
+                    val msg = "Lệnh Router không hợp lệ, đã hết hạn hoặc thuộc Profile/phiên khác — từ chối thực thi"
+                    repo.addRouterExecutionLog(
+                        routerName = "Bảo vệ Profile/Phiên",
+                        commandSummary = "${action.target.labelVi}: ${action.description}",
+                        success = false,
+                        output = msg,
+                        rollbackHint = action.rollbackHint,
+                        expectedEpoch = epoch
+                    )
+                    _aiStatusNote.value = msg
+                    postToast(msg)
+                    return@launch
+                }
+
                 val routers = repo.routers.value
+                val activeProfId = repo.activeProfileId.value
                 val targetRouter = if (routerId != null) {
                     routers.firstOrNull { it.id == routerId }
                 } else {
@@ -2041,6 +2382,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     postToast(msg)
                     return@launch
                 }
+                if (action.target != RouterCommandTarget.LOCAL_DPI_RULE && targetRouter != null &&
+                    targetRouter.networkProfileId.isNotBlank() &&
+                    targetRouter.networkProfileId != activeProfId
+                ) {
+                    val msg = "Router '${targetRouter.name}' thuộc Profile khác — từ chối thực thi chéo Profile!"
+                    repo.addRouterExecutionLog(
+                        routerName = targetRouter.name,
+                        commandSummary = "${action.target.labelVi}: ${action.description}",
+                        success = false,
+                        output = msg,
+                        rollbackHint = action.rollbackHint,
+                        expectedEpoch = epoch
+                    )
+                    _aiStatusNote.value = msg
+                    postToast(msg)
+                    return@launch
+                }
                 val routerLabel = if (action.target == RouterCommandTarget.LOCAL_DPI_RULE) {
                     "DPI Firewall cục bộ"
                 } else {
@@ -2048,7 +2406,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 // Auto-backup config via SSH before router mutation when enabled (use port 22 for non-SSH connectors)
-                val epoch = repo.currentProfileEpoch()
                 if (repo.aiAdvancedSettings.value.autoBackupBeforeRouterWrite &&
                     action.target != RouterCommandTarget.LOCAL_DPI_RULE && targetRouter != null
                 ) {
@@ -2068,6 +2425,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                // Re-check epoch & identity after SSH auto-backup BEFORE mutating Router
+                if (epoch != repo.currentProfileEpoch() || !isValidCurrentExecutionIdentity(action)) {
+                    val abortMsg = "Profile mạng đã thay đổi trong lúc chuẩn bị — hủy thực thi lệnh Router"
+                    _aiStatusNote.value = abortMsg
+                    postToast(abortMsg)
+                    return@launch
+                }
+
                 val res = RouterAutomationEngine.executeAction(
                     cmd = action,
                     router = targetRouter,
@@ -2082,7 +2447,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             commandSummary = "${action.target.labelVi}: ${action.description}",
                             success = true,
                             output = msg,
-                            rollbackHint = action.rollbackHint
+                            rollbackHint = action.rollbackHint,
+                            expectedEpoch = epoch
                         )
                         _aiStatusNote.value = "Thực thi Router thành công: $msg"
                         postToast("Thành công ($routerLabel): $msg")
@@ -2098,7 +2464,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             commandSummary = "${action.target.labelVi}: ${action.description}",
                             success = false,
                             output = errMsg,
-                            rollbackHint = action.rollbackHint
+                            rollbackHint = action.rollbackHint,
+                            expectedEpoch = epoch
                         )
                         _aiStatusNote.value = "Lỗi thực thi Router: $errMsg"
                         postToast("Lỗi thực thi ($routerLabel): $errMsg")
@@ -2148,7 +2515,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (snap.isConnected) {
                 val (updatedWan, gwSig) = coroutineScope {
-                    val wanJob = async { WanMonitorEngine.fetchPublicWanInfo(repo.wanTelemetry.value) }
+                    val wanJob = async { WanMonitorEngine.fetchPublicWanInfo(WanTelemetry()) }
                     val gwJob = async {
                         if (!snap.transportType.equals("CELLULAR", ignoreCase = true) && snap.gatewayIp.isNotBlank()) {
                             DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
@@ -2292,7 +2659,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // Merge by host onto latest repo list so newly added/removed custom targets are preserved
                         val latest = repo.pingTargets.value
                         val merged = latest.map { curr -> measuredByHost[curr.host.lowercase()] ?: curr }
-                        repo.updatePingTargets(merged)
+                        repo.updatePingTargets(merged, expectedEpoch = epoch)
                     }
                     delay(2500L)
                 }
@@ -2773,8 +3140,1654 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ==================== AI COMMAND OS: APP CONTROL, MODEL FALLBACK & HIGH-RISK GATE ====================
+
+    fun buildRedactedAppStateSummary(): String {
+        val cfg = repo.aiConfig.value
+        val adv = repo.aiAdvancedSettings.value
+        val obs = repo.aiAutoObserver.value
+        val prof = repo.activeProfile()
+        val site = repo.activeSite()
+        val vps = repo.vpsConfig.value
+        val rules = repo.rules.value
+        val domSnap = _browserLastSnapshot.value
+        return buildString {
+            appendLine("- App Mode: ${repo.appMode.value.name} (${repo.appMode.value.labelVi}) | DarkTheme=${repo.darkTheme.value} | FlagSecure=${repo.flagSecureEnabled.value} | BiometricLock=${repo.biometricLockEnabled.value}")
+            appendLine("- AI Provider: baseUrl=${cfg.baseUrl} | apiKeyConfigured=${cfg.apiKey.isNotBlank()} | selectedModel=${cfg.selectedModel.ifBlank { "(chưa chọn)" }} | availableModels=${cfg.availableModels.size} [${cfg.availableModels.take(8).joinToString(", ")}] | status='${cfg.lastTestStatus}'")
+            appendLine("- AI Settings: authority=${adv.authorityLevel.name} | depth=${adv.reasoningDepth.name} | persona=${adv.persona.name} | autoFallback=${adv.autoFallbackEnabled} | liveTools=${adv.enableLiveToolCalling} (maxRounds=${adv.maxToolRounds}) | temp=${adv.temperature} | maxTokens=${adv.maxTokens} | browserAutoDrive=${adv.browserAiAutoDrive} | autoBackup=${adv.autoBackupBeforeRouterWrite}")
+            appendLine("- Services: vpnRunning=${repo.vpnRunning.value} (mode=${repo.vpnMode.value.name}, pcap=${repo.pcapRecording.value}) | watchdog=${repo.watchdogRunning.value} | collector=${repo.collectorRunning.value} | aiAutoObserver=${obs.enabled} (cooldown=${obs.cooldownMinutes}m, autoFixSafe=${obs.aiAutoFixSafeEnabled}) | slaMonitoring=${_slaMonitoring.value} (targets=${repo.pingTargets.value.size}) | dlpThresholdMb=${repo.dlpThresholdMb.value}")
+            appendLine("- Profile & Site: activeProfile='${prof?.name ?: "none"}' (id=${repo.activeProfileId.value}, totalProfiles=${repo.networkProfiles.value.size}, autoSwitch=${repo.autoProfileSwitchEnabled.value}) | activeSite='${site?.name ?: "none"}' (id=${repo.activeSiteId.value}, totalSites=${repo.sites.value.size})")
+            appendLine("- Firewall Rules: enabled=${rules.count { it.enabled }}/${rules.size} | VPS: baseUrl=${vps.baseUrl}, tokenConfigured=${vps.apiToken.isNotBlank()}, lastSync='${vps.lastSyncStatus}'")
+            appendLine("- Modem Browser: url=${_browserUrl.value}, openSnapshot=${if (domSnap != null && domSnap.url.isNotBlank()) "YES (${domSnap.title})" else "CLOSED"} | PendingHighRisk=${repo.pendingHighRiskCommands.value.size}")
+        }.trimEnd()
+    }
+
+    private fun handleAiModelAutoSwitched(
+        oldModel: String,
+        newModel: String,
+        reason: String,
+        expectedEpoch: Long?
+    ) {
+        val cleanNew = newModel.trim()
+        if (cleanNew.isBlank()) return
+        val curr = repo.aiConfig.value
+        if (curr.apiKey.isNotBlank() && curr.selectedModel != cleanNew) {
+            repo.updateAiConfig(
+                curr.copy(
+                    selectedModel = cleanNew,
+                    availableModels = (listOf(cleanNew) + curr.availableModels).distinct(),
+                    lastTestedMs = System.currentTimeMillis(),
+                    lastTestStatus = "Auto-Fallback → $cleanNew"
+                )
+            )
+        }
+        recordAiAudit(
+            subsystem = AiCommandSubsystem.AI_MODEL,
+            commandName = "AI_MODEL_AUTO_FALLBACK",
+            targetLabel = cleanNew,
+            summary = "Tự chuyển Model từ '${oldModel.ifBlank { "chưa chọn" }}' sang '$cleanNew': ${reason.take(140)}",
+            success = true,
+            riskLevel = CommandRiskLevel.SAFE,
+            autoExecuted = true,
+            rollbackHint = if (oldModel.isNotBlank()) "Chuyển lại Model $oldModel" else "Chọn lại Model trong Cài đặt AI",
+            undoToken = if (oldModel.isNotBlank()) "AI_MODEL_SELECT:$oldModel" else "",
+            epoch = expectedEpoch
+        )
+    }
+
+    private fun recordAiAudit(
+        subsystem: AiCommandSubsystem,
+        commandName: String,
+        targetLabel: String,
+        summary: String,
+        success: Boolean,
+        riskLevel: CommandRiskLevel = CommandRiskLevel.SAFE,
+        autoExecuted: Boolean = false,
+        requiresConfirm: Boolean = false,
+        rollbackHint: String = "",
+        undoToken: String = "",
+        durationMs: Long = 0L,
+        epoch: Long? = repo.currentProfileEpoch()
+    ) {
+        repo.addAiCommandAuditEntry(
+            AiCommandAuditEntry(
+                id = "aud-${UUID.randomUUID().toString().take(8)}",
+                profileId = repo.activeProfileId.value,
+                subsystem = subsystem,
+                commandName = commandName,
+                targetLabel = targetLabel,
+                summary = summary.take(260),
+                success = success,
+                riskLevel = riskLevel,
+                autoExecuted = autoExecuted,
+                requiresConfirm = requiresConfirm,
+                rollbackHint = rollbackHint,
+                undoToken = undoToken,
+                durationMs = durationMs
+            ),
+            expectedEpoch = epoch
+        )
+    }
+
+    fun runAiModelDiagnosticsAndFallback() {
+        if (_aiBusy.value || _appCommandBusy.value) return
+        val cfg = repo.aiConfig.value
+        if (!cfg.isConfigured) {
+            _aiStatusNote.value = "Chưa nhập API Key AI — hãy cấu hình trong Cài đặt -> Tùy chỉnh AI"
+            postToast("Chưa nhập API Key AI — mở Cài đặt để thiết lập!")
+            _uiEvents.tryEmit(
+                AiUiEvent(
+                    tabName = if (repo.appMode.value == AppExperienceMode.SIMPLE) "SETTINGS" else "WAN_TOOLS",
+                    subTab = if (repo.appMode.value == AppExperienceMode.IT_PRO) 0 else null
+                )
+            )
+            return
+        }
+        viewModelScope.launch {
+            _aiBusy.value = true
+            _appCommandBusy.value = true
+            val epoch = repo.currentProfileEpoch()
+            val t0 = System.nanoTime()
+            try {
+                _aiStatusNote.value = "Đang quét & dò thử Model AI hoạt động tốt nhất..."
+                val discovered = AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey).getOrDefault(cfg.availableModels)
+                val probeCfg = cfg.copy(availableModels = discovered)
+                val fb = AiNetworkAnalyzer.probeAndSelectWorkingModel(probeCfg)
+                val durMs = (System.nanoTime() - t0) / 1_000_000L
+                val latest = repo.aiConfig.value
+                if (fb.success && latest.apiKey.isNotBlank()) {
+                    val prevModel = latest.selectedModel
+                    repo.updateAiConfig(
+                        latest.copy(
+                            availableModels = discovered.ifEmpty { latest.availableModels },
+                            selectedModel = fb.selectedModel,
+                            lastTestedMs = System.currentTimeMillis(),
+                            lastTestStatus = "Auto-Probe OK (${fb.latencyMs}ms • ${fb.selectedModel})"
+                        )
+                    )
+                    val testedSummary = fb.testedCandidates.joinToString(", ") { "${it.modelId}:${if (it.ok) "OK(${it.latencyMs}ms)" else "FAIL"}" }
+                    recordAiAudit(
+                        subsystem = AiCommandSubsystem.AI_MODEL,
+                        commandName = "AI_MODEL_AUTO_FALLBACK",
+                        targetLabel = fb.selectedModel,
+                        summary = "Auto-Probe thành công -> ${fb.selectedModel} (${fb.latencyMs}ms) [$testedSummary]",
+                        success = true,
+                        riskLevel = CommandRiskLevel.SAFE,
+                        rollbackHint = if (prevModel.isNotBlank() && prevModel != fb.selectedModel) "Chuyển lại $prevModel" else "",
+                        undoToken = if (prevModel.isNotBlank() && prevModel != fb.selectedModel) "AI_MODEL_SELECT:$prevModel" else "",
+                        durationMs = durMs,
+                        epoch = epoch
+                    )
+                    _aiStatusNote.value = "Model AI '${fb.selectedModel}' hoạt động tốt (${fb.latencyMs}ms)"
+                    postToast("AI Model '${fb.selectedModel}' sẵn sàng (${fb.latencyMs}ms)!")
+                } else {
+                    if (latest.apiKey.isNotBlank()) {
+                        repo.updateAiConfig(
+                            latest.copy(
+                                availableModels = discovered.ifEmpty { latest.availableModels },
+                                lastTestedMs = System.currentTimeMillis(),
+                                lastTestStatus = "Probe lỗi: ${fb.error}"
+                            )
+                        )
+                    }
+                    recordAiAudit(
+                        subsystem = AiCommandSubsystem.AI_MODEL,
+                        commandName = "AI_MODEL_AUTO_FALLBACK",
+                        targetLabel = cfg.selectedModel.ifBlank { "AI" },
+                        summary = "Auto-Probe thất bại: ${fb.error}",
+                        success = false,
+                        durationMs = durMs,
+                        epoch = epoch
+                    )
+                    _aiStatusNote.value = "Lỗi kiểm tra Model AI: ${fb.error}"
+                    postToast("Không kết nối được Model AI: ${fb.error}")
+                }
+            } finally {
+                _appCommandBusy.value = false
+                _aiBusy.value = false
+            }
+        }
+    }
+
+    private fun stampCommandIdentity(
+        cmd: AiAppCommand,
+        epoch: Long = repo.currentProfileEpoch(),
+        targetRouterId: String = ""
+    ): AiAppCommand = cmd.copy(
+        sessionId = repo.sessionId,
+        profileId = repo.activeProfileId.value,
+        profileEpoch = epoch,
+        targetRouterId = cmd.targetRouterId.ifBlank { targetRouterId }
+    )
+
+    private fun stampRouterActionIdentity(
+        act: AiRouterAction,
+        epoch: Long = repo.currentProfileEpoch()
+    ): AiRouterAction = act.copy(
+        sessionId = repo.sessionId,
+        profileId = repo.activeProfileId.value,
+        profileEpoch = epoch
+    )
+
+    fun isValidCurrentExecutionIdentity(cmd: AiAppCommand): Boolean =
+        isValidExecutionIdentity(
+            cmdSessionId = cmd.sessionId,
+            cmdProfileId = cmd.profileId,
+            cmdProfileEpoch = cmd.profileEpoch,
+            currentSessionId = repo.sessionId,
+            currentProfileId = repo.activeProfileId.value,
+            currentProfileEpoch = repo.currentProfileEpoch()
+        )
+
+    fun isValidCurrentExecutionIdentity(act: AiRouterAction): Boolean =
+        isValidExecutionIdentity(
+            cmdSessionId = act.sessionId,
+            cmdProfileId = act.profileId,
+            cmdProfileEpoch = act.profileEpoch,
+            currentSessionId = repo.sessionId,
+            currentProfileId = repo.activeProfileId.value,
+            currentProfileEpoch = repo.currentProfileEpoch()
+        )
+
+    private fun verifyAppControlPostState(cmd: AiAppCommand): Boolean {
+        val raw = "${cmd.payload} ${cmd.action}".uppercase()
+        return when (cmd.target) {
+            AiAppCommandTarget.APP_SET_EXPERIENCE_MODE -> {
+                val want = if (raw.contains("IT_PRO") || raw.contains("IT")) AppExperienceMode.IT_PRO else AppExperienceMode.SIMPLE
+                repo.appMode.value == want
+            }
+            AiAppCommandTarget.APP_THEME_CONTROL -> {
+                val wantDark = raw.contains("DARK") || raw.contains("ON") || raw.contains("TRUE")
+                val wantLight = raw.contains("LIGHT") || raw.contains("OFF") || raw.contains("FALSE")
+                when {
+                    wantDark -> repo.darkTheme.value
+                    wantLight -> !repo.darkTheme.value
+                    else -> true
+                }
+            }
+            AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH -> {
+                val wantOn = parseBooleanSetting(cmd.payload.ifBlank { cmd.action })
+                wantOn == null || repo.autoProfileSwitchEnabled.value == wantOn
+            }
+            AiAppCommandTarget.APP_AI_OBSERVER_CONTROL -> {
+                val wantOn = parseBooleanSetting(cmd.payload.ifBlank { cmd.action })
+                wantOn == null || repo.aiAutoObserver.value.enabled == wantOn
+            }
+            AiAppCommandTarget.APP_SLA_MONITOR_CONTROL -> {
+                val wantOn = parseBooleanSetting(cmd.payload.ifBlank { cmd.action })
+                wantOn == null || _slaMonitoring.value == wantOn
+            }
+            AiAppCommandTarget.APP_DLP_THRESHOLD -> {
+                val mb = cmd.payload.ifBlank { cmd.action }.removeSuffix("MB").removeSuffix("mb").trim().toIntOrNull()
+                mb == null || repo.dlpThresholdMb.value == mb
+            }
+            AiAppCommandTarget.APP_VPN_CONTROL -> {
+                val up = cmd.payload.ifBlank { cmd.action }.trim().uppercase()
+                when {
+                    up.startsWith("MODE:") || up == "FULL_DPI" || up == "DNS_GUARD" -> {
+                        val wantMode = if (up.contains("DNS_GUARD")) VpnInspectionMode.DNS_GUARD else VpnInspectionMode.FULL_DPI
+                        repo.vpnMode.value == wantMode
+                    }
+                    else -> true
+                }
+            }
+            AiAppCommandTarget.APP_SLA_TARGET -> {
+                val spec = cmd.payload.ifBlank { cmd.action }.trim()
+                val up = spec.uppercase()
+                when {
+                    up.startsWith("ADD:") -> {
+                        val parts = spec.substringAfter(":").split(":", "|")
+                        val host = (if (parts.size >= 2) parts[1] else parts.getOrNull(0).orEmpty()).trim()
+                        host.isBlank() || repo.pingTargets.value.any { it.host.equals(host, ignoreCase = true) }
+                    }
+                    up.startsWith("REMOVE:") -> {
+                        val host = spec.substringAfter(":").trim()
+                        host.isBlank() || repo.pingTargets.value.none { it.host.equals(host, ignoreCase = true) }
+                    }
+                    else -> true
+                }
+            }
+            else -> true
+        }
+    }
+
+    fun executeAiAppCommand(cmd: AiAppCommand) {
+        if (!isValidCurrentExecutionIdentity(cmd)) {
+            val rejectMsg = "Lệnh AI không hợp lệ, đã hết hạn hoặc thuộc Profile/phiên khác — từ chối thực thi"
+            recordAiAudit(
+                subsystem = cmd.target.subsystem,
+                commandName = cmd.target.name,
+                targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
+                summary = rejectMsg,
+                success = false,
+                riskLevel = cmd.riskLevel,
+                requiresConfirm = cmd.requiresExplicitConfirm,
+                epoch = repo.currentProfileEpoch()
+            )
+            _aiStatusNote.value = rejectMsg
+            postToast(rejectMsg)
+            return
+        }
+        val cls = AiCommandOsEngine.classifyAppCommand(cmd.target, cmd.action, cmd.payload)
+        if (cls.riskLevel == CommandRiskLevel.BLOCKED) {
+            postToast(cls.safetyReason)
+            return
+        }
+        val epoch = repo.currentProfileEpoch()
+        if (cmd.requiresExplicitConfirm || cls.requiresExplicitConfirm) {
+            val primaryRouterId = if (cmd.target in ROUTER_HIGH_RISK_TARGETS) {
+                repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
+            } else ""
+            val enforced = cmd.copy(
+                riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                requiresExplicitConfirm = true,
+                safetyReason = cmd.safetyReason.ifBlank { cls.safetyReason },
+                rollbackHint = cmd.rollbackHint.ifBlank { cls.defaultRollbackHint },
+                targetRouterId = cmd.targetRouterId.ifBlank { primaryRouterId }
+            )
+            repo.enqueuePendingHighRiskCommand(enforced, expectedEpoch = epoch)
+            postToast("Thao tác rủi ro cao đã đưa vào cổng xác nhận an toàn!")
+            return
+        }
+        if (_appCommandBusy.value) return
+        viewModelScope.launch {
+            _appCommandBusy.value = true
+            try {
+                val (ok, msg) = executeAiAppCommandInternal(cmd, epoch, autoExecuted = false)
+                _aiStatusNote.value = msg
+                postToast(if (ok) msg else "Lỗi: $msg")
+            } finally {
+                _appCommandBusy.value = false
+            }
+        }
+    }
+
+    private suspend fun executeAiAppCommandInternal(
+        cmd: AiAppCommand,
+        epoch: Long,
+        autoExecuted: Boolean
+    ): Pair<Boolean, String> {
+        if (!isValidCurrentExecutionIdentity(cmd) || epoch != repo.currentProfileEpoch()) {
+            val rejectMsg = "Lệnh AI không hợp lệ, đã hết hạn hoặc thuộc Profile/phiên khác — từ chối thực thi"
+            recordAiAudit(
+                subsystem = cmd.target.subsystem,
+                commandName = cmd.target.name,
+                targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
+                summary = rejectMsg,
+                success = false,
+                riskLevel = cmd.riskLevel,
+                autoExecuted = autoExecuted,
+                epoch = repo.currentProfileEpoch()
+            )
+            return false to rejectMsg
+        }
+        val cls = AiCommandOsEngine.classifyAppCommand(cmd.target, cmd.action, cmd.payload)
+        if (cls.riskLevel == CommandRiskLevel.BLOCKED) {
+            return false to cls.safetyReason
+        }
+        if (cmd.requiresExplicitConfirm || cls.requiresExplicitConfirm) {
+            val primaryRouterId = if (cmd.target in ROUTER_HIGH_RISK_TARGETS) {
+                repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
+            } else ""
+            repo.enqueuePendingHighRiskCommand(
+                cmd.copy(
+                    riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                    requiresExplicitConfirm = true,
+                    targetRouterId = cmd.targetRouterId.ifBlank { primaryRouterId }
+                ),
+                expectedEpoch = epoch
+            )
+            return false to "Thao tác '${cmd.target.labelVi}' yêu cầu xác nhận thủ công từ người dùng."
+        }
+
+        val t0 = System.nanoTime()
+        var undoToken = ""
+        val (ok, msg) = when (cmd.target) {
+            AiAppCommandTarget.AI_MODEL_SCAN -> {
+                val cfg = repo.aiConfig.value
+                if (!cfg.isConfigured) {
+                    false to "Chưa nhập API Key AI"
+                } else {
+                    val res = AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey)
+                    res.fold(
+                        onSuccess = { models ->
+                            val chosen = if (cfg.selectedModel in models) cfg.selectedModel else models.firstOrNull().orEmpty()
+                            repo.updateAiConfig(
+                                cfg.copy(
+                                    availableModels = models,
+                                    selectedModel = chosen,
+                                    lastTestedMs = System.currentTimeMillis(),
+                                    lastTestStatus = "Quét được ${models.size} model"
+                                )
+                            )
+                            true to "Đã quét ${models.size} Model AI (đang chọn: ${chosen.ifBlank { "—" }})"
+                        },
+                        onFailure = { e -> false to "Lỗi quét Model AI: ${e.message}" }
+                    )
+                }
+            }
+            AiAppCommandTarget.AI_MODEL_SELECT -> {
+                val targetModel = cmd.payload.trim().ifBlank { cmd.action.trim() }
+                val cfg = repo.aiConfig.value
+                if (targetModel.isBlank()) {
+                    false to "Thiếu tên Model AI cần chọn"
+                } else {
+                    val prev = cfg.selectedModel
+                    repo.updateAiConfig(
+                        cfg.copy(
+                            selectedModel = targetModel,
+                            availableModels = (listOf(targetModel) + cfg.availableModels).distinct()
+                        )
+                    )
+                    if (prev.isNotBlank() && prev != targetModel) undoToken = "AI_MODEL_SELECT:$prev"
+                    true to "Đã chuyển sang Model AI '$targetModel'"
+                }
+            }
+            AiAppCommandTarget.AI_MODEL_TEST -> {
+                val cfg = repo.aiConfig.value
+                if (!cfg.isConfigured) {
+                    false to "Chưa nhập API Key AI"
+                } else {
+                    val targetModel = cmd.payload.trim().takeIf { it.isNotBlank() && !it.equals("current", true) } ?: cfg.selectedModel
+                    val res = AiNetworkAnalyzer.testProviderConnection(cfg.copy(selectedModel = targetModel))
+                    val latest = repo.aiConfig.value
+                    if (latest.apiKey.isNotBlank()) {
+                        repo.updateAiConfig(
+                            latest.copy(
+                                lastTestedMs = System.currentTimeMillis(),
+                                lastTestStatus = if (res.success) "OK (${res.latencyMs}ms • ${res.modelUsed})" else "Lỗi: ${res.error}"
+                            )
+                        )
+                    }
+                    if (res.success) true to "Model ${res.modelUsed} phản hồi tốt (${res.latencyMs}ms)"
+                    else false to (res.error ?: "Kiểm tra AI thất bại")
+                }
+            }
+            AiAppCommandTarget.AI_MODEL_CONFIGURE -> {
+                val spec = cmd.payload.ifBlank { cmd.action }
+                val (cOk, cMsg, cUndo) = executeAiAppModelConfigure(spec)
+                if (cOk) undoToken = cUndo
+                cOk to cMsg
+            }
+            AiAppCommandTarget.AI_MODEL_AUTO_FALLBACK -> {
+                val cfg = repo.aiConfig.value
+                if (!cfg.isConfigured) {
+                    false to "Chưa nhập API Key AI"
+                } else {
+                    val prev = cfg.selectedModel
+                    val fb = AiNetworkAnalyzer.probeAndSelectWorkingModel(cfg)
+                    if (fb.success) {
+                        repo.updateAiConfig(
+                            repo.aiConfig.value.copy(
+                                selectedModel = fb.selectedModel,
+                                lastTestedMs = System.currentTimeMillis(),
+                                lastTestStatus = "Auto-Fallback OK (${fb.latencyMs}ms • ${fb.selectedModel})"
+                            )
+                        )
+                        if (prev.isNotBlank() && prev != fb.selectedModel) undoToken = "AI_MODEL_SELECT:$prev"
+                        true to "Đã dò & chọn Model khỏe nhất: ${fb.selectedModel} (${fb.latencyMs}ms)"
+                    } else {
+                        false to fb.error
+                    }
+                }
+            }
+            AiAppCommandTarget.APP_SET_EXPERIENCE_MODE -> {
+                val raw = "${cmd.payload} ${cmd.action}".uppercase()
+                val targetMode = if (raw.contains("IT_PRO") || raw.contains("IT")) AppExperienceMode.IT_PRO else AppExperienceMode.SIMPLE
+                val prev = repo.appMode.value
+                if (prev != targetMode) {
+                    repo.setAppMode(targetMode)
+                    undoToken = "APP_SET_EXPERIENCE_MODE:${prev.name}"
+                }
+                _uiEvents.tryEmit(AiUiEvent(experienceMode = targetMode))
+                true to "Đã chuyển sang chế độ ${targetMode.labelVi}"
+            }
+            AiAppCommandTarget.APP_NAVIGATE -> {
+                val parts = cmd.payload.split(":", "|", limit = 2)
+                navigateByAi(parts.getOrNull(0).orEmpty().ifBlank { cmd.action }, parts.getOrNull(1))
+            }
+            AiAppCommandTarget.APP_OPEN_MODEM_BROWSER -> {
+                openModemBrowserByAi(cmd.payload.ifBlank { cmd.action })
+            }
+            AiAppCommandTarget.APP_VPN_CONTROL -> {
+                val (vOk, vMsg, vUndo) = controlVpnIdempotent(cmd.payload.ifBlank { cmd.action })
+                undoToken = vUndo
+                vOk to vMsg
+            }
+            AiAppCommandTarget.APP_WATCHDOG_CONTROL -> {
+                val (sOk, sMsg, sUndo) = setServiceStateIdempotent("WATCHDOG", cmd.payload.ifBlank { cmd.action })
+                undoToken = sUndo
+                sOk to sMsg
+            }
+            AiAppCommandTarget.APP_COLLECTOR_CONTROL -> {
+                val (sOk, sMsg, sUndo) = setServiceStateIdempotent("COLLECTOR", cmd.payload.ifBlank { cmd.action })
+                undoToken = sUndo
+                sOk to sMsg
+            }
+            AiAppCommandTarget.APP_AI_OBSERVER_CONTROL -> {
+                val (sOk, sMsg, sUndo) = setServiceStateIdempotent("AI_OBSERVER", cmd.payload.ifBlank { cmd.action })
+                undoToken = sUndo
+                sOk to sMsg
+            }
+            AiAppCommandTarget.APP_SLA_MONITOR_CONTROL -> {
+                val (sOk, sMsg, sUndo) = setServiceStateIdempotent("SLA_MONITOR", cmd.payload.ifBlank { cmd.action })
+                undoToken = sUndo
+                sOk to sMsg
+            }
+            AiAppCommandTarget.APP_THEME_CONTROL -> {
+                val (sOk, sMsg, sUndo) = setServiceStateIdempotent("DARK_THEME", cmd.payload.ifBlank { cmd.action })
+                undoToken = sUndo
+                sOk to sMsg
+            }
+            AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH -> {
+                val (sOk, sMsg, sUndo) = setServiceStateIdempotent("AUTO_PROFILE_SWITCH", cmd.payload.ifBlank { cmd.action })
+                undoToken = sUndo
+                sOk to sMsg
+            }
+            AiAppCommandTarget.APP_DLP_THRESHOLD -> {
+                val (sOk, sMsg, sUndo) = setServiceStateIdempotent("DLP_THRESHOLD", cmd.payload.ifBlank { cmd.action })
+                undoToken = sUndo
+                sOk to sMsg
+            }
+            AiAppCommandTarget.APP_FIREWALL_RULE -> {
+                val raw = cmd.payload.trim()
+                val typeStr = raw.substringBefore("::", cmd.action).trim().uppercase()
+                val valueStr = raw.substringAfter("::", raw).trim()
+                val rType = when (typeStr) {
+                    "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
+                    "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
+                    else -> RuleType.BLOCK_IP
+                }
+                if (cmd.action.equals("TOGGLE", true) || cmd.action.equals("DISABLE", true)) {
+                    val existing = repo.rules.value.firstOrNull { it.value.equals(valueStr, true) }
+                    if (existing != null) {
+                        repo.toggleFirewallRule(existing.id)
+                        undoToken = "APP_FIREWALL_TOGGLE:${existing.id}"
+                        true to "Đã đảo trạng thái luật tường lửa '${existing.value}'"
+                    } else {
+                        false to "Không tìm thấy luật '$valueStr'"
+                    }
+                } else {
+                    val added = repo.addFirewallRule(rType, valueStr, "[AI Command OS] ${cmd.description}")
+                    if (added) {
+                        undoToken = "APP_FIREWALL_RULE:$valueStr"
+                        true to "Đã bật luật DPI ${rType.labelVi} = $valueStr"
+                    } else {
+                        false to "Luật '$valueStr' đã tồn tại hoặc không hợp lệ"
+                    }
+                }
+            }
+            AiAppCommandTarget.APP_SLA_TARGET -> {
+                manageSlaTargetByAi(cmd.payload.ifBlank { cmd.action }).also { (_, _, u) -> undoToken = u }.let { (a, b, _) -> a to b }
+            }
+            AiAppCommandTarget.APP_VPS_SYNC -> {
+                executeVpsCommandByAi(cmd.payload.ifBlank { cmd.action }, canMutate = true)
+            }
+            AiAppCommandTarget.PROFILE_SWITCH -> {
+                manageProfileByAi("SWITCH:${cmd.payload}", epoch, canMutate = true).let { (a, b, u) -> undoToken = u; a to b }
+            }
+            AiAppCommandTarget.PROFILE_CREATE -> {
+                manageProfileByAi("CREATE:${cmd.payload}", epoch, canMutate = true).let { (a, b, u) -> undoToken = u; a to b }
+            }
+            AiAppCommandTarget.PROFILE_RENAME -> {
+                manageProfileByAi("RENAME:${cmd.payload}", epoch, canMutate = true).let { (a, b, u) -> undoToken = u; a to b }
+            }
+            AiAppCommandTarget.SITE_MANAGE -> {
+                manageSiteByAi(cmd.payload.ifBlank { cmd.action }, canMutate = true)
+            }
+            else -> false to "Thao tác không thuộc nhóm tự động"
+        }
+
+        val durMs = (System.nanoTime() - t0) / 1_000_000L
+        val recordEpoch = if (cmd.target == AiAppCommandTarget.PROFILE_SWITCH || cmd.target == AiAppCommandTarget.PROFILE_CREATE) {
+            repo.currentProfileEpoch()
+        } else epoch
+
+        recordAiAudit(
+            subsystem = cmd.target.subsystem,
+            commandName = cmd.target.name,
+            targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
+            summary = msg,
+            success = ok,
+            riskLevel = cls.riskLevel,
+            autoExecuted = autoExecuted,
+            requiresConfirm = false,
+            rollbackHint = cmd.rollbackHint.ifBlank { cls.defaultRollbackHint },
+            undoToken = if (ok) undoToken else "",
+            durationMs = durMs,
+            epoch = recordEpoch
+        )
+        return ok to msg
+    }
+
+    fun approveHighRiskCommand(cmd: AiAppCommand) {
+        if (_appCommandBusy.value) return
+        viewModelScope.launch {
+            _appCommandBusy.value = true
+            val epoch = repo.currentProfileEpoch()
+            val t0 = System.nanoTime()
+            try {
+                val pending = repo.pendingHighRiskCommands.value.firstOrNull { it.id == cmd.id }
+                val exactAndIdentityOk = isExactHighRiskApprovalMatch(
+                    cmd = cmd,
+                    pending = pending,
+                    currentSessionId = repo.sessionId,
+                    currentProfileId = repo.activeProfileId.value,
+                    currentProfileEpoch = epoch
+                )
+                if (!exactAndIdentityOk) {
+                    val rejectMsg = "Từ chối thực thi: yêu cầu xác nhận không khớp hàng đợi hiện tại, đã hết hạn hoặc thuộc Profile/phiên khác"
+                    recordAiAudit(
+                        subsystem = cmd.target.subsystem,
+                        commandName = cmd.target.name,
+                        targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
+                        summary = rejectMsg,
+                        success = false,
+                        riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                        autoExecuted = false,
+                        requiresConfirm = true,
+                        epoch = epoch
+                    )
+                    _aiStatusNote.value = rejectMsg
+                    postToast(rejectMsg)
+                    return@launch
+                }
+
+                val cls = AiCommandOsEngine.classifyAppCommand(cmd.target, cmd.action, cmd.payload)
+                if (cls.riskLevel == CommandRiskLevel.BLOCKED) {
+                    repo.removePendingHighRiskCommand(cmd.id, expectedEpoch = epoch)
+                    recordAiAudit(
+                        subsystem = cmd.target.subsystem,
+                        commandName = cmd.target.name,
+                        targetLabel = cmd.payload.take(60),
+                        summary = cls.safetyReason,
+                        success = false,
+                        riskLevel = CommandRiskLevel.BLOCKED,
+                        requiresConfirm = true,
+                        epoch = epoch
+                    )
+                    postToast(cls.safetyReason)
+                    return@launch
+                }
+
+                // Remove from pending queue once explicitly approved by user
+                repo.removePendingHighRiskCommand(cmd.id, expectedEpoch = epoch)
+
+                var undoToken = ""
+                val (ok, msg) = when (cmd.target) {
+                    AiAppCommandTarget.ROUTER_REBOOT,
+                    AiAppCommandTarget.ROUTER_FACTORY_RESET,
+                    AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE -> {
+                        executeConfirmedRouterHighRisk(cmd, epoch)
+                    }
+                    AiAppCommandTarget.PROFILE_DELETE -> {
+                        val query = cmd.payload.trim()
+                        val target = repo.networkProfiles.value.firstOrNull {
+                            it.id == query || it.name.equals(query, ignoreCase = true)
+                        } ?: repo.activeProfile()
+                        if (target == null) {
+                            false to "Không tìm thấy Profile mạng cần xóa"
+                        } else {
+                            val wasActive = repo.activeProfileId.value == target.id
+                            val deleted = repo.deleteProfile(target.id)
+                            if (deleted && wasActive) {
+                                val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
+                                handleProfileTransition(snap, cancelRefreshJob = true)
+                                initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                            }
+                            if (deleted) true to "Đã xóa vĩnh viễn Profile '${target.name}'"
+                            else false to "Không thể xóa Profile '${target.name}'"
+                        }
+                    }
+                    AiAppCommandTarget.PROFILE_RESET_DATA -> {
+                        repo.resetCurrentNetworkData()
+                        val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
+                        handleProfileTransition(snap, cancelRefreshJob = true)
+                        repo.updateLocalNetwork(snap)
+                        initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                        true to "Đã xóa sạch dữ liệu mạng của Profile hiện tại"
+                    }
+                    AiAppCommandTarget.WIPE_CREDENTIALS -> {
+                        repo.wipeAllVaultCredentials()
+                        _aiStatusNote.value = "Đã xóa sạch toàn bộ API Key & mật khẩu Keystore."
+                        true to "Đã xóa sạch toàn bộ API Key & mật khẩu Router trong Android Keystore"
+                    }
+                    AiAppCommandTarget.DISABLE_SECURITY_SHIELD -> {
+                        val up = "${cmd.action} ${cmd.payload}".uppercase()
+                        val disableFlag = up.contains("FLAG_SECURE") || (!up.contains("BIOMETRIC"))
+                        val disableBio = up.contains("BIOMETRIC") || up.contains("ALL")
+                        if (disableFlag) repo.setFlagSecure(false)
+                        if (disableBio) repo.setBiometricLock(false)
+                        undoToken = when {
+                            disableFlag && disableBio -> "DISABLE_SECURITY_SHIELD:ALL"
+                            disableBio -> "DISABLE_SECURITY_SHIELD:BIOMETRIC"
+                            else -> "DISABLE_SECURITY_SHIELD:FLAG_SECURE"
+                        }
+                        true to "Đã tắt lá chắn bảo mật (${listOfNotNull(if (disableFlag) "FLAG_SECURE" else null, if (disableBio) "Khóa sinh trắc học" else null).joinToString(" + ")})"
+                    }
+                    AiAppCommandTarget.AI_MODEL_CONFIGURE -> {
+                        val curr = repo.aiConfig.value
+                        repo.updateAiConfig(curr.copy(apiKey = ""))
+                        true to "Đã xóa API Key AI theo xác nhận của bạn"
+                    }
+                    else -> {
+                        executeAiAppCommandInternal(
+                            cmd.copy(requiresExplicitConfirm = false),
+                            epoch,
+                            autoExecuted = false
+                        )
+                    }
+                }
+
+                val durMs = (System.nanoTime() - t0) / 1_000_000L
+                val auditEpoch = if (cmd.target == AiAppCommandTarget.PROFILE_DELETE || cmd.target == AiAppCommandTarget.PROFILE_RESET_DATA) {
+                    repo.currentProfileEpoch()
+                } else epoch
+                recordAiAudit(
+                    subsystem = cmd.target.subsystem,
+                    commandName = cmd.target.name,
+                    targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
+                    summary = msg,
+                    success = ok,
+                    riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                    autoExecuted = false,
+                    requiresConfirm = true,
+                    rollbackHint = cmd.rollbackHint.ifBlank { cls.defaultRollbackHint },
+                    undoToken = if (ok) undoToken else "",
+                    durationMs = durMs,
+                    epoch = auditEpoch
+                )
+                _aiStatusNote.value = msg
+                postToast(msg)
+            } finally {
+                _appCommandBusy.value = false
+            }
+        }
+    }
+
+    fun rejectHighRiskCommand(cmd: AiAppCommand) {
+        val epoch = repo.currentProfileEpoch()
+        repo.removePendingHighRiskCommand(cmd.id, expectedEpoch = epoch)
+        recordAiAudit(
+            subsystem = cmd.target.subsystem,
+            commandName = cmd.target.name,
+            targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
+            summary = "Người dùng đã từ chối thao tác: ${cmd.description}",
+            success = false,
+            riskLevel = CommandRiskLevel.HIGH_IMPACT,
+            autoExecuted = false,
+            requiresConfirm = true,
+            rollbackHint = cmd.rollbackHint,
+            epoch = epoch
+        )
+        postToast("Đã bỏ qua thao tác '${AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)}'")
+    }
+
+    private suspend fun performRollbackByUndoToken(token: String, fallbackLabel: String = ""): Pair<Boolean, String> {
+        val cmdKey = token.substringBefore(":")
+        val arg = token.substringAfter(":", "")
+        var undoOk = true
+        var undoMsg = "Đã hoàn tác '${fallbackLabel.ifBlank { cmdKey }}'"
+        when (cmdKey) {
+            "AI_MODEL_SELECT" -> {
+                if (arg.isNotBlank()) selectAiModelQuick(arg) else undoOk = false
+            }
+            "AI_MODEL_CONFIGURE" -> {
+                val snap = aiConfigSnapshots[arg]
+                if (snap != null &&
+                    snap.sessionId == repo.sessionId &&
+                    snap.profileId == repo.activeProfileId.value
+                ) {
+                    repo.updateAiConfig(snap.aiConfig)
+                    updateAiAdvancedSettings(snap.advancedSettings)
+                    aiConfigSnapshots.remove(arg)
+                    undoMsg = "Đã khôi phục cấu hình AI & thông số trước đó"
+                } else {
+                    undoOk = false
+                    undoMsg = "Không tìm thấy snapshot cấu hình AI ($arg) cho Profile/phiên hiện tại"
+                }
+            }
+            "APP_SET_EXPERIENCE_MODE" -> {
+                val m = runCatching { AppExperienceMode.valueOf(arg) }.getOrNull()
+                if (m != null) {
+                    setAppExperienceMode(m)
+                    _uiEvents.tryEmit(AiUiEvent(experienceMode = m))
+                } else undoOk = false
+            }
+            "APP_WATCHDOG_CONTROL" -> {
+                val (ok, msg, _) = setServiceStateIdempotent("WATCHDOG", arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "APP_COLLECTOR_CONTROL" -> {
+                val (ok, msg, _) = setServiceStateIdempotent("COLLECTOR", arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "APP_AI_OBSERVER_CONTROL" -> {
+                val (ok, msg, _) = setServiceStateIdempotent("AI_OBSERVER", arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "APP_SLA_MONITOR_CONTROL" -> {
+                val (ok, msg, _) = setServiceStateIdempotent("SLA_MONITOR", arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "APP_AUTO_PROFILE_SWITCH" -> {
+                val (ok, msg, _) = setServiceStateIdempotent("AUTO_PROFILE_SWITCH", arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "APP_THEME_CONTROL" -> {
+                val (ok, msg, _) = setServiceStateIdempotent("DARK_THEME", arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "APP_DLP_THRESHOLD" -> {
+                val (ok, msg, _) = setServiceStateIdempotent("DLP_THRESHOLD", arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "APP_VPN_CONTROL" -> {
+                val (ok, msg, _) = controlVpnIdempotent(arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "APP_FIREWALL_RULE" -> {
+                val existing = repo.rules.value.firstOrNull { it.value.equals(arg, ignoreCase = true) }
+                if (existing != null) repo.deleteFirewallRule(existing.id) else undoOk = false
+            }
+            "APP_FIREWALL_TOGGLE" -> {
+                repo.toggleFirewallRule(arg)
+            }
+            "APP_SLA_TARGET" -> {
+                val (ok, msg, _) = manageSlaTargetByAi(arg)
+                undoOk = ok; undoMsg = msg
+            }
+            "PROFILE_SWITCH" -> {
+                if (arg.isNotBlank()) switchNetworkProfile(arg) else undoOk = false
+            }
+            "PROFILE_RENAME" -> {
+                val pId = arg.substringBefore("::")
+                val oldName = arg.substringAfter("::", "")
+                if (pId.isNotBlank() && oldName.isNotBlank()) repo.renameProfile(pId, oldName) else undoOk = false
+            }
+            "DISABLE_SECURITY_SHIELD" -> {
+                when (arg.uppercase()) {
+                    "ALL" -> {
+                        repo.setFlagSecure(true)
+                        repo.setBiometricLock(true)
+                    }
+                    "BIOMETRIC" -> repo.setBiometricLock(true)
+                    else -> repo.setFlagSecure(true)
+                }
+                undoMsg = "Đã khôi phục lá chắn bảo mật ($arg)"
+            }
+            else -> {
+                undoOk = false
+                undoMsg = "Không thể hoàn tác tự động cho '$cmdKey'"
+            }
+        }
+        return undoOk to undoMsg
+    }
+
+    fun undoAiCommandAuditEntry(entryId: String) {
+        val entry = repo.aiCommandAuditLogs.value.firstOrNull { it.id == entryId } ?: return
+        if (entry.undone || entry.undoToken.isBlank()) {
+            postToast("Thao tác này không hỗ trợ hoàn tác 1 chạm: ${entry.rollbackHint}")
+            return
+        }
+        viewModelScope.launch {
+            val epoch = repo.currentProfileEpoch()
+            val (undoOk, undoMsg) = performRollbackByUndoToken(entry.undoToken, entry.targetLabel)
+            if (undoOk) {
+                repo.markAiCommandAuditUndone(entryId, expectedEpoch = epoch)
+                recordAiAudit(
+                    subsystem = entry.subsystem,
+                    commandName = "UNDO_${entry.commandName}",
+                    targetLabel = entry.targetLabel,
+                    summary = undoMsg,
+                    success = true,
+                    riskLevel = CommandRiskLevel.SAFE,
+                    epoch = repo.currentProfileEpoch()
+                )
+            }
+            postToast(undoMsg)
+        }
+    }
+
+    private suspend fun executeConfirmedRouterHighRisk(
+        cmd: AiAppCommand,
+        epoch: Long
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (epoch != repo.currentProfileEpoch()) {
+            return@withContext false to "Profile mạng đã thay đổi — hủy thao tác Router rủi ro cao"
+        }
+        val activeProfId = repo.activeProfileId.value
+        val router = if (cmd.targetRouterId.isNotBlank()) {
+            repo.routers.value.firstOrNull { it.id == cmd.targetRouterId }
+                ?: return@withContext false to "Router mục tiêu (id=${cmd.targetRouterId}) không còn tồn tại — từ chối thực thi"
+        } else {
+            repo.findMatchingRouterForCurrentNetwork()
+        }
+        if (router != null && router.networkProfileId.isNotBlank() && router.networkProfileId != activeProfId) {
+            return@withContext false to "Router '${router.name}' thuộc Profile khác — từ chối thực thi chéo Profile"
+        }
+        val gwIp = repo.localNetwork.value.gatewayIp.ifBlank { "192.168.1.1" }
+        val gwUrl = "http://$gwIp"
+        val label = router?.name ?: "Modem/Router ($gwIp)"
+
+        if (router == null ||
+            router.connectorType == RouterConnectorType.WEB_ADMIN ||
+            router.connectorType == RouterConnectorType.UNIFI_REST_HTTPS ||
+            (cmd.target == AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE && router.connectorType == RouterConnectorType.MIKROTIK_BINARY_API)
+        ) {
+            _browserUrl.value = gwUrl
+            if (cmd.target == AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE) {
+                _browserAiReply.value = "Bạn đã xác nhận đổi mật khẩu Wi-Fi. Hãy mở mục Wireless/Wi-Fi trên trang Modem đang hiển thị để điền mật khẩu mới và bấm Lưu."
+            }
+            _uiEvents.tryEmit(
+                AiUiEvent(
+                    tabName = if (repo.appMode.value == AppExperienceMode.SIMPLE) "MODEM_BROWSER" else "BROWSER",
+                    browserUrl = gwUrl
+                )
+            )
+            val note = "Đã mở Trình duyệt Quản trị ($gwUrl) để hoàn tất thao tác '${cmd.target.labelVi}' trực tiếp trên giao diện Modem/Router."
+            repo.addRouterExecutionLog(label, "[CONFIRMED] ${cmd.target.labelVi}", true, note, cmd.rollbackHint, expectedEpoch = epoch)
+            return@withContext true to note
+        }
+
+        val hostOnly = router.urlOrHost
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore(":")
+        val sshPort = if (router.connectorType == RouterConnectorType.SSH_CLI || router.connectorType == RouterConnectorType.OPENWRT_SSH) {
+            router.port
+        } else 22
+
+        if (repo.aiAdvancedSettings.value.autoBackupBeforeRouterWrite) {
+            val bkCmd = if (router.connectorType == RouterConnectorType.OPENWRT_SSH) "uci export" else "/export terse"
+            runCatching {
+                val bk = SshClientManager.executeCommand(hostOnly, sshPort, router.username, router.password, bkCmd)
+                bk.getOrNull()?.takeIf { it.isNotBlank() }?.let { content ->
+                    repo.addConfigBackup(hostOnly, router.name, "Auto-Backup trước ${cmd.target.name}", content, expectedEpoch = epoch)
+                }
+            }
+        }
+
+        if (epoch != repo.currentProfileEpoch()) {
+            return@withContext false to "Profile mạng đã thay đổi trong lúc sao lưu — hủy thực thi lệnh Router"
+        }
+
+        val result: Result<String> = when (cmd.target) {
+            AiAppCommandTarget.ROUTER_REBOOT -> when (router.connectorType) {
+                RouterConnectorType.MIKROTIK_REST_HTTPS ->
+                    MikroTikRestClient.executeConfirmedHighRiskAction(
+                        router.urlOrHost, router.username, router.password,
+                        AiAppCommandTarget.ROUTER_REBOOT, cmd.payload, router.allowSelfSignedLan
+                    ).recoverCatching {
+                        SshClientManager.executeCommand(hostOnly, 22, router.username, router.password, "/system reboot").getOrThrow()
+                    }
+                RouterConnectorType.MIKROTIK_BINARY_API ->
+                    MikroTikApiClient.executeRawApiCommand(
+                        hostOnly, router.port, router.username, router.password,
+                        router.port == 8729, listOf("/system/reboot"), router.allowSelfSignedLan
+                    ).map { "Đã gửi lệnh khởi động lại (/system/reboot) qua MikroTik Binary API!" }
+                RouterConnectorType.SSH_CLI ->
+                    SshClientManager.executeCommand(hostOnly, router.port, router.username, router.password, "/system reboot")
+                        .map { "Đã gửi lệnh khởi động lại (/system reboot) qua SSH trên ${router.name}" }
+                RouterConnectorType.OPENWRT_SSH ->
+                    SshClientManager.executeCommand(hostOnly, router.port, router.username, router.password, "reboot")
+                        .map { "Đã gửi lệnh khởi động lại (reboot) qua OpenWrt SSH trên ${router.name}" }
+                else -> Result.failure(IllegalStateException("Connector không hỗ trợ reboot trực tiếp"))
+            }
+
+            AiAppCommandTarget.ROUTER_FACTORY_RESET -> when (router.connectorType) {
+                RouterConnectorType.MIKROTIK_REST_HTTPS ->
+                    MikroTikRestClient.executeConfirmedHighRiskAction(
+                        router.urlOrHost, router.username, router.password,
+                        AiAppCommandTarget.ROUTER_FACTORY_RESET, cmd.payload, router.allowSelfSignedLan
+                    )
+                RouterConnectorType.MIKROTIK_BINARY_API ->
+                    MikroTikApiClient.executeRawApiCommand(
+                        hostOnly, router.port, router.username, router.password,
+                        router.port == 8729, listOf("/system/reset-configuration"), router.allowSelfSignedLan
+                    ).map { "Đã gửi lệnh reset cài đặt gốc qua MikroTik Binary API!" }
+                RouterConnectorType.SSH_CLI ->
+                    SshClientManager.executeCommand(hostOnly, router.port, router.username, router.password, "/system reset-configuration no-defaults=yes")
+                        .map { "Đã gửi lệnh khôi phục cài đặt gốc qua SSH trên ${router.name}" }
+                RouterConnectorType.OPENWRT_SSH ->
+                    SshClientManager.executeCommand(hostOnly, router.port, router.username, router.password, "firstboot -y && reboot")
+                        .map { "Đã gửi lệnh firstboot -y && reboot qua OpenWrt SSH trên ${router.name}" }
+                else -> Result.failure(IllegalStateException("Connector không hỗ trợ factory reset trực tiếp"))
+            }
+
+            AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE -> {
+                val hasScope = cmd.payload.contains("::")
+                val scopeName = if (hasScope) cmd.payload.substringBefore("::").trim() else ""
+                val newPass = (if (hasScope) cmd.payload.substringAfter("::") else cmd.payload).trim()
+                if (newPass.length !in 8..63 || newPass.any { it == '\r' || it == '\n' }) {
+                    Result.failure(IllegalArgumentException("Mật khẩu Wi-Fi WPA2/WPA3 phải dài từ 8 đến 63 ký tự và không chứa xuống dòng"))
+                } else {
+                    when (router.connectorType) {
+                        RouterConnectorType.MIKROTIK_REST_HTTPS ->
+                            MikroTikRestClient.executeConfirmedHighRiskAction(
+                                router.urlOrHost, router.username, router.password,
+                                AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE, cmd.payload, router.allowSelfSignedLan
+                            )
+                        RouterConnectorType.SSH_CLI -> runCatching {
+                            val safePass = RouterAutomationEngine.sanitizeQuotedCliValue(newPass, "wifiPassword")
+                            val finder = if (scopeName.isNotBlank()) {
+                                val safeScope = RouterAutomationEngine.sanitizeCliToken(scopeName, "securityProfile")
+                                "name=$safeScope"
+                            } else "default=yes"
+                            SshClientManager.executeCommand(
+                                hostOnly, router.port, router.username, router.password,
+                                "/interface wireless security-profiles set [find $finder] wpa2-pre-shared-key=\"$safePass\""
+                            ).getOrThrow()
+                            "Đã đổi mật khẩu Wi-Fi trên ${router.name} qua SSH!"
+                        }
+                        RouterConnectorType.OPENWRT_SSH -> runCatching {
+                            val safePass = RouterAutomationEngine.sanitizeQuotedCliValue(newPass, "wifiPassword")
+                            val sqEscaped = safePass.replace("'", "'\\''")
+                            SshClientManager.executeCommand(
+                                hostOnly, router.port, router.username, router.password,
+                                "uci set wireless.@wifi-iface[0].key='$sqEscaped' && uci commit wireless && wifi reload"
+                            ).getOrThrow()
+                            "Đã đổi mật khẩu Wi-Fi OpenWrt qua SSH & tải lại sóng Wi-Fi!"
+                        }
+                        else -> Result.failure(IllegalStateException("Không hỗ trợ đổi mật khẩu Wi-Fi trực tiếp trên connector này"))
+                    }
+                }
+            }
+
+            else -> Result.failure(IllegalArgumentException("Không hỗ trợ thao tác ${cmd.target.name}"))
+        }
+
+        result.fold(
+            onSuccess = { out ->
+                repo.addRouterExecutionLog(label, "[CONFIRMED] ${cmd.target.labelVi}", true, out, cmd.rollbackHint, expectedEpoch = epoch)
+                true to out
+            },
+            onFailure = { err ->
+                val errMsg = err.message ?: "Lỗi thực thi thao tác rủi ro cao trên Router"
+                repo.addRouterExecutionLog(label, "[CONFIRMED] ${cmd.target.labelVi}", false, errMsg, cmd.rollbackHint, expectedEpoch = epoch)
+                false to errMsg
+            }
+        )
+    }
+
+    private fun executeAiAppModelConfigure(rawSpec: String): Triple<Boolean, String, String> {
+        val cls = AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.AI_MODEL_CONFIGURE, "CONFIGURE", rawSpec)
+        if (cls.riskLevel == CommandRiskLevel.BLOCKED || cls.requiresExplicitConfirm) {
+            return Triple(false, cls.safetyReason, "")
+        }
+        val pairs = rawSpec.split(',', ';', '\n')
+            .map { it.trim() }
+            .filter { it.contains('=') }
+        if (pairs.isEmpty()) {
+            return Triple(false, "Cú pháp cấu hình cần dạng key=value (VD: temperature=0.2,autoFallback=true)", "")
+        }
+        val prevCfg = repo.aiConfig.value
+        val prevAdv = repo.aiAdvancedSettings.value
+        var cfg = prevCfg
+        var adv = prevAdv
+        val applied = mutableListOf<String>()
+        val safetyRejectMsg = "Không cho phép AI tự thay đổi quyền hạn hoặc tắt lớp bảo vệ an toàn"
+
+        for (pair in pairs) {
+            val k = pair.substringBefore('=').trim().lowercase()
+            val v = pair.substringAfter('=').trim()
+            when (k) {
+                "baseurl", "base_url", "url" -> {
+                    val check = SecurityConfigValidator.validateHttpsUrl(v, "URL API AI")
+                    if (!check.ok) return Triple(false, check.error, "")
+                    cfg = cfg.copy(baseUrl = SecurityConfigValidator.normalizeBaseUrl(v))
+                    applied += "baseUrl=${cfg.baseUrl}"
+                }
+                "selectedmodel", "selected_model", "model" -> {
+                    if (v.isBlank() || v.length > 128) return Triple(false, "Tên Model AI không hợp lệ", "")
+                    cfg = cfg.copy(
+                        selectedModel = v,
+                        availableModels = (listOf(v) + cfg.availableModels).distinct()
+                    )
+                    applied += "model=$v"
+                }
+                "apikey", "api_key" -> {
+                    if (v.isBlank()) return Triple(false, "Không cho phép xóa trắng API Key qua lệnh tự động", "")
+                    if (v.length > 512 || v.any { it == '\r' || it == '\n' }) return Triple(false, "API Key không hợp lệ", "")
+                    cfg = cfg.copy(apiKey = v)
+                    applied += "apiKey=***UPDATED***"
+                }
+                "temperature", "temp" -> {
+                    val f = v.toFloatOrNull()?.coerceIn(0.0f, 1.0f) ?: return Triple(false, "Temperature không hợp lệ: $v", "")
+                    adv = adv.copy(temperature = f)
+                    applied += "temperature=$f"
+                }
+                "maxtokens", "max_tokens" -> {
+                    val n = v.toIntOrNull()?.coerceIn(512, 16384) ?: return Triple(false, "maxTokens không hợp lệ: $v", "")
+                    adv = adv.copy(maxTokens = n)
+                    applied += "maxTokens=$n"
+                }
+                "autofallback", "auto_fallback", "autofallbackenabled" -> {
+                    val b = parseBooleanSetting(v) ?: return Triple(false, "autoFallback phải là true/false", "")
+                    adv = adv.copy(autoFallbackEnabled = b)
+                    applied += "autoFallback=$b"
+                }
+                "reasoningdepth", "reasoning_depth", "depth" -> {
+                    val d = AiReasoningDepth.entries.firstOrNull { it.name.equals(v, true) }
+                        ?: return Triple(false, "reasoningDepth hợp lệ: FAST, DEEP, ARCHITECT", "")
+                    adv = adv.copy(reasoningDepth = d)
+                    applied += "depth=${d.name}"
+                }
+                "persona" -> {
+                    val p = AiPersona.entries.firstOrNull { it.name.equals(v, true) }
+                        ?: return Triple(false, "Persona hợp lệ: AUTOPILOT_COMMANDER, NOC_ARCHITECT, SOC_HUNTER, GUARDIAN_HOME", "")
+                    adv = adv.copy(persona = p)
+                    applied += "persona=${p.name}"
+                }
+                "authority", "authoritylevel", "authority_level" -> {
+                    return Triple(false, safetyRejectMsg, "")
+                }
+                "maxtoolrounds", "max_tool_rounds" -> {
+                    val n = v.toIntOrNull()?.coerceIn(1, 8) ?: return Triple(false, "maxToolRounds phải trong 1..8", "")
+                    adv = adv.copy(maxToolRounds = n)
+                    applied += "maxToolRounds=$n"
+                }
+                "enablelivetoolcalling", "live_tools", "livetools" -> {
+                    val b = parseBooleanSetting(v) ?: return Triple(false, "liveTools phải là true/false", "")
+                    adv = adv.copy(enableLiveToolCalling = b)
+                    applied += "liveTools=$b"
+                }
+                "enableaggressiveaudit", "aggressive_audit", "aggressiveaudit" -> {
+                    val b = parseBooleanSetting(v) ?: return Triple(false, "aggressiveAudit phải là true/false", "")
+                    if (b) return Triple(false, safetyRejectMsg, "")
+                    adv = adv.copy(enableAggressiveAudit = false)
+                    applied += "aggressiveAudit=false"
+                }
+                "browseraiautodrive", "browser_auto_drive", "autodrive" -> {
+                    val b = parseBooleanSetting(v) ?: return Triple(false, "browserAutoDrive phải là true/false", "")
+                    if (b) return Triple(false, safetyRejectMsg, "")
+                    adv = adv.copy(browserAiAutoDrive = false)
+                    applied += "browserAutoDrive=false"
+                }
+                "autobackupbeforerouterwrite", "auto_backup", "autobackup" -> {
+                    val b = parseBooleanSetting(v) ?: return Triple(false, "autoBackup phải là true/false", "")
+                    if (!b) return Triple(false, safetyRejectMsg, "")
+                    adv = adv.copy(autoBackupBeforeRouterWrite = true)
+                    applied += "autoBackup=true"
+                }
+            }
+        }
+        if (applied.isEmpty()) {
+            return Triple(false, "Không có tham số AI hợp lệ nào trong '$rawSpec'", "")
+        }
+        var undoTok = ""
+        if (cfg != prevCfg || adv != prevAdv) {
+            if (aiConfigSnapshots.size >= 64) {
+                aiConfigSnapshots.clear()
+            }
+            val snapId = UUID.randomUUID().toString().take(8)
+            aiConfigSnapshots[snapId] = AiConfigSnapshot(
+                profileId = repo.activeProfileId.value,
+                sessionId = repo.sessionId,
+                aiConfig = prevCfg,
+                advancedSettings = prevAdv
+            )
+            undoTok = "AI_MODEL_CONFIGURE:$snapId"
+        }
+        if (cfg != prevCfg) {
+            repo.updateAiConfig(cfg)
+        }
+        if (adv != prevAdv) {
+            updateAiAdvancedSettings(adv)
+        }
+        return Triple(true, "Đã cập nhật cấu hình AI: ${applied.joinToString(", ")}", undoTok)
+    }
+
+    private fun parseBooleanSetting(raw: String): Boolean? = when (raw.trim().lowercase()) {
+        "true", "1", "on", "yes", "bat", "bật" -> true
+        "false", "0", "off", "no", "tat", "tắt" -> false
+        else -> null
+    }
+
+    private fun navigateByAi(
+        rawTarget: String,
+        subTabArg: String?,
+        browserUrlArg: String? = null
+    ): Pair<Boolean, String> {
+        val rawUrl = browserUrlArg?.trim().orEmpty()
+        if (rawUrl.isNotBlank() && !WebViewAiBridge.isAllowlistedBrowserUrl(rawUrl, _browserUrl.value)) {
+            return false to "Từ chối điều hướng URL ngoài phạm vi mạng nội bộ/LAN: $rawUrl"
+        }
+        val norm = rawTarget.trim().uppercase()
+        val parsedSub = subTabArg?.trim()?.toIntOrNull()
+        val isSimple = repo.appMode.value == AppExperienceMode.SIMPLE
+        var resolvedUrl: String? = null
+        val (tabName, subTab) = when (norm) {
+            "HOME" -> if (isSimple) "HOME" to null else "AI_SOC" to (parsedSub ?: 0)
+            "MODEM_BROWSER", "BROWSER" -> {
+                if (rawUrl.isNotBlank()) {
+                    resolvedUrl = rawUrl
+                    _browserUrl.value = rawUrl
+                }
+                (if (isSimple) "MODEM_BROWSER" else "BROWSER") to null
+            }
+            "DEVICES" -> "DEVICES" to null
+            "SETTINGS" -> if (isSimple) "SETTINGS" to null else "WAN_TOOLS" to 0
+            "AI_SOC", "AI_SIMPLE" -> (if (isSimple) "HOME" else "AI_SOC") to (parsedSub ?: 0)
+            "AI_CONSOLE", "CONSOLE" -> {
+                if (isSimple) repo.setAppMode(AppExperienceMode.IT_PRO)
+                "AI_SOC" to 1
+            }
+            "DASHBOARD", "NOC" -> {
+                if (isSimple) repo.setAppMode(AppExperienceMode.IT_PRO)
+                "DASHBOARD" to (parsedSub ?: 0)
+            }
+            "PACKETS", "FIREWALL", "IDS", "DPI" -> {
+                if (isSimple) repo.setAppMode(AppExperienceMode.IT_PRO)
+                "DASHBOARD" to 1
+            }
+            "WAN_TOOLS" -> {
+                if (isSimple) repo.setAppMode(AppExperienceMode.IT_PRO)
+                "WAN_TOOLS" to (parsedSub ?: 0)
+            }
+            "WAN", "SPEED" -> {
+                if (isSimple) repo.setAppMode(AppExperienceMode.IT_PRO)
+                "WAN_TOOLS" to 1
+            }
+            "TOOLBOX", "TOOLS" -> {
+                if (isSimple) repo.setAppMode(AppExperienceMode.IT_PRO)
+                "WAN_TOOLS" to 2
+            }
+            else -> return false to "Màn hình điều hướng không hợp lệ: '$rawTarget'"
+        }
+        _uiEvents.tryEmit(AiUiEvent(tabName = tabName, subTab = subTab, browserUrl = resolvedUrl))
+        return true to "Đã mở màn hình $tabName${if (subTab != null) " (tab #$subTab)" else ""}"
+    }
+
+    private fun controlVpnIdempotent(rawAction: String): Triple<Boolean, String, String> {
+        val up = rawAction.trim().uppercase()
+        return when {
+            up == "START" || up == "ON" -> {
+                if (repo.vpnRunning.value) {
+                    Triple(true, "DPI Firewall VPN Shield đã đang bật.", "")
+                } else {
+                    val prep = VpnService.prepare(getApplication())
+                    if (prep != null) {
+                        _uiEvents.tryEmit(AiUiEvent(requestVpnConsent = true, desiredVpnMode = repo.vpnMode.value))
+                        Triple(true, "Đã mở hộp thoại xin quyền VPN OS — vui lòng bấm Cho phép để kích hoạt lá chắn DPI.", "")
+                    } else {
+                        startVpnService()
+                        Triple(true, "Đã bật DPI Firewall VPN Shield.", "APP_VPN_CONTROL:STOP")
+                    }
+                }
+            }
+            up == "STOP" || up == "OFF" -> {
+                if (!repo.vpnRunning.value) {
+                    Triple(true, "DPI Firewall VPN Shield đã đang tắt.", "")
+                } else {
+                    stopVpnService()
+                    Triple(true, "Đã tắt DPI Firewall VPN Shield.", "APP_VPN_CONTROL:START")
+                }
+            }
+            up.startsWith("MODE:") || up == "FULL_DPI" || up == "DNS_GUARD" -> {
+                val prev = repo.vpnMode.value
+                val nextMode = if (up.contains("DNS_GUARD")) VpnInspectionMode.DNS_GUARD else VpnInspectionMode.FULL_DPI
+                setVpnModeAndNotify(nextMode)
+                val undo = if (prev != nextMode) "APP_VPN_CONTROL:MODE:${prev.name}" else ""
+                Triple(true, "Đã đặt chế độ VPN sang ${nextMode.labelVi}.", undo)
+            }
+            up.startsWith("PCAP:") || up.startsWith("PCAP_") -> {
+                val wantOn = up.endsWith("ON") || up.endsWith("TRUE")
+                if (wantOn && !repo.vpnRunning.value) {
+                    Triple(false, "Cần bật DPI Firewall VPN trước khi ghi gói tin .pcap.", "")
+                } else if (repo.pcapRecording.value == wantOn) {
+                    Triple(true, "Ghi gói tin .pcap đã ở trạng thái ${if (wantOn) "BẬT" else "TẮT"}.", "")
+                } else {
+                    togglePcapRecording()
+                    Triple(true, "Đã ${if (wantOn) "bật" else "tắt"} ghi gói tin .pcap.", "APP_VPN_CONTROL:PCAP:${if (wantOn) "OFF" else "ON"}")
+                }
+            }
+            else -> Triple(false, "Tham số VPN không hợp lệ: '$rawAction' (hỗ trợ START, STOP, MODE:FULL_DPI, MODE:DNS_GUARD, PCAP:ON, PCAP:OFF)", "")
+        }
+    }
+
+    private fun setServiceStateIdempotent(serviceKey: String, rawValue: String): Triple<Boolean, String, String> {
+        val key = serviceKey.trim().uppercase().substringBefore(":")
+        val inlineArg = serviceKey.trim().substringAfter(":", "").takeIf { serviceKey.contains(":") }
+        val valClean = (inlineArg ?: rawValue).trim()
+        val valUp = valClean.uppercase()
+        val wantOn = when (valUp) {
+            "ON", "START", "TRUE", "1", "ENABLE", "DARK" -> true
+            "OFF", "STOP", "FALSE", "0", "DISABLE", "LIGHT" -> false
+            else -> null
+        }
+
+        val ctx = getApplication<Application>()
+        return when (key) {
+            "WATCHDOG" -> {
+                val target = wantOn ?: return Triple(false, "WATCHDOG cần ON hoặc OFF", "")
+                if (repo.watchdogRunning.value == target) {
+                    Triple(true, "Watchdog 24/7 đã ở trạng thái ${if (target) "BẬT" else "TẮT"}.", "")
+                } else {
+                    val res = runCatching {
+                        if (target) {
+                            val intent = Intent(ctx, BackgroundWatchdogService::class.java).apply {
+                                action = BackgroundWatchdogService.ACTION_START
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(intent) else ctx.startService(intent)
+                        } else {
+                            ctx.stopService(Intent(ctx, BackgroundWatchdogService::class.java))
+                            repo.setWatchdogRunning(false)
+                        }
+                    }
+                    if (res.isSuccess) {
+                        Triple(true, "Đã ${if (target) "bật" else "tắt"} Watchdog 24/7.", "APP_WATCHDOG_CONTROL:${if (target) "OFF" else "ON"}")
+                    } else {
+                        Triple(false, "Không thể đổi trạng thái Watchdog: ${res.exceptionOrNull()?.message}", "")
+                    }
+                }
+            }
+            "COLLECTOR" -> {
+                val target = wantOn ?: return Triple(false, "COLLECTOR cần ON hoặc OFF", "")
+                if (repo.collectorRunning.value == target) {
+                    Triple(true, "Syslog/NetFlow Collector đã ở trạng thái ${if (target) "BẬT" else "TẮT"}.", "")
+                } else {
+                    val res = runCatching {
+                        if (target) {
+                            val intent = Intent(ctx, TelemetryCollectorService::class.java).apply {
+                                action = TelemetryCollectorService.ACTION_START
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(intent) else ctx.startService(intent)
+                        } else {
+                            ctx.stopService(Intent(ctx, TelemetryCollectorService::class.java))
+                            repo.setCollectorRunning(false, "Syslog UDP:${TelemetryCollectorService.SYSLOG_PORT} • NetFlow UDP:${TelemetryCollectorService.NETFLOW_PORT} (Tắt)")
+                        }
+                    }
+                    if (res.isSuccess) {
+                        Triple(true, "Đã ${if (target) "bật" else "tắt"} Syslog/NetFlow Collector.", "APP_COLLECTOR_CONTROL:${if (target) "OFF" else "ON"}")
+                    } else {
+                        Triple(false, "Không thể đổi trạng thái Collector: ${res.exceptionOrNull()?.message}", "")
+                    }
+                }
+            }
+            "AI_OBSERVER" -> {
+                val target = wantOn ?: return Triple(false, "AI_OBSERVER cần ON hoặc OFF", "")
+                if (target && !repo.aiConfig.value.isConfigured) {
+                    return Triple(false, "Cần nhập API Key AI trước khi bật AI Tự động quan sát nền.", "")
+                }
+                val cur = repo.aiAutoObserver.value
+                if (cur.enabled == target) {
+                    Triple(true, "AI Tự động quan sát nền đã ở trạng thái ${if (target) "BẬT" else "TẮT"}.", "")
+                } else {
+                    repo.updateAiAutoObserver(cur.copy(enabled = target))
+                    if (target && !repo.watchdogRunning.value) {
+                        runCatching {
+                            val intent = Intent(ctx, BackgroundWatchdogService::class.java).apply {
+                                action = BackgroundWatchdogService.ACTION_START
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(intent) else ctx.startService(intent)
+                        }
+                    }
+                    Triple(true, "Đã ${if (target) "bật" else "tắt"} AI Tự động quan sát nền.", "APP_AI_OBSERVER_CONTROL:${if (target) "OFF" else "ON"}")
+                }
+            }
+            "SLA_MONITOR" -> {
+                val target = wantOn ?: return Triple(false, "SLA_MONITOR cần ON hoặc OFF", "")
+                if (_slaMonitoring.value == target) {
+                    Triple(true, "SLA Ping Monitor đã ở trạng thái ${if (target) "BẬT" else "TẮT"}.", "")
+                } else {
+                    toggleSlaMonitor()
+                    Triple(true, "Đã ${if (target) "bật" else "tắt"} đo SLA Ping liên tục.", "APP_SLA_MONITOR_CONTROL:${if (target) "OFF" else "ON"}")
+                }
+            }
+            "AUTO_PROFILE_SWITCH" -> {
+                val target = wantOn ?: return Triple(false, "AUTO_PROFILE_SWITCH cần ON hoặc OFF", "")
+                val prev = repo.autoProfileSwitchEnabled.value
+                repo.setAutoProfileSwitch(target)
+                val undo = if (prev != target) "APP_AUTO_PROFILE_SWITCH:${if (prev) "ON" else "OFF"}" else ""
+                Triple(true, "Đã ${if (target) "bật" else "tắt"} Tự động chuyển Profile khi đổi mạng.", undo)
+            }
+            "DARK_THEME" -> {
+                val target = wantOn ?: return Triple(false, "DARK_THEME cần DARK/ON hoặc LIGHT/OFF", "")
+                val prev = repo.darkTheme.value
+                repo.setDarkTheme(target)
+                val undo = if (prev != target) "APP_THEME_CONTROL:${if (prev) "DARK" else "LIGHT"}" else ""
+                Triple(true, "Đã chuyển giao diện sang chế độ ${if (target) "Tối (Dark)" else "Sáng (Light)"}.", undo)
+            }
+            "DLP_THRESHOLD" -> {
+                val mb = valClean.removeSuffix("MB").removeSuffix("mb").trim().toIntOrNull()
+                if (mb == null || mb !in 1..2048) {
+                    Triple(false, "Ngưỡng DLP phải là số nguyên từ 1 đến 2048 MB (nhận được '$valClean')", "")
+                } else {
+                    val prev = repo.dlpThresholdMb.value
+                    repo.setDlpThresholdMb(mb)
+                    Triple(true, "Đã đặt ngưỡng cảnh báo DLP = $mb MB.", "APP_DLP_THRESHOLD:$prev")
+                }
+            }
+            else -> Triple(false, "Dịch vụ không được hỗ trợ: '$serviceKey'", "")
+        }
+    }
+
+    private fun manageSlaTargetByAi(rawSpec: String): Triple<Boolean, String, String> {
+        val clean = rawSpec.trim()
+        val up = clean.uppercase()
+        return when {
+            up.startsWith("ADD:") -> {
+                val rest = clean.substringAfter(":")
+                val parts = rest.split(":", "|")
+                val label = if (parts.size >= 2) parts[0].trim() else rest.trim()
+                val host = if (parts.size >= 2) parts[1].trim() else rest.trim()
+                if (host.isBlank() || host.startsWith("-") || host.any { it.isWhitespace() || it in ";|&`$" }) {
+                    Triple(false, "Host SLA không hợp lệ: '$host'", "")
+                } else if (repo.pingTargets.value.any { it.host.equals(host, ignoreCase = true) }) {
+                    Triple(true, "Mục tiêu SLA '$host' đã có trong danh sách.", "")
+                } else {
+                    addCustomSlaTarget(label.ifBlank { host }, host)
+                    Triple(true, "Đã thêm mục tiêu đo SLA: $label ($host)", "APP_SLA_TARGET:REMOVE:$host")
+                }
+            }
+            up.startsWith("REMOVE:") -> {
+                val host = clean.substringAfter(":").trim()
+                val existing = repo.pingTargets.value.firstOrNull { it.host.equals(host, ignoreCase = true) }
+                if (existing == null) {
+                    Triple(false, "Không thấy mục tiêu SLA '$host'", "")
+                } else {
+                    removeCustomSlaTarget(existing.host)
+                    Triple(true, "Đã xóa mục tiêu SLA: ${existing.host}", "APP_SLA_TARGET:ADD:${existing.label}:${existing.host}")
+                }
+            }
+            else -> Triple(false, "Cú pháp APP_SLA_TARGET: ADD:<Nhan>:<host> hoặc REMOVE:<host>", "")
+        }
+    }
+
+    private suspend fun executeVpsCommandByAi(rawOp: String, canMutate: Boolean): Pair<Boolean, String> {
+        val op = rawOp.trim().uppercase()
+        val cfg = repo.vpsConfig.value
+        return when (op) {
+            "TEST_HEALTH", "HEALTH", "TEST" -> {
+                val res = VpsSyncClient.testHealth(cfg)
+                _vpsStatusNote.value = res.message
+                res.ok to res.message
+            }
+            "PUSH_SNAPSHOT", "PUSH", "SYNC" -> {
+                if (!canMutate) return false to "Chế độ Chỉ tư vấn: không tự đẩy snapshot lên VPS"
+                val corr = repo.recomputeCorrelation()
+                val res = VpsSyncClient.pushRedactedTelemetry(
+                    config = cfg,
+                    siteName = repo.activeSite()?.name.orEmpty(),
+                    localNet = repo.localNetwork.value,
+                    wan = repo.wanTelemetry.value,
+                    correlation = corr,
+                    devices = repo.devices.value,
+                    alerts = repo.alerts.value,
+                    wifiScan = repo.wifiScan.value
+                )
+                if (cfg.apiToken.isNotBlank()) {
+                    repo.updateVpsConfig(cfg.copy(lastSyncMs = System.currentTimeMillis(), lastSyncStatus = res.message))
+                }
+                _vpsStatusNote.value = res.message
+                res.ok to res.message
+            }
+            "PULL_POLICY", "PULL" -> {
+                if (!canMutate) return false to "Chế độ Chỉ tư vấn: không tự kéo & áp dụng policy từ VPS"
+                val res = VpsSyncClient.pullFirewallPolicy(cfg)
+                var addedCount = 0
+                if (res.ok) {
+                    res.pulledRules.forEach { r ->
+                        if (repo.addFirewallRule(r.type, r.value, r.reason)) addedCount++
+                    }
+                }
+                _vpsStatusNote.value = res.message
+                res.ok to "${res.message} (thêm mới $addedCount luật)"
+            }
+            "CHECK_OTA", "OTA" -> {
+                val url = cfg.baseUrl.ifBlank { VpsSyncConfig.DEFAULT_VPS_URL }
+                val res = OtaUpdater.checkForUpdate(url)
+                _otaStatus.value = res.statusMessage
+                _otaUpdateInfo.value = if (res.hasUpdate) res.info else null
+                true to res.statusMessage
+            }
+            else -> false to "Lệnh APP_VPS_SYNC không hợp lệ: '$rawOp' (hỗ trợ TEST_HEALTH, PUSH_SNAPSHOT, PULL_POLICY, CHECK_OTA)"
+        }
+    }
+
+    private suspend fun manageProfileByAi(rawSpec: String, epoch: Long, canMutate: Boolean): Triple<Boolean, String, String> {
+        val clean = rawSpec.trim()
+        val up = clean.uppercase()
+        if (up == "LIST" || clean.isBlank()) {
+            val activeId = repo.activeProfileId.value
+            val txt = buildString {
+                appendLine("Danh sách Network Profile (${repo.networkProfiles.value.size}):")
+                repo.networkProfiles.value.forEach { p ->
+                    val marker = if (p.id == activeId) " [ĐANG DÙNG]" else ""
+                    appendLine("- ${p.name} (id=${p.id})$marker | key=${p.networkKey.ifBlank { "-" }} | thiết bị=${p.devices.size} | cảnh báo=${p.alerts.size}")
+                }
+            }.trim()
+            return Triple(true, txt, "")
+        }
+        if (up.startsWith("DELETE") || up.startsWith("RESET")) {
+            val targetEnum = if (up.startsWith("DELETE")) AiAppCommandTarget.PROFILE_DELETE else AiAppCommandTarget.PROFILE_RESET_DATA
+            val payloadArg = clean.substringAfter(":", "").trim()
+            val queued = stampCommandIdentity(
+                AiAppCommand(
+                    id = "cmd-${UUID.randomUUID().toString().take(8)}",
+                    target = targetEnum,
+                    action = if (up.startsWith("DELETE")) "DELETE" else "RESET",
+                    payload = payloadArg,
+                    description = if (targetEnum == AiAppCommandTarget.PROFILE_DELETE) "Xóa Network Profile '$payloadArg'" else "Xóa sạch dữ liệu mạng của Profile hiện tại",
+                    rollbackHint = "Không thể tự khôi phục sau khi xóa",
+                    riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                    requiresExplicitConfirm = true,
+                    safetyReason = "Thao tác xóa/reset Profile bắt buộc người dùng bấm xác nhận."
+                ),
+                epoch = epoch
+            )
+            repo.enqueuePendingHighRiskCommand(queued, expectedEpoch = epoch)
+            return Triple(false, "Thao tác '${targetEnum.labelVi}' có rủi ro cao — đã đưa vào cổng chờ xác nhận!", "")
+        }
+        if (!canMutate) {
+            return Triple(false, "Chế độ Chỉ tư vấn: không tự thay đổi Network Profile", "")
+        }
+        return when {
+            up.startsWith("SWITCH:") -> {
+                val query = clean.substringAfter(":").trim()
+                val target = repo.networkProfiles.value.firstOrNull {
+                    it.id == query || it.name.equals(query, ignoreCase = true)
+                } ?: return Triple(false, "Không tìm thấy Profile '$query'", "")
+                val prevId = repo.activeProfileId.value
+                val switched = repo.switchToProfile(target.id) ?: return Triple(false, "Không thể chuyển sang Profile '$query'", "")
+                val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
+                handleProfileTransition(snap, cancelRefreshJob = true)
+                initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                Triple(true, "Đã chuyển sang Profile '${switched.name}' (${switched.devices.size} thiết bị).", if (prevId.isNotBlank()) "PROFILE_SWITCH:$prevId" else "")
+            }
+            up.startsWith("CREATE:") -> {
+                val name = clean.substringAfter(":").trim().ifBlank { "Profile AI mới" }
+                val prevId = repo.activeProfileId.value
+                val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
+                val created = repo.createNewProfile(name, bindCurrentNetwork = true, liveSnapshot = snap)
+                handleProfileTransition(snap, cancelRefreshJob = true)
+                initDefaultSlaTargets(snap, forceReplaceDefaults = true)
+                Triple(true, "Đã tạo Profile mới sạch trắng '${created.name}' (id=${created.id}).", if (prevId.isNotBlank()) "PROFILE_SWITCH:$prevId" else "")
+            }
+            up.startsWith("RENAME:") -> {
+                val arg = clean.substringAfter(":").trim()
+                val targetId = if (arg.contains("::")) arg.substringBefore("::").trim() else repo.activeProfileId.value
+                val newName = (if (arg.contains("::")) arg.substringAfter("::") else arg).trim()
+                val oldName = repo.networkProfiles.value.firstOrNull { it.id == targetId }?.name.orEmpty()
+                if (repo.renameProfile(targetId, newName)) {
+                    val undo = if (oldName.isNotBlank()) "PROFILE_RENAME:$targetId::$oldName" else ""
+                    Triple(true, "Đã đổi tên Profile thành '$newName'.", undo)
+                } else {
+                    Triple(false, "Không thể đổi tên Profile '$targetId' thành '$newName'", "")
+                }
+            }
+            up.startsWith("BIND_CURRENT") -> {
+                val targetId = clean.substringAfter(":", "").trim().ifBlank { repo.activeProfileId.value }
+                val bound = repo.bindCurrentNetworkToProfile(targetId)
+                if (bound != null) {
+                    Triple(true, "Đã gắn mạng hiện tại vào Profile '${bound.name}'.", "")
+                } else {
+                    Triple(false, "Cần kết nối mạng và chọn Profile hợp lệ để gắn.", "")
+                }
+            }
+            else -> Triple(false, "Tham số APP_PROFILE_MANAGE: LIST, SWITCH:<id/tên>, CREATE:<tên>, RENAME:<tên>, BIND_CURRENT", "")
+        }
+    }
+
+    private fun manageSiteByAi(rawSpec: String, canMutate: Boolean): Pair<Boolean, String> {
+        val clean = rawSpec.trim()
+        val up = clean.uppercase()
+        if (up == "LIST" || clean.isBlank()) {
+            val activeId = repo.activeSiteId.value
+            val txt = buildString {
+                appendLine("Danh sách Company Site (${repo.sites.value.size}):")
+                repo.sites.value.forEach { s ->
+                    val marker = if (s.id == activeId) " [ĐANG CHỌN]" else ""
+                    appendLine("- ${s.name} (id=${s.id})$marker | SSID=${s.expectedSsid.ifBlank { "-" }} | GW=${s.expectedGatewayIp.ifBlank { "-" }}")
+                }
+            }.trim()
+            return true to txt
+        }
+        if (!canMutate) return false to "Chế độ Chỉ tư vấn: không tự chỉnh sửa Company Site"
+        return when {
+            up.startsWith("CREATE:") -> {
+                val body = clean.substringAfter(":")
+                val parts = if (body.contains("::")) body.split("::") else body.split("|")
+                val name = parts.getOrNull(0)?.trim().orEmpty()
+                if (name.isBlank()) return false to "Thiếu tên Site công ty"
+                val ssid = parts.getOrNull(1)?.trim().orEmpty().ifBlank { repo.localNetwork.value.wifiSsid }
+                val gw = parts.getOrNull(2)?.trim().orEmpty().ifBlank { repo.localNetwork.value.gatewayIp }
+                val site = CompanySiteProfile(
+                    id = "",
+                    name = name,
+                    expectedSsid = ssid,
+                    expectedBssid = repo.localNetwork.value.wifiBssid,
+                    expectedGatewayIp = gw,
+                    expectedSubnetCidr = repo.localNetwork.value.subnetCidr
+                )
+                repo.saveCompanySite(site)
+                true to "Đã tạo & kích hoạt Company Site '$name' (SSID=$ssid, GW=$gw)"
+            }
+            up.startsWith("SELECT:") -> {
+                val query = clean.substringAfter(":").trim()
+                val found = repo.sites.value.firstOrNull {
+                    it.id == query || it.name.equals(query, ignoreCase = true)
+                } ?: return false to "Không tìm thấy Company Site '$query'"
+                repo.selectCompanySite(found.id)
+                true to "Đã chọn Company Site '${found.name}'"
+            }
+            else -> false to "Cú pháp APP_SITE_MANAGE: LIST | CREATE:<tên>::<ssid>::<gw> | SELECT:<id_hoặc_tên>"
+        }
+    }
+
+    private fun openModemBrowserByAi(rawUrlOrGateway: String): Pair<Boolean, String> {
+        val raw = rawUrlOrGateway.trim()
+        val gw = repo.localNetwork.value.gatewayIp.ifBlank { "192.168.1.1" }
+        val targetUrl = when {
+            raw.isBlank() || raw.equals("gateway", true) || raw.equals("open", true) -> "http://$gw"
+            raw.startsWith("http://", true) || raw.startsWith("https://", true) -> raw
+            raw.contains("://") || raw.startsWith("javascript:", true) || raw.startsWith("file:", true) ||
+                raw.startsWith("data:", true) || raw.startsWith("vbscript:", true) -> raw
+            else -> "http://$raw"
+        }
+        if (!WebViewAiBridge.isAllowlistedBrowserUrl(targetUrl, _browserUrl.value)) {
+            return false to "Từ chối mở URL ngoài phạm vi mạng nội bộ/LAN: $targetUrl"
+        }
+        _browserUrl.value = targetUrl
+        val tabName = if (repo.appMode.value == AppExperienceMode.SIMPLE) "MODEM_BROWSER" else "BROWSER"
+        _uiEvents.tryEmit(AiUiEvent(tabName = tabName, browserUrl = targetUrl))
+        return true to "Đã mở Trình duyệt Quản trị Modem/Router tại $targetUrl"
+    }
+
+    private suspend fun inspectModemWebByAi(): Pair<Boolean, String> {
+        val dom = _browserLastSnapshot.value
+        if (dom != null && dom.url.isNotBlank()) {
+            val txt = buildString {
+                appendLine("=== DOM TRANG WEB MODEM ĐANG MỞ (ĐÃ ẨN MẬT KHẨU) ===")
+                appendLine("URL: ${dom.url} | Title: ${dom.title}")
+                if (dom.headings.isNotEmpty()) appendLine("Menu/Headings: ${dom.headings.take(15).joinToString(" | ")}")
+                if (dom.inputs.isNotEmpty()) appendLine("Inputs (${dom.inputs.size}): ${dom.inputs.take(20).joinToString("; ")}")
+                if (dom.buttons.isNotEmpty()) appendLine("Buttons (${dom.buttons.size}): ${dom.buttons.take(20).joinToString("; ")}")
+                if (dom.visibleText.isNotBlank()) appendLine("VisibleText: ${dom.visibleText.take(1200)}")
+            }.trim()
+            return true to txt
+        }
+        val snap = repo.localNetwork.value
+        val gw = snap.gatewayIp.trim()
+        if (gw.isBlank() || snap.transportType.equals("CELLULAR", ignoreCase = true)) {
+            return true to "Trình duyệt Modem đang đóng và thiết bị chưa kết nối Wi-Fi/LAN có Gateway. Có thể mở trình duyệt bằng APP_OPEN_MODEM_BROWSER."
+        }
+        val httpId = DeviceFingerprintEngine.probeHttpIdentity(gw, 80)
+        val gwSig = DeepNetworkForensicsEngine.probeGatewayHardwareSignature(gw)
+        val txt = buildString {
+            appendLine("Trình duyệt Web Modem hiện đang ĐÓNG (chưa có DOM WebView). Kết quả dò HTTP identity trực tiếp từ Gateway $gw:")
+            appendLine("- HTTP/80: title='${httpId?.title.orEmpty().ifBlank { gwSig.httpTitle }}', server='${httpId?.serverHeader.orEmpty().ifBlank { gwSig.httpServer }}', realm='${httpId?.authRealm.orEmpty()}', basicAuth=${httpId?.usesCleartextBasicAuth ?: gwSig.httpCleartextBasicAuth}")
+            appendLine("- Hardware: vendor='${gwSig.vendor.ifBlank { "-" }}', model='${gwSig.modelHint.ifBlank { "-" }}', ports=${gwSig.openMgmtPorts}, tr069=${gwSig.tr069Exposed}, upnp=${gwSig.upnpExposed}")
+            append("- Gợi ý: Gọi [AI_TOOL:APP_OPEN_MODEM_BROWSER|http://$gw] hoặc xuất [APP_CMD:APP_OPEN_MODEM_BROWSER|OPEN|http://$gw|Mở trang quản trị Modem|Đóng trình duyệt] để đọc DOM đầy đủ.")
+        }
+        return true to txt
+    }
+
     /**
-     * Executes a single live ReAct tool call requested by APEX AI, returning (success, observationText).
+     * Executes a single live ReAct tool call requested by AI Command OS (all 38 unified tools across 6 subsystems),
+     * returning (success, observationText).
      * Strictly enforces network profile epoch, IP/host validation, and authority boundaries.
      */
     private suspend fun executeAiLiveTool(call: AiToolCall, epoch: Long): Pair<Boolean, String> = withContext(Dispatchers.IO) {
@@ -2783,6 +4796,218 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val canMutate = repo.aiAutoObserver.value.aiAutoFixSafeEnabled && adv.authorityLevel != AiAuthorityLevel.ADVISORY_ONLY
 
         when (call.toolName.uppercase()) {
+            // 1. AI_MODEL (6 tools)
+            "AI_MODEL_INSPECT" -> {
+                val cfg = repo.aiConfig.value
+                val txt = buildString {
+                    appendLine("AI Provider Config (redacted):")
+                    appendLine("- baseUrl=${cfg.baseUrl}, apiKeyConfigured=${cfg.apiKey.isNotBlank()}, selectedModel=${cfg.selectedModel.ifBlank { "(chưa chọn)" }}")
+                    appendLine("- availableModels (${cfg.availableModels.size}): ${cfg.availableModels.take(20).joinToString(", ")}")
+                    appendLine("- lastTestStatus='${cfg.lastTestStatus}', autoFallback=${adv.autoFallbackEnabled}, depth=${adv.reasoningDepth.name}, persona=${adv.persona.name}, authority=${adv.authorityLevel.name}, temp=${adv.temperature}, maxTokens=${adv.maxTokens}")
+                }.trim()
+                true to txt
+            }
+            "AI_MODEL_SCAN" -> {
+                val cfg = repo.aiConfig.value
+                if (!cfg.isConfigured) return@withContext false to "Chưa nhập API Key AI"
+                val res = AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey)
+                res.fold(
+                    onSuccess = { models ->
+                        val chosen = if (cfg.selectedModel in models) cfg.selectedModel else models.firstOrNull().orEmpty()
+                        repo.updateAiConfig(
+                            cfg.copy(
+                                availableModels = models,
+                                selectedModel = chosen,
+                                lastTestedMs = System.currentTimeMillis(),
+                                lastTestStatus = "Quét được ${models.size} model"
+                            )
+                        )
+                        recordAiAudit(AiCommandSubsystem.AI_MODEL, "AI_MODEL_SCAN", "${models.size} models", "Quét /models thành công: ${models.size} model", true, epoch = epoch)
+                        true to "Quét /models thành công (${models.size} model, đang chọn='$chosen'): ${models.take(20).joinToString(", ")}"
+                    },
+                    onFailure = { e -> false to "Lỗi quét /models: ${e.message}" }
+                )
+            }
+            "AI_MODEL_SELECT" -> {
+                val modelId = call.arg1.trim()
+                if (modelId.isBlank()) return@withContext false to "Thiếu tên Model AI"
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự chuyển Model AI sang '$modelId'"
+                val cfg = repo.aiConfig.value
+                val prev = cfg.selectedModel
+                repo.updateAiConfig(
+                    cfg.copy(
+                        selectedModel = modelId,
+                        availableModels = (listOf(modelId) + cfg.availableModels).distinct()
+                    )
+                )
+                recordAiAudit(
+                    AiCommandSubsystem.AI_MODEL, "AI_MODEL_SELECT", modelId,
+                    "Chuyển Model AI từ '${prev.ifBlank { "-" }}' sang '$modelId'", true,
+                    autoExecuted = true,
+                    undoToken = if (prev.isNotBlank() && prev != modelId) "AI_MODEL_SELECT:$prev" else "",
+                    epoch = epoch
+                )
+                true to "Đã chuyển sang Model AI '$modelId'"
+            }
+            "AI_MODEL_TEST" -> {
+                val cfg = repo.aiConfig.value
+                if (!cfg.isConfigured) return@withContext false to "Chưa nhập API Key AI"
+                val targetModel = call.arg1.trim().takeIf { it.isNotBlank() && !it.equals("current", true) } ?: cfg.selectedModel
+                val res = AiNetworkAnalyzer.testProviderConnection(cfg.copy(selectedModel = targetModel))
+                val latest = repo.aiConfig.value
+                if (latest.apiKey.isNotBlank()) {
+                    repo.updateAiConfig(
+                        latest.copy(
+                            lastTestedMs = System.currentTimeMillis(),
+                            lastTestStatus = if (res.success) "OK (${res.latencyMs}ms • ${res.modelUsed})" else "Lỗi: ${res.error}"
+                        )
+                    )
+                }
+                if (res.success) true to "AI_MODEL_TEST OK: model=${res.modelUsed}, latency=${res.latencyMs}ms | ${res.content.take(200)}"
+                else false to "AI_MODEL_TEST FAIL ($targetModel): ${res.error}"
+            }
+            "AI_MODEL_AUTO_FALLBACK" -> {
+                val cfg = repo.aiConfig.value
+                if (!cfg.isConfigured) return@withContext false to "Chưa nhập API Key AI"
+                val preferred = listOf(call.arg1, call.arg2, call.arg3).map { it.trim() }.filter { it.isNotBlank() && !it.equals("probe", true) }
+                val fb = AiNetworkAnalyzer.probeAndSelectWorkingModel(cfg, preferred)
+                val testedDesc = fb.testedCandidates.joinToString(", ") { "${it.modelId}:${if (it.ok) "OK(${it.latencyMs}ms)" else "FAIL"}" }
+                if (fb.success) {
+                    if (canMutate && fb.selectedModel != cfg.selectedModel) {
+                        val prev = cfg.selectedModel
+                        repo.updateAiConfig(
+                            repo.aiConfig.value.copy(
+                                selectedModel = fb.selectedModel,
+                                lastTestedMs = System.currentTimeMillis(),
+                                lastTestStatus = "Auto-Fallback OK (${fb.latencyMs}ms • ${fb.selectedModel})"
+                            )
+                        )
+                        recordAiAudit(
+                            AiCommandSubsystem.AI_MODEL, "AI_MODEL_AUTO_FALLBACK", fb.selectedModel,
+                            "Dò & chuyển Model sang '${fb.selectedModel}' (${fb.latencyMs}ms)", true,
+                            autoExecuted = true,
+                            undoToken = if (prev.isNotBlank()) "AI_MODEL_SELECT:$prev" else "",
+                            durationMs = fb.latencyMs,
+                            epoch = epoch
+                        )
+                    }
+                    true to "Auto-Fallback OK: winner=${fb.selectedModel} (${fb.latencyMs}ms) | Đã thử: $testedDesc"
+                } else {
+                    false to "Auto-Fallback FAIL: ${fb.error} | Đã thử: $testedDesc"
+                }
+            }
+            "AI_MODEL_CONFIGURE" -> {
+                val raw = listOf(call.arg1, call.arg2, call.arg3).filter { it.isNotBlank() }.joinToString(",")
+                val cls = AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.AI_MODEL_CONFIGURE, "CONFIGURE", raw)
+                if (cls.riskLevel == CommandRiskLevel.BLOCKED) return@withContext false to cls.safetyReason
+                if (cls.requiresExplicitConfirm) {
+                    val queued = stampCommandIdentity(
+                        AiAppCommand(
+                            id = "cmd-${UUID.randomUUID().toString().take(8)}",
+                            target = AiAppCommandTarget.AI_MODEL_CONFIGURE,
+                            action = "CLEAR_API_KEY",
+                            payload = raw,
+                            description = "Xóa API Key AI khỏi Keystore",
+                            riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                            requiresExplicitConfirm = true,
+                            safetyReason = cls.safetyReason
+                        ),
+                        epoch = epoch
+                    )
+                    repo.enqueuePendingHighRiskCommand(queued, expectedEpoch = epoch)
+                    return@withContext false to "${cls.safetyReason} Đã đưa vào cổng xác nhận."
+                }
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự sửa cấu hình AI"
+                val (ok, msg, cUndo) = executeAiAppModelConfigure(raw)
+                recordAiAudit(
+                    AiCommandSubsystem.AI_MODEL,
+                    "AI_MODEL_CONFIGURE",
+                    raw.take(60),
+                    msg,
+                    ok,
+                    CommandRiskLevel.MODERATE,
+                    autoExecuted = true,
+                    undoToken = if (ok) cUndo else "",
+                    epoch = epoch
+                )
+                ok to msg
+            }
+
+            // 2. APP_CONTROL (7 tools)
+            "APP_GET_STATE" -> true to buildRedactedAppStateSummary()
+            "APP_SET_MODE" -> {
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự chuyển giao diện App"
+                val raw = call.arg1.trim().uppercase()
+                val mode = if (raw.contains("IT_PRO") || raw.contains("IT")) AppExperienceMode.IT_PRO else AppExperienceMode.SIMPLE
+                val prev = repo.appMode.value
+                repo.setAppMode(mode)
+                _uiEvents.tryEmit(AiUiEvent(experienceMode = mode))
+                recordAiAudit(
+                    AiCommandSubsystem.APP_CONTROL, "APP_SET_MODE", mode.name,
+                    "Chuyển chế độ giao diện sang ${mode.labelVi}", true, autoExecuted = true,
+                    undoToken = if (prev != mode) "APP_SET_EXPERIENCE_MODE:${prev.name}" else "", epoch = epoch
+                )
+                true to "Đã chuyển sang chế độ ${mode.labelVi} (${mode.name})"
+            }
+            "APP_NAVIGATE" -> {
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự điều hướng hoặc mở trình duyệt"
+                val (ok, msg) = navigateByAi(call.arg1, call.arg2, call.arg3)
+                if (ok) recordAiAudit(AiCommandSubsystem.APP_CONTROL, "APP_NAVIGATE", call.arg1, msg, true, autoExecuted = true, epoch = epoch)
+                ok to msg
+            }
+            "APP_CONTROL_VPN" -> {
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự điều khiển VPN"
+                val op = if (call.arg2.isNotBlank()) "${call.arg1}:${call.arg2}" else call.arg1
+                val (ok, msg, undo) = controlVpnIdempotent(op)
+                recordAiAudit(AiCommandSubsystem.SECURITY_VPN, "APP_CONTROL_VPN", op, msg, ok, CommandRiskLevel.MODERATE, autoExecuted = true, undoToken = undo, epoch = epoch)
+                ok to msg
+            }
+            "APP_CONTROL_SERVICE" -> {
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự bật/tắt dịch vụ App"
+                val (ok, msg, undo) = setServiceStateIdempotent(call.arg1, call.arg2)
+                recordAiAudit(AiCommandSubsystem.APP_CONTROL, "APP_CONTROL_SERVICE", "${call.arg1}:${call.arg2}", msg, ok, autoExecuted = true, undoToken = undo, epoch = epoch)
+                ok to msg
+            }
+            "APP_SLA_TARGET" -> {
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự sửa danh sách SLA"
+                val spec = if (call.arg2.isNotBlank()) "${call.arg1}:${call.arg2}${if (call.arg3.isNotBlank()) ":${call.arg3}" else ""}" else call.arg1
+                val (ok, msg, undo) = manageSlaTargetByAi(spec)
+                recordAiAudit(AiCommandSubsystem.APP_CONTROL, "APP_SLA_TARGET", spec, msg, ok, autoExecuted = true, undoToken = undo, epoch = epoch)
+                ok to msg
+            }
+            "APP_VPS_SYNC" -> {
+                val (ok, msg) = executeVpsCommandByAi(call.arg1, canMutate = canMutate)
+                recordAiAudit(AiCommandSubsystem.APP_CONTROL, "APP_VPS_SYNC", call.arg1, msg, ok, autoExecuted = true, epoch = epoch)
+                ok to msg
+            }
+
+            // 3. PROFILE_SITE (2 tools)
+            "APP_PROFILE_MANAGE" -> {
+                val spec = if (call.arg2.isNotBlank()) "${call.arg1}:${call.arg2}" else call.arg1
+                val (ok, msg, undo) = manageProfileByAi(spec, epoch, canMutate)
+                if (!spec.equals("LIST", true)) {
+                    recordAiAudit(AiCommandSubsystem.PROFILE_SITE, "APP_PROFILE_MANAGE", spec, msg, ok, autoExecuted = true, undoToken = undo, epoch = repo.currentProfileEpoch())
+                }
+                ok to msg
+            }
+            "APP_SITE_MANAGE" -> {
+                val spec = if (call.arg2.isNotBlank()) "${call.arg1}:${call.arg2}${if (call.arg3.isNotBlank()) "::${call.arg3}" else ""}" else call.arg1
+                val (ok, msg) = manageSiteByAi(spec, canMutate)
+                if (!spec.equals("LIST", true)) {
+                    recordAiAudit(AiCommandSubsystem.PROFILE_SITE, "APP_SITE_MANAGE", spec, msg, ok, autoExecuted = true, epoch = epoch)
+                }
+                ok to msg
+            }
+
+            // 4. MODEM_ROUTER (browser/web tools + existing 5)
+            "APP_OPEN_MODEM_BROWSER" -> {
+                if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: không tự điều hướng hoặc mở trình duyệt"
+                val (ok, msg) = openModemBrowserByAi(call.arg1)
+                if (ok) recordAiAudit(AiCommandSubsystem.MODEM_ROUTER, "APP_OPEN_MODEM_BROWSER", call.arg1.ifBlank { "gateway" }, msg, true, autoExecuted = true, epoch = epoch)
+                ok to msg
+            }
+            "MODEM_WEB_INSPECT" -> inspectModemWebByAi()
+
             "SCAN_LAN" -> {
                 val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
                 if (!snap.isConnected || snap.transportType.equals("CELLULAR", ignoreCase = true)) {
@@ -2941,51 +5166,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!canMutate) return@withContext false to "Chế độ Chỉ tư vấn: đề xuất chặn $rType=$rVal (chưa tự áp dụng)"
                 val added = repo.addFirewallRule(rType, rVal, "[AI Apex] $reason")
                 if (added) {
+                    recordAiAudit(
+                        subsystem = AiCommandSubsystem.SECURITY_VPN,
+                        commandName = "APP_FIREWALL_RULE",
+                        targetLabel = "${rType.name}:$rVal",
+                        summary = "Tự động bật luật chặn ${rType.labelVi} = $rVal ($reason)",
+                        success = true,
+                        riskLevel = CommandRiskLevel.SAFE,
+                        autoExecuted = true,
+                        rollbackHint = "Xóa/tắt luật '$rVal' trong Firewall & DLP",
+                        undoToken = "APP_FIREWALL_RULE:$rVal",
+                        epoch = epoch
+                    )
                     true to "Đã bật luật chặn ${rType.labelVi} = $rVal trên tường lửa DPI"
                 } else {
                     false to "Không thể thêm luật chặn ${rType.labelVi} = $rVal (sai định dạng hoặc đã tồn tại)"
                 }
             }
-            "FULL_NETWORK_SIEGE" -> {
+            "FULL_NETWORK_SIEGE", "DEEP_HOST_AUDIT" -> {
+                false to "Công cụ kiểm toán tấn công đã bị vô hiệu hóa — chỉ hỗ trợ chẩn đoán phòng thủ hợp lệ"
+            }
+            "DEFENSIVE_POSTURE_AUDIT" -> {
                 val snap = LocalNetworkInfoProvider.readSnapshot(getApplication())
-                val audit = ActiveServiceExploitAuditor.runFullSystemAudit(
-                    context = getApplication(),
-                    localNet = snap,
-                    devices = repo.devices.value,
-                    natPathSummary = repo.lastForensicsReport.value?.natPathSummary.orEmpty()
-                )
+                val audit = runDefensivePostureAuditInternal(snap, repo.devices.value) {}
                 if (epoch == repo.currentProfileEpoch()) {
                     repo.updateDeepAuditReport(audit, expectedEpoch = epoch)
                 }
                 val txt = buildString {
                     appendLine(audit.summaryLine)
                     audit.exploitFindings.take(12).forEach { f ->
-                        appendLine("- [${f.severity.name} CVSS ${f.cvssScore}] ${f.targetIp}:${f.port} ${f.title} | ${f.wireProof.take(90)}")
+                        appendLine("- [${f.severity.name}] ${f.targetIp}:${f.port} ${f.title} | ${f.wireProof.take(90)}")
                     }
                     audit.upnpIgdReport?.let { u ->
                         appendLine("UPnP IGD: extIp=${u.externalIp}, mappings=${u.portMappings.size} (risky=${u.riskyMappingsCount})")
                     }
-                    audit.upstreamModems.forEach { um ->
-                        appendLine("Upstream ONT: Hop ${um.hopNumber} ${um.ip} -> ${um.notes}")
-                    }
                 }
                 true to txt.trim()
             }
-            "DEEP_HOST_AUDIT" -> {
+            "HOST_SERVICE_DIAGNOSTIC" -> {
                 val ip = call.arg1.trim().ifBlank { repo.localNetwork.value.gatewayIp }
                 if (!NetworkContextManager.isValidIpv4(ip)) return@withContext false to "IP không hợp lệ: $ip"
                 val dev = repo.devices.value.firstOrNull { it.ip == ip }
-                val findings = ActiveServiceExploitAuditor.auditSingleHostActive(
-                    ip = ip,
-                    displayName = dev?.displayName ?: ip,
-                    knownOpenPorts = dev?.openPorts?.map { it.port }?.toSet().orEmpty(),
-                    rescanTopPortsIfSparse = true
-                )
+                val (ports, findings, diagSummary) = runHostServiceDiagnosticInternal(ip, dev)
                 if (epoch == repo.currentProfileEpoch()) {
                     _hostAuditFindings.value = _hostAuditFindings.value + (ip to findings)
+                    if (ports.isNotEmpty() || findings.isNotEmpty()) {
+                        val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(ports)
+                        repo.updateSingleDevice(ip, expectedEpoch = epoch) { d ->
+                            val mergedPorts = (d.openPorts + ports).distinctBy { it.port }.sortedBy { it.port }
+                            val worst = listOfNotNull(d.riskLevel, risk, findings.maxByOrNull { it.severity.weight }?.severity).maxByOrNull { it.weight } ?: d.riskLevel
+                            val newFaults = findings.map { it.title }
+                            d.copy(
+                                openPorts = mergedPorts,
+                                riskLevel = worst,
+                                riskReasons = (d.riskReasons + reasons).distinct(),
+                                detectedFaults = (d.detectedFaults + newFaults).distinct()
+                            )
+                        }
+                    }
                 }
-                if (findings.isEmpty()) true to "Deep Audit $ip: không phát hiện lỗ hổng xác nhận trên 12 giao thức."
-                else true to "Deep Audit $ip (${findings.size} phát hiện): " + findings.joinToString("; ") { "[${it.severity.name} ${it.cvssScore}] :${it.port} ${it.title} (${it.wireProof.take(70)})" }
+                true to diagSummary
             }
             "CUSTOM_PORT_SCAN" -> {
                 val ip = call.arg1.trim()
@@ -3109,40 +5349,234 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun runHostServiceDiagnosticInternal(
+        ip: String,
+        dev: NetworkDevice?
+    ): Triple<List<PortFinding>, List<ExploitFinding>, String> = withContext(Dispatchers.IO) {
+        val basePorts = (PortVulnerabilityScanner.ScanProfile.ENTERPRISE_TOP.ports +
+            dev?.openPorts?.map { it.port }.orEmpty()).distinct()
+        val openPorts = PortVulnerabilityScanner.scanHost(ip, basePorts, timeoutMs = 260, grabBanner = true)
+        val openSet = openPorts.map { it.port }.toSet()
+        val displayName = dev?.displayName ?: ip
+        val findings = mutableListOf<ExploitFinding>()
+
+        val httpPort = listOf(80, 8080, 8000, 5000).firstOrNull { it in openSet }
+        val httpId = if (httpPort != null) DeviceFingerprintEngine.probeHttpIdentity(ip, httpPort) else null
+        val tvId = DeviceFingerprintEngine.probeSmartTvIdentity(ip, openSet + setOf(8001, 8008, 8060, 7000))
+        val gwSig = if (dev?.isGateway == true || ip == repo.localNetwork.value.gatewayIp) {
+            DeepNetworkForensicsEngine.auditHostGateway(ip)
+        } else null
+
+        if (httpId != null && httpId.usesCleartextBasicAuth) {
+            findings += ExploitFinding(
+                id = "diag-http-basic-$ip-$httpPort",
+                targetIp = ip,
+                targetName = displayName,
+                port = httpPort ?: 80,
+                protocol = "HTTP",
+                title = "Trang quản trị HTTP:${httpPort ?: 80} dùng Basic Auth không mã hóa",
+                severity = RiskLevel.HIGH,
+                cvssScore = 7.4,
+                category = "Defensive Config Posture",
+                wireProof = "HTTP Basic realm='${httpId.authRealm}' | Server='${httpId.serverHeader}'",
+                remediation = "Chuyển giao diện quản trị sang HTTPS và tắt HTTP cleartext."
+            )
+        }
+
+        if (gwSig != null && gwSig.tr069Exposed) {
+            findings += ExploitFinding(
+                id = "diag-tr069-$ip",
+                targetIp = ip,
+                targetName = displayName,
+                port = 7547,
+                protocol = "TCP",
+                title = "Gateway mở cổng quản trị từ xa TR-069 (7547)",
+                severity = RiskLevel.MEDIUM,
+                cvssScore = 5.8,
+                category = "Gateway Exposure Posture",
+                wireProof = "TCP 7547 mở trên $ip (${gwSig.friendlyRouterLabel.ifBlank { ip }})",
+                remediation = "Kiểm tra lại cấu hình quản trị từ xa ISP / chặn port 7547 trên firewall WAN."
+            )
+        }
+
+        openPorts.filter { it.risk.weight >= RiskLevel.MEDIUM.weight }.forEach { pf ->
+            val cvss = when (pf.risk) {
+                RiskLevel.CRITICAL -> 9.0
+                RiskLevel.HIGH -> 7.5
+                RiskLevel.MEDIUM -> 5.3
+                else -> 3.1
+            }
+            findings += ExploitFinding(
+                id = "diag-port-$ip-${pf.port}",
+                targetIp = ip,
+                targetName = displayName,
+                port = pf.port,
+                protocol = pf.protocol,
+                title = "Cổng ${pf.port}/${pf.service} đang mở (${pf.risk.labelVi})",
+                severity = pf.risk,
+                cvssScore = cvss,
+                category = "Service Port Posture",
+                wireProof = pf.banner.ifBlank { "TCP/${pf.port} đang lắng nghe" },
+                remediation = pf.note
+            )
+        }
+
+        val summary = buildString {
+            append("Chẩn đoán phòng thủ $ip ($displayName): ")
+            append("${openPorts.size} cổng mở")
+            if (tvId != null) append(" | SmartTV='${tvId.friendlyName}' (${tvId.vendor})")
+            if (httpId != null) append(" | HTTP=${httpId.title.ifBlank { httpId.serverHeader }}")
+            if (findings.isEmpty()) append(" | Không thấy cổng/cấu hình rủi ro cao.")
+            else append(" | ${findings.size} cảnh báo tư thế: " + findings.take(8).joinToString("; ") { ":${it.port} ${it.title}" })
+        }
+        Triple(openPorts, findings, summary)
+    }
+
+    private suspend fun runDefensivePostureAuditInternal(
+        localNet: LocalNetworkSnapshot,
+        devices: List<NetworkDevice>,
+        onStatus: (String) -> Unit
+    ): DeepSystemAuditReport = withContext(Dispatchers.IO) {
+        val t0 = System.currentTimeMillis()
+        val isCellular = localNet.transportType.equals("CELLULAR", ignoreCase = true)
+        val gwIp = if (!isCellular) localNet.gatewayIp.trim() else ""
+
+        onStatus("Tầng 1/3 • Kiểm tra Kernel/OS, UPnP IGD NAT & Gateway TLS/HTTP...")
+        val (kernelReport, upnpReport, gwSig) = coroutineScope {
+            val kernelJob = async { PrivilegedKernelBridge.probeSystemKernel(getApplication()) }
+            val upnpJob = async { if (gwIp.isNotBlank()) UpnpIgdAuditor.auditGatewayUpnpIgd(gwIp) else null }
+            val gwJob = async { if (gwIp.isNotBlank()) DeepNetworkForensicsEngine.auditHostGateway(gwIp) else null }
+            Triple(kernelJob.await(), upnpJob.await(), gwJob.await())
+        }
+
+        val findings = mutableListOf<ExploitFinding>()
+        if (upnpReport != null) {
+            findings += UpnpIgdAuditor.evaluateRiskyPortMappings(upnpReport)
+        }
+        if (kernelReport.systemHttpProxy.isNotBlank()) {
+            findings += ExploitFinding(
+                id = "kernel-sys-proxy",
+                targetIp = localNet.localIp.ifBlank { "127.0.0.1" },
+                targetName = "Thiết bị hiện tại (Android OS)",
+                port = kernelReport.systemHttpProxy.substringAfter(":", "0").toIntOrNull() ?: 0,
+                protocol = "HTTP-PROXY",
+                title = "Phát hiện System HTTP Proxy đang kích hoạt: ${kernelReport.systemHttpProxy}",
+                severity = RiskLevel.HIGH,
+                cvssScore = 7.4,
+                category = "OS Network Posture",
+                wireProof = "Android LinkProperties.httpProxy = ${kernelReport.systemHttpProxy}",
+                remediation = "Kiểm tra mục Wi-Fi -> Proxy trên điện thoại và tắt nếu không chủ động cấu hình."
+            )
+        }
+        if (gwSig != null) {
+            if (23 in gwSig.openMgmtPorts) {
+                findings += ExploitFinding(
+                    id = "gw-telnet-$gwIp",
+                    targetIp = gwIp,
+                    targetName = gwSig.friendlyRouterLabel.ifBlank { "Gateway $gwIp" },
+                    port = 23,
+                    protocol = "TCP",
+                    title = "Gateway $gwIp đang mở Telnet (cổng 23 không mã hóa)",
+                    severity = RiskLevel.CRITICAL,
+                    cvssScore = 8.8,
+                    category = "Gateway Exposure Posture",
+                    wireProof = "TCP 23 mở trên Gateway $gwIp",
+                    remediation = "Tắt Telnet trên Router/Modem và chuyển sang SSH/HTTPS."
+                )
+            }
+            if (gwSig.httpCleartextBasicAuth) {
+                findings += ExploitFinding(
+                    id = "gw-http-basic-$gwIp",
+                    targetIp = gwIp,
+                    targetName = gwSig.friendlyRouterLabel.ifBlank { "Gateway $gwIp" },
+                    port = 80,
+                    protocol = "HTTP",
+                    title = "Gateway $gwIp dùng HTTP Basic Auth không mã hóa",
+                    severity = RiskLevel.HIGH,
+                    cvssScore = 7.4,
+                    category = "Gateway Exposure Posture",
+                    wireProof = "HTTP Basic Auth trên Gateway $gwIp",
+                    remediation = "Bật HTTPS quản trị và tắt HTTP cleartext."
+                )
+            }
+        }
+
+        var auditedCount = 0
+        if (!isCellular) {
+            val targets = devices
+                .filter { it.isOnline && it.ip != localNet.localIp && NetworkContextManager.isValidIpv4(it.ip) }
+                .sortedByDescending { (if (it.isGateway) 1000 else 0) + it.riskLevel.weight * 100 + if (!it.isTrusted) 50 else 0 }
+                .take(12)
+                .toMutableList()
+            if (gwIp.isNotBlank() && targets.none { it.ip == gwIp }) {
+                targets.add(0, NetworkDevice(ip = gwIp, hostname = "Gateway", isGateway = true, isOnline = true))
+            }
+            auditedCount = targets.size
+            if (targets.isNotEmpty()) {
+                onStatus("Tầng 2/3 • Đang kiểm tra cổng mở & tư thế dịch vụ trên ${targets.size} thiết bị LAN...")
+                val sem = Semaphore(6)
+                val hostFindings = coroutineScope {
+                    targets.map { dev ->
+                        async {
+                            sem.withPermit {
+                                val (_, devFindings, _) = runHostServiceDiagnosticInternal(dev.ip, dev)
+                                devFindings
+                            }
+                        }
+                    }.awaitAll().flatten()
+                }
+                findings += hostFindings
+            }
+        }
+
+        onStatus("Tầng 3/3 • Đang tổng hợp báo cáo tư thế phòng thủ...")
+        val deduped = findings
+            .distinctBy { "${it.targetIp}:${it.port}:${it.category}:${it.title}" }
+            .sortedWith(compareByDescending<ExploitFinding> { it.severity.weight }.thenByDescending { it.cvssScore })
+        val duration = System.currentTimeMillis() - t0
+        val crit = deduped.count { it.severity == RiskLevel.CRITICAL }
+        val high = deduped.count { it.severity == RiskLevel.HIGH }
+        val summary = buildString {
+            append("Kiểm toán phòng thủ $auditedCount máy (${duration}ms): ")
+            append("$crit Nghiêm trọng, $high Cao, ${deduped.size} tổng phát hiện")
+            if (upnpReport != null && upnpReport.portMappings.isNotEmpty()) {
+                append(" • ${upnpReport.portMappings.size} cổng UPnP NAT")
+            }
+            append(" • ${kernelReport.privilegeLevel}")
+        }
+        DeepSystemAuditReport(
+            auditedAtMs = System.currentTimeMillis(),
+            targetsAuditedCount = auditedCount,
+            exploitFindings = deduped,
+            upnpIgdReport = upnpReport,
+            kernelReport = kernelReport,
+            auditDurationMs = duration,
+            summaryLine = summary
+        )
+    }
+
     /**
-     * Full System Deep Audit ("Tổng Kiểm Toán Sâu"):
-     * Fires Kernel/Root Bridge + UPnP IGD NAT Port-Map Dump + SNMP Router ARP Harvest + Upstream ONT Hunter
-     * + Active 12-protocol Exploit Verification across up to 16 LAN hosts!
+     * Full Defensive Posture Audit ("Kiểm Toán Tư Thế Phòng Thủ"):
+     * Kernel/OS Telemetry + UPnP IGD NAT Port-Map Exposure + Gateway TLS/HTTP Posture +
+     * PortVulnerabilityScanner & DeviceFingerprintEngine diagnostics (no autonomous exploit probes).
      */
     fun runFullSystemDeepAudit() {
         if (_deepAuditBusy.value) return
         deepAuditJob?.cancel()
         deepAuditJob = viewModelScope.launch {
             _deepAuditBusy.value = true
-            _deepAuditStatus.value = "Khởi chạy Tổng Kiểm Toán Sâu (12 giao thức • UPnP • SNMP ARP • ONT Ẩn • Kernel)..."
+            _deepAuditStatus.value = "Khởi chạy Kiểm Toán Tư Thế Phòng Thủ (Kernel • UPnP NAT • Gateway TLS/HTTP • Port Posture)..."
             try {
                 val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
                 val switched = repo.updateLocalNetwork(snap)
                 if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false)
                 val epoch = repo.currentProfileEpoch()
 
-                val report = ActiveServiceExploitAuditor.runFullSystemAudit(
-                    context = getApplication(),
-                    localNet = snap,
-                    devices = repo.devices.value,
-                    natPathSummary = repo.lastForensicsReport.value?.natPathSummary.orEmpty()
-                ) { st -> _deepAuditStatus.value = st }
+                val report = runDefensivePostureAuditInternal(snap, repo.devices.value) { st ->
+                    _deepAuditStatus.value = st
+                }
 
                 if (epoch == repo.currentProfileEpoch()) {
-                    // Fuse SNMP-harvested real MACs back into existing LAN devices where Android hid the MAC!
-                    if (report.snmpHarvestedMacs.isNotEmpty()) {
-                        report.snmpHarvestedMacs.forEach { (ip, mac) ->
-                            repo.updateSingleDevice(ip, expectedEpoch = epoch) { d ->
-                                if (d.mac.isBlank()) d.copy(mac = mac) else d
-                            }
-                        }
-                    }
-                    // Raise critical security alerts for newly verified CRITICAL wire findings
                     report.exploitFindings.filter { it.severity == RiskLevel.CRITICAL }.take(6).forEach { f ->
                         repo.addAlert(
                             severity = AlertSeverity.CRITICAL,
@@ -3172,26 +5606,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val epoch = repo.currentProfileEpoch()
             try {
                 val dev = repo.devices.value.firstOrNull { it.ip == ip }
-                val findings = ActiveServiceExploitAuditor.auditSingleHostActive(
-                    ip = ip,
-                    displayName = dev?.displayName ?: ip,
-                    knownOpenPorts = dev?.openPorts?.map { it.port }?.toSet().orEmpty(),
-                    rescanTopPortsIfSparse = true
-                )
+                val (ports, findings, _) = runHostServiceDiagnosticInternal(ip, dev)
                 if (epoch == repo.currentProfileEpoch()) {
                     _hostAuditFindings.value = _hostAuditFindings.value + (ip to findings)
-                    if (findings.isNotEmpty()) {
+                    if (ports.isNotEmpty() || findings.isNotEmpty()) {
+                        val (risk, reasons) = PortVulnerabilityScanner.evaluateDeviceRisk(ports)
                         repo.updateSingleDevice(ip, expectedEpoch = epoch) { d ->
-                            val worst = findings.maxByOrNull { it.severity.weight }?.severity ?: d.riskLevel
-                            val newFaults = findings.map { "[CVSS ${it.cvssScore}] ${it.title}" }
+                            val mergedPorts = (d.openPorts + ports).distinctBy { it.port }.sortedBy { it.port }
+                            val worst = listOfNotNull(d.riskLevel, risk, findings.maxByOrNull { it.severity.weight }?.severity).maxByOrNull { it.weight } ?: d.riskLevel
+                            val newFaults = findings.map { it.title }
                             d.copy(
-                                riskLevel = if (worst.weight > d.riskLevel.weight) worst else d.riskLevel,
+                                openPorts = mergedPorts,
+                                riskLevel = worst,
+                                riskReasons = (d.riskReasons + reasons).distinct(),
                                 detectedFaults = (d.detectedFaults + newFaults).distinct()
                             )
                         }
-                        postToast("Audit $ip: xác minh ${findings.size} lỗ hổng thực chiến!")
+                        postToast("Chẩn đoán $ip: ${ports.size} cổng mở, ${findings.size} lưu ý phòng thủ!")
                     } else {
-                        postToast("Audit $ip: sạch lỗ hổng trên 12 giao thức kiểm chứng!")
+                        postToast("Chẩn đoán $ip: sạch cổng dịch vụ rủi ro!")
                     }
                 }
             } finally {
@@ -3298,24 +5731,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        private val SHELL_CHAIN_OR_REDIR_REGEX = Regex("""[;|`><\r\n]|&&|\|\||\$\(""")
-        private val MUTATING_VERB_REGEX = Regex(
-            """(?i)(?:^|\s)(?:set|add|remove|delete|del|disable|enable|reset|reboot|shutdown|poweroff|commit|rm|mv|cp|chmod|chown|kill|pkill|passwd|write|erase|reload|configure|edit|iptables\s+-[ADIFRN]|nft\s+(?:add|delete|flush))(?:\s|$|=)"""
-        )
-        private val READ_ONLY_PREFIX_REGEX = Regex(
-            """(?i)^(?:/[a-z0-9/_ -]+\bprint\b|/export\b|/system\s+resource\b|show\s+|uci\s+show\b|ip\s+(?:addr|route|neigh|link|rule)\b|iwinfo\b|iw\s+dev\b|ss\s+-|netstat\s+-|uname\b|uptime\b|free\b|df\b|cat\s+/(?:etc/openwrt_release|tmp/dhcp\.leases|proc/net/|proc/uptime|proc/meminfo)|iptables\s+-(?:L|S)\b|nft\s+list\b|logread\b|dmesg\b)"""
+        private val ROUTER_HIGH_RISK_TARGETS = setOf(
+            AiAppCommandTarget.ROUTER_REBOOT,
+            AiAppCommandTarget.ROUTER_FACTORY_RESET,
+            AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE
         )
 
         /**
-         * Strict allowlist for AI's live [AI_TOOL:ROUTER_READ] tool so the model can NEVER execute
-         * mutating, chained, or destructive shell commands under the guise of a read-only probe.
+         * Fail-closed execution identity check (no blank/zero bypass).
          */
-        fun isSafeReadOnlyRouterCommand(rawCmd: String): Boolean {
-            val cmd = rawCmd.trim()
-            if (cmd.isEmpty() || cmd.length > 200) return false
-            if (SHELL_CHAIN_OR_REDIR_REGEX.containsMatchIn(cmd)) return false
-            if (MUTATING_VERB_REGEX.containsMatchIn(cmd)) return false
-            return READ_ONLY_PREFIX_REGEX.containsMatchIn(cmd)
+        fun isValidExecutionIdentity(
+            cmdSessionId: String,
+            cmdProfileId: String,
+            cmdProfileEpoch: Long,
+            currentSessionId: String,
+            currentProfileId: String,
+            currentProfileEpoch: Long
+        ): Boolean {
+            if (currentSessionId.isBlank() || cmdSessionId != currentSessionId) return false
+            if (cmdProfileEpoch <= 0L || cmdProfileEpoch != currentProfileEpoch) return false
+            if (cmdProfileId != currentProfileId) return false
+            return true
         }
+
+        /**
+         * Exact-action high-risk approval gate: requires matching pending queue entry, identical target/action/payload/targetRouterId,
+         * and valid current session/profile/epoch identity on BOTH pending and submitted commands.
+         */
+        fun isExactHighRiskApprovalMatch(
+            cmd: AiAppCommand,
+            pending: AiAppCommand?,
+            currentSessionId: String,
+            currentProfileId: String,
+            currentProfileEpoch: Long
+        ): Boolean {
+            if (pending == null) return false
+            if (pending.id != cmd.id) return false
+            if (pending.target != cmd.target || pending.action != cmd.action || pending.payload != cmd.payload) return false
+            if (pending.targetRouterId != cmd.targetRouterId) return false
+            return isValidExecutionIdentity(
+                pending.sessionId,
+                pending.profileId,
+                pending.profileEpoch,
+                currentSessionId,
+                currentProfileId,
+                currentProfileEpoch
+            ) && isValidExecutionIdentity(
+                cmd.sessionId,
+                cmd.profileId,
+                cmd.profileEpoch,
+                currentSessionId,
+                currentProfileId,
+                currentProfileEpoch
+            )
+        }
+
+        /**
+         * Strict allowlist for AI's live [AI_TOOL:ROUTER_READ] tool delegated to
+         * [RouterAutomationEngine.isSafeReadOnlyDiagnosticCommand] so there is a single anchored allowlist.
+         */
+        fun isSafeReadOnlyRouterCommand(rawCmd: String): Boolean =
+            RouterAutomationEngine.isSafeReadOnlyDiagnosticCommand(rawCmd)
     }
 }

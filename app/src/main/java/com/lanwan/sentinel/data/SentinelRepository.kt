@@ -55,7 +55,9 @@ private data class PersistedState(
     val activeProfileId: String = "",
     val autoProfileSwitchEnabled: Boolean = true,
     val appMode: AppExperienceMode = AppExperienceMode.SIMPLE,
-    val vpnMode: VpnInspectionMode = VpnInspectionMode.FULL_DPI
+    val vpnMode: VpnInspectionMode = VpnInspectionMode.FULL_DPI,
+    val aiCommandAuditLogs: List<AiCommandAuditEntry> = emptyList(),
+    val pendingHighRiskCommands: List<AiAppCommand> = emptyList()
 )
 
 class SentinelRepository(private val context: Context) {
@@ -77,6 +79,8 @@ class SentinelRepository(private val context: Context) {
 
     private val stateFile: File
         get() = File(context.filesDir, "sentinel_state_v2.json")
+
+    val sessionId: String = UUID.randomUUID().toString()
 
     private val packetIdSeq = AtomicLong(1L)
     private val profileEpochSeq = AtomicLong(1L)
@@ -171,6 +175,12 @@ class SentinelRepository(private val context: Context) {
 
     private val _routerExecLogs = MutableStateFlow<List<RouterExecutionLog>>(emptyList())
     val routerExecLogs: StateFlow<List<RouterExecutionLog>> = _routerExecLogs.asStateFlow()
+
+    private val _aiCommandAuditLogs = MutableStateFlow<List<AiCommandAuditEntry>>(emptyList())
+    val aiCommandAuditLogs: StateFlow<List<AiCommandAuditEntry>> = _aiCommandAuditLogs.asStateFlow()
+
+    private val _pendingHighRiskCommands = MutableStateFlow<List<AiAppCommand>>(emptyList())
+    val pendingHighRiskCommands: StateFlow<List<AiAppCommand>> = _pendingHighRiskCommands.asStateFlow()
 
     // --- v2.0 First-Class Network Profiles ---
     private val _networkProfiles = MutableStateFlow<List<NetworkProfile>>(emptyList())
@@ -350,12 +360,16 @@ class SentinelRepository(private val context: Context) {
             globalRules = loadedGlobal.ifEmpty { defaultRules() }
 
             if (state.networkProfiles.isNotEmpty()) {
-                // Native v2.0 Network Profiles state
-                _networkProfiles.value = state.networkProfiles.take(MAX_NETWORK_PROFILES)
+                // Native v2.0 Network Profiles state: strip persisted pendingHighRiskCommands on cold start
+                // so commands from a previous process NEVER collide with profileEpochSeq == 1L after restart.
+                _networkProfiles.value = state.networkProfiles
+                    .take(MAX_NETWORK_PROFILES)
+                    .map { it.copy(pendingHighRiskCommands = emptyList()) }
                 val active = _networkProfiles.value.firstOrNull { it.id == state.activeProfileId }
                 if (active != null) {
                     applyProfileToLiveStateLocked(active, bumpEpoch = false)
                 } else {
+                    _pendingHighRiskCommands.value = emptyList()
                     refreshCombinedRulesLocked()
                 }
             } else {
@@ -384,7 +398,8 @@ class SentinelRepository(private val context: Context) {
 
                 val hasTopLevelData = state.devices.isNotEmpty() || state.alerts.isNotEmpty() ||
                     state.aiHistory.isNotEmpty() || state.routerExecLogs.isNotEmpty() ||
-                    state.configBackups.isNotEmpty() || state.lastFinalUserReport != null
+                    state.configBackups.isNotEmpty() || state.lastFinalUserReport != null ||
+                    state.aiCommandAuditLogs.isNotEmpty() || state.pendingHighRiskCommands.isNotEmpty()
 
                 if (state.currentNetworkKey.isNotBlank()) {
                     val activeKey = state.currentNetworkKey
@@ -404,7 +419,9 @@ class SentinelRepository(private val context: Context) {
                         routerExecLogs = state.routerExecLogs.take(50),
                         configBackups = state.configBackups.take(80),
                         customBookmarks = state.customBookmarks.take(30),
-                        localFirewallRules = state.rules.filter { it.profileId.isNotBlank() }
+                        localFirewallRules = state.rules.filter { it.profileId.isNotBlank() },
+                        aiCommandAuditLogs = state.aiCommandAuditLogs.take(80),
+                        pendingHighRiskCommands = emptyList()
                     )
                     migrated.add(0, activeMigrated)
                     _networkProfiles.value = migrated.take(MAX_NETWORK_PROFILES)
@@ -426,7 +443,9 @@ class SentinelRepository(private val context: Context) {
                         lastFinalUserReport = state.lastFinalUserReport,
                         routerExecLogs = state.routerExecLogs.take(50),
                         configBackups = state.configBackups.take(80),
-                        customBookmarks = state.customBookmarks.take(30)
+                        customBookmarks = state.customBookmarks.take(30),
+                        aiCommandAuditLogs = state.aiCommandAuditLogs.take(80),
+                        pendingHighRiskCommands = emptyList()
                     )
                     migrated.add(legacy)
                     _networkProfiles.value = migrated.take(MAX_NETWORK_PROFILES)
@@ -437,7 +456,9 @@ class SentinelRepository(private val context: Context) {
                     refreshCombinedRulesLocked()
                 }
             }
+            _pendingHighRiskCommands.value = emptyList()
         } catch (_: Exception) {
+            _pendingHighRiskCommands.value = emptyList()
             // Preserve corrupt state file before falling back so user history isn't silently lost
             runCatching {
                 if (stateFile.exists()) {
@@ -480,7 +501,9 @@ class SentinelRepository(private val context: Context) {
                         configBackups = _configBackups.value.take(80),
                         customBookmarks = _customBookmarks.value.take(30),
                         localFirewallRules = profileLocalRules.take(128),
-                        customSlaTargets = _pingTargets.value.filterNot { isDefaultSlaLabel(it.label) }.take(16)
+                        customSlaTargets = _pingTargets.value.filterNot { isDefaultSlaLabel(it.label) }.take(16),
+                        aiCommandAuditLogs = _aiCommandAuditLogs.value.take(80),
+                        pendingHighRiskCommands = _pendingHighRiskCommands.value.take(20)
                     )
                 } else p
             }
@@ -527,6 +550,8 @@ class SentinelRepository(private val context: Context) {
         _lastMeshReport.value = null
         _lastDeepAuditReport.value = null
         _routerExecLogs.value = emptyList()
+        _aiCommandAuditLogs.value = emptyList()
+        _pendingHighRiskCommands.value = emptyList()
         _configBackups.value = emptyList()
         _customBookmarks.value = emptyList()
         _pingTargets.value = emptyList()
@@ -557,6 +582,17 @@ class SentinelRepository(private val context: Context) {
         _lastMeshReport.value = profile.lastMeshReport
         _lastDeepAuditReport.value = profile.lastDeepAuditReport
         _routerExecLogs.value = profile.routerExecLogs.take(50)
+        _aiCommandAuditLogs.value = profile.aiCommandAuditLogs.filter { it.profileId.isBlank() || it.profileId == profile.id }.take(80)
+        _pendingHighRiskCommands.value = if (bumpEpoch) {
+            emptyList()
+        } else {
+            profile.pendingHighRiskCommands.filter {
+                it.sessionId == sessionId &&
+                    it.profileId == profile.id &&
+                    it.profileEpoch > 0L &&
+                    it.profileEpoch == profileEpochSeq.get()
+            }.take(20)
+        }
         _configBackups.value = profile.configBackups.take(80)
         _customBookmarks.value = profile.customBookmarks.take(30)
         _pingTargets.value = profile.customSlaTargets.take(16)
@@ -639,7 +675,9 @@ class SentinelRepository(private val context: Context) {
                 activeProfileId = _activeProfileId.value,
                 autoProfileSwitchEnabled = _autoProfileSwitchEnabled.value,
                 appMode = _appMode.value,
-                vpnMode = _vpnMode.value
+                vpnMode = _vpnMode.value,
+                aiCommandAuditLogs = _aiCommandAuditLogs.value.take(80),
+                pendingHighRiskCommands = _pendingHighRiskCommands.value.take(20)
             )
             // Coalesce rapid state updates and serialize/fsync off the UI thread
             val wasIdle = pendingPersistState.getAndSet(state) == null
@@ -681,15 +719,25 @@ class SentinelRepository(private val context: Context) {
         savePersistedState()
     }
 
+    fun setDarkTheme(enabled: Boolean) {
+        if (_darkTheme.value == enabled) return
+        _darkTheme.value = enabled
+        savePersistedState()
+    }
+
     fun setFlagSecure(enabled: Boolean) {
         _flagSecureEnabled.value = enabled
         savePersistedState()
     }
 
+    fun setFlagSecureEnabled(enabled: Boolean) = setFlagSecure(enabled)
+
     fun setBiometricLock(enabled: Boolean) {
         _biometricLockEnabled.value = enabled
         savePersistedState()
     }
+
+    fun setBiometricLockEnabled(enabled: Boolean) = setBiometricLock(enabled)
 
     fun setAutoProfileSwitch(enabled: Boolean) {
         _autoProfileSwitchEnabled.value = enabled
@@ -739,6 +787,7 @@ class SentinelRepository(private val context: Context) {
         modelUsed: String = "",
         suggestedRules: List<AiSuggestedRule> = emptyList(),
         suggestedRouterActions: List<AiRouterAction> = emptyList(),
+        suggestedAppCommands: List<AiAppCommand> = emptyList(),
         expectedEpoch: Long? = null
     ) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
@@ -749,9 +798,57 @@ class SentinelRepository(private val context: Context) {
             modelUsed = modelUsed,
             content = content,
             suggestedRules = suggestedRules,
-            suggestedRouterActions = suggestedRouterActions
+            suggestedRouterActions = suggestedRouterActions,
+            suggestedAppCommands = suggestedAppCommands
         )
         _aiMessages.update { (it + msg).takeLast(40) }
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun addAiCommandAuditEntry(entry: AiCommandAuditEntry, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+        val stamped = entry.copy(profileId = entry.profileId.ifBlank { _activeProfileId.value })
+        _aiCommandAuditLogs.update { (listOf(stamped) + it).take(80) }
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun markAiCommandAuditUndone(entryId: String, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+        _aiCommandAuditLogs.update { list ->
+            list.map { if (it.id == entryId) it.copy(undone = true) else it }
+        }
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun enqueuePendingHighRiskCommand(cmd: AiAppCommand, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+        if (cmd.sessionId.isNotBlank() && cmd.sessionId != sessionId) return
+        if (cmd.profileId.isNotBlank() && cmd.profileId != _activeProfileId.value) return
+        if (cmd.profileEpoch > 0L && cmd.profileEpoch != profileEpochSeq.get()) return
+        val sig = "${cmd.target.name}:${cmd.action.uppercase()}:${cmd.payload.lowercase()}"
+        _pendingHighRiskCommands.update { current ->
+            val filtered = current.filterNot {
+                it.id == cmd.id || "${it.target.name}:${it.action.uppercase()}:${it.payload.lowercase()}" == sig
+            }
+            (listOf(cmd) + filtered).take(20)
+        }
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun removePendingHighRiskCommand(cmdId: String, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+        _pendingHighRiskCommands.update { it.filterNot { cmd -> cmd.id == cmdId } }
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun clearPendingHighRiskCommands(expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+        _pendingHighRiskCommands.value = emptyList()
         savePersistedState()
     }
 
@@ -819,9 +916,17 @@ class SentinelRepository(private val context: Context) {
     }
 
     @Synchronized
-    fun updateAiExecutiveVerdict(verdict: AiExecutiveVerdict?, expectedEpoch: Long? = null) {
+    fun updateAiExecutiveVerdict(
+        verdict: AiExecutiveVerdict?,
+        expectedEpoch: Long? = null,
+        suggestedAppCommands: List<AiAppCommand> = emptyList()
+    ) {
         if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _aiExecutiveVerdict.value = verdict
+        _aiExecutiveVerdict.value = if (verdict != null && suggestedAppCommands.isNotEmpty() && verdict.suggestedAppCommands.isEmpty()) {
+            verdict.copy(suggestedAppCommands = suggestedAppCommands)
+        } else {
+            verdict
+        }
         savePersistedState()
     }
 
@@ -962,6 +1067,11 @@ class SentinelRepository(private val context: Context) {
 
     fun selectCompanySite(siteId: String) {
         _activeSiteId.value = siteId
+        savePersistedState()
+    }
+
+    fun toggleCompanySiteActive(siteId: String) {
+        _activeSiteId.value = if (_activeSiteId.value == siteId) "" else siteId
         savePersistedState()
     }
 
@@ -1639,7 +1749,8 @@ class SentinelRepository(private val context: Context) {
     }
 
     @Synchronized
-    fun updatePingTargets(targets: List<PingTargetStats>) {
+    fun updatePingTargets(targets: List<PingTargetStats>, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
         _pingTargets.value = targets
     }
 

@@ -32,7 +32,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
-SERVER_VERSION = "2.5.2"
+SERVER_VERSION = "2.6.0"
 DATA_DIR = Path(os.getenv("SENTINEL_DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "sentinel_soc.db"
@@ -123,23 +123,43 @@ def compute_apk_sha256() -> str:
 
 
 def load_release_meta() -> Dict[str, Any]:
-    notes = "v2.5.2 Profile-Isolation: Tách tuyệt đối cảnh báo IDS/DLP/ARP, thông báo Android, CompanySite & WAN/DNS theo từng Network Profile — đổi mạng hoặc tạo Profile mới sạch 100%, không bao giờ báo lại cảnh báo của mạng cũ."
+    notes = (
+        "v2.6.0 AI Command OS: Nâng cấp AI thành Bộ điều khiển Trung tâm toàn app — "
+        "tự chủ kiểm tra, cài đặt/chuyển đổi/auto-fallback Model AI, điều khiển toàn bộ "
+        "module/VPN/Watchdog/Profile/Site/App Settings, quản trị Modem Web DOM + Router CLI/API "
+        "với quy trình khép kín Kiểm tra -> Sửa -> Kiểm chứng và cổng xác nhận an toàn cho thao tác rủi ro cao."
+    )
     default_meta: Dict[str, Any] = {
-        "versionCode": 20,
-        "versionName": "2.5.2-profile-isolation",
+        "versionCode": 21,
+        "versionName": "2.6.0-ai-command-os",
         "apkUrl": f"{PUBLIC_BASE_URL}/downloads/NetSentinelOS.apk",
         "sha256": "",
         "releaseNotes": notes,
         "changelog": notes,
         "mandatory": False,
     }
+    loaded_notes = ""
+    loaded_changelog = ""
     if RELEASE_META_PATH.exists():
         try:
             loaded = json.loads(RELEASE_META_PATH.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
+                loaded_notes = str(loaded.get("releaseNotes") or "").strip()
+                loaded_changelog = str(loaded.get("changelog") or "").strip()
                 default_meta.update(loaded)
         except Exception:
             pass
+    if loaded_notes and not loaded_changelog:
+        default_meta["releaseNotes"] = loaded_notes
+        default_meta["changelog"] = loaded_notes
+    elif loaded_changelog and not loaded_notes:
+        default_meta["releaseNotes"] = loaded_changelog
+        default_meta["changelog"] = loaded_changelog
+    else:
+        if not str(default_meta.get("releaseNotes") or "").strip():
+            default_meta["releaseNotes"] = str(default_meta.get("changelog") or "").strip() or notes
+        if not str(default_meta.get("changelog") or "").strip():
+            default_meta["changelog"] = str(default_meta.get("releaseNotes") or "").strip() or notes
     if not default_meta.get("sha256"):
         default_meta["sha256"] = compute_apk_sha256()
     return default_meta

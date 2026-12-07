@@ -202,11 +202,12 @@ object AiAutoSentinelEngine {
             ?: "Kiểm tra chi tiết phân tích trong tab AI SOC."
 
         val cleanSummary = aiText
-            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD|APP_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\[READY_FOR_SYNTHESIS\]""", RegexOption.IGNORE_CASE), "")
             .trim()
         val rules = AiNetworkAnalyzer.extractSuggestedRules(aiText)
         val routerActions = RouterAutomationEngine.extractRouterActions(aiText)
+        val appCommands = AiCommandOsEngine.extractAppCommands(aiText)
 
         return AiExecutiveVerdict(
             generatedAtMs = System.currentTimeMillis(),
@@ -216,7 +217,8 @@ object AiAutoSentinelEngine {
             immediateAction = action,
             modelUsed = modelUsed,
             suggestedRules = rules,
-            suggestedRouterActions = routerActions
+            suggestedRouterActions = routerActions,
+            suggestedAppCommands = appCommands
         )
     }
 }

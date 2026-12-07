@@ -1,9 +1,11 @@
 package com.lanwan.sentinel.engine.mgmt
 
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.WebDomAction
 import com.lanwan.sentinel.model.WebDomActionType
 import com.lanwan.sentinel.model.WebPageSnapshot
 import kotlinx.serialization.json.*
+import java.net.URL
 import java.util.UUID
 
 /**
@@ -104,6 +106,77 @@ object WebViewAiBridge {
         }.getOrDefault(WebPageSnapshot())
     }
 
+    private val DOM_EVENT_HANDLER_REGEX = Regex("""(?i)\bon[a-z]+\s*=""")
+    private val BLOCKED_DOM_TOKENS = listOf(
+        "<script",
+        "</script",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "eval(",
+        "function(",
+        "document.cookie",
+        "window.location",
+        "srcdoc="
+    )
+
+    private fun containsUnsafeDomToken(text: String): Boolean {
+        val low = text.lowercase()
+        if (BLOCKED_DOM_TOKENS.any { low.contains(it) }) return true
+        return DOM_EVENT_HANDLER_REGEX.containsMatchIn(text)
+    }
+
+    private fun extractHostSafe(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        return runCatching {
+            val u = URL(trimmed)
+            if (u.protocol.lowercase() !in setOf("http", "https")) ""
+            else u.host.trim().trim('[', ']')
+        }.getOrDefault("")
+    }
+
+    internal fun isAllowlistedNavigateTarget(rawTargetUrl: String, currentPageUrl: String = ""): Boolean {
+        val trimmed = rawTargetUrl.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return false
+        if (containsUnsafeDomToken(trimmed)) return false
+        val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return false
+        val scheme = parsed.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        if (!parsed.userInfo.isNullOrBlank()) return false
+        val host = parsed.host.trim().trim('[', ']')
+        if (host.isEmpty()) return false
+        if (host.equals("localhost", ignoreCase = true) || host == "127.0.0.1" || host == "::1") {
+            return true
+        }
+        if (PacketCodec.isPrivateOrLanIp(host) && !host.startsWith("0.") && !host.startsWith("255.")) {
+            return true
+        }
+        val currentHost = extractHostSafe(currentPageUrl)
+        return currentHost.isNotBlank() && host.equals(currentHost, ignoreCase = true)
+    }
+
+    fun isAllowlistedBrowserUrl(rawUrl: String, currentPageUrl: String = ""): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return false
+        return isAllowlistedNavigateTarget(trimmed, currentPageUrl.trim())
+    }
+
+    fun isAllowlistedWebAction(action: WebDomAction, currentPageUrl: String = ""): Boolean {
+        val target = action.selectorOrTarget.trim()
+        val value = action.value
+        val desc = action.description.trim()
+        if (target.isEmpty() || desc.isEmpty()) return false
+        if (target.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
+        if (value.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
+        if (target.length > 180 || value.length > 256) return false
+        if (containsUnsafeDomToken(target) || containsUnsafeDomToken(value)) return false
+        if (action.type == WebDomActionType.NAVIGATE) {
+            return isAllowlistedNavigateTarget(target, currentPageUrl)
+        }
+        return true
+    }
+
     /**
      * Parses AI directives for embedded browser automation:
      *   [WEB_ACTION:FILL|#dns1|1.1.1.1|Điền DNS chính 1.1.1.1]
@@ -112,7 +185,7 @@ object WebViewAiBridge {
      *   [WEB_ACTION:CLICK|#btn_apply||Bấm nút Lưu / Apply cấu hình]
      *   [WEB_ACTION:NAVIGATE|http://192.168.1.1/wlan.htm||Mở trang cấu hình Wi-Fi]
      */
-    fun extractWebActions(aiText: String): List<WebDomAction> {
+    fun extractWebActions(aiText: String, currentPageUrl: String = ""): List<WebDomAction> {
         // Supports nested [...] such as [name="dns1"] or input[name="ssid"] inside selector/value/description
         val regex = Regex(
             """\[WEB_ACTION:(FILL|CLICK|SELECT|TOGGLE|NAVIGATE)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^|\]])*)\|((?:\[[^\]]*\]|[^\]])+)\]""",
@@ -132,27 +205,52 @@ object WebViewAiBridge {
             val value = m.groupValues[3].trim()
             val desc = m.groupValues[4].trim()
             if (target.isBlank() || desc.isBlank()) continue
-            out += WebDomAction(
+            val candidate = WebDomAction(
                 id = "web-${UUID.randomUUID().toString().take(8)}",
                 type = type,
                 selectorOrTarget = target,
                 value = value,
                 description = desc
             )
+            if (!isAllowlistedWebAction(candidate, currentPageUrl)) continue
+            out += candidate
         }
         return out.distinctBy { "${it.type}:${it.selectorOrTarget}:${it.value}" }.take(10)
     }
 
     /**
+     * Classifies potentially destructive or credential-mutating Web DOM actions
+     * so UI / auto-drive ALWAYS prompts explicit user confirmation before running them.
+     */
+    fun isHighRiskWebAction(action: WebDomAction): Boolean {
+        val hay = "${action.selectorOrTarget} ${action.description}".lowercase()
+        return when (action.type) {
+            WebDomActionType.FILL -> {
+                val fillRiskKeywords = listOf(
+                    "pass", "pwd", "psk", "wpa", "mat khau", "mật khẩu",
+                    "secret", "admin_key", "admin key", "pre-shared", "preshared"
+                )
+                fillRiskKeywords.any { hay.contains(it) }
+            }
+            WebDomActionType.CLICK -> {
+                val clickRiskKeywords = listOf(
+                    "reboot", "restart", "khởi động lại", "khoi dong lai",
+                    "factory", "reset", "khôi phục mặc định", "khoi phuc mac dinh",
+                    "erase", "wipe", "delete profile", "format"
+                )
+                clickRiskKeywords.any { hay.contains(it) }
+            }
+            else -> false
+        }
+    }
+
+    /**
      * Generates safe iframe-aware JavaScript to execute a single WebDomAction inside WebView.
      */
-    fun buildActionExecutionJs(action: WebDomAction): String {
+    fun buildActionExecutionJs(action: WebDomAction, currentPageUrl: String = ""): String {
         if (action.type == WebDomActionType.NAVIGATE) {
-            val trimmed = action.selectorOrTarget.trim()
-            val safeScheme = trimmed.startsWith("http://", ignoreCase = true) ||
-                trimmed.startsWith("https://", ignoreCase = true)
-            if (!safeScheme) {
-                return "(function(){ return 'BLOCKED: Chỉ cho phép điều hướng URL http:// hoặc https://'; })();"
+            if (!isAllowlistedNavigateTarget(action.selectorOrTarget, currentPageUrl)) {
+                return "(function(){ return 'BLOCKED: Chỉ cho phép điều hướng URL http:// hoặc https:// nội bộ hoặc cùng máy chủ'; })();"
             }
         }
         val targetJs = jsStringLiteral(action.selectorOrTarget)

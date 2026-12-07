@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,7 +26,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.SentinelApplication
+import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
+import com.lanwan.sentinel.model.AiAppCommand
 import com.lanwan.sentinel.model.AiFinalUserReport
 import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.RouterCommandTarget
@@ -100,6 +103,9 @@ private fun SimpleAiAutopilotContent(
     val currentNetLabel by vm.repo.currentNetworkLabel.collectAsState()
     val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
+    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsState()
+    val appCommandBusy by vm.appCommandBusy.collectAsState()
+    val aiBusy by vm.aiBusy.collectAsState()
     val fullSweepBusy by vm.fullSweepBusy.collectAsState()
     val fullSweepStatus by vm.fullSweepStatus.collectAsState()
     val autopilotProgress by vm.autopilotProgress.collectAsState()
@@ -505,6 +511,27 @@ private fun SimpleAiAutopilotContent(
                 }
 
                 Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AssistChip(
+                        enabled = !aiBusy && !appCommandBusy,
+                        onClick = {
+                            if (!aiConfig.isConfigured) onOpenSettingsTab()
+                            else vm.runAiModelDiagnosticsAndFallback()
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.Psychology, null, Modifier.size(15.dp)) },
+                        label = { Text("Kiểm tra Model AI", fontSize = 12.sp) }
+                    )
+                    AssistChip(
+                        onClick = onOpenBrowserTab,
+                        leadingIcon = { Icon(Icons.Rounded.Language, null, Modifier.size(15.dp)) },
+                        label = { Text("Mở Modem Wi-Fi", fontSize = 12.sp) }
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     HyperTonalButton(
                         text = "Trình duyệt Router AI",
@@ -526,6 +553,28 @@ private fun SimpleAiAutopilotContent(
             }
         }
 
+        // HIGH-RISK APPROVAL GATE CARD (Destructive / Credential operations ALWAYS require explicit user approval)
+        if (pendingHighRiskCommands.isNotEmpty()) {
+            item {
+                SimpleAiHighRiskConfirmCard(
+                    commands = pendingHighRiskCommands,
+                    busy = appCommandBusy,
+                    onApprove = { cmd ->
+                        val run = { vm.approveHighRiskCommand(cmd) }
+                        if (bioLock) {
+                            onRequestBiometricGate(
+                                "Xác nhận thao tác quan trọng: ${AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)}",
+                                run
+                            )
+                        } else {
+                            run()
+                        }
+                    },
+                    onReject = { cmd -> vm.rejectHighRiskCommand(cmd) }
+                )
+            }
+        }
+
         // 3. KẾT QUẢ CUỐI CÙNG — Zero-Jargon Final User Report Card
         val report = finalReport
         if (report != null) {
@@ -533,11 +582,13 @@ private fun SimpleAiAutopilotContent(
                 val hasMatchingRouter = remember(routers, localNet, activeProfileId) {
                     vm.repo.findMatchingRouterForCurrentNetwork() != null
                 }
+                val highRiskIds = remember(pendingHighRiskCommands) { pendingHighRiskCommands.map { it.id }.toSet() }
                 FinalPlainResultCard(
                     report = report,
                     hasRouterSaved = hasMatchingRouter,
-                    routerActionBusy = routerActionBusy,
+                    routerActionBusy = routerActionBusy || appCommandBusy,
                     showTechDetails = showTechDetails,
+                    pendingHighRiskIds = highRiskIds,
                     onToggleTechDetails = { showTechDetails = !showTechDetails },
                     onApproveAction = { act ->
                         val run = { vm.executeAiRouterAction(act) }
@@ -550,6 +601,17 @@ private fun SimpleAiAutopilotContent(
                     onApproveRule = { rule ->
                         val ok = vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
                         vm.postToast(if (ok) "Đã bật chặn ${rule.value} thành công!" else "Luật chặn ${rule.value} không hợp lệ hoặc đã tồn tại")
+                    },
+                    onExecuteAppCommand = { cmd ->
+                        val run = { vm.executeAiAppCommand(cmd) }
+                        if (cmd.requiresExplicitConfirm && bioLock) {
+                            onRequestBiometricGate(
+                                "Xác nhận thao tác quan trọng: ${AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)}",
+                                run
+                            )
+                        } else {
+                            run()
+                        }
                     }
                 )
             }
@@ -582,14 +644,107 @@ private fun SimpleAiAutopilotContent(
 }
 
 @Composable
+private fun SimpleAiHighRiskConfirmCard(
+    commands: List<AiAppCommand>,
+    busy: Boolean,
+    onApprove: (AiAppCommand) -> Unit,
+    onReject: (AiAppCommand) -> Unit
+) {
+    val p = LocalHyperPalette.current
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = HyperColors.HyperAmber.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+        border = BorderStroke(1.5.dp, HyperColors.HyperAmber.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.WarningAmber, null, tint = HyperColors.HyperAmber, modifier = Modifier.size(22.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Cổng xác nhận An toàn (${commands.size} thao tác rủi ro cao)",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        "AI yêu cầu bạn duyệt thủ công trước khi chạy các thao tác ảnh hưởng lớn.",
+                        color = p.textSecondary,
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+            commands.forEach { cmd ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(p.surface)
+                        .border(1.dp, p.border, RoundedCornerShape(14.dp))
+                        .padding(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd),
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                    if (cmd.description.isNotBlank()) {
+                        Text(cmd.description, color = p.textSecondary, fontSize = 12.sp)
+                    }
+                    if (cmd.safetyReason.isNotBlank()) {
+                        Text(
+                            "⚠ ${cmd.safetyReason}",
+                            color = HyperColors.HyperCrimson,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (cmd.rollbackHint.isNotBlank()) {
+                        Text(
+                            "Hoàn tác: ${cmd.rollbackHint}",
+                            color = HyperColors.HyperBlue,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperPrimaryButton(
+                            text = "Xác nhận thực hiện",
+                            icon = Icons.Rounded.CheckCircle,
+                            accentColor = HyperColors.HyperAmber,
+                            compact = true,
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onApprove(cmd) }
+                        )
+                        HyperOutlineButton(
+                            text = "Bỏ qua",
+                            compact = true,
+                            enabled = !busy,
+                            onClick = { onReject(cmd) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun FinalPlainResultCard(
     report: AiFinalUserReport,
     hasRouterSaved: Boolean,
     routerActionBusy: Boolean,
     showTechDetails: Boolean,
+    pendingHighRiskIds: Set<String> = emptySet(),
     onToggleTechDetails: () -> Unit,
     onApproveAction: (com.lanwan.sentinel.model.AiRouterAction) -> Unit,
-    onApproveRule: (com.lanwan.sentinel.model.AiSuggestedRule) -> Unit
+    onApproveRule: (com.lanwan.sentinel.model.AiSuggestedRule) -> Unit,
+    onExecuteAppCommand: (AiAppCommand) -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
     val statusColor = when (report.status) {
@@ -632,6 +787,15 @@ private fun FinalPlainResultCard(
             fontSize = 16.sp,
             lineHeight = 22.sp
         )
+        if (report.modelUsedStatus.isNotBlank()) {
+            Text(
+                text = "Model AI: ${report.modelUsedStatus}",
+                color = HyperColors.HyperCyan,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                modifier = Modifier.padding(top = 3.dp)
+            )
+        }
         if (report.plainSummary.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             Text(
@@ -759,11 +923,25 @@ private fun FinalPlainResultCard(
 
         // Section C: 1-Tap Pending Fixes (Plain Vietnamese — Zero Scary Jargon!)
         val executablePending = report.pendingActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED }
-        if (executablePending.isNotEmpty() || report.pendingRules.isNotEmpty()) {
+        val extraAppCmds = report.pendingAppCommands.filter {
+            it.riskLevel != CommandRiskLevel.BLOCKED && it.id !in pendingHighRiskIds
+        }
+        if (executablePending.isNotEmpty() || report.pendingRules.isNotEmpty() || extraAppCmds.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))
             Text("Bấm để AI xử lý giúp bạn ngay:", color = HyperColors.HyperIndigo, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
             Spacer(Modifier.height(6.dp))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                extraAppCmds.forEach { cmd ->
+                    HyperPrimaryButton(
+                        text = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd),
+                        icon = Icons.Rounded.AutoAwesome,
+                        accentColor = if (cmd.requiresExplicitConfirm) HyperColors.HyperAmber else HyperColors.HyperIndigo,
+                        compact = true,
+                        enabled = !routerActionBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onExecuteAppCommand(cmd) }
+                    )
+                }
                 executablePending.forEach { act ->
                     val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasRouterSaved
                     HyperPrimaryButton(
