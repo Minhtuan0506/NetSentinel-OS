@@ -31,7 +31,7 @@ class FirewallDlpEngine {
         var bytesIn: Long = 0,
         var packets: Long = 0,
         var alerted: Boolean = false,
-        var lastSeenMs: Long = System.currentTimeMillis()
+        @Volatile var lastSeenMs: Long = System.currentTimeMillis()
     )
 
     private val flowMap = ConcurrentHashMap<String, MutableFlowStats>()
@@ -43,6 +43,11 @@ class FirewallDlpEngine {
         dstPort: Int,
         hostOrSni: String
     ): RuleMatch {
+        if (rules.isEmpty()) return RuleMatch(false)
+        val normalizedDomain = if (hostOrSni.isNotBlank()) normalizeDomain(hostOrSni) else ""
+        var parsedTargetIpInit = false
+        var parsedTargetIp: Int? = null
+
         for (rule in rules) {
             if (!rule.enabled) continue
             when (rule.type) {
@@ -52,12 +57,22 @@ class FirewallDlpEngine {
                     }
                 }
                 RuleType.BLOCK_IP -> {
-                    if (matchesIpOrCidr(rule.value, dstIp)) {
+                    val clean = rule.value.trim()
+                    val matched = if (!clean.contains("/")) {
+                        clean == dstIp
+                    } else {
+                        if (!parsedTargetIpInit) {
+                            parsedTargetIp = ipv4ToInt(dstIp)
+                            parsedTargetIpInit = true
+                        }
+                        matchesCidrPreparsed(clean, parsedTargetIp)
+                    }
+                    if (matched) {
                         return RuleMatch(true, rule, "Chặn bởi luật IP/CIDR ${rule.value}: ${rule.description}")
                     }
                 }
                 RuleType.BLOCK_DOMAIN -> {
-                    if (hostOrSni.isNotBlank() && matchesDomain(rule.value, hostOrSni)) {
+                    if (normalizedDomain.isNotEmpty() && matchesNormalizedDomain(rule.value, normalizedDomain)) {
                         return RuleMatch(true, rule, "Chặn bởi luật tên miền ${rule.value}: ${rule.description}")
                     }
                 }
@@ -71,27 +86,39 @@ class FirewallDlpEngine {
         hostOrSni: String,
         bytesOut: Long,
         bytesIn: Long,
-        thresholdMb: Int
+        thresholdMb: Int,
+        nowMs: Long = System.currentTimeMillis()
     ): DlpEvent? {
         if (PacketCodec.isPrivateOrLanIp(dstIp)) return null
         val key = dstIp
-        val now = System.currentTimeMillis()
         if (flowMap.size >= 2000 && !flowMap.containsKey(key)) {
-            val oldestKeys = flowMap.entries.sortedBy { it.value.lastSeenMs }.take(250).map { it.key }
+            // Snapshot immutable (key, lastSeenMs) pairs BEFORE sorting so concurrent updates NEVER violate TimSort!
+            val oldestKeys = flowMap.entries
+                .map { it.key to it.value.lastSeenMs }
+                .sortedBy { it.second }
+                .take(250)
+                .map { it.first }
             oldestKeys.forEach { flowMap.remove(it) }
         }
         val stat = flowMap.computeIfAbsent(key) {
-            MutableFlowStats(destination = hostOrSni.ifBlank { dstIp }, ip = dstIp, lastSeenMs = now)
+            MutableFlowStats(destination = hostOrSni.ifBlank { dstIp }, ip = dstIp, lastSeenMs = nowMs)
         }
         synchronized(stat) {
+            if (stat.packets > 0L && nowMs - stat.lastSeenMs > FLOW_WINDOW_RESET_MS) {
+                stat.bytesOut = 0L
+                stat.bytesIn = 0L
+                stat.packets = 0L
+                stat.alerted = false
+            }
             if (hostOrSni.isNotBlank()) stat.destination = hostOrSni
             stat.bytesOut += bytesOut
             stat.bytesIn += bytesIn
             stat.packets += 1
-            stat.lastSeenMs = now
+            stat.lastSeenMs = nowMs
 
             val thresholdBytes = thresholdMb.coerceAtLeast(1).toLong() * 1024L * 1024L
-            val highOutRatio = stat.bytesOut >= 5L * 1024L * 1024L && stat.bytesOut > (stat.bytesIn + 1024L) * 5L
+            val ratioFloorBytes = maxOf(5L * 1024L * 1024L, thresholdBytes / 2L)
+            val highOutRatio = stat.bytesOut >= ratioFloorBytes && stat.bytesOut > (stat.bytesIn + 1024L) * 5L
             if (!stat.alerted && (stat.bytesOut >= thresholdBytes || highOutRatio)) {
                 stat.alerted = true
                 val mb = stat.bytesOut.toDouble() / (1024.0 * 1024.0)
@@ -107,10 +134,23 @@ class FirewallDlpEngine {
     }
 
     /**
-     * Detects rapid port scanning bursts (>= 15 distinct destination ports within 5 seconds from same source IP).
+     * Backward-compatible 3-arg overload delegating to per-destination burst tracking.
      */
-    fun checkPortScanBurst(srcIp: String, dstPort: Int, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (recentPortsBySrc.size >= 512 && !recentPortsBySrc.containsKey(srcIp)) {
+    fun checkPortScanBurst(srcIp: String, dstPort: Int, nowMs: Long = System.currentTimeMillis()): Boolean =
+        checkPortScanBurst(srcIp = srcIp, dstIp = "", dstPort = dstPort, nowMs = nowMs)
+
+    /**
+     * Detects rapid port scanning bursts (>= 15 distinct destination ports within 5 seconds).
+     * Keyed per (srcIp -> dstIp) when dstIp is provided so local VPN srcIp (10.215.0.1) tracks scans per target host.
+     */
+    fun checkPortScanBurst(
+        srcIp: String,
+        dstIp: String,
+        dstPort: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val burstKey = if (dstIp.isNotBlank()) "$srcIp->$dstIp" else srcIp
+        if (recentPortsBySrc.size >= 512 && !recentPortsBySrc.containsKey(burstKey)) {
             recentPortsBySrc.entries.removeIf { entry ->
                 synchronized(entry.value) {
                     entry.value.removeAll { nowMs - it.first > 5_000L }
@@ -118,7 +158,7 @@ class FirewallDlpEngine {
                 }
             }
         }
-        val list = recentPortsBySrc.computeIfAbsent(srcIp) { mutableListOf() }
+        val list = recentPortsBySrc.computeIfAbsent(burstKey) { mutableListOf() }
         synchronized(list) {
             list.removeAll { nowMs - it.first > 5_000L }
             list.add(nowMs to dstPort)
@@ -152,16 +192,25 @@ class FirewallDlpEngine {
     }
 
     companion object {
-        fun matchesDomain(pattern: String, domain: String): Boolean {
-            val p = pattern.trim().lowercase().removeSuffix(".")
-            val d = domain.trim().lowercase().removeSuffix(".")
-            if (p.isEmpty() || d.isEmpty()) return false
+        const val FLOW_WINDOW_RESET_MS = 10L * 60_000L
+
+        private fun normalizeDomain(raw: String): String =
+            DpiInspector.stripHostPort(raw).trim().lowercase(Locale.ROOT).removeSuffix(".")
+
+        private fun matchesNormalizedDomain(pattern: String, normalizedDomain: String): Boolean {
+            val p = normalizeDomain(pattern)
+            if (p.isEmpty() || normalizedDomain.isEmpty()) return false
             if (p.startsWith("*.")) {
                 val base = p.substring(2)
                 if (base.isEmpty()) return false
-                return d == base || d.endsWith(".$base")
+                return normalizedDomain == base || normalizedDomain.endsWith(".$base")
             }
-            return d == p || d.endsWith(".$p")
+            return normalizedDomain == p || normalizedDomain.endsWith(".$p")
+        }
+
+        fun matchesDomain(pattern: String, domain: String): Boolean {
+            val d = normalizeDomain(domain)
+            return matchesNormalizedDomain(pattern, d)
         }
 
         fun matchesPort(ruleValue: String, port: Int): Boolean {
@@ -182,19 +231,23 @@ class FirewallDlpEngine {
             return false
         }
 
+        private fun matchesCidrPreparsed(cleanRule: String, targetIpInt: Int?): Boolean {
+            val target = targetIpInt ?: return false
+            val parts = cleanRule.split("/")
+            if (parts.size != 2) return false
+            val prefix = parts[1].toIntOrNull() ?: return false
+            if (prefix !in 0..32) return false
+            val net = ipv4ToInt(parts[0]) ?: return false
+            val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
+            return (net and mask) == (target and mask)
+        }
+
         fun matchesIpOrCidr(ruleValue: String, targetIp: String): Boolean {
             val clean = ruleValue.trim()
             if (!clean.contains("/")) {
                 return clean == targetIp
             }
-            val parts = clean.split("/")
-            if (parts.size != 2) return false
-            val prefix = parts[1].toIntOrNull() ?: return false
-            if (prefix !in 0..32) return false
-            val net = ipv4ToInt(parts[0]) ?: return false
-            val target = ipv4ToInt(targetIp) ?: return false
-            val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
-            return (net and mask) == (target and mask)
+            return matchesCidrPreparsed(clean, ipv4ToInt(targetIp))
         }
 
         private fun ipv4ToInt(ip: String): Int? {

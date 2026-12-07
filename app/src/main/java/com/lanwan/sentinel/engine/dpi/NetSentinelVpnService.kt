@@ -8,11 +8,14 @@ import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
+import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
 import com.lanwan.sentinel.model.*
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -21,11 +24,16 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.channels.SocketChannel
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -33,27 +41,252 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Local unrooted Android VpnService providing real IPv4 UDP NAT + user-space TCP proxy forwarding,
- * Layer-7 Deep Packet Inspection (TLS SNI, HTTP Host/Auth, DNS Queries & Tunneling),
+ * Layer-7 Deep Packet Inspection (multi-segment TLS 1.3 SNI, HTTP Host/Auth, DNS Queries & Tunneling),
  * Rule-based Firewall blocking, DLP exfiltration telemetry, and Wireshark-compatible .pcap recording.
  */
 class NetSentinelVpnService : VpnService() {
 
+    enum class TcpState {
+        CONNECTING,
+        ESTABLISHED,
+        CLOSE_WAIT,
+        FIN_WAIT_1,
+        LAST_ACK,
+        CLOSED
+    }
+
+    data class UnackedSegment(
+        val seqStart: Long,
+        val seqEnd: Long,
+        val packet: ByteArray,
+        var sentAtMs: Long,
+        var retries: Int = 0
+    )
+
+    sealed class RetransmitDecision {
+        object None : RetransmitDecision()
+        data class Retransmit(val packet: ByteArray) : RetransmitDecision()
+        object ResetSession : RetransmitDecision()
+    }
+
+    enum class FinResult {
+        IGNORED_OUT_OF_ORDER,
+        ENTERED_CLOSE_WAIT_SEND_ACK,
+        CLOSED_SEND_ACK
+    }
+
+    /**
+     * Pure-Kotlin TCP proxy state machine, 32-bit wrap-safe receive-window flow controller,
+     * half-close coordinator, and bounded retransmission queue.
+     * Caller holds synchronization when mutating/reading concurrently.
+     */
+    class TcpProxyControl(
+        initialClientSeq: Long,
+        initialServerSeq: Long,
+        initialClientWindow: Int = 65535
+    ) {
+        var state: TcpState = TcpState.CONNECTING
+        var clientSeq: Long = initialClientSeq and 0xFFFFFFFFL
+        val initialServerSeq: Long = initialServerSeq and 0xFFFFFFFFL
+        var serverSeq: Long = initialServerSeq and 0xFFFFFFFFL
+        var clientAckNum: Long = initialServerSeq and 0xFFFFFFFFL
+        var clientWindowSize: Int = initialClientWindow.coerceIn(0, 65535)
+        var clientFinReceived: Boolean = false
+        private val unackedQueue = ArrayDeque<UnackedSegment>()
+
+        fun isDuplicateConnectingSyn(synSeqNum: Long): Boolean {
+            if (state != TcpState.CONNECTING) return false
+            val expectedNext = (synSeqNum + 1L) and 0xFFFFFFFFL
+            return expectedNext == clientSeq
+        }
+
+        fun isRetransmittedInitialSynAfterSynAck(synSeqNum: Long): Boolean {
+            if (state != TcpState.ESTABLISHED) return false
+            val expectedNext = (synSeqNum + 1L) and 0xFFFFFFFFL
+            return expectedNext == clientSeq &&
+                serverSeq == ((initialServerSeq + 1L) and 0xFFFFFFFFL) &&
+                clientAckNum == initialServerSeq
+        }
+
+        fun onSynAckSent(synAckPacket: ByteArray, nowMs: Long) {
+            val start = serverSeq
+            serverSeq = (serverSeq + 1L) and 0xFFFFFFFFL
+            state = TcpState.ESTABLISHED
+            enqueueUnacked(UnackedSegment(start, serverSeq, synAckPacket, nowMs))
+        }
+
+        /**
+         * Updates client receive window and ACK progress.
+         * Returns true if LAST_ACK finished and the session transitioned to CLOSED.
+         */
+        fun onClientAck(ackNum: Long, windowSize: Int): Boolean {
+            clientWindowSize = windowSize.coerceIn(0, 65535)
+            val normAck = ackNum and 0xFFFFFFFFL
+            if (isSeqAfter(normAck, clientAckNum) && isSeqAtOrAfter(serverSeq, normAck)) {
+                clientAckNum = normAck
+                while (unackedQueue.isNotEmpty() && isSeqAtOrAfter(clientAckNum, unackedQueue.peekFirst()!!.seqEnd)) {
+                    unackedQueue.removeFirst()
+                }
+            }
+            if (state == TcpState.LAST_ACK && clientAckNum == serverSeq) {
+                state = TcpState.CLOSED
+                unackedQueue.clear()
+                return true
+            }
+            return false
+        }
+
+        fun inFlightBytes(): Long {
+            val diff = (serverSeq - clientAckNum) and 0xFFFFFFFFL
+            return if (diff > 0x7FFFFFFFL) 0L else diff
+        }
+
+        fun shouldThrottleUpstreamRead(mss: Int = TCP_MSS): Boolean {
+            val inFlight = inFlightBytes()
+            val windowLimit = maxOf(clientWindowSize, mss).toLong()
+            return inFlight >= windowLimit
+        }
+
+        fun recordServerDataSent(payloadLen: Int, packet: ByteArray, nowMs: Long) {
+            if (payloadLen <= 0) return
+            val start = serverSeq
+            serverSeq = (serverSeq + payloadLen.toLong()) and 0xFFFFFFFFL
+            enqueueUnacked(UnackedSegment(start, serverSeq, packet, nowMs))
+        }
+
+        fun onClientFin(finSeqNum: Long): FinResult {
+            val normFinSeq = finSeqNum and 0xFFFFFFFFL
+            if (normFinSeq != clientSeq) {
+                return FinResult.IGNORED_OUT_OF_ORDER
+            }
+            clientSeq = (clientSeq + 1L) and 0xFFFFFFFFL
+            clientFinReceived = true
+            return if (state == TcpState.FIN_WAIT_1) {
+                state = TcpState.CLOSED
+                FinResult.CLOSED_SEND_ACK
+            } else {
+                state = TcpState.CLOSE_WAIT
+                FinResult.ENTERED_CLOSE_WAIT_SEND_ACK
+            }
+        }
+
+        fun onUpstreamEof(finAckPacket: ByteArray, nowMs: Long) {
+            val start = serverSeq
+            serverSeq = (serverSeq + 1L) and 0xFFFFFFFFL
+            state = if (clientFinReceived || state == TcpState.CLOSE_WAIT) {
+                TcpState.LAST_ACK
+            } else {
+                TcpState.FIN_WAIT_1
+            }
+            enqueueUnacked(UnackedSegment(start, serverSeq, finAckPacket, nowMs))
+        }
+
+        fun checkRetransmission(
+            nowMs: Long,
+            rtoMs: Long = TCP_RETRANSMIT_RTO_MS,
+            maxRetries: Int = TCP_MAX_RETRANSMITS
+        ): RetransmitDecision {
+            val oldest = unackedQueue.peekFirst() ?: return RetransmitDecision.None
+            if (nowMs - oldest.sentAtMs < rtoMs) return RetransmitDecision.None
+            if (oldest.retries >= maxRetries) {
+                unackedQueue.clear()
+                state = TcpState.CLOSED
+                return RetransmitDecision.ResetSession
+            }
+            oldest.retries++
+            oldest.sentAtMs = nowMs
+            return RetransmitDecision.Retransmit(oldest.packet)
+        }
+
+        fun peekOldestUnackedPacket(): ByteArray? = unackedQueue.peekFirst()?.packet
+
+        fun unackedCount(): Int = unackedQueue.size
+
+        private fun enqueueUnacked(seg: UnackedSegment) {
+            while (unackedQueue.size >= MAX_UNACKED_SEGMENTS) {
+                unackedQueue.removeFirst()
+            }
+            unackedQueue.addLast(seg)
+        }
+    }
+
+    /**
+     * Bounded initial outbound TCP payload reassembly buffer (up to 8 KB inspection threshold)
+     * for multi-segment TLS 1.3 PQ ClientHellos and split HTTP requests.
+     * Preserves the full final chunk crossing [maxBytes] so zero outbound TCP bytes are ever dropped.
+     */
+    class InitialDpiBuffer(private val maxBytes: Int = DpiInspector.MAX_TCP_DPI_BUFFER_BYTES) {
+        private val out = ByteArrayOutputStream(minOf(maxBytes, 2048))
+
+        fun append(chunk: ByteArray): ByteArray? {
+            if (chunk.isEmpty()) return null
+            out.write(chunk)
+            val current = out.toByteArray()
+            val inspectLen = minOf(current.size, maxBytes)
+            return if (current.size >= maxBytes || DpiInspector.isTcpInitialPayloadComplete(current, inspectLen)) {
+                out.reset()
+                current
+            } else {
+                null
+            }
+        }
+
+        fun flushRemaining(): ByteArray {
+            if (out.size() == 0) return ByteArray(0)
+            val data = out.toByteArray()
+            out.reset()
+            return data
+        }
+
+        fun size(): Int = out.size()
+    }
+
+    private class EngineGeneration(
+        val active: AtomicBoolean = AtomicBoolean(true),
+        val pool: ExecutorService
+    )
+
+    private val lifecycleExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NetSentinel-VpnLifecycle").apply { isDaemon = true }
+    }
+    private val lifecycleLock = Any()
+
+    @Volatile
+    private var destroyed: Boolean = false
+
+    private fun runOnLifecycle(task: () -> Unit) {
+        if (destroyed || lifecycleExecutor.isShutdown) return
+        runCatching { lifecycleExecutor.execute(task) }
+    }
+
+    @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
+
+    @Volatile
     private var tunOut: FileOutputStream? = null
+
     private val tunWriteLock = Any()
     private val running = AtomicBoolean(false)
+
+    @Volatile
+    private var currentGeneration: EngineGeneration? = null
+
     private val ipIdCounter = AtomicInteger(1)
 
-    private var ioPool: ExecutorService? = null
     private val udpSessions = ConcurrentHashMap<FlowKey, UdpSession>()
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpSession>()
     private val firewallEngine = FirewallDlpEngine()
 
     @Volatile
     private var activeProfileEpoch: Long = -1L
+
+    @Volatile
+    private var resolvedUpstreamDnsIp: String = UPSTREAM_DNS_IP
 
     @Volatile
     private var pcapWriter: PcapWriter? = null
@@ -73,7 +306,11 @@ class NetSentinelVpnService : VpnService() {
         val key: FlowKey,
         val srcIpBytes: ByteArray,
         val dstIpBytes: ByteArray,
+        val actualDstIp: String,
+        val expectedAddress: InetAddress,
         val socket: DatagramSocket,
+        val profileEpoch: Long,
+        @Volatile var hostOrSni: String = "",
         @Volatile var lastActiveMs: Long = System.currentTimeMillis()
     )
 
@@ -81,21 +318,31 @@ class NetSentinelVpnService : VpnService() {
         val key: FlowKey,
         val srcIpBytes: ByteArray,
         val dstIpBytes: ByteArray,
-        @Volatile var clientSeq: Long,
-        @Volatile var serverSeq: Long,
+        val actualDstIp: String,
+        val profileEpoch: Long,
+        val control: TcpProxyControl,
+        val stateLock: ReentrantLock = ReentrantLock(),
+        val outboundQueue: ArrayBlockingQueue<ByteArray> = ArrayBlockingQueue(OUTBOUND_QUEUE_CAPACITY),
+        val dpiBuffer: InitialDpiBuffer = InitialDpiBuffer(),
         @Volatile var hostOrSni: String = "",
+        @Volatile var channel: SocketChannel? = null,
         @Volatile var socket: Socket? = null,
         @Volatile var closed: Boolean = false,
-        @Volatile var inspectedFirstPayload: Boolean = false,
+        @Volatile var dpiInspected: Boolean = false,
+        @Volatile var zeroWindowAdvertised: Boolean = false,
         @Volatile var lastActiveMs: Long = System.currentTimeMillis()
-    )
+    ) {
+        val ackOrCloseCond = stateLock.newCondition()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         when (action) {
             ACTION_STOP -> {
-                stopVpnEngine()
-                stopSelf()
+                runOnLifecycle {
+                    stopVpnEngineInternal()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_PCAP -> {
@@ -103,7 +350,7 @@ class NetSentinelVpnService : VpnService() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                togglePcapRecording()
+                runOnLifecycle { togglePcapRecordingInternal() }
                 return START_NOT_STICKY
             }
             ACTION_RESET_NETWORK_STATE -> {
@@ -111,18 +358,36 @@ class NetSentinelVpnService : VpnService() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                resetLiveNetworkState()
+                runOnLifecycle { resetLiveNetworkStateInternal() }
                 return START_NOT_STICKY
             }
             ACTION_RESTART_MODE -> {
-                if (running.get()) {
-                    stopVpnEngine()
+                val mode = runCatching { SentinelApplication.instance.repository.vpnMode.value }
+                    .getOrDefault(VpnInspectionMode.FULL_DPI)
+                if (!startForegroundSafe(mode)) {
+                    running.set(false)
+                    runCatching { SentinelApplication.instance.repository.setVpnRunning(false) }
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
-                startVpnEngine()
+                runOnLifecycle {
+                    if (running.get()) {
+                        stopVpnEngineInternal(removeForeground = false)
+                    }
+                    startVpnEngineInternal(foregroundAlreadyStarted = true)
+                }
                 return START_NOT_STICKY
             }
             else -> {
-                startVpnEngine()
+                val mode = runCatching { SentinelApplication.instance.repository.vpnMode.value }
+                    .getOrDefault(VpnInspectionMode.FULL_DPI)
+                if (!startForegroundSafe(mode)) {
+                    running.set(false)
+                    runCatching { SentinelApplication.instance.repository.setVpnRunning(false) }
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                runOnLifecycle { startVpnEngineInternal(foregroundAlreadyStarted = true) }
                 return START_NOT_STICKY
             }
         }
@@ -140,13 +405,22 @@ class NetSentinelVpnService : VpnService() {
         }
     }
 
-    private fun resetLiveNetworkState() {
+    private fun refreshUpstreamDnsIp() {
+        val resolved = runCatching {
+            val snap = LocalNetworkInfoProvider.readSnapshot(this)
+            selectUpstreamDnsIp(snap.dnsServers)
+        }.getOrDefault(UPSTREAM_DNS_IP)
+        resolvedUpstreamDnsIp = resolved
+    }
+
+    private fun resetLiveNetworkStateInternal() {
         firewallEngine.reset()
         secBytesIn.set(0L)
         secBytesOut.set(0L)
         secPackets.set(0)
+        refreshUpstreamDnsIp()
         activeProfileEpoch = runCatching { SentinelApplication.instance.repository.currentProfileEpoch() }.getOrDefault(-1L)
-        // Drop NAT sessions bound to the outgoing physical network so connections recover cleanly on new Wi-Fi/Cellular
+        val gen = currentGeneration
         val udpSnapshot = udpSessions.entries.toList()
         for ((k, s) in udpSnapshot) {
             if (udpSessions.remove(k, s)) {
@@ -155,14 +429,10 @@ class NetSentinelVpnService : VpnService() {
         }
         val tcpSnapshot = tcpSessions.entries.toList()
         for ((k, s) in tcpSnapshot) {
-            closeTcpSession(k, s, sendRst = true)
+            closeTcpSession(k, s, sendRst = true, generation = gen)
         }
     }
 
-    /**
-     * Synchronously detects any Network Profile switch/creation/reset BEFORE emitting packets, DLP stats, or alerts,
-     * eliminating the async Intent race window where old-profile DLP/alerts could leak into the new profile.
-     */
     private fun syncEpochWithRepository(repo: com.lanwan.sentinel.data.SentinelRepository): Long {
         val current = repo.currentProfileEpoch()
         if (activeProfileEpoch != current) {
@@ -173,6 +443,8 @@ class NetSentinelVpnService : VpnService() {
                     secBytesIn.set(0L)
                     secBytesOut.set(0L)
                     secPackets.set(0)
+                    refreshUpstreamDnsIp()
+                    val gen = currentGeneration
                     val udpSnapshot = udpSessions.entries.toList()
                     for ((k, s) in udpSnapshot) {
                         if (udpSessions.remove(k, s)) {
@@ -181,7 +453,7 @@ class NetSentinelVpnService : VpnService() {
                     }
                     val tcpSnapshot = tcpSessions.entries.toList()
                     for ((k, s) in tcpSnapshot) {
-                        closeTcpSession(k, s, sendRst = true)
+                        closeTcpSession(k, s, sendRst = true, generation = gen)
                     }
                     activeProfileEpoch = rechecked
                 }
@@ -191,20 +463,42 @@ class NetSentinelVpnService : VpnService() {
         return current
     }
 
-    private fun submitIoTask(task: Runnable): Boolean {
-        val pool = ioPool ?: return false
+    private fun submitIoTask(generation: EngineGeneration, task: Runnable): Boolean {
+        if (!generation.active.get()) return false
         return try {
-            pool.execute(task)
+            generation.pool.execute(task)
             true
         } catch (_: RejectedExecutionException) {
             false
         }
     }
 
-    private fun startVpnEngine() {
+    private fun evictOldestSessionIfFull(generation: EngineGeneration) {
+        while (udpSessions.size + tcpSessions.size >= MAX_TOTAL_SESSIONS) {
+            val oldestUdp = udpSessions.entries.minByOrNull { it.value.lastActiveMs }
+            val oldestTcp = tcpSessions.entries.minByOrNull { it.value.lastActiveMs }
+            when {
+                oldestUdp != null && (oldestTcp == null || oldestUdp.value.lastActiveMs <= oldestTcp.value.lastActiveMs) -> {
+                    if (udpSessions.remove(oldestUdp.key, oldestUdp.value)) {
+                        runCatching { oldestUdp.value.socket.close() }
+                    } else {
+                        break
+                    }
+                }
+                oldestTcp != null -> {
+                    closeTcpSession(oldestTcp.key, oldestTcp.value, sendRst = true, generation = generation)
+                }
+                else -> break
+            }
+        }
+    }
+
+    private fun startVpnEngineInternal(foregroundAlreadyStarted: Boolean = false) {
+        synchronized(lifecycleLock) {
+        if (destroyed) return
         val repo = SentinelApplication.instance.repository
         val mode = repo.vpnMode.value
-        if (!startForegroundSafe(mode)) {
+        if (!foregroundAlreadyStarted && !startForegroundSafe(mode)) {
             running.set(false)
             repo.setVpnRunning(false)
             stopSelf()
@@ -213,20 +507,28 @@ class NetSentinelVpnService : VpnService() {
         if (running.getAndSet(true)) return
 
         try {
+            refreshUpstreamDnsIp()
             val builder = Builder()
                 .setSession("NetSentinel OS DPI Shield")
-                .setMtu(1500)
+                .setMtu(TUN_MTU)
+                .setBlocking(true)
                 .addAddress(VPN_LOCAL_IP, 24)
                 .addDnsServer(VIRTUAL_DNS_IP)
                 .addDisallowedApplication(packageName)
+
+            // Never silently blackhole IPv6 traffic on 4G/5G/Wi-Fi in DNS_GUARD or FULL_DPI
+            runCatching { builder.allowFamily(OsConstants.AF_INET6) }
 
             when (mode) {
                 VpnInspectionMode.FULL_DPI -> {
                     builder.addRoute("0.0.0.0", 0)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        // Exclude multicast so LAN mDNS/SSDP/ONVIF/Chromecast stays unaffected
+                        // Exclude multicast & broadcast so LAN mDNS/SSDP/ONVIF/Chromecast/DHCP stays unaffected
                         runCatching {
                             builder.excludeRoute(IpPrefix(InetAddress.getByName("224.0.0.0"), 4))
+                        }
+                        runCatching {
+                            builder.excludeRoute(IpPrefix(InetAddress.getByName("255.255.255.255"), 32))
                         }
                     }
                 }
@@ -240,7 +542,6 @@ class NetSentinelVpnService : VpnService() {
             }
 
             val established = builder.establish()
-            tunInterface = established
             if (established == null) {
                 running.set(false)
                 repo.setVpnRunning(false)
@@ -249,20 +550,26 @@ class NetSentinelVpnService : VpnService() {
                 return
             }
 
-            tunOut = FileOutputStream(established.fileDescriptor)
-            ioPool = ThreadPoolExecutor(
+            val newPool = ThreadPoolExecutor(
                 4,
-                96,
+                IO_POOL_MAX_THREADS,
                 30L,
                 TimeUnit.SECONDS,
                 SynchronousQueue()
             )
+            val generation = EngineGeneration(AtomicBoolean(true), newPool)
+            synchronized(tunWriteLock) {
+                tunInterface = established
+                tunOut = FileOutputStream(established.fileDescriptor)
+                currentGeneration = generation
+            }
+
             firewallEngine.reset()
             activeProfileEpoch = repo.currentProfileEpoch()
             repo.setVpnRunning(true)
 
-            submitIoTask { tunReadLoop() }
-            submitIoTask { statsAndHousekeepingLoop() }
+            submitIoTask(generation) { tunReadLoop(established, generation) }
+            submitIoTask(generation) { statsAndHousekeepingLoop(generation) }
         } catch (e: Exception) {
             repo.addAlert(
                 severity = AlertSeverity.WARNING,
@@ -270,12 +577,13 @@ class NetSentinelVpnService : VpnService() {
                 title = "Không thể khởi động DPI VPN Shield",
                 detail = e.message ?: "Lỗi thiết lập giao diện TUN"
             )
-            stopVpnEngine()
+            stopVpnEngineInternal()
             stopSelf()
+        }
         }
     }
 
-    private fun togglePcapRecording() {
+    private fun togglePcapRecordingInternal() {
         val repo = SentinelApplication.instance.repository
         synchronized(this) {
             val activeWriter = pcapWriter
@@ -302,35 +610,42 @@ class NetSentinelVpnService : VpnService() {
         }
     }
 
-    private fun tunReadLoop() {
-        val fd = tunInterface?.fileDescriptor ?: return
+    private fun tunReadLoop(tunPfd: ParcelFileDescriptor, generation: EngineGeneration) {
+        val fd = tunPfd.fileDescriptor ?: return
         val buffer = ByteArray(32768)
 
         FileInputStream(fd).use { tunIn ->
-            while (running.get()) {
+            while (generation.active.get()) {
                 val len = try {
                     tunIn.read(buffer)
                 } catch (_: Exception) {
                     break
                 }
-                if (len <= 0) continue
+                if (len < 0) break
+                if (len == 0) continue
 
-                val rawCopy = buffer.copyOf(len)
-                runCatching { pcapWriter?.writePacket(rawCopy, len) }
-                secPackets.incrementAndGet()
-                secBytesOut.addAndGet(len.toLong())
+                try {
+                    val rawCopy = buffer.copyOf(len)
+                    runCatching { pcapWriter?.writePacket(rawCopy, len) }
+                    secPackets.incrementAndGet()
+                    secBytesOut.addAndGet(len.toLong())
 
-                val ip = PacketCodec.parseIpv4(rawCopy, len) ?: continue
-                when (ip.protocol) {
-                    PacketCodec.PROTO_UDP -> handleOutboundUdp(rawCopy, ip)
-                    PacketCodec.PROTO_TCP -> handleOutboundTcp(rawCopy, ip)
-                    PacketCodec.PROTO_ICMP -> logGenericPacket(rawCopy, ip, 0, 0, PacketProtocol.ICMP, "ICMP Echo/Control")
+                    val ip = PacketCodec.parseIpv4(rawCopy, len) ?: continue
+                    when (ip.protocol) {
+                        PacketCodec.PROTO_UDP -> handleOutboundUdp(rawCopy, ip, generation)
+                        PacketCodec.PROTO_TCP -> handleOutboundTcp(rawCopy, ip, generation)
+                        PacketCodec.PROTO_ICMP -> logGenericPacket(rawCopy, ip, 0, 0, PacketProtocol.ICMP, "ICMP Echo/Control")
+                    }
+                } catch (_: Throwable) {
+                    // Never allow a malformed packet or unexpected runtime error to terminate tunReadLoop
                 }
             }
         }
     }
 
-    private fun handleOutboundUdp(raw: ByteArray, ip: PacketCodec.Ipv4Packet) {
+    private fun handleOutboundUdp(raw: ByteArray, ip: PacketCodec.Ipv4Packet, generation: EngineGeneration) {
+        // Skip forwarding multicast (224.0.0.0/4) and broadcast (255.255.255.255)
+        if (isMulticastOrBroadcastIpv4(ip.dstIpBytes)) return
         val udp = PacketCodec.parseUdp(raw, ip) ?: return
         val repo = SentinelApplication.instance.repository
         val epoch = syncEpochWithRepository(repo)
@@ -345,13 +660,17 @@ class NetSentinelVpnService : VpnService() {
             payloadLength = udp.payloadLength
         )
 
-        val actualDstIp = if (ip.dstIp == VIRTUAL_DNS_IP && udp.dstPort == 53) UPSTREAM_DNS_IP else ip.dstIp
+        val actualDstIp = resolveTargetIp(ip.dstIp, udp.dstPort, resolvedUpstreamDnsIp)
         val ruleMatch = firewallEngine.evaluateRules(repo.rules.value, actualDstIp, udp.dstPort, verdict.hostOrSni)
 
         if (verdict.risk == RiskLevel.HIGH || verdict.risk == RiskLevel.CRITICAL) {
             repo.addAlert(
                 severity = if (verdict.risk == RiskLevel.CRITICAL) AlertSeverity.CRITICAL else AlertSeverity.HIGH,
-                category = if (verdict.protocol == PacketProtocol.DNS) AlertCategory.DNS_TUNNEL else AlertCategory.ATTACK_INTRUSION,
+                category = when {
+                    verdict.protocol == PacketProtocol.DNS -> AlertCategory.DNS_TUNNEL
+                    verdict.containsSensitiveData -> AlertCategory.EXFILTRATION_DLP
+                    else -> AlertCategory.ATTACK_INTRUSION
+                },
                 title = "Phát hiện lưu lượng UDP bất thường",
                 detail = "${verdict.threatReason} (${ip.srcIp}:${udp.srcPort} -> $actualDstIp:${udp.dstPort})",
                 sourceIp = ip.srcIp,
@@ -365,6 +684,12 @@ class NetSentinelVpnService : VpnService() {
             ruleMatch.blocked -> PacketAction.BLOCKED
             verdict.risk.weight >= RiskLevel.MEDIUM.weight -> PacketAction.FLAGGED
             else -> PacketAction.ALLOWED
+        }
+
+        val safeHex = if (verdict.containsSensitiveData) {
+            DpiInspector.REDACTED_HEX_PREVIEW
+        } else {
+            PacketCodec.formatHexDump(raw, 0, ip.totalLength, 64)
         }
 
         repo.recordPacket(
@@ -384,7 +709,7 @@ class NetSentinelVpnService : VpnService() {
                 risk = if (ruleMatch.blocked) RiskLevel.HIGH else verdict.risk,
                 threatReason = if (ruleMatch.blocked) ruleMatch.reason else verdict.threatReason,
                 sourceEngine = "VPN-DPI",
-                hexPreview = PacketCodec.formatHexDump(raw, 0, ip.totalLength, 64)
+                hexPreview = safeHex
             ),
             expectedEpoch = epoch
         )
@@ -400,7 +725,6 @@ class NetSentinelVpnService : VpnService() {
                 targetIp = actualDstIp,
                 expectedEpoch = epoch
             )
-            // If blocked DNS query, immediately reply NXDOMAIN so client does not stall
             if (udp.dstPort == 53 && udp.payloadLength >= 12) {
                 val querySlice = raw.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
                 val blockedResp = DpiInspector.buildDnsBlockedResponse(querySlice)
@@ -413,42 +737,37 @@ class NetSentinelVpnService : VpnService() {
                         payload = blockedResp,
                         id = ipIdCounter.getAndIncrement()
                     )
-                    writeToTun(replyPkt)
+                    writeToTun(replyPkt, generation)
                 }
             }
             return
         }
 
-        // Track DLP outbound bytes
-        firewallEngine.recordFlowTraffic(
-            dstIp = actualDstIp,
-            hostOrSni = verdict.hostOrSni,
-            bytesOut = ip.totalLength.toLong(),
-            bytesIn = 0L,
-            thresholdMb = repo.dlpThresholdMb.value
-        )?.let { dlp ->
-            repo.addAlert(
-                severity = AlertSeverity.CRITICAL,
-                category = AlertCategory.EXFILTRATION_DLP,
-                title = "Cảnh báo rò rỉ dữ liệu ra ngoài (DLP)",
-                detail = dlp.reason,
-                sourceIp = ip.srcIp,
-                targetIp = dlp.ip,
-                expectedEpoch = epoch
-            )
-        }
-
-        // Bounded UDP NAT table to prevent FD exhaustion under traffic floods
-        if (udpSessions.size >= MAX_SESSIONS) {
-            udpSessions.entries.minByOrNull { it.value.lastActiveMs }?.let { oldest ->
-                if (udpSessions.remove(oldest.key, oldest.value)) {
-                    runCatching { oldest.value.socket.close() }
-                }
+        if (epoch == activeProfileEpoch) {
+            firewallEngine.recordFlowTraffic(
+                dstIp = actualDstIp,
+                hostOrSni = verdict.hostOrSni,
+                bytesOut = ip.totalLength.toLong(),
+                bytesIn = 0L,
+                thresholdMb = repo.dlpThresholdMb.value
+            )?.let { dlp ->
+                repo.addAlert(
+                    severity = AlertSeverity.CRITICAL,
+                    category = AlertCategory.EXFILTRATION_DLP,
+                    title = "Cảnh báo rò rỉ dữ liệu ra ngoài (DLP)",
+                    detail = dlp.reason,
+                    sourceIp = ip.srcIp,
+                    targetIp = dlp.ip,
+                    expectedEpoch = epoch
+                )
             }
         }
+
         val key = FlowKey(ip.srcIp, udp.srcPort, ip.dstIp, udp.dstPort)
         var session = udpSessions[key]
         if (session == null) {
+            evictOldestSessionIfFull(generation)
+            val expectedAddr = runCatching { InetAddress.getByName(actualDstIp) }.getOrNull() ?: return
             val sock = try {
                 DatagramSocket()
             } catch (_: Exception) {
@@ -459,13 +778,22 @@ class NetSentinelVpnService : VpnService() {
                 return
             }
             sock.soTimeout = 15_000
-            val created = UdpSession(key, ip.srcIpBytes, ip.dstIpBytes, sock)
+            val created = UdpSession(
+                key = key,
+                srcIpBytes = ip.srcIpBytes,
+                dstIpBytes = ip.dstIpBytes,
+                actualDstIp = actualDstIp,
+                expectedAddress = expectedAddr,
+                socket = sock,
+                profileEpoch = epoch,
+                hostOrSni = verdict.hostOrSni
+            )
             val prev = udpSessions.putIfAbsent(key, created)
             if (prev != null) {
                 runCatching { sock.close() }
                 session = prev
             } else {
-                if (!submitIoTask { udpReceiveLoop(created) }) {
+                if (!submitIoTask(generation) { udpReceiveLoop(created, generation) }) {
                     udpSessions.remove(key, created)
                     runCatching { sock.close() }
                     return
@@ -473,11 +801,13 @@ class NetSentinelVpnService : VpnService() {
                 session = created
             }
         }
+        if (verdict.hostOrSni.isNotBlank()) {
+            session.hostOrSni = verdict.hostOrSni
+        }
         session.lastActiveMs = System.currentTimeMillis()
         try {
-            val dstAddr = InetAddress.getByName(actualDstIp)
             val payload = raw.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
-            session.socket.send(DatagramPacket(payload, payload.size, dstAddr, udp.dstPort))
+            session.socket.send(DatagramPacket(payload, payload.size, session.expectedAddress, udp.dstPort))
         } catch (_: Exception) {
             if (udpSessions.remove(key, session)) {
                 runCatching { session.socket.close() }
@@ -485,15 +815,23 @@ class NetSentinelVpnService : VpnService() {
         }
     }
 
-    private fun udpReceiveLoop(session: UdpSession) {
+    private fun udpReceiveLoop(session: UdpSession, generation: EngineGeneration) {
         val buf = ByteArray(16384)
         val repo = SentinelApplication.instance.repository
-        while (running.get() && !session.socket.isClosed) {
+        val maxUdpPayload = TUN_MTU - 28
+        while (generation.active.get() && !session.socket.isClosed) {
             try {
                 val dp = DatagramPacket(buf, buf.size)
                 session.socket.receive(dp)
+                // Strictly verify source IP & port against expected upstream peer
+                if (dp.address != session.expectedAddress || dp.port != session.key.dstPort) {
+                    continue
+                }
                 session.lastActiveMs = System.currentTimeMillis()
                 val respLen = dp.length
+                if (respLen <= 0 || respLen > maxUdpPayload) {
+                    continue
+                }
                 val respBytes = buf.copyOf(respLen)
 
                 if (session.key.dstPort == 53) {
@@ -504,7 +842,7 @@ class NetSentinelVpnService : VpnService() {
                                 id = repo.nextPacketId(),
                                 protocol = PacketProtocol.DNS,
                                 direction = TrafficDirection.INBOUND,
-                                srcIp = session.key.dstIp,
+                                srcIp = session.actualDstIp,
                                 srcPort = 53,
                                 dstIp = session.key.srcIp,
                                 dstPort = session.key.srcPort,
@@ -513,9 +851,19 @@ class NetSentinelVpnService : VpnService() {
                                 l7Summary = "DNS Reply ${dns.qName} -> ${dns.answerIps.joinToString()}",
                                 sourceEngine = "VPN-DPI"
                             ),
-                            expectedEpoch = activeProfileEpoch
+                            expectedEpoch = session.profileEpoch
                         )
                     }
+                }
+
+                if (session.profileEpoch == activeProfileEpoch) {
+                    firewallEngine.recordFlowTraffic(
+                        dstIp = session.actualDstIp,
+                        hostOrSni = session.hostOrSni,
+                        bytesOut = 0L,
+                        bytesIn = respLen.toLong(),
+                        thresholdMb = repo.dlpThresholdMb.value
+                    )
                 }
 
                 val ipPkt = PacketCodec.buildIpv4UdpPacket(
@@ -529,7 +877,11 @@ class NetSentinelVpnService : VpnService() {
                 )
                 secBytesIn.addAndGet(ipPkt.size.toLong())
                 secPackets.incrementAndGet()
-                writeToTun(ipPkt)
+                writeToTun(ipPkt, generation)
+            } catch (_: SocketTimeoutException) {
+                if (System.currentTimeMillis() - session.lastActiveMs > UDP_IDLE_TIMEOUT_MS) {
+                    break
+                }
             } catch (_: Exception) {
                 break
             }
@@ -538,35 +890,61 @@ class NetSentinelVpnService : VpnService() {
         runCatching { session.socket.close() }
     }
 
-    private fun handleOutboundTcp(raw: ByteArray, ip: PacketCodec.Ipv4Packet) {
+    private fun handleOutboundTcp(raw: ByteArray, ip: PacketCodec.Ipv4Packet, generation: EngineGeneration) {
         val tcp = PacketCodec.parseTcp(raw, ip) ?: return
         val repo = SentinelApplication.instance.repository
         val epoch = syncEpochWithRepository(repo)
         val key = FlowKey(ip.srcIp, tcp.srcPort, ip.dstIp, tcp.dstPort)
+        val actualDstIp = resolveTargetIp(ip.dstIp, tcp.dstPort, resolvedUpstreamDnsIp)
 
         if (tcp.isRst) {
-            closeTcpSession(key, sendRst = false)
+            closeTcpSession(key, sendRst = false, generation = generation)
             return
         }
 
         if (tcp.isSyn && !tcp.isAck) {
-            // Check port-scan anomaly
-            if (firewallEngine.checkPortScanBurst(ip.srcIp, tcp.dstPort)) {
+            // Check existing session for duplicate SYN during CONNECTING or missed SYN-ACK
+            val existing = tcpSessions[key]
+            if (existing != null) {
+                var handledDup = false
+                var resendSynAck: ByteArray? = null
+                existing.stateLock.withLock {
+                    if (!existing.closed) {
+                        when {
+                            existing.control.isDuplicateConnectingSyn(tcp.seqNum) -> {
+                                existing.lastActiveMs = System.currentTimeMillis()
+                                handledDup = true
+                            }
+                            existing.control.isRetransmittedInitialSynAfterSynAck(tcp.seqNum) -> {
+                                existing.lastActiveMs = System.currentTimeMillis()
+                                resendSynAck = existing.control.peekOldestUnackedPacket()
+                                handledDup = true
+                            }
+                        }
+                    }
+                }
+                if (resendSynAck != null) {
+                    writeToTun(resendSynAck!!, generation)
+                }
+                if (handledDup) return
+            }
+
+            // Per-destination port-scan anomaly detection
+            if (firewallEngine.checkPortScanBurst(ip.srcIp, actualDstIp, tcp.dstPort)) {
                 repo.addAlert(
                     severity = AlertSeverity.HIGH,
                     category = AlertCategory.ATTACK_INTRUSION,
                     title = "Phát hiện quét cổng TCP hàng loạt (Port Scan)",
-                    detail = "Nguồn ${ip.srcIp} mở kết nối tới >= 15 cổng khác nhau trong 5 giây (đích gần nhất ${ip.dstIp}:${tcp.dstPort})",
+                    detail = "Nguồn ${ip.srcIp} mở kết nối tới >= 15 cổng khác nhau trong 5 giây tới $actualDstIp (cổng gần nhất ${tcp.dstPort})",
                     sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp,
+                    targetIp = actualDstIp,
                     expectedEpoch = epoch
                 )
             }
 
-            // Evaluate IP / Port firewall rules right at SYN
-            val ruleMatch = firewallEngine.evaluateRules(repo.rules.value, ip.dstIp, tcp.dstPort, "")
-            val preVerdict = DpiInspector.inspect(PacketCodec.PROTO_TCP, ip.srcIp, tcp.srcPort, ip.dstIp, tcp.dstPort, ByteArray(0))
-            val direction = if (PacketCodec.isPrivateOrLanIp(ip.dstIp)) TrafficDirection.LAN_INTERNAL else TrafficDirection.OUTBOUND
+            val ruleMatch = firewallEngine.evaluateRules(repo.rules.value, actualDstIp, tcp.dstPort, "")
+            val preVerdict = DpiInspector.inspect(PacketCodec.PROTO_TCP, ip.srcIp, tcp.srcPort, actualDstIp, tcp.dstPort, ByteArray(0))
+            val direction = if (PacketCodec.isPrivateOrLanIp(actualDstIp)) TrafficDirection.LAN_INTERNAL else TrafficDirection.OUTBOUND
 
             if (ruleMatch.blocked) {
                 ruleMatch.matchedRule?.let { repo.incrementRuleHit(it.id) }
@@ -577,12 +955,12 @@ class NetSentinelVpnService : VpnService() {
                         direction = direction,
                         srcIp = ip.srcIp,
                         srcPort = tcp.srcPort,
-                        dstIp = ip.dstIp,
+                        dstIp = actualDstIp,
                         dstPort = tcp.dstPort,
                         sizeBytes = ip.totalLength,
                         ttl = ip.ttl,
                         tcpFlags = tcp.flagsText(),
-                        l7Summary = "BLOCKED TCP SYN -> ${ip.dstIp}:${tcp.dstPort}",
+                        l7Summary = "BLOCKED TCP SYN -> $actualDstIp:${tcp.dstPort}",
                         action = PacketAction.BLOCKED,
                         risk = RiskLevel.HIGH,
                         threatReason = ruleMatch.reason,
@@ -595,243 +973,425 @@ class NetSentinelVpnService : VpnService() {
                     severity = AlertSeverity.WARNING,
                     category = AlertCategory.FIREWALL_BLOCK,
                     title = "Đã chặn kết nối TCP theo tường lửa",
-                    detail = "${ruleMatch.reason} (${ip.dstIp}:${tcp.dstPort})",
+                    detail = "${ruleMatch.reason} ($actualDstIp:${tcp.dstPort})",
                     sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp,
+                    targetIp = actualDstIp,
                     expectedEpoch = epoch
                 )
-                sendTcpRst(ip.dstIpBytes, tcp.dstPort, ip.srcIpBytes, tcp.srcPort, 0L, (tcp.seqNum + 1) and 0xFFFFFFFFL)
+                sendTcpRst(ip.dstIpBytes, tcp.dstPort, ip.srcIpBytes, tcp.srcPort, 0L, (tcp.seqNum + 1) and 0xFFFFFFFFL, generation)
                 return
             }
 
             if (preVerdict.risk == RiskLevel.CRITICAL || preVerdict.risk == RiskLevel.HIGH) {
                 repo.addAlert(
-                    severity = AlertSeverity.CRITICAL,
+                    severity = if (preVerdict.risk == RiskLevel.CRITICAL) AlertSeverity.CRITICAL else AlertSeverity.HIGH,
                     category = AlertCategory.ATTACK_INTRUSION,
                     title = "Kết nối tới cổng nguy hiểm / nghi C2",
-                    detail = "${preVerdict.threatReason} (${ip.srcIp}:${tcp.srcPort} -> ${ip.dstIp}:${tcp.dstPort})",
+                    detail = "${preVerdict.threatReason} (${ip.srcIp}:${tcp.srcPort} -> $actualDstIp:${tcp.dstPort})",
                     sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp,
+                    targetIp = actualDstIp,
                     expectedEpoch = epoch
                 )
             }
 
-            // Bounded TCP proxy table to prevent thread/FD exhaustion
-            if (tcpSessions.size >= MAX_SESSIONS) {
-                tcpSessions.entries.minByOrNull { it.value.lastActiveMs }?.let { oldest ->
-                    closeTcpSession(oldest.key, sendRst = true)
-                }
-            }
-            // Close stale session if any, create new TCP proxy session
-            closeTcpSession(key, sendRst = false)
+            closeTcpSession(key, sendRst = false, generation = generation)
+            evictOldestSessionIfFull(generation)
+
             val initServerSeq = (System.nanoTime() and 0x7FFFFFFFL)
+            val ctrl = TcpProxyControl(
+                initialClientSeq = (tcp.seqNum + 1L) and 0xFFFFFFFFL,
+                initialServerSeq = initServerSeq,
+                initialClientWindow = tcp.windowSize
+            )
             val session = TcpSession(
                 key = key,
                 srcIpBytes = ip.srcIpBytes,
                 dstIpBytes = ip.dstIpBytes,
-                clientSeq = (tcp.seqNum + 1) and 0xFFFFFFFFL,
-                serverSeq = initServerSeq
+                actualDstIp = actualDstIp,
+                profileEpoch = epoch,
+                control = ctrl
             )
             tcpSessions[key] = session
 
-            if (!submitIoTask { connectTcpUpstream(session) }) {
-                closeTcpSession(key, session, sendRst = true)
+            if (!submitIoTask(generation) { connectTcpUpstream(session, generation) }) {
+                closeTcpSession(key, session, sendRst = true, generation = generation)
             }
             return
         }
 
-        val session = tcpSessions[key] ?: return
+        val session = tcpSessions[key]
+        if (session == null) {
+            // RFC 793: reply RST to non-SYN, non-RST TCP packets for unknown sessions instead of blackholing
+            val rstPkt = buildUnknownSessionRstPacket(
+                srcIpBytes = ip.dstIpBytes,
+                srcPort = tcp.dstPort,
+                dstIpBytes = ip.srcIpBytes,
+                dstPort = tcp.srcPort,
+                incomingTcp = tcp,
+                ipId = ipIdCounter.getAndIncrement()
+            )
+            writeToTun(rstPkt, generation)
+            return
+        }
+
         session.lastActiveMs = System.currentTimeMillis()
 
+        // Update client receive window & ACK progress on every inbound client segment
+        if (tcp.isAck) {
+            var completedLastAck = false
+            session.stateLock.withLock {
+                if (!session.closed) {
+                    completedLastAck = session.control.onClientAck(tcp.ackNum, tcp.windowSize)
+                    session.ackOrCloseCond.signalAll()
+                }
+            }
+            if (completedLastAck) {
+                closeTcpSession(key, session, sendRst = false, generation = generation)
+                return
+            }
+        }
+
         if (tcp.payloadLength > 0) {
-            val (seqMatches, payloadReadySock) = synchronized(session) {
-                if (session.closed || session.socket == null) {
+            val payload = raw.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
+            var seqMatches = false
+            var sessionClosed = false
+            var canAcceptQueue = false
+
+            session.stateLock.withLock {
+                if (session.closed || session.control.state == TcpState.CONNECTING || session.control.state == TcpState.CLOSED) {
+                    sessionClosed = true
+                } else if (tcp.seqNum != session.control.clientSeq) {
+                    seqMatches = false
+                } else {
+                    seqMatches = true
+                    if (!session.dpiInspected) {
+                        canAcceptQueue = true
+                        session.control.clientSeq = (session.control.clientSeq + tcp.payloadLength.toLong()) and 0xFFFFFFFFL
+                    } else if (session.outboundQueue.offer(payload)) {
+                        canAcceptQueue = true
+                        session.control.clientSeq = (session.control.clientSeq + tcp.payloadLength.toLong()) and 0xFFFFFFFFL
+                    } else {
+                        // Outbound queue full -> backpressure via zero-window ACK (do NOT advance clientSeq)
+                        canAcceptQueue = false
+                        session.zeroWindowAdvertised = true
+                    }
+                }
+            }
+            if (sessionClosed) return
+            if (!seqMatches) {
+                sendTcpAck(session, generation)
+                return
+            }
+            if (!canAcceptQueue) {
+                sendTcpAck(session, generation, overrideWindow = 0)
+                return
+            }
+
+            // Multi-segment initial DPI reassembly (up to 8 KB) for TLS 1.3 PQ SNI / split HTTP headers
+            if (!session.dpiInspected) {
+                val reassembled = session.dpiBuffer.append(payload)
+                if (reassembled == null) {
+                    // Still waiting for second TCP segment of TLS ClientHello / HTTP headers: ACK segment 1 immediately!
+                    sendTcpAck(session, generation)
+                } else {
+                    session.dpiInspected = true
+                    val blocked = inspectAndEnforceTcpPayload(session, ip, tcp, reassembled, epoch, generation)
+                    if (blocked) {
+                        closeTcpSession(key, session, sendRst = true, generation = generation)
+                        return
+                    }
+                    if (!enqueueOutboundChunks(session, reassembled)) {
+                        closeTcpSession(key, session, sendRst = true, generation = generation)
+                        return
+                    }
+                    sendTcpAck(session, generation)
+                }
+            } else {
+                // Subsequent payload already queued asynchronously; run lightweight DLP volume & secret checks
+                val verdict = DpiInspector.inspect(
+                    ipProto = PacketCodec.PROTO_TCP,
+                    srcIp = ip.srcIp,
+                    srcPort = tcp.srcPort,
+                    dstIp = session.actualDstIp,
+                    dstPort = tcp.dstPort,
+                    payload = payload
+                )
+                if (verdict.hostOrSni.isNotBlank() && session.hostOrSni.isBlank()) {
+                    session.hostOrSni = verdict.hostOrSni
+                }
+                val hostToCheck = verdict.hostOrSni.ifBlank { session.hostOrSni }
+                val ruleMatch = firewallEngine.evaluateRules(repo.rules.value, session.actualDstIp, tcp.dstPort, hostToCheck)
+                if (verdict.risk.weight >= RiskLevel.MEDIUM.weight || ruleMatch.blocked) {
+                    recordTcpPacketAndAlerts(repo, session, ip, tcp, payload, verdict, hostToCheck, ruleMatch, epoch)
+                }
+                if (ruleMatch.blocked) {
+                    closeTcpSession(key, session, sendRst = true, generation = generation)
                     return
                 }
-                if (tcp.seqNum != session.clientSeq) {
-                    false to null
-                } else {
-                    session.clientSeq = (session.clientSeq + tcp.payloadLength) and 0xFFFFFFFFL
-                    true to session.socket
-                }
-            }
-            if (!seqMatches) {
-                // Handle retransmission or slight out-of-order gracefully by re-acking expectedSeq
-                sendTcpAck(session)
-                return
-            }
-            val payload = raw.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
-
-            // Deep Packet Inspection on payload (especially first TLS ClientHello / HTTP request)
-            val verdict = DpiInspector.inspect(
-                ipProto = PacketCodec.PROTO_TCP,
-                srcIp = ip.srcIp,
-                srcPort = tcp.srcPort,
-                dstIp = ip.dstIp,
-                dstPort = tcp.dstPort,
-                payload = payload
-            )
-            if (verdict.hostOrSni.isNotBlank()) {
-                session.hostOrSni = verdict.hostOrSni
-            }
-
-            val hostToCheck = verdict.hostOrSni.ifBlank { session.hostOrSni }
-            val ruleMatch = firewallEngine.evaluateRules(repo.rules.value, ip.dstIp, tcp.dstPort, hostToCheck)
-            val direction = if (PacketCodec.isPrivateOrLanIp(ip.dstIp)) TrafficDirection.LAN_INTERNAL else TrafficDirection.OUTBOUND
-
-            if (!session.inspectedFirstPayload || verdict.risk.weight >= RiskLevel.MEDIUM.weight || ruleMatch.blocked) {
-                session.inspectedFirstPayload = true
-                repo.recordPacket(
-                    PacketRecord(
-                        id = repo.nextPacketId(),
-                        protocol = verdict.protocol,
-                        direction = direction,
-                        srcIp = ip.srcIp,
-                        srcPort = tcp.srcPort,
-                        dstIp = ip.dstIp,
-                        dstPort = tcp.dstPort,
-                        sizeBytes = ip.totalLength,
-                        ttl = ip.ttl,
-                        tcpFlags = tcp.flagsText(),
-                        hostOrSni = hostToCheck,
-                        l7Summary = verdict.summary,
-                        action = when {
-                            ruleMatch.blocked -> PacketAction.BLOCKED
-                            verdict.risk.weight >= RiskLevel.MEDIUM.weight -> PacketAction.FLAGGED
-                            else -> PacketAction.ALLOWED
-                        },
-                        risk = if (ruleMatch.blocked) RiskLevel.HIGH else verdict.risk,
-                        threatReason = if (ruleMatch.blocked) ruleMatch.reason else verdict.threatReason,
-                        sourceEngine = "VPN-DPI",
-                        hexPreview = PacketCodec.formatHexDump(payload, 0, payload.size, 96)
-                    ),
-                    expectedEpoch = epoch
-                )
-            }
-
-            if (verdict.risk == RiskLevel.HIGH || verdict.risk == RiskLevel.CRITICAL) {
-                repo.addAlert(
-                    severity = AlertSeverity.HIGH,
-                    category = AlertCategory.EXFILTRATION_DLP,
-                    title = "Cảnh báo DPI gói tin TCP/L7",
-                    detail = "${verdict.threatReason} (${hostToCheck.ifBlank { ip.dstIp }}:${tcp.dstPort})",
-                    sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp,
-                    expectedEpoch = epoch
-                )
-            }
-
-            if (ruleMatch.blocked) {
-                ruleMatch.matchedRule?.let { repo.incrementRuleHit(it.id) }
-                repo.addAlert(
-                    severity = AlertSeverity.WARNING,
-                    category = AlertCategory.FIREWALL_BLOCK,
-                    title = "Chặn tên miền / SNI qua DPI Firewall",
-                    detail = "${ruleMatch.reason} (SNI/Host: $hostToCheck)",
-                    sourceIp = ip.srcIp,
-                    targetIp = ip.dstIp,
-                    expectedEpoch = epoch
-                )
-                closeTcpSession(key, sendRst = true)
-                return
-            }
-
-            // DLP outbound volume monitor
-            firewallEngine.recordFlowTraffic(
-                dstIp = ip.dstIp,
-                hostOrSni = hostToCheck,
-                bytesOut = payload.size.toLong(),
-                bytesIn = 0L,
-                thresholdMb = repo.dlpThresholdMb.value
-            )?.let { dlp ->
-                repo.addAlert(
-                    severity = AlertSeverity.CRITICAL,
-                    category = AlertCategory.EXFILTRATION_DLP,
-                    title = "Cảnh báo tuồn dữ liệu ra WAN (DLP)",
-                    detail = dlp.reason,
-                    sourceIp = ip.srcIp,
-                    targetIp = dlp.ip,
-                    expectedEpoch = epoch
-                )
-            }
-
-            // Forward payload to upstream socket & ACK client
-            val upstreamSock = payloadReadySock
-            if (upstreamSock == null || session.closed) {
-                closeTcpSession(key, session, sendRst = true)
-                return
-            }
-            try {
-                upstreamSock.getOutputStream().write(payload)
-                sendTcpAck(session)
-            } catch (_: Exception) {
-                closeTcpSession(key, session, sendRst = true)
-                return
+                recordTcpOutboundDlp(repo, session, ip.srcIp, hostToCheck, payload.size.toLong(), epoch)
+                sendTcpAck(session, generation)
             }
         }
 
         if (tcp.isFin) {
-            val finAck = synchronized(session) {
-                if (session.closed) return
-                session.clientSeq = (session.clientSeq + 1) and 0xFFFFFFFFL
-                val pkt = PacketCodec.buildIpv4TcpPacket(
-                    srcIp = session.dstIpBytes,
-                    srcPort = session.key.dstPort,
-                    dstIp = session.srcIpBytes,
-                    dstPort = session.key.srcPort,
-                    seqNum = session.serverSeq,
-                    ackNum = session.clientSeq,
-                    flags = PacketCodec.TCP_FIN or PacketCodec.TCP_ACK,
-                    id = ipIdCounter.getAndIncrement()
-                )
-                session.serverSeq = (session.serverSeq + 1) and 0xFFFFFFFFL
-                pkt
+            // Flush any partial buffered initial payload before half-close
+            if (!session.dpiInspected) {
+                val partial = session.dpiBuffer.flushRemaining()
+                session.dpiInspected = true
+                if (partial.isNotEmpty()) {
+                    val blocked = inspectAndEnforceTcpPayload(session, ip, tcp, partial, epoch, generation)
+                    if (blocked) {
+                        closeTcpSession(key, session, sendRst = true, generation = generation)
+                        return
+                    }
+                    enqueueOutboundChunks(session, partial)
+                }
             }
-            writeToTun(finAck)
-            closeTcpSession(key, session, sendRst = false)
+
+            val finSeq = (tcp.seqNum + tcp.payloadLength.toLong()) and 0xFFFFFFFFL
+            var finResult = FinResult.IGNORED_OUT_OF_ORDER
+            var ackPkt: ByteArray? = null
+            session.stateLock.withLock {
+                if (session.closed) return
+                finResult = session.control.onClientFin(finSeq)
+                if (finResult != FinResult.IGNORED_OUT_OF_ORDER) {
+                    ackPkt = buildPureAckLocked(session)
+                    session.ackOrCloseCond.signalAll()
+                }
+            }
+
+            when (finResult) {
+                FinResult.IGNORED_OUT_OF_ORDER -> sendTcpAck(session, generation)
+                FinResult.ENTERED_CLOSE_WAIT_SEND_ACK -> {
+                    ackPkt?.let { writeToTun(it, generation) }
+                    // Queue graceful shutdownOutput sentinel AFTER queued outbound payloads drain
+                    if (!session.outboundQueue.offer(FIN_SENTINEL)) {
+                        runCatching { session.socket?.shutdownOutput() }
+                    }
+                }
+                FinResult.CLOSED_SEND_ACK -> {
+                    ackPkt?.let { writeToTun(it, generation) }
+                    closeTcpSession(key, session, sendRst = false, generation = generation)
+                }
+            }
         }
     }
 
-    private fun connectTcpUpstream(session: TcpSession) {
-        val sock = Socket()
+    private fun enqueueOutboundChunks(session: TcpSession, data: ByteArray): Boolean {
+        if (data.isEmpty()) return true
+        // Deliver full reassembled payload atomically to tcpWriteLoop
+        if (session.outboundQueue.offer(data)) return true
+        return false
+    }
+
+    private fun inspectAndEnforceTcpPayload(
+        session: TcpSession,
+        ip: PacketCodec.Ipv4Packet,
+        tcp: PacketCodec.TcpSegment,
+        payload: ByteArray,
+        epoch: Long,
+        generation: EngineGeneration
+    ): Boolean {
+        val repo = SentinelApplication.instance.repository
+        val inspectLen = minOf(payload.size, DpiInspector.MAX_TCP_DPI_BUFFER_BYTES)
+        val verdict = DpiInspector.inspect(
+            ipProto = PacketCodec.PROTO_TCP,
+            srcIp = ip.srcIp,
+            srcPort = tcp.srcPort,
+            dstIp = session.actualDstIp,
+            dstPort = tcp.dstPort,
+            payload = payload,
+            payloadOffset = 0,
+            payloadLength = inspectLen
+        )
+        if (verdict.hostOrSni.isNotBlank()) {
+            session.hostOrSni = verdict.hostOrSni
+        }
+        val hostToCheck = verdict.hostOrSni.ifBlank { session.hostOrSni }
+        val ruleMatch = firewallEngine.evaluateRules(repo.rules.value, session.actualDstIp, tcp.dstPort, hostToCheck)
+
+        recordTcpPacketAndAlerts(repo, session, ip, tcp, payload, verdict, hostToCheck, ruleMatch, epoch)
+        if (ruleMatch.blocked) {
+            return true
+        }
+        recordTcpOutboundDlp(repo, session, ip.srcIp, hostToCheck, payload.size.toLong(), epoch)
+        return false
+    }
+
+    private fun recordTcpPacketAndAlerts(
+        repo: com.lanwan.sentinel.data.SentinelRepository,
+        session: TcpSession,
+        ip: PacketCodec.Ipv4Packet,
+        tcp: PacketCodec.TcpSegment,
+        payload: ByteArray,
+        verdict: DpiInspector.DpiVerdict,
+        hostToCheck: String,
+        ruleMatch: FirewallDlpEngine.RuleMatch,
+        epoch: Long
+    ) {
+        val direction = if (PacketCodec.isPrivateOrLanIp(session.actualDstIp)) TrafficDirection.LAN_INTERNAL else TrafficDirection.OUTBOUND
+        val safeHex = if (verdict.containsSensitiveData) {
+            DpiInspector.REDACTED_HEX_PREVIEW
+        } else {
+            verdict.hexPreview.ifBlank { PacketCodec.formatHexDump(payload, 0, payload.size, 96) }
+        }
+
+        repo.recordPacket(
+            PacketRecord(
+                id = repo.nextPacketId(),
+                protocol = verdict.protocol,
+                direction = direction,
+                srcIp = ip.srcIp,
+                srcPort = tcp.srcPort,
+                dstIp = session.actualDstIp,
+                dstPort = tcp.dstPort,
+                sizeBytes = ip.totalLength,
+                ttl = ip.ttl,
+                tcpFlags = tcp.flagsText(),
+                hostOrSni = hostToCheck,
+                l7Summary = verdict.summary,
+                action = when {
+                    ruleMatch.blocked -> PacketAction.BLOCKED
+                    verdict.risk.weight >= RiskLevel.MEDIUM.weight -> PacketAction.FLAGGED
+                    else -> PacketAction.ALLOWED
+                },
+                risk = if (ruleMatch.blocked) RiskLevel.HIGH else verdict.risk,
+                threatReason = if (ruleMatch.blocked) ruleMatch.reason else verdict.threatReason,
+                sourceEngine = "VPN-DPI",
+                hexPreview = safeHex
+            ),
+            expectedEpoch = epoch
+        )
+
+        if (verdict.risk == RiskLevel.HIGH || verdict.risk == RiskLevel.CRITICAL) {
+            val alertSeverity = if (verdict.risk == RiskLevel.CRITICAL) AlertSeverity.CRITICAL else AlertSeverity.HIGH
+            val alertCategory = when {
+                verdict.protocol == PacketProtocol.DNS -> AlertCategory.DNS_TUNNEL
+                verdict.containsSensitiveData -> AlertCategory.EXFILTRATION_DLP
+                else -> AlertCategory.ATTACK_INTRUSION
+            }
+            repo.addAlert(
+                severity = alertSeverity,
+                category = alertCategory,
+                title = "Cảnh báo DPI gói tin TCP/L7",
+                detail = "${verdict.threatReason} (${hostToCheck.ifBlank { session.actualDstIp }}:${tcp.dstPort})",
+                sourceIp = ip.srcIp,
+                targetIp = session.actualDstIp,
+                expectedEpoch = epoch
+            )
+        }
+
+        if (ruleMatch.blocked) {
+            ruleMatch.matchedRule?.let { repo.incrementRuleHit(it.id) }
+            repo.addAlert(
+                severity = AlertSeverity.WARNING,
+                category = AlertCategory.FIREWALL_BLOCK,
+                title = "Chặn tên miền / SNI qua DPI Firewall",
+                detail = "${ruleMatch.reason} (SNI/Host: ${hostToCheck.ifBlank { session.actualDstIp }})",
+                sourceIp = ip.srcIp,
+                targetIp = session.actualDstIp,
+                expectedEpoch = epoch
+            )
+        }
+    }
+
+    private fun recordTcpOutboundDlp(
+        repo: com.lanwan.sentinel.data.SentinelRepository,
+        session: TcpSession,
+        srcIp: String,
+        hostToCheck: String,
+        bytesOut: Long,
+        epoch: Long
+    ) {
+        if (session.profileEpoch != activeProfileEpoch) return
+        firewallEngine.recordFlowTraffic(
+            dstIp = session.actualDstIp,
+            hostOrSni = hostToCheck,
+            bytesOut = bytesOut,
+            bytesIn = 0L,
+            thresholdMb = repo.dlpThresholdMb.value
+        )?.let { dlp ->
+            repo.addAlert(
+                severity = AlertSeverity.CRITICAL,
+                category = AlertCategory.EXFILTRATION_DLP,
+                title = "Cảnh báo tuồn dữ liệu ra WAN (DLP)",
+                detail = dlp.reason,
+                sourceIp = srcIp,
+                targetIp = dlp.ip,
+                expectedEpoch = epoch
+            )
+        }
+    }
+
+    private fun connectTcpUpstream(session: TcpSession, generation: EngineGeneration) {
+        var channel: SocketChannel? = null
         try {
+            // Allocate native OS FD via SocketChannel.open() BEFORE VpnService.protect()!
+            channel = SocketChannel.open()
+            val sock = channel.socket()
             if (!protect(sock)) {
                 throw java.io.IOException("VpnService.protect() thất bại cho TCP socket")
             }
             sock.tcpNoDelay = true
             sock.soTimeout = 30_000
-            sock.connect(InetSocketAddress(session.key.dstIp, session.key.dstPort), 7_000)
+            sock.connect(InetSocketAddress(session.actualDstIp, session.key.dstPort), 7_000)
 
-            val synAck = synchronized(session) {
-                if (session.closed || !running.get()) {
-                    runCatching { sock.close() }
+            var synAck: ByteArray? = null
+            val attached = session.stateLock.withLock {
+                if (session.closed || !generation.active.get()) {
+                    false
+                } else {
+                    session.channel = channel
+                    session.socket = sock
+                    true
+                }
+            }
+            if (!attached) {
+                runCatching { channel.close() }
+                return
+            }
+
+            // Start dedicated async outbound writer task BEFORE sending SYN-ACK to client
+            if (!submitIoTask(generation) { tcpWriteLoop(session, sock, generation) }) {
+                throw java.io.IOException("Không đủ worker thread cho TCP outbound writer")
+            }
+
+            session.stateLock.withLock {
+                if (session.closed || !generation.active.get()) {
                     return
                 }
-                session.socket = sock
                 val pkt = PacketCodec.buildIpv4TcpPacket(
                     srcIp = session.dstIpBytes,
                     srcPort = session.key.dstPort,
                     dstIp = session.srcIpBytes,
                     dstPort = session.key.srcPort,
-                    seqNum = session.serverSeq,
-                    ackNum = session.clientSeq,
+                    seqNum = session.control.serverSeq,
+                    ackNum = session.control.clientSeq,
                     flags = PacketCodec.TCP_SYN or PacketCodec.TCP_ACK,
+                    windowSize = advertisedWindowForQueue(session.outboundQueue.size),
                     mssOption = TCP_MSS,
                     id = ipIdCounter.getAndIncrement()
                 )
-                session.serverSeq = (session.serverSeq + 1) and 0xFFFFFFFFL
-                pkt
+                session.control.onSynAckSent(pkt, System.currentTimeMillis())
+                synAck = pkt
             }
-            writeToTun(synAck)
+            synAck?.let { writeToTun(it, generation) }
 
-            // Relay upstream -> TUN client
+            // Relay upstream -> TUN client with receive-window throttling & retransmission
             val input = sock.getInputStream()
             val buf = ByteArray(TCP_MSS)
-            while (running.get() && !session.closed) {
+            while (generation.active.get() && !session.closed) {
+                // Throttle upstream read when unacked in-flight bytes exceed client receive window
+                if (!waitForClientWindowOrRetransmit(session, generation)) {
+                    closeTcpSession(session.key, session, sendRst = true, generation = generation)
+                    return
+                }
+                if (session.closed || !generation.active.get()) break
+
                 val read = try {
                     input.read(buf)
-                } catch (_: java.net.SocketTimeoutException) {
-                    if (System.currentTimeMillis() - session.lastActiveMs > 90_000L) break
+                } catch (_: SocketTimeoutException) {
+                    if (System.currentTimeMillis() - session.lastActiveMs > TCP_IDLE_TIMEOUT_MS) break
                     continue
                 } catch (_: Exception) {
                     break
@@ -839,7 +1399,7 @@ class NetSentinelVpnService : VpnService() {
                 if (read <= 0) break
                 session.lastActiveMs = System.currentTimeMillis()
 
-                val dataPkt = synchronized(session) {
+                val dataPkt = session.stateLock.withLock {
                     if (session.closed) {
                         null
                     } else {
@@ -848,50 +1408,81 @@ class NetSentinelVpnService : VpnService() {
                             srcPort = session.key.dstPort,
                             dstIp = session.srcIpBytes,
                             dstPort = session.key.srcPort,
-                            seqNum = session.serverSeq,
-                            ackNum = session.clientSeq,
+                            seqNum = session.control.serverSeq,
+                            ackNum = session.control.clientSeq,
                             flags = PacketCodec.TCP_PSH or PacketCodec.TCP_ACK,
+                            windowSize = advertisedWindowForQueue(session.outboundQueue.size),
                             payload = buf,
                             payloadOffset = 0,
                             payloadLen = read,
                             id = ipIdCounter.getAndIncrement()
                         )
-                        session.serverSeq = (session.serverSeq + read) and 0xFFFFFFFFL
+                        session.control.recordServerDataSent(read, pkt, System.currentTimeMillis())
                         pkt
                     }
                 } ?: break
+
                 secBytesIn.addAndGet(dataPkt.size.toLong())
                 secPackets.incrementAndGet()
-                firewallEngine.recordFlowTraffic(
-                    dstIp = session.key.dstIp,
-                    hostOrSni = session.hostOrSni,
-                    bytesOut = 0L,
-                    bytesIn = read.toLong(),
-                    thresholdMb = SentinelApplication.instance.repository.dlpThresholdMb.value
-                )
-                writeToTun(dataPkt)
+                if (session.profileEpoch == activeProfileEpoch) {
+                    firewallEngine.recordFlowTraffic(
+                        dstIp = session.actualDstIp,
+                        hostOrSni = session.hostOrSni,
+                        bytesOut = 0L,
+                        bytesIn = read.toLong(),
+                        thresholdMb = SentinelApplication.instance.repository.dlpThresholdMb.value
+                    )
+                }
+                writeToTun(dataPkt, generation)
             }
 
-            val finPkt = synchronized(session) {
-                if (!session.closed && running.get()) {
+            // Upstream EOF -> send FIN+ACK and transition to FIN_WAIT_1 / LAST_ACK cleanly
+            val finPkt = session.stateLock.withLock {
+                if (!session.closed && generation.active.get()) {
                     val pkt = PacketCodec.buildIpv4TcpPacket(
                         srcIp = session.dstIpBytes,
                         srcPort = session.key.dstPort,
                         dstIp = session.srcIpBytes,
                         dstPort = session.key.srcPort,
-                        seqNum = session.serverSeq,
-                        ackNum = session.clientSeq,
+                        seqNum = session.control.serverSeq,
+                        ackNum = session.control.clientSeq,
                         flags = PacketCodec.TCP_FIN or PacketCodec.TCP_ACK,
+                        windowSize = advertisedWindowForQueue(session.outboundQueue.size),
                         id = ipIdCounter.getAndIncrement()
                     )
-                    session.serverSeq = (session.serverSeq + 1) and 0xFFFFFFFFL
+                    session.control.onUpstreamEof(pkt, System.currentTimeMillis())
                     pkt
                 } else null
             }
-            if (finPkt != null) writeToTun(finPkt)
+            if (finPkt != null) {
+                writeToTun(finPkt, generation)
+                // Brief grace wait so client ACK/FIN can arrive cleanly (with FIN retransmit if needed)
+                val graceDeadline = System.currentTimeMillis() + TCP_FIN_GRACE_MS
+                while (generation.active.get() && !session.closed && System.currentTimeMillis() < graceDeadline) {
+                    var retransmitPkt: ByteArray? = null
+                    var done = false
+                    session.stateLock.withLock {
+                        if (session.closed || session.control.state == TcpState.CLOSED) {
+                            done = true
+                        } else {
+                            when (val dec = session.control.checkRetransmission(System.currentTimeMillis())) {
+                                is RetransmitDecision.Retransmit -> retransmitPkt = dec.packet
+                                is RetransmitDecision.ResetSession -> done = true
+                                RetransmitDecision.None -> {
+                                    runCatching { session.ackOrCloseCond.await(100L, TimeUnit.MILLISECONDS) }
+                                }
+                            }
+                        }
+                    }
+                    retransmitPkt?.let { writeToTun(it, generation) }
+                    if (done) break
+                }
+            }
         } catch (_: Exception) {
-            val rstCoords = synchronized(session) {
-                if (!session.closed && running.get()) session.serverSeq to session.clientSeq else null
+            val rstCoords = session.stateLock.withLock {
+                if (!session.closed && generation.active.get()) {
+                    session.control.serverSeq to session.control.clientSeq
+                } else null
             }
             if (rstCoords != null) {
                 sendTcpRst(
@@ -900,30 +1491,102 @@ class NetSentinelVpnService : VpnService() {
                     session.srcIpBytes,
                     session.key.srcPort,
                     rstCoords.first,
-                    rstCoords.second
+                    rstCoords.second,
+                    generation
                 )
             }
         } finally {
-            runCatching { sock.close() }
-            closeTcpSession(session.key, session, sendRst = false)
+            runCatching { channel?.close() }
+            closeTcpSession(session.key, session, sendRst = false, generation = generation)
         }
     }
 
-    private fun sendTcpAck(session: TcpSession) {
-        val ackPkt = synchronized(session) {
-            if (session.closed) return
-            PacketCodec.buildIpv4TcpPacket(
-                srcIp = session.dstIpBytes,
-                srcPort = session.key.dstPort,
-                dstIp = session.srcIpBytes,
-                dstPort = session.key.srcPort,
-                seqNum = session.serverSeq,
-                ackNum = session.clientSeq,
-                flags = PacketCodec.TCP_ACK,
-                id = ipIdCounter.getAndIncrement()
-            )
+    private fun waitForClientWindowOrRetransmit(session: TcpSession, generation: EngineGeneration): Boolean {
+        val waitStart = System.currentTimeMillis()
+        while (generation.active.get() && !session.closed) {
+            var retransmitPkt: ByteArray? = null
+            var resetNeeded = false
+            var canProceed = false
+            session.stateLock.withLock {
+                if (session.closed) {
+                    canProceed = true
+                } else if (!session.control.shouldThrottleUpstreamRead(TCP_MSS)) {
+                    canProceed = true
+                } else {
+                    val now = System.currentTimeMillis()
+                    when (val dec = session.control.checkRetransmission(now)) {
+                        is RetransmitDecision.Retransmit -> retransmitPkt = dec.packet
+                        is RetransmitDecision.ResetSession -> resetNeeded = true
+                        RetransmitDecision.None -> {
+                            if (now - waitStart > TCP_WINDOW_STALL_TIMEOUT_MS) {
+                                resetNeeded = true
+                            } else {
+                                runCatching { session.ackOrCloseCond.await(50L, TimeUnit.MILLISECONDS) }
+                            }
+                        }
+                    }
+                }
+            }
+            if (retransmitPkt != null) {
+                writeToTun(retransmitPkt!!, generation)
+            }
+            if (resetNeeded) return false
+            if (canProceed) return true
         }
-        writeToTun(ackPkt)
+        return false
+    }
+
+    private fun tcpWriteLoop(session: TcpSession, sock: Socket, generation: EngineGeneration) {
+        try {
+            val out = sock.getOutputStream()
+            while (generation.active.get() && !session.closed) {
+                val chunk = try {
+                    session.outboundQueue.poll(500L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
+
+                if (chunk === CLOSE_SENTINEL) break
+                if (chunk === FIN_SENTINEL || chunk.isEmpty()) {
+                    runCatching { sock.shutdownOutput() }
+                    break
+                }
+
+                out.write(chunk)
+                session.lastActiveMs = System.currentTimeMillis()
+
+                // Reopen advertised receive window once outbound queue drains below backpressure watermark
+                if (session.zeroWindowAdvertised && (OUTBOUND_QUEUE_CAPACITY - session.outboundQueue.size) >= 8) {
+                    session.zeroWindowAdvertised = false
+                    sendTcpAck(session, generation)
+                }
+            }
+        } catch (_: Exception) {
+            closeTcpSession(session.key, session, sendRst = true, generation = generation)
+        }
+    }
+
+    private fun buildPureAckLocked(session: TcpSession, overrideWindow: Int? = null): ByteArray {
+        val win = overrideWindow ?: advertisedWindowForQueue(session.outboundQueue.size)
+        return PacketCodec.buildIpv4TcpPacket(
+            srcIp = session.dstIpBytes,
+            srcPort = session.key.dstPort,
+            dstIp = session.srcIpBytes,
+            dstPort = session.key.srcPort,
+            seqNum = session.control.serverSeq,
+            ackNum = session.control.clientSeq,
+            flags = PacketCodec.TCP_ACK,
+            windowSize = win,
+            id = ipIdCounter.getAndIncrement()
+        )
+    }
+
+    private fun sendTcpAck(session: TcpSession, generation: EngineGeneration, overrideWindow: Int? = null) {
+        val ackPkt = session.stateLock.withLock {
+            if (session.closed) return
+            buildPureAckLocked(session, overrideWindow)
+        }
+        writeToTun(ackPkt, generation)
     }
 
     private fun sendTcpRst(
@@ -932,7 +1595,8 @@ class NetSentinelVpnService : VpnService() {
         dstIp: ByteArray,
         dstPort: Int,
         seq: Long,
-        ack: Long
+        ack: Long,
+        generation: EngineGeneration?
     ) {
         val rstPkt = PacketCodec.buildIpv4TcpPacket(
             srcIp = srcIp,
@@ -944,22 +1608,40 @@ class NetSentinelVpnService : VpnService() {
             flags = PacketCodec.TCP_RST or PacketCodec.TCP_ACK,
             id = ipIdCounter.getAndIncrement()
         )
-        writeToTun(rstPkt)
+        writeToTun(rstPkt, generation)
     }
 
-    private fun closeTcpSession(key: FlowKey, expectedSession: TcpSession? = null, sendRst: Boolean) {
+    private fun closeTcpSession(
+        key: FlowKey,
+        expectedSession: TcpSession? = null,
+        sendRst: Boolean,
+        generation: EngineGeneration?
+    ) {
         val session = if (expectedSession != null) {
             if (tcpSessions.remove(key, expectedSession)) expectedSession else return
         } else {
             tcpSessions.remove(key) ?: return
         }
-        val (rstSeq, rstAck, sockToClose) = synchronized(session) {
+        var rstSeq = -1L
+        var rstAck = 0L
+        var chToClose: SocketChannel? = null
+        var sockToClose: Socket? = null
+        session.stateLock.withLock {
             val alreadyClosed = session.closed
             session.closed = true
-            val s = session.socket
+            session.control.state = TcpState.CLOSED
+            chToClose = session.channel
+            sockToClose = session.socket
+            session.channel = null
             session.socket = null
-            Triple(if (sendRst && !alreadyClosed) session.serverSeq else -1L, session.clientSeq, s)
+            if (sendRst && !alreadyClosed) {
+                rstSeq = session.control.serverSeq
+                rstAck = session.control.clientSeq
+            }
+            session.ackOrCloseCond.signalAll()
         }
+        session.outboundQueue.clear()
+        session.outboundQueue.offer(CLOSE_SENTINEL)
         if (rstSeq >= 0L) {
             sendTcpRst(
                 session.dstIpBytes,
@@ -967,9 +1649,11 @@ class NetSentinelVpnService : VpnService() {
                 session.srcIpBytes,
                 session.key.srcPort,
                 rstSeq,
-                rstAck
+                rstAck,
+                generation
             )
         }
+        runCatching { chToClose?.close() }
         runCatching { sockToClose?.close() }
     }
 
@@ -1002,9 +1686,11 @@ class NetSentinelVpnService : VpnService() {
         )
     }
 
-    private fun writeToTun(packet: ByteArray) {
+    private fun writeToTun(packet: ByteArray, generation: EngineGeneration?) {
+        if (generation != null && !generation.active.get()) return
         runCatching { pcapWriter?.writePacket(packet, packet.size) }
         synchronized(tunWriteLock) {
+            if (generation != null && (!generation.active.get() || currentGeneration !== generation)) return
             try {
                 tunOut?.write(packet)
             } catch (_: Exception) {
@@ -1012,50 +1698,77 @@ class NetSentinelVpnService : VpnService() {
         }
     }
 
-    private fun statsAndHousekeepingLoop() {
+    private fun statsAndHousekeepingLoop(generation: EngineGeneration) {
         val repo = SentinelApplication.instance.repository
         var ticks = 0
-        while (running.get()) {
+        while (generation.active.get()) {
             try {
                 Thread.sleep(1000L)
             } catch (_: InterruptedException) {
                 break
             }
+            if (!generation.active.get()) break
             val epoch = syncEpochWithRepository(repo)
             val rx = secBytesIn.getAndSet(0)
             val tx = secBytesOut.getAndSet(0)
             val pps = secPackets.getAndSet(0)
             repo.appendTrafficSample(TrafficSample(System.currentTimeMillis(), rx, tx, pps), expectedEpoch = epoch)
             repo.updateDlpStats(firewallEngine.snapshotDlpStats(), expectedEpoch = epoch)
-            if (++ticks % 5 == 0 && epoch == repo.currentProfileEpoch()) {
-                repo.recomputeCorrelation()
+
+            ticks++
+            if (ticks % 5 == 0) {
+                pcapWriter?.flushSafe()
+                if (epoch == repo.currentProfileEpoch()) {
+                    repo.recomputeCorrelation()
+                }
             }
 
             val now = System.currentTimeMillis()
             for ((k, s) in udpSessions.entries) {
-                if (now - s.lastActiveMs > 30_000L) {
+                if (now - s.lastActiveMs > UDP_IDLE_TIMEOUT_MS) {
                     if (udpSessions.remove(k, s)) {
                         runCatching { s.socket.close() }
                     }
                 }
             }
             for ((k, s) in tcpSessions.entries) {
-                if (now - s.lastActiveMs > 120_000L) {
-                    closeTcpSession(k, s, sendRst = false)
+                if (now - s.lastActiveMs > TCP_IDLE_TIMEOUT_MS) {
+                    closeTcpSession(k, s, sendRst = false, generation = generation)
+                    continue
+                }
+                var retransmitPkt: ByteArray? = null
+                var resetNeeded = false
+                s.stateLock.withLock {
+                    if (!s.closed && s.control.unackedCount() > 0) {
+                        when (val dec = s.control.checkRetransmission(now)) {
+                            is RetransmitDecision.Retransmit -> retransmitPkt = dec.packet
+                            is RetransmitDecision.ResetSession -> resetNeeded = true
+                            RetransmitDecision.None -> Unit
+                        }
+                    }
+                }
+                if (retransmitPkt != null) {
+                    writeToTun(retransmitPkt!!, generation)
+                } else if (resetNeeded) {
+                    closeTcpSession(k, s, sendRst = true, generation = generation)
                 }
             }
         }
     }
 
-    private fun stopVpnEngine() {
+    private fun stopVpnEngineInternal(removeForeground: Boolean = true) {
+        synchronized(lifecycleLock) {
         running.set(false)
-        val repo = SentinelApplication.instance.repository
-        repo.setVpnRunning(false)
+        val prevGen = currentGeneration
+        prevGen?.active?.set(false)
+
+        val repo = runCatching { SentinelApplication.instance.repository }.getOrNull()
+        repo?.setVpnRunning(false)
         synchronized(this) {
             val activeWriter = pcapWriter
             pcapWriter = null
             runCatching { activeWriter?.close() }
-            repo.setPcapRecording(false)
+            repo?.setPcapRecording(false)
         }
         val udpSnapshot = udpSessions.entries.toList()
         for ((k, s) in udpSnapshot) {
@@ -1063,21 +1776,32 @@ class NetSentinelVpnService : VpnService() {
                 runCatching { s.socket.close() }
             }
         }
-        tcpSessions.entries.toList().forEach { (k, s) -> closeTcpSession(k, s, sendRst = false) }
-        runCatching { tunOut?.close() }
-        runCatching { tunInterface?.close() }
-        tunOut = null
-        tunInterface = null
-        ioPool?.shutdownNow()
-        ioPool = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        tcpSessions.entries.toList().forEach { (k, s) -> closeTcpSession(k, s, sendRst = false, generation = prevGen) }
+
+        synchronized(tunWriteLock) {
+            if (currentGeneration === prevGen) {
+                currentGeneration = null
+            }
+            runCatching { tunOut?.close() }
+            runCatching { tunInterface?.close() }
+            tunOut = null
+            tunInterface = null
+        }
+
+        prevGen?.pool?.shutdownNow()
+        if (removeForeground) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        }
+        }
     }
 
     private fun buildNotification(mode: VpnInspectionMode): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, SentinelApplication.CHANNEL_SHIELD)
@@ -1090,12 +1814,17 @@ class NetSentinelVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        stopVpnEngine()
+        runOnLifecycle {
+            stopVpnEngineInternal()
+            stopSelf()
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopVpnEngine()
+        destroyed = true
+        lifecycleExecutor.shutdownNow()
+        stopVpnEngineInternal()
         super.onDestroy()
     }
 
@@ -1110,7 +1839,86 @@ class NetSentinelVpnService : VpnService() {
         private const val VPN_LOCAL_IP = "10.215.0.1"
         private const val VIRTUAL_DNS_IP = "10.215.0.2"
         private const val UPSTREAM_DNS_IP = "1.1.1.1"
-        private const val TCP_MSS = 1360
-        private const val MAX_SESSIONS = 256
+        private const val TUN_MTU = 1500
+        const val TCP_MSS = 1360
+        const val OUTBOUND_QUEUE_CAPACITY = 32
+        private const val MAX_TOTAL_SESSIONS = 64
+        private const val IO_POOL_MAX_THREADS = 160
+        private const val MAX_UNACKED_SEGMENTS = 64
+        private const val TCP_RETRANSMIT_RTO_MS = 500L
+        private const val TCP_MAX_RETRANSMITS = 5
+        private const val TCP_WINDOW_STALL_TIMEOUT_MS = 15_000L
+        private const val TCP_FIN_GRACE_MS = 4_000L
+        private const val UDP_IDLE_TIMEOUT_MS = 60_000L
+        private const val TCP_IDLE_TIMEOUT_MS = 120_000L
+
+        private val FIN_SENTINEL = ByteArray(0)
+        private val CLOSE_SENTINEL = ByteArray(0)
+
+        internal fun isSeqAfter(a: Long, b: Long): Boolean {
+            val diff = (a - b) and 0xFFFFFFFFL
+            return diff in 1L..0x7FFFFFFFL
+        }
+
+        internal fun isSeqAtOrAfter(a: Long, b: Long): Boolean =
+            (a and 0xFFFFFFFFL) == (b and 0xFFFFFFFFL) || isSeqAfter(a, b)
+
+        /**
+         * RFC 793 §3.4 RST generation for non-SYN, non-RST segments matching no active session.
+         */
+        fun buildUnknownSessionRstPacket(
+            srcIpBytes: ByteArray,
+            srcPort: Int,
+            dstIpBytes: ByteArray,
+            dstPort: Int,
+            incomingTcp: PacketCodec.TcpSegment,
+            ipId: Int = 1
+        ): ByteArray {
+            val (seq, ack, flags) = if (incomingTcp.isAck) {
+                Triple(incomingTcp.ackNum and 0xFFFFFFFFL, 0L, PacketCodec.TCP_RST)
+            } else {
+                val segLen = incomingTcp.payloadLength.toLong() + if (incomingTcp.isFin) 1L else 0L
+                Triple(0L, (incomingTcp.seqNum + segLen) and 0xFFFFFFFFL, PacketCodec.TCP_RST or PacketCodec.TCP_ACK)
+            }
+            return PacketCodec.buildIpv4TcpPacket(
+                srcIp = srcIpBytes,
+                srcPort = srcPort,
+                dstIp = dstIpBytes,
+                dstPort = dstPort,
+                seqNum = seq,
+                ackNum = ack,
+                flags = flags,
+                windowSize = 0,
+                id = ipId
+            )
+        }
+
+        fun advertisedWindowForQueue(queuedCount: Int, capacity: Int = OUTBOUND_QUEUE_CAPACITY): Int {
+            val freeSlots = (capacity - queuedCount).coerceAtLeast(0)
+            return if (freeSlots <= 4) 0 else minOf(65535, freeSlots * TCP_MSS)
+        }
+
+        fun selectUpstreamDnsIp(dnsServers: List<String>): String =
+            dnsServers.firstOrNull { raw ->
+                val ip = raw.trim()
+                PacketCodec.parseIpv4Bytes(ip) != null &&
+                    ip != VIRTUAL_DNS_IP &&
+                    ip != VPN_LOCAL_IP &&
+                    ip != "0.0.0.0" &&
+                    !ip.startsWith("127.")
+            }?.trim() ?: UPSTREAM_DNS_IP
+
+        fun resolveTargetIp(dstIp: String, dstPort: Int, upstreamDnsIp: String): String =
+            if (dstIp == VIRTUAL_DNS_IP && dstPort == 53) upstreamDnsIp else dstIp
+
+        fun isMulticastOrBroadcastIpv4(ipBytes: ByteArray): Boolean {
+            if (ipBytes.size < 4) return false
+            val b0 = ipBytes[0].toInt() and 0xFF
+            if (b0 in 224..239) return true // 224.0.0.0/4 multicast
+            return b0 == 255 &&
+                (ipBytes[1].toInt() and 0xFF) == 255 &&
+                (ipBytes[2].toInt() and 0xFF) == 255 &&
+                (ipBytes[3].toInt() and 0xFF) == 255
+        }
     }
 }

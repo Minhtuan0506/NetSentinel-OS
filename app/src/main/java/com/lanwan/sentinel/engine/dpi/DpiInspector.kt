@@ -38,12 +38,17 @@ object DpiInspector {
         val suspectedTunneling: Boolean
     )
 
+    const val REDACTED_HEX_PREVIEW = "[REDACTED - chứa thông tin nhạy cảm]"
+    const val MAX_TCP_DPI_BUFFER_BYTES = 8192
+
     data class DpiVerdict(
         val protocol: PacketProtocol,
         val hostOrSni: String = "",
         val summary: String = "",
         val risk: RiskLevel = RiskLevel.SAFE,
-        val threatReason: String = ""
+        val threatReason: String = "",
+        val containsSensitiveData: Boolean = false,
+        val hexPreview: String = ""
     )
 
     private val highRiskPorts = mapOf(
@@ -76,7 +81,7 @@ object DpiInspector {
         payloadOffset: Int = 0,
         payloadLength: Int = payload.size
     ): DpiVerdict {
-        val slice = if (payloadLength > 0 && payloadOffset + payloadLength <= payload.size) {
+        val slice = if (payloadOffset >= 0 && payloadLength > 0 && payloadOffset <= payload.size - payloadLength) {
             if (payloadOffset == 0 && payloadLength == payload.size) payload
             else payload.copyOfRange(payloadOffset, payloadOffset + payloadLength)
         } else {
@@ -104,7 +109,8 @@ object DpiInspector {
                     hostOrSni = dns.qName,
                     summary = summary,
                     risk = risk,
-                    threatReason = reason
+                    threatReason = reason,
+                    hexPreview = PacketCodec.formatHexDump(slice, 0, slice.size, 96)
                 )
             }
         }
@@ -120,7 +126,8 @@ object DpiInspector {
                     summary = "TLS ${tls.tlsVersion} ClientHello SNI=${tls.sni}" +
                         if (tls.alpn.isNotBlank()) " [${tls.alpn}]" else "",
                     risk = portRisk.first,
-                    threatReason = portRisk.second
+                    threatReason = portRisk.second,
+                    hexPreview = PacketCodec.formatHexDump(slice, 0, slice.size, 96)
                 )
             }
         }
@@ -130,18 +137,22 @@ object DpiInspector {
             val http = extractHttpInfo(slice)
             if (http != null) {
                 val dlpHit = if (!http.hasCleartextAuth) detectCleartextSensitivePattern(slice) else null
-                val risk = if (http.hasCleartextAuth || dlpHit != null) RiskLevel.HIGH else RiskLevel.LOW
+                val sensitive = http.hasCleartextAuth || dlpHit != null
+                val risk = if (sensitive) RiskLevel.HIGH else RiskLevel.LOW
                 val reason = when {
                     http.hasCleartextAuth -> "Phát hiện thông tin xác thực/mật khẩu truyền qua HTTP không mã hóa!"
                     dlpHit != null -> dlpHit
                     else -> ""
                 }
+                val safeUri = if (sensitive) redactSensitiveQueryParams(http.uri) else http.uri
                 return DpiVerdict(
                     protocol = PacketProtocol.HTTP,
                     hostOrSni = http.host,
-                    summary = "HTTP ${http.method} ${http.host}${http.uri}",
+                    summary = "HTTP ${http.method} ${http.host}$safeUri",
                     risk = risk,
-                    threatReason = reason
+                    threatReason = reason,
+                    containsSensitiveData = sensitive,
+                    hexPreview = if (sensitive) REDACTED_HEX_PREVIEW else PacketCodec.formatHexDump(slice, 0, slice.size, 96)
                 )
             }
         }
@@ -158,10 +169,12 @@ object DpiInspector {
         var finalRisk = portRisk
         var finalReason = portReason
         var summary = "${proto.name} $srcIp:$srcPort -> $dstIp:$dstPort (${slice.size}B)"
+        var sensitive = false
 
         if (slice.isNotEmpty()) {
             val cleartextHit = detectCleartextSensitivePattern(slice)
             if (cleartextHit != null) {
+                sensitive = true
                 finalRisk = RiskLevel.HIGH
                 finalReason = cleartextHit
                 summary = "DLP Alert: $cleartextHit"
@@ -173,7 +186,9 @@ object DpiInspector {
             hostOrSni = "",
             summary = summary,
             risk = finalRisk,
-            threatReason = finalReason
+            threatReason = finalReason,
+            containsSensitiveData = sensitive,
+            hexPreview = if (sensitive) REDACTED_HEX_PREVIEW else PacketCodec.formatHexDump(slice, 0, slice.size, 96)
         )
     }
 
@@ -185,6 +200,66 @@ object DpiInspector {
         return RiskLevel.SAFE to ""
     }
 
+    /**
+     * Determines whether buffered initial outbound TCP bytes are complete enough for L7 DPI inspection
+     * (handles TLS 1.3 post-quantum ClientHellos and split HTTP headers spanning multiple TCP segments).
+     */
+    fun isTcpInitialPayloadComplete(buf: ByteArray, length: Int = buf.size): Boolean {
+        val len = minOf(length, buf.size)
+        if (len <= 0) return false
+        if (len >= MAX_TCP_DPI_BUFFER_BYTES) return true
+
+        // TLS Handshake record (0x16 0x03 ...): wait until full record (5 + recordLen) arrives
+        if (buf[0] == 0x16.toByte()) {
+            if (len < 5) return false
+            if (buf[1] != 0x03.toByte()) return true
+            val recordLen = PacketCodec.readU16(buf, 3)
+            val needed = 5 + recordLen
+            return len >= minOf(needed, MAX_TCP_DPI_BUFFER_BYTES)
+        }
+
+        // HTTP request prefix: wait until end of headers ("\r\n\r\n" or "\n\n")
+        val prefixLen = minOf(len, 8)
+        val prefix = String(buf, 0, prefixLen, Charsets.ISO_8859_1)
+        val looksLikeHttp = HTTP_METHODS.any { m ->
+            if (prefix.length <= m.length) m.startsWith(prefix)
+            else prefix.startsWith("$m ")
+        }
+        if (looksLikeHttp) {
+            for (i in 0 until len - 1) {
+                if (buf[i] == '\n'.code.toByte() && buf[i + 1] == '\n'.code.toByte()) return true
+                if (i + 3 < len &&
+                    buf[i] == '\r'.code.toByte() &&
+                    buf[i + 1] == '\n'.code.toByte() &&
+                    buf[i + 2] == '\r'.code.toByte() &&
+                    buf[i + 3] == '\n'.code.toByte()
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+        return true
+    }
+
+    fun stripHostPort(rawHost: String): String {
+        val trimmed = rawHost.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("[")) {
+            val closeIdx = trimmed.indexOf(']')
+            return if (closeIdx > 0) trimmed.substring(0, closeIdx + 1) else trimmed
+        }
+        val firstColon = trimmed.indexOf(':')
+        val lastColon = trimmed.lastIndexOf(':')
+        if (firstColon > 0 && firstColon == lastColon) {
+            val portPart = trimmed.substring(firstColon + 1)
+            if (portPart.isEmpty() || portPart.all { it in '0'..'9' }) {
+                return trimmed.substring(0, firstColon).trim()
+            }
+        }
+        return trimmed
+    }
+
     fun extractTlsSni(data: ByteArray): TlsInspection? {
         if (data.size < 43) return null
         // TLS Record Header: 0x16 (Handshake), Major 0x03, Minor 0x00..0x04
@@ -193,8 +268,15 @@ object DpiInspector {
         val recordEnd = minOf(data.size, 5 + recordLen)
         if (recordEnd < 43) return null
 
-        // Handshake Type 0x01 = ClientHello
+        // Handshake Type 0x01 = ClientHello; 24-bit Handshake length at bytes 6..8
         if (data[5] != 0x01.toByte()) return null
+        val handshakeLen = ((data[6].toInt() and 0xFF) shl 16) or
+            ((data[7].toInt() and 0xFF) shl 8) or
+            (data[8].toInt() and 0xFF)
+        if (handshakeLen < 34) return null
+        val handshakeEnd = minOf(recordEnd, 9 + handshakeLen)
+        if (handshakeEnd < 43) return null
+
         val clientMajor = data[9].toInt() and 0xFF
         val clientMinor = data[10].toInt() and 0xFF
         val tlsVer = when {
@@ -205,28 +287,28 @@ object DpiInspector {
         }
 
         var pos = 5 + 4 + 2 + 32 // Handshake hdr(4) + version(2) + random(32)
-        if (pos >= recordEnd) return null
+        if (pos >= handshakeEnd) return null
 
         // Session ID
         val sessionIdLen = data[pos].toInt() and 0xFF
         pos += 1 + sessionIdLen
-        if (pos + 2 > recordEnd) return null
+        if (pos + 2 > handshakeEnd) return null
 
         // Cipher Suites
         val cipherLen = PacketCodec.readU16(data, pos)
         val cipherCount = cipherLen / 2
         pos += 2 + cipherLen
-        if (pos + 1 > recordEnd) return null
+        if (pos + 1 > handshakeEnd) return null
 
         // Compression Methods
         val compLen = data[pos].toInt() and 0xFF
         pos += 1 + compLen
-        if (pos + 2 > recordEnd) return null
+        if (pos + 2 > handshakeEnd) return null
 
-        // Extensions
+        // Extensions bounded strictly to minOf(recordEnd, 9 + handshakeLen)
         val extTotalLen = PacketCodec.readU16(data, pos)
         pos += 2
-        val extEnd = minOf(recordEnd, pos + extTotalLen)
+        val extEnd = minOf(handshakeEnd, pos + extTotalLen)
 
         var sni = ""
         var alpn = ""
@@ -274,7 +356,7 @@ object DpiInspector {
     }
 
     fun extractHttpInfo(data: ByteArray): HttpInspection? {
-        val sampleLen = minOf(data.size, 1024)
+        val sampleLen = minOf(data.size, MAX_TCP_DPI_BUFFER_BYTES)
         val text = String(data, 0, sampleLen, Charsets.ISO_8859_1)
         val firstLineEnd = text.indexOf("\r\n").takeIf { it > 0 } ?: text.indexOf('\n')
         if (firstLineEnd <= 0) return null
@@ -282,7 +364,7 @@ object DpiInspector {
         val parts = firstLine.split(' ')
         if (parts.size < 3) return null
         val method = parts[0]
-        if (method !in setOf("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT")) {
+        if (method !in HTTP_METHODS) {
             return null
         }
         if (!parts[2].startsWith("HTTP/")) return null
@@ -298,15 +380,15 @@ object DpiInspector {
             if (line.isBlank()) break
             val colon = line.indexOf(':')
             if (colon <= 0) continue
-            val key = line.substring(0, colon).trim().lowercase()
+            val key = line.substring(0, colon).trim().lowercase(Locale.ROOT)
             val value = line.substring(colon + 1).trim()
             when (key) {
-                "host" -> host = value
+                "host" -> host = stripHostPort(value)
                 "user-agent" -> ua = value.take(80)
                 "authorization" -> cleartextAuth = true
             }
         }
-        val lowerText = text.lowercase()
+        val lowerText = text.lowercase(Locale.ROOT)
         if (lowerText.contains("password=") || lowerText.contains("passwd=") || lowerText.contains("api_key=")) {
             cleartextAuth = true
         }
@@ -357,10 +439,25 @@ object DpiInspector {
         val labels = qName.split('.')
         val leftmost = labels.firstOrNull().orEmpty()
         val entropy = shannonEntropy(leftmost)
-        // Heuristic for DNS tunneling / exfiltration via encoded subdomains
-        val suspectedTunneling = (leftmost.length >= 28 && entropy >= 3.85) ||
-            (qName.length >= 85 && entropy >= 3.7) ||
-            (qType == 16 && leftmost.length >= 22 && entropy >= 3.8) // TXT tunneling
+        // Tightened single-packet DNS tunneling heuristic: avoids false positives on benign UUID,
+        // DKIM/DMARC/ACME, and CDN/AWS/Firebase subdomains while catching encoded exfil vectors.
+        val lowerQName = qName.lowercase(Locale.ROOT)
+        val isInfraRecord = labels.any { it.startsWith("_") }
+        val isUuidLabel = UUID_LABEL_REGEX.matches(leftmost)
+        val isBenignCloudCdn = BENIGN_CDN_SUFFIXES.any { lowerQName == it || lowerQName.endsWith(".$it") }
+        val isUnbrokenEncoded = leftmost.isNotEmpty() && !leftmost.contains('-') && !leftmost.contains('_')
+        val isLongHexPayload = leftmost.length >= 32 &&
+            leftmost.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } &&
+            entropy >= 3.6
+        val deepEncodedLabels = labels.dropLast(2).count { lbl ->
+            lbl.length >= 20 && !lbl.contains('-') && !UUID_LABEL_REGEX.matches(lbl) && shannonEntropy(lbl) >= 3.85
+        }
+        val suspectedTunneling = !isInfraRecord && !isUuidLabel && !isBenignCloudCdn && (
+            (isUnbrokenEncoded && leftmost.length >= 34 && entropy >= 4.15) ||
+                isLongHexPayload ||
+                (qName.length >= 100 && deepEncodedLabels >= 2) ||
+                (qType == 16 && isUnbrokenEncoded && leftmost.length >= 28 && entropy >= 4.0)
+            )
 
         return DnsInspection(
             transactionId = txId,
@@ -376,14 +473,19 @@ object DpiInspector {
 
     fun buildDnsBlockedResponse(query: ByteArray): ByteArray? {
         if (query.size < 12) return null
-        val qdCount = PacketCodec.readU16(query, 4).coerceIn(1, 16)
+        val rawQdCount = PacketCodec.readU16(query, 4)
+        if (rawQdCount == 0) return null
+        val qdCount = rawQdCount.coerceAtMost(16)
         var qEnd = 12
+        var parsedQuestions = 0
         for (i in 0 until qdCount) {
             val nameRes = readDnsName(query, qEnd) ?: break
             val next = nameRes.second + 4
             if (next > query.size) break
             qEnd = next
+            parsedQuestions++
         }
+        if (parsedQuestions == 0) return null
         // Truncate trailing EDNS0 OPT/additional records cleanly so strict resolvers never reject ARCOUNT=0 with trailing bytes!
         val resp = query.copyOf(qEnd.coerceIn(12, query.size))
         // QR=1 (response), preserve RD, set RA=1, RCODE=3 (NXDOMAIN)
@@ -391,6 +493,7 @@ object DpiInspector {
         val rdBit = reqFlags and 0x0100
         val respFlags = 0x8083 or rdBit
         PacketCodec.writeU16(resp, 2, respFlags)
+        PacketCodec.writeU16(resp, 4, parsedQuestions) // Actual parsed QDCOUNT
         PacketCodec.writeU16(resp, 6, 0) // ANCOUNT = 0
         PacketCodec.writeU16(resp, 8, 0) // NSCOUNT = 0
         PacketCodec.writeU16(resp, 10, 0) // ARCOUNT = 0
@@ -398,23 +501,25 @@ object DpiInspector {
     }
 
     fun readDnsName(data: ByteArray, startOffset: Int): Pair<String, Int>? {
+        if (startOffset < 0 || startOffset >= data.size) return null
         val sb = StringBuilder()
         var pos = startOffset
         var jumped = false
         var endPos = startOffset
         var guard = 0
         val visitedPtrs = HashSet<Int>(8)
-        while (pos < data.size && guard++ < 64) {
+        while (pos < data.size) {
+            if (guard++ >= 64) return null
             val len = data[pos].toInt() and 0xFF
             if (len == 0) {
                 if (!jumped) endPos = pos + 1
-                break
+                return sb.toString() to endPos
             }
             val labelType = len and 0xC0
             if (labelType == 0xC0) {
                 if (pos + 1 >= data.size) return null
                 val ptr = ((len and 0x3F) shl 8) or (data[pos + 1].toInt() and 0xFF)
-                if (ptr >= data.size || !visitedPtrs.add(ptr)) return null
+                if (ptr < 12 || ptr >= data.size || !visitedPtrs.add(ptr)) return null
                 if (!jumped) endPos = pos + 2
                 pos = ptr
                 jumped = true
@@ -428,7 +533,8 @@ object DpiInspector {
             pos += len
             if (!jumped) endPos = pos
         }
-        return sb.toString() to endPos
+        // Premature EOF without terminating 0x00 root label
+        return null
     }
 
     fun shannonEntropy(input: String): Double {
@@ -446,10 +552,14 @@ object DpiInspector {
 
     private fun detectCleartextSensitivePattern(data: ByteArray): String? {
         val sample = String(data, 0, minOf(data.size, 1024), Charsets.ISO_8859_1)
-        val upper = sample.uppercase()
+        val upper = sample.uppercase(Locale.ROOT)
+        val hasPassCmd = upper.startsWith("PASS ") || upper.contains("\nPASS ") || upper.contains("\rPASS ")
+        val hasUserCmd = upper.startsWith("USER ") || upper.contains("\nUSER ") || upper.contains("\rUSER ")
         return when {
-            upper.startsWith("USER ") || upper.startsWith("PASS ") ->
-                "Lộ lệnh đăng nhập cleartext FTP/POP3/Telnet (${sample.lineSequence().firstOrNull()?.take(24)})"
+            hasPassCmd ->
+                "Lộ lệnh đăng nhập cleartext FTP/POP3/Telnet (PASS [REDACTED])"
+            hasUserCmd ->
+                "Lộ lệnh đăng nhập cleartext FTP/POP3/Telnet (USER [REDACTED])"
             sample.contains("-----BEGIN RSA PRIVATE KEY-----") ||
                 sample.contains("-----BEGIN OPENSSH PRIVATE KEY-----") ||
                 sample.contains("-----BEGIN PRIVATE KEY-----") ->
@@ -460,7 +570,26 @@ object DpiInspector {
         }
     }
 
+    private fun redactSensitiveQueryParams(uri: String): String =
+        SENSITIVE_QUERY_PARAM_REGEX.replace(uri, "$1=[REDACTED]")
+
+    private val HTTP_METHODS = setOf("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT")
     private val AWS_ACCESS_KEY_REGEX = Regex("""\bAKIA[0-9A-Z]{16}\b""")
+    private val SENSITIVE_QUERY_PARAM_REGEX = Regex("""(?i)\b(password|passwd|api_key|token|secret)=[^&\s]+""")
+    private val UUID_LABEL_REGEX = Regex("""^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$""")
+    private val BENIGN_CDN_SUFFIXES = listOf(
+        "amazonaws.com",
+        "cloudfront.net",
+        "googleapis.com",
+        "googlevideo.com",
+        "firebaseapp.com",
+        "firebaseio.com",
+        "akamaiedge.net",
+        "akamaihd.net",
+        "fastly.net",
+        "azureedge.net",
+        "cloudflare.net"
+    )
 
     fun dnsTypeName(type: Int): String = when (type) {
         1 -> "A"

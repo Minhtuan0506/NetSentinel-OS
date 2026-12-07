@@ -30,7 +30,8 @@ object PacketCodec {
         val dstIp: String,
         val payloadOffset: Int,
         val payloadLength: Int,
-        val fragmentOffset: Int = 0
+        val fragmentOffset: Int = 0,
+        val moreFragments: Boolean = false
     )
 
     data class TcpSegment(
@@ -71,25 +72,27 @@ object PacketCodec {
     )
 
     fun parseIpv4(raw: ByteArray, length: Int = raw.size): Ipv4Packet? {
-        if (length < 20 || raw.size < length) return null
+        if (length < 20 || length > raw.size) return null
         val verIhl = raw[0].toInt() and 0xFF
         val version = verIhl ushr 4
         if (version != 4) return null
         val ihlBytes = (verIhl and 0x0F) * 4
         if (ihlBytes < 20 || ihlBytes > length) return null
 
-        val totalLength = readU16(raw, 2).coerceAtMost(length)
-        if (totalLength < ihlBytes) return null
+        val declaredTotalLen = readU16(raw, 2)
+        if (declaredTotalLen < ihlBytes || declaredTotalLen > length) return null
 
         val id = readU16(raw, 4)
-        val fragOff = (readU16(raw, 6) and 0x1FFF) * 8
+        val flagsFrag = readU16(raw, 6)
+        val moreFragments = (flagsFrag and 0x2000) != 0
+        val fragOff = (flagsFrag and 0x1FFF) * 8
         val ttl = raw[8].toInt() and 0xFF
         val protocol = raw[9].toInt() and 0xFF
         val srcBytes = raw.copyOfRange(12, 16)
         val dstBytes = raw.copyOfRange(16, 20)
         return Ipv4Packet(
             ihlBytes = ihlBytes,
-            totalLength = totalLength,
+            totalLength = declaredTotalLen,
             identification = id,
             ttl = ttl,
             protocol = protocol,
@@ -98,15 +101,16 @@ object PacketCodec {
             srcIp = formatIpv4(srcBytes),
             dstIp = formatIpv4(dstBytes),
             payloadOffset = ihlBytes,
-            payloadLength = totalLength - ihlBytes,
-            fragmentOffset = fragOff
+            payloadLength = declaredTotalLen - ihlBytes,
+            fragmentOffset = fragOff,
+            moreFragments = moreFragments
         )
     }
 
     fun parseTcp(raw: ByteArray, ip: Ipv4Packet): TcpSegment? {
-        if (ip.fragmentOffset > 0) return null
+        if (ip.fragmentOffset > 0 || ip.moreFragments) return null
         val off = ip.payloadOffset
-        if (ip.payloadLength < 20 || off + 20 > raw.size) return null
+        if (off < 0 || ip.payloadLength < 20 || off > raw.size - ip.payloadLength) return null
         val srcPort = readU16(raw, off)
         val dstPort = readU16(raw, off + 2)
         val seq = readU32(raw, off + 4)
@@ -129,18 +133,19 @@ object PacketCodec {
     }
 
     fun parseUdp(raw: ByteArray, ip: Ipv4Packet): UdpDatagram? {
+        if (ip.fragmentOffset > 0 || ip.moreFragments) return null
         val off = ip.payloadOffset
-        if (ip.payloadLength < 8 || off + 8 > raw.size) return null
+        if (off < 0 || ip.payloadLength < 8 || off > raw.size - ip.payloadLength) return null
         val srcPort = readU16(raw, off)
         val dstPort = readU16(raw, off + 2)
-        val udpLen = readU16(raw, off + 4).coerceAtMost(ip.payloadLength)
-        if (udpLen < 8) return null
+        val declaredUdpLen = readU16(raw, off + 4)
+        if (declaredUdpLen < 8 || declaredUdpLen > ip.payloadLength) return null
         return UdpDatagram(
             srcPort = srcPort,
             dstPort = dstPort,
-            udpLength = udpLen,
+            udpLength = declaredUdpLen,
             payloadOffset = off + 8,
-            payloadLength = udpLen - 8
+            payloadLength = declaredUdpLen - 8
         )
     }
 
@@ -153,8 +158,11 @@ object PacketCodec {
         payloadLen: Int = payload.size,
         id: Int = 0
     ): ByteArray {
+        require(srcIp.size >= 4 && dstIp.size >= 4) { "IPv4 addresses must be 4 bytes" }
+        require(payloadLen >= 0 && payloadLen <= payload.size) { "Invalid UDP payloadLen: $payloadLen" }
         val udpLen = 8 + payloadLen
         val totalLen = 20 + udpLen
+        require(totalLen <= 65535) { "IPv4 UDP packet total length exceeds 65535: $totalLen" }
         val pkt = ByteArray(totalLen)
 
         // IPv4 Header (20 bytes)
@@ -199,9 +207,14 @@ object PacketCodec {
         mssOption: Int? = null,
         id: Int = 0
     ): ByteArray {
+        require(srcIp.size >= 4 && dstIp.size >= 4) { "IPv4 addresses must be 4 bytes" }
+        require(payloadOffset >= 0 && payloadLen >= 0 && payloadOffset <= payload.size - payloadLen) {
+            "Invalid TCP payload slice: offset=$payloadOffset len=$payloadLen size=${payload.size}"
+        }
         val tcpHeaderLen = if (mssOption != null) 24 else 20
         val tcpLen = tcpHeaderLen + payloadLen
         val totalLen = 20 + tcpLen
+        require(totalLen <= 65535) { "IPv4 TCP packet total length exceeds 65535: $totalLen" }
         val pkt = ByteArray(totalLen)
 
         // IPv4 Header
@@ -324,7 +337,14 @@ object PacketCodec {
         if (parts.size != 4) return null
         val out = ByteArray(4)
         for (i in 0..3) {
-            val v = parts[i].toIntOrNull() ?: return null
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3) return null
+            if (part.length > 1 && part[0] == '0') return null
+            var v = 0
+            for (c in part) {
+                if (c !in '0'..'9') return null
+                v = v * 10 + (c - '0')
+            }
             if (v !in 0..255) return null
             out[i] = v.toByte()
         }
@@ -359,7 +379,8 @@ object PacketCodec {
     }
 
     fun formatHexDump(data: ByteArray, offset: Int = 0, length: Int = data.size, maxBytes: Int = 96): String {
-        val count = minOf(length, maxBytes, (data.size - offset).coerceAtLeast(0))
+        if (offset < 0 || offset >= data.size || length <= 0 || maxBytes <= 0) return ""
+        val count = minOf(length, maxBytes, data.size - offset)
         if (count <= 0) return ""
         val sb = StringBuilder()
         var row = 0

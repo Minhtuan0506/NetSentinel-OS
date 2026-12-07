@@ -9,16 +9,32 @@ import java.util.Locale
  * Cross-Layer Enterprise Threat Correlation & Asset Fusion Engine.
  * Tightly links all subsystems together:
  *  1) Router DHCP/ARP -> LAN Inventory Asset Fusion (solves Android MAC visibility restriction!)
- *  2) Wi-Fi Spectrum × Company Site -> Evil Twin / Rogue AP detection
- *  3) Open Risky Ports × Live DPI/NetFlow WAN Traffic -> Active Exposed Host Exfiltration correlation
- *  4) Gateway MAC × DNS Integrity × Gateway SLA Loss -> MITM / Outage incident fusion
+ *  2) Wi-Fi Spectrum × Company Site -> Evil Twin / Rogue AP detection (distinguishing true encryption downgrade / BSSID mismatch from WPS warnings)
+ *  3) Open Risky Ports × Recent Non-Blocked DPI/NetFlow WAN Traffic -> Active Exposed Host Exfiltration correlation
+ *  4) Gateway MAC × DNS Integrity × Multi-Category Security Alerts (sliding window + profile isolation)
  *  5) Unified Risk Score & Actionable SOC Recommendations fed directly to UI & AI SOC!
  */
 object ThreatCorrelationEngine {
 
+    const val DEFAULT_CORRELATION_WINDOW_MS = 60L * 60_000L
+
+    private val PLACEHOLDER_MACS = setOf(
+        "00:00:00:00:00:00",
+        "02:00:00:00:00:00",
+        "FF:FF:FF:FF:FF:FF"
+    )
+
+    private val CORRELATED_NON_ARP_CATEGORIES = listOf(
+        AlertCategory.DNS_TUNNEL,
+        AlertCategory.ATTACK_INTRUSION,
+        AlertCategory.EXFILTRATION_DLP,
+        AlertCategory.SYSLOG_SECURITY,
+        AlertCategory.ROGUE_DEVICE
+    )
+
     /**
      * Fuses authoritative DHCP lease entries from company RouterOS into our discovered LAN devices.
-     * Populates real MAC addresses, hostnames, OUI hardware vendors, and categories even when Android blocks /proc/net/arp.
+     * Validates lease IPs strictly with [PacketCodec.parseIpv4Bytes] and ignores placeholder MACs.
      */
     fun fuseRouterLeasesIntoDevices(
         existingDevices: List<NetworkDevice>,
@@ -30,10 +46,13 @@ object ThreatCorrelationEngine {
         var fusedCount = 0
 
         for (lease in leases) {
-            if (lease.ip.isBlank() || lease.ip.count { it == '.' } != 3) continue
-            val normMac = if (lease.mac.isNotBlank()) OuiDatabase.normalizeMac(lease.mac) else ""
+            val cleanIp = lease.ip.trim()
+            if (PacketCodec.parseIpv4Bytes(cleanIp) == null) continue
+
+            val rawNormMac = if (lease.mac.isNotBlank()) OuiDatabase.normalizeMac(lease.mac) else ""
+            val normMac = if (rawNormMac in PLACEHOLDER_MACS) "" else rawNormMac
             val (vendor, vendorCat) = OuiDatabase.lookup(normMac)
-            val prev = byIp[lease.ip]
+            val prev = byIp[cleanIp]
             if (prev != null) {
                 val upgradedMac = if (prev.mac.isBlank() && normMac.isNotBlank()) normMac else prev.mac
                 val upgradedHost = if (prev.hostname.isBlank() && lease.hostname.isNotBlank()) lease.hostname else prev.hostname
@@ -44,7 +63,7 @@ object ThreatCorrelationEngine {
                         openPorts = prev.openPorts.map { it.port }.toSet(),
                         services = prev.discoveredServices,
                         hostname = upgradedHost,
-                        isGateway = lease.ip == gatewayIp
+                        isGateway = cleanIp == gatewayIp
                     )
                 } else prev.category
 
@@ -55,7 +74,7 @@ object ThreatCorrelationEngine {
                     lease.status.equals("bound", ignoreCase = true) ||
                     lease.status.equals("unifi-online", ignoreCase = true) ||
                     lease.status.equals("unifi-client", ignoreCase = true)
-                byIp[lease.ip] = prev.copy(
+                byIp[cleanIp] = prev.copy(
                     mac = upgradedMac,
                     hostname = upgradedHost,
                     vendor = upgradedVendor,
@@ -70,20 +89,20 @@ object ThreatCorrelationEngine {
                     openPorts = emptySet(),
                     services = listOf("Router DHCP"),
                     hostname = lease.hostname,
-                    isGateway = lease.ip == gatewayIp
+                    isGateway = cleanIp == gatewayIp
                 )
                 val leaseOnline = lease.status.isBlank() ||
                     lease.status.equals("bound", ignoreCase = true) ||
                     lease.status.equals("unifi-online", ignoreCase = true) ||
                     lease.status.equals("unifi-client", ignoreCase = true)
-                byIp[lease.ip] = NetworkDevice(
-                    ip = lease.ip,
+                byIp[cleanIp] = NetworkDevice(
+                    ip = cleanIp,
                     mac = normMac,
                     hostname = lease.hostname,
                     vendor = vendor,
                     category = inferred,
                     isOnline = leaseOnline,
-                    isGateway = lease.ip == gatewayIp,
+                    isGateway = cleanIp == gatewayIp,
                     discoveredServices = listOf("Router DHCP Lease")
                 )
             }
@@ -105,46 +124,101 @@ object ThreatCorrelationEngine {
         pingTargets: List<PingTargetStats>,
         activeSite: CompanySiteProfile?,
         fusedFromRouterCount: Int = 0,
-        mikrotikRest: MikroTikRestSnapshot? = null
+        mikrotikRest: MikroTikRestSnapshot? = null,
+        activeProfileId: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+        windowMs: Long = DEFAULT_CORRELATION_WINDOW_MS
     ): CorrelationReport {
         val findings = mutableListOf<CorrelatedFinding>()
         var penalty = 0
         var evilTwinCount = 0
         var exposedOutboundCount = 0
 
-        // 1. Evil Twin / Rogue Wi-Fi AP Detection (Same SSID, suspicious downgrade or mismatched OUI/BSSID)
+        val scopedAlerts = alerts.filter { alert ->
+            activeProfileId.isBlank() || alert.profileId.isBlank() || alert.profileId == activeProfileId
+        }
+        val recentUnackedAlerts = scopedAlerts.filter { alert ->
+            !alert.acknowledged &&
+                (nowMs - alert.timestampMs) <= windowMs &&
+                (alert.timestampMs - nowMs) <= 5L * 60_000L
+        }
+
+        // 1. Evil Twin / Rogue Wi-Fi AP Detection (true encryption downgrade OR expectedBssid mismatch only;
+        //    WPA2/WPA3 APs with [WPS] emit WARNING, NEVER CRITICAL Evil Twin!)
         val targetSsid = activeSite?.expectedSsid?.ifBlank { localNet.wifiSsid } ?: localNet.wifiSsid
-        if (targetSsid.isNotBlank() && wifiScan.accessPoints.size >= 2) {
+        if (targetSsid.isNotBlank() && wifiScan.accessPoints.isNotEmpty()) {
             val sameSsidAps = wifiScan.accessPoints.filter { it.ssid.equals(targetSsid, ignoreCase = true) }
-            val hasSecureAp = sameSsidAps.any { !it.isInsecure }
-            val insecureTwin = sameSsidAps.filter { it.isInsecure }
-            if (hasSecureAp && insecureTwin.isNotEmpty()) {
-                evilTwinCount += insecureTwin.size
+            val hasStrongAp = sameSsidAps.any { !isTrueEncryptionDowngrade(it) }
+            val downgradedTwins = if (sameSsidAps.size >= 2 && hasStrongAp) {
+                sameSsidAps.filter { isTrueEncryptionDowngrade(it) }
+            } else emptyList()
+
+            val expectedBssid = activeSite?.expectedBssid?.trim().orEmpty()
+            val bssidMismatchTwins = if (expectedBssid.isNotBlank()) {
+                sameSsidAps.filter { ap ->
+                    ap.bssid.isNotBlank() && !ap.bssid.trim().equals(expectedBssid, ignoreCase = true)
+                }
+            } else emptyList()
+
+            val criticalTwins = (downgradedTwins + bssidMismatchTwins)
+                .distinctBy { it.bssid.uppercase(Locale.ROOT).ifBlank { "${it.channel}_${it.securitySummary}" } }
+
+            if (criticalTwins.isNotEmpty()) {
+                evilTwinCount += criticalTwins.size
                 penalty += 25
+                val reasonTag = when {
+                    downgradedTwins.isNotEmpty() && bssidMismatchTwins.isNotEmpty() -> "hạ cấp mã hóa / sai BSSID chuẩn"
+                    bssidMismatchTwins.isNotEmpty() -> "BSSID không khớp với Site đã khóa ($expectedBssid)"
+                    else -> "hạ cấp bảo mật (OPEN/WEP/không mã hóa)"
+                }
                 findings += CorrelatedFinding(
                     id = "corr-evil-twin",
                     severity = AlertSeverity.CRITICAL,
                     title = "Nghi vấn Evil Twin / Rogue AP giả mạo SSID '$targetSsid'!",
-                    detail = "Phát hiện ${insecureTwin.size} AP trùng tên '$targetSsid' nhưng hạ cấp bảo mật (${insecureTwin.joinToString { "${it.bssid}/${it.securitySummary}" }}) trong khi AP chính đang mã hóa an toàn.",
+                    detail = "Phát hiện ${criticalTwins.size} AP trùng tên '$targetSsid' có dấu hiệu $reasonTag (${criticalTwins.joinToString { "${it.bssid}/${it.securitySummary}" }}).",
                     recommendedAction = "Ngắt kết nối ngay, định vị vật lý AP giả theo RSSI mạnh nhất và kiểm tra cổng Switch."
                 )
             }
-            val vendors = sameSsidAps.map { it.vendor }.filter { !it.startsWith("Không xác định") }.distinct()
-            if (vendors.size >= 2) {
-                penalty += 10
+
+            val criticalBssids = criticalTwins.map { it.bssid.uppercase(Locale.ROOT) }.toSet()
+            val wpsOnlyAps = sameSsidAps.filter { ap ->
+                isWpsWarningOnly(ap) && ap.bssid.uppercase(Locale.ROOT) !in criticalBssids
+            }
+            if (wpsOnlyAps.isNotEmpty()) {
+                penalty += 6
                 findings += CorrelatedFinding(
-                    id = "corr-mixed-ap-vendor",
+                    id = "corr-wifi-wps",
                     severity = AlertSeverity.WARNING,
-                    title = "Nhiều hãng AP khác nhau cùng phát SSID '$targetSsid'",
-                    detail = "Các hãng phát hiện: ${vendors.joinToString(", ")}. Xác nhận đây là thiết bị công ty hay AP cắm trái phép.",
-                    recommendedAction = "Đối chiếu BSSID với danh sách AP đã duyệt trong hệ thống quản trị."
+                    title = "AP phát SSID '$targetSsid' đang bật WPS (${wpsOnlyAps.size} radio)",
+                    detail = "Các AP dùng mã hóa WPA2/WPA3 nhưng vẫn bật WPS (${wpsOnlyAps.joinToString { it.bssid }}). Đây không phải Evil Twin nhưng nên tắt WPS để chống brute-force PIN.",
+                    recommendedAction = "Tắt tính năng WPS trong trang quản trị Router/AP và giữ WPA2-AES / WPA3-SAE."
                 )
+            }
+
+            if (sameSsidAps.size >= 2) {
+                val vendors = sameSsidAps.map { it.vendor }.filter { !it.startsWith("Không xác định") }.distinct()
+                if (vendors.size >= 2) {
+                    penalty += 10
+                    findings += CorrelatedFinding(
+                        id = "corr-mixed-ap-vendor",
+                        severity = AlertSeverity.WARNING,
+                        title = "Nhiều hãng AP khác nhau cùng phát SSID '$targetSsid'",
+                        detail = "Các hãng phát hiện: ${vendors.joinToString(", ")}. Xác nhận đây là thiết bị công ty hay AP cắm trái phép.",
+                        recommendedAction = "Đối chiếu BSSID với danh sách AP đã duyệt trong hệ thống quản trị."
+                    )
+                }
             }
         }
 
-        // 2. Exposed Risky Device × Active Outbound WAN Traffic Correlation
+        // 2. Exposed Risky Device × Recent Non-BLOCKED Outbound WAN Traffic Correlation
         val outboundBySrcIp = packets
-            .filter { !PacketCodec.isPrivateOrLanIp(it.dstIp) && it.dstIp != "COLLECTOR" }
+            .filter { pkt ->
+                pkt.action != PacketAction.BLOCKED &&
+                    (nowMs - pkt.timestampMs) <= windowMs &&
+                    (pkt.timestampMs - nowMs) <= 5L * 60_000L &&
+                    !PacketCodec.isPrivateOrLanIp(pkt.dstIp) &&
+                    pkt.dstIp != "COLLECTOR"
+            }
             .groupBy { it.srcIp }
 
         val riskyDevices = devices.filter { it.riskLevel.weight >= RiskLevel.HIGH.weight }
@@ -195,8 +269,8 @@ object ThreatCorrelationEngine {
             )
         }
 
-        // 5. MITM / DNS Hijack / ARP Spoofing Fusion
-        val arpAlerts = alerts.filter { !it.acknowledged && it.category == AlertCategory.ARP_SPOOF }
+        // 5. MITM / DNS Hijack / ARP Spoofing Fusion (window & profile scoped)
+        val arpAlerts = recentUnackedAlerts.filter { it.category == AlertCategory.ARP_SPOOF }
         if (arpAlerts.isNotEmpty() || !wan.dnsIntegrityOk) {
             penalty += 25
             findings += CorrelatedFinding(
@@ -209,6 +283,33 @@ object ThreatCorrelationEngine {
                 },
                 recommendedAction = "Bật ARP Inspection / DHCP Snooping trên Switch, cố định Static ARP Gateway và kiểm tra cấu hình DNS Router."
             )
+        }
+
+        // 5b. Cross-Category Unacknowledged CRITICAL/HIGH Security Alert Correlation
+        for (cat in CORRELATED_NON_ARP_CATEGORIES) {
+            val catAlerts = recentUnackedAlerts.filter { alert ->
+                alert.category == cat &&
+                    (alert.severity == AlertSeverity.CRITICAL || alert.severity == AlertSeverity.HIGH)
+            }
+            if (catAlerts.isNotEmpty()) {
+                val isCritical = catAlerts.any { it.severity == AlertSeverity.CRITICAL }
+                penalty += if (isCritical) 18 else 12
+                val affected = catAlerts
+                    .flatMap { listOf(it.sourceIp, it.targetIp) }
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .take(6)
+                val sampleDetail = catAlerts.take(3).joinToString(" • ") { it.title }
+                findings += CorrelatedFinding(
+                    id = "corr-alert-${cat.name.lowercase(Locale.ROOT)}",
+                    severity = if (isCritical) AlertSeverity.CRITICAL else AlertSeverity.HIGH,
+                    title = "${catAlerts.size} cảnh báo ${cat.labelVi} mức ${if (isCritical) "KHẨN CẤP" else "CAO"} chưa xử lý",
+                    detail = sampleDetail,
+                    affectedIps = affected,
+                    recommendedAction = recommendationForAlertCategory(cat)
+                )
+            }
         }
 
         // 6. DLP Outbound Exfiltration Correlation
@@ -253,7 +354,7 @@ object ThreatCorrelationEngine {
             )
         }
 
-        // 9. Verified Deep Device-Level Faults (SNMP public, Cleartext HTTP Basic Auth, Unauth RTSP, Telnet/Redis/Docker)
+        // 9. Verified Deep Device-Level Faults
         val devicesWithFaults = devices.filter { it.detectedFaults.isNotEmpty() }
         if (devicesWithFaults.isNotEmpty()) {
             val hasCriticalFault = devicesWithFaults.any { d ->
@@ -296,7 +397,7 @@ object ThreatCorrelationEngine {
                 )
             }
             val authFailLogs = mikrotikRest.recentLogs.filter { ln ->
-                val l = ln.lowercase()
+                val l = ln.lowercase(Locale.ROOT)
                 l.contains("login failure") || l.contains("authentication failed") ||
                     l.contains("auth fail") || l.contains("invalid user") || l.contains("bad password")
             }
@@ -335,7 +436,7 @@ object ThreatCorrelationEngine {
         }
 
         return CorrelationReport(
-            generatedAtMs = System.currentTimeMillis(),
+            generatedAtMs = nowMs,
             healthScore = score,
             threatLevelLabel = label,
             findings = findings.sortedByDescending { it.severity.ordinal },
@@ -343,5 +444,43 @@ object ThreatCorrelationEngine {
             exposedOutboundCount = exposedOutboundCount,
             fusedFromRouterCount = fusedFromRouterCount
         )
+    }
+
+    private fun isTrueEncryptionDowngrade(ap: WifiApRecord): Boolean {
+        val caps = ap.capabilities.uppercase(Locale.ROOT)
+        val summary = ap.securitySummary.uppercase(Locale.ROOT)
+        val hasStrongCrypto = caps.contains("WPA2") ||
+            caps.contains("WPA3") ||
+            caps.contains("RSN") ||
+            caps.contains("SAE") ||
+            summary.contains("WPA2") ||
+            summary.contains("WPA3")
+        if (hasStrongCrypto) return false
+        return caps.contains("WEP") ||
+            summary.contains("OPEN") ||
+            summary.contains("WEP") ||
+            summary.contains("KHÔNG MÃ HÓA") ||
+            (!caps.contains("WPA") && !summary.contains("WPA"))
+    }
+
+    private fun isWpsWarningOnly(ap: WifiApRecord): Boolean {
+        val caps = ap.capabilities.uppercase(Locale.ROOT)
+        val summary = ap.securitySummary.uppercase(Locale.ROOT)
+        val hasStrongCrypto = caps.contains("WPA2") ||
+            caps.contains("WPA3") ||
+            caps.contains("RSN") ||
+            caps.contains("SAE") ||
+            summary.contains("WPA2") ||
+            summary.contains("WPA3")
+        return hasStrongCrypto && (caps.contains("WPS") || summary.contains("WPS"))
+    }
+
+    private fun recommendationForAlertCategory(cat: AlertCategory): String = when (cat) {
+        AlertCategory.DNS_TUNNEL -> "Chặn tên miền nghi vấn bằng luật BLOCK_DOMAIN trên DPI Firewall và kiểm tra thiết bị nguồn."
+        AlertCategory.ATTACK_INTRUSION -> "Chặn IP/cổng C2 hoặc nguồn quét cổng trên Firewall/Router và kiểm tra mã độc trên máy nguồn."
+        AlertCategory.EXFILTRATION_DLP -> "Kiểm tra gói tin chi tiết/PCAP, chặn đích WAN trái phép và đổi ngay thông tin xác thực bị lộ."
+        AlertCategory.SYSLOG_SECURITY -> "Kiểm tra log Router/Firewall, tắt dịch vụ quản trị ra WAN và chặn IP dò mật khẩu."
+        AlertCategory.ROGUE_DEVICE -> "Xác minh thiết bị lạ trong LAN và cô lập qua Router Address-List / đổi mật khẩu Wi-Fi."
+        else -> "Mở tab Cảnh báo SOC để xác minh và xử lý sự cố."
     }
 }
