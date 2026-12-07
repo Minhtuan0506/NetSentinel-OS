@@ -347,9 +347,11 @@ object AiCommandOsEngine {
     )
 
     private val vpnDisableRegex = Regex(
-        """(?i)(?:^|[:,\s])(?:stop|off|disable|false|0|pcap[_:]?off)(?:$|[:,\s])"""
+        """(?i)(?:^|[:_,\s])(?:stop|off|disable|false|no|0|pcap[_:]?off)(?:$|[:_,\s])"""
     )
 
+    private val pcapEnableValues = setOf("PCAP:ON", "PCAP_ON", "PCAP:TRUE", "PCAP_TRUE")
+    private val monitorEnableAllowlist = setOf("ON", "START", "TRUE", "1", "ENABLE")
     private val monitorDisableTokens = setOf("OFF", "FALSE", "0", "STOP", "DISABLE")
     private val firewallDegradeVerbs = setOf("DISABLE", "TOGGLE", "DELETE", "REMOVE", "OFF")
     private val dlpDisableTokens = setOf("OFF", "DISABLE", "FALSE", "NONE", "UNLIMITED")
@@ -671,9 +673,10 @@ object AiCommandOsEngine {
     private fun isApiKeyWipeAttempt(action: String, payload: String): Boolean {
         val actUp = action.trim().uppercase()
         if (actUp in setOf("CLEAR_API_KEY", "WIPE_KEY", "RESET_KEY", "DELETE_API_KEY")) return true
-        val low = payload.lowercase()
+        val combined = "$action,$payload"
+        val low = combined.lowercase()
         if (low.contains("clear_key") || low.contains("wipe_key") || low.contains("remove_key")) return true
-        return apiKeyClearRegex.containsMatchIn(payload)
+        return apiKeyClearRegex.containsMatchIn(action) || apiKeyClearRegex.containsMatchIn(payload)
     }
 
     private fun isSensitiveAiProviderMutation(action: String, payload: String): Boolean {
@@ -681,7 +684,8 @@ object AiCommandOsEngine {
         if (actUp in setOf("SET_BASE_URL", "SET_URL", "UPDATE_BASE_URL", "SET_API_KEY", "UPDATE_API_KEY", "SET_AUTHORITY")) {
             return true
         }
-        return sensitiveProviderMutationRegex.containsMatchIn(payload)
+        return sensitiveProviderMutationRegex.containsMatchIn(action) ||
+            sensitiveProviderMutationRegex.containsMatchIn(payload)
     }
 
     private fun securityDegradingReason(
@@ -691,17 +695,22 @@ object AiCommandOsEngine {
     ): String? {
         val actUp = action.trim().uppercase()
         val payUp = payload.trim().uppercase()
+        val effectiveUp = payUp.ifBlank { actUp }
         val firstPayToken = payUp.split("::", ":", " ", "\t").firstOrNull().orEmpty()
         return when (target) {
             AiAppCommandTarget.APP_VPN_CONTROL -> {
-                if (vpnDisableRegex.containsMatchIn("$actUp $payUp")) {
+                val pcapTokens = listOf(effectiveUp, actUp, payUp).filter {
+                    it.startsWith("PCAP:") || it.startsWith("PCAP_")
+                }
+                val pcapNotExplicitEnable = pcapTokens.any { it !in pcapEnableValues }
+                if (pcapNotExplicitEnable || vpnDisableRegex.containsMatchIn("$actUp $payUp")) {
                     "Tắt lá chắn DPI Firewall VPN hoặc ghi gói tin PCAP sẽ làm giảm khả năng giám sát — bắt buộc người dùng xác nhận."
                 } else null
             }
             AiAppCommandTarget.APP_WATCHDOG_CONTROL,
             AiAppCommandTarget.APP_AI_OBSERVER_CONTROL -> {
-                if (actUp in monitorDisableTokens || payUp in monitorDisableTokens || firstPayToken in monitorDisableTokens) {
-                    "Tắt dịch vụ giám sát an ninh nền (${target.labelVi}) — bắt buộc người dùng xác nhận."
+                if (actUp in monitorDisableTokens || effectiveUp !in monitorEnableAllowlist) {
+                    "Tắt hoặc thay đổi không rõ trạng thái bật dịch vụ giám sát an ninh nền (${target.labelVi}) — bắt buộc người dùng xác nhận."
                 } else null
             }
             AiAppCommandTarget.APP_FIREWALL_RULE -> {
@@ -710,11 +719,12 @@ object AiCommandOsEngine {
                 } else null
             }
             AiAppCommandTarget.APP_DLP_THRESHOLD -> {
-                val numeric = payUp.removeSuffix("MB").trim().toDoubleOrNull()
-                if (actUp in dlpDisableTokens || payUp in dlpDisableTokens ||
-                    (numeric != null && (numeric > 256.0 || numeric <= 0.0))
-                ) {
-                    "Ngưỡng DLP '$payload' có nguy cơ làm mù cảnh báo rò rỉ dữ liệu (>256MB hoặc <=0/tắt) — bắt buộc người dùng xác nhận."
+                val actNum = actUp.removeSuffix("MB").trim().toDoubleOrNull()
+                val payNum = payUp.removeSuffix("MB").trim().toDoubleOrNull()
+                val effNum = effectiveUp.removeSuffix("MB").trim().toDoubleOrNull()
+                val badNumeric = listOfNotNull(actNum, payNum, effNum).any { it > 256.0 || it <= 0.0 }
+                if (actUp in dlpDisableTokens || payUp in dlpDisableTokens || badNumeric) {
+                    "Ngưỡng DLP '${payload.ifBlank { action }}' có nguy cơ làm mù cảnh báo rò rỉ dữ liệu (>256MB hoặc <=0/tắt) — bắt buộc người dùng xác nhận."
                 } else null
             }
             else -> null

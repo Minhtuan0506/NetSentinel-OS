@@ -40,7 +40,7 @@ object AiNetworkAnalyzer {
     )
     private val READY_TAG_REGEX = Regex("""(?i)\[READY_FOR_SYNTHESIS\]""")
     private val SECTION_MARKER_REGEX = Regex("""={3,}""")
-    private val TELEMETRY_WRAPPER_REGEX = Regex("""(?i)</?untrusted_telemetry>""")
+    private val TELEMETRY_WRAPPER_REGEX = Regex("""(?i)</?\s*untrusted_telemetry\b[^>]*>""")
     private val MULTI_SPACE_REGEX = Regex("""\s{2,}""")
     private val VALID_TOOL_NAME_REGEX = Regex("""^[A-Z][A-Z0-9_]{1,48}$""")
     private val REASONING_MODEL_REGEX = Regex("""^(?:o1|o3|o4|gpt-5)(?:$|[.\-_:])""")
@@ -69,6 +69,16 @@ object AiNetworkAnalyzer {
     private fun JsonElement?.asNonNullString(): String? =
         (this as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull
 
+    private fun neutralizeTelemetryWrapperTags(raw: String): String {
+        var cleaned = raw
+        var passes = 0
+        while (passes < 4 && TELEMETRY_WRAPPER_REGEX.containsMatchIn(cleaned)) {
+            cleaned = TELEMETRY_WRAPPER_REGEX.replace(cleaned, "(telemetry)")
+            passes++
+        }
+        return cleaned
+    }
+
     /**
      * Sanitizes single-line untrusted telemetry fields (SSID, hostname, banner, DOM attribute)
      * to prevent prompt injection via newlines, control chars, section markers, or control tags.
@@ -87,7 +97,7 @@ object AiNetworkAnalyzer {
         cleaned = CONTROL_TAG_OPEN_REGEX.replace(cleaned, "(")
         cleaned = READY_TAG_REGEX.replace(cleaned, "(READY_FOR_SYNTHESIS)")
         cleaned = SECTION_MARKER_REGEX.replace(cleaned, "---")
-        cleaned = TELEMETRY_WRAPPER_REGEX.replace(cleaned, "")
+        cleaned = neutralizeTelemetryWrapperTags(cleaned)
         cleaned = MULTI_SPACE_REGEX.replace(cleaned, " ").trim()
         return cleaned.take(maxLen)
     }
@@ -107,7 +117,7 @@ object AiNetworkAnalyzer {
         cleaned = CONTROL_TAG_OPEN_REGEX.replace(cleaned, "(")
         cleaned = READY_TAG_REGEX.replace(cleaned, "(READY_FOR_SYNTHESIS)")
         cleaned = SECTION_MARKER_REGEX.replace(cleaned, "---")
-        cleaned = TELEMETRY_WRAPPER_REGEX.replace(cleaned, "")
+        cleaned = neutralizeTelemetryWrapperTags(cleaned)
         return cleaned.trim().take(maxLen)
     }
 
@@ -542,7 +552,7 @@ object AiNetworkAnalyzer {
         val userPrompt = buildString {
             appendLine("=== SNAPSHOT TƯƠNG QUAN LAN / WAN / WI-FI / DPI (ĐÃ ẨN MẬT KHẨU & KEY) ===")
             appendLine("<untrusted_telemetry>")
-            appendLine(snapshotText.take(32_000))
+            appendLine(neutralizeTelemetryWrapperTags(snapshotText.take(32_000)))
             appendLine("</untrusted_telemetry>")
             if (appStateSummary.isNotBlank()) {
                 appendLine()
@@ -763,7 +773,7 @@ object AiNetworkAnalyzer {
         val initialPass1User = buildString {
             appendLine("=== HỒ SƠ ĐO ĐẠC THỰC TẾ (10 CẢM BIẾN FORENSICS + MESH + SMART TV + LAN/WAN) ===")
             appendLine("<untrusted_telemetry>")
-            appendLine(snapshotText.take(32_000))
+            appendLine(neutralizeTelemetryWrapperTags(snapshotText.take(32_000)))
             appendLine("</untrusted_telemetry>")
             if (appStateSummary.isNotBlank()) {
                 appendLine()
@@ -838,12 +848,13 @@ object AiNetworkAnalyzer {
                 seenCalls.add("${call.toolName}|${call.arg1.lowercase()}|${call.arg2.lowercase()}|${call.arg3.lowercase()}")
             }
 
-            val observationSb = StringBuilder("=== KẾT QUẢ THỰC THI CÔNG CỤ TRỰC TIẾP (BƯỚC $round) ===\n<untrusted_telemetry>\n")
+            val roundBodySb = StringBuilder()
             for (call in batch) {
                 currentCoroutineContext().ensureActive()
                 stepSeq++
-                val targetLabel = listOf(call.arg1, call.arg2, call.arg3).filter { it.isNotBlank() }.joinToString(" ")
-                onStageUpdate("AI đang gọi công cụ #$stepSeq: ${call.toolName} ${targetLabel.take(28)}...")
+                val rawTargetLabel = listOf(call.arg1, call.arg2, call.arg3).filter { it.isNotBlank() }.joinToString(" ")
+                val safeTargetLabel = sanitizeUntrustedPromptField(rawTargetLabel, 120)
+                onStageUpdate("AI đang gọi công cụ #$stepSeq: ${call.toolName} ${safeTargetLabel.take(28)}...")
                 val toolStart = System.nanoTime()
                 val (ok, toolOut) = try {
                     onExecuteTool!!.invoke(call)
@@ -854,19 +865,23 @@ object AiNetworkAnalyzer {
                 }
                 val durMs = (System.nanoTime() - toolStart) / 1_000_000L
                 val safeToolOut = sanitizeUntrustedMultilineText(toolOut, 1600)
+                val safeSummary = sanitizeUntrustedPromptField(
+                    safeToolOut.lines().firstOrNull { it.isNotBlank() } ?: if (ok) "OK" else "Thất bại",
+                    140
+                )
                 val rec = AiToolExecutionRecord(
                     step = stepSeq,
                     toolName = call.toolName,
-                    target = targetLabel,
-                    summary = safeToolOut.lines().firstOrNull { it.isNotBlank() }?.take(140) ?: if (ok) "OK" else "Thất bại",
+                    target = safeTargetLabel,
+                    summary = safeSummary,
                     success = ok,
                     durationMs = durMs
                 )
                 executedToolRecords += rec
                 onToolRecorded(rec)
-                observationSb.appendLine("[TOOL_RESULT ${call.toolName}(${sanitizeUntrustedPromptField(targetLabel, 120)}) ok=$ok ${durMs}ms]:")
-                observationSb.appendLine(safeToolOut)
-                observationSb.appendLine()
+                roundBodySb.appendLine("[TOOL_RESULT ${call.toolName}($safeTargetLabel) ok=$ok ${durMs}ms]:")
+                roundBodySb.appendLine(safeToolOut)
+                roundBodySb.appendLine()
                 if (ok && call.toolName.startsWith("AI_MODEL_") && currentConfigProvider != null) {
                     val (refreshedCfg, refreshedAdv) = currentConfigProvider.invoke()
                     activeConfig = refreshedCfg
@@ -875,8 +890,10 @@ object AiNetworkAnalyzer {
                     autoFallbackEnabled = refreshedAdv.autoFallbackEnabled
                 }
             }
+            allToolObservations.append("--- BƯỚC ").append(round).append(" ---\n").append(roundBodySb)
+            val observationSb = StringBuilder("=== KẾT QUẢ THỰC THI CÔNG CỤ TRỰC TIẾP (BƯỚC $round) ===\n<untrusted_telemetry>\n")
+            observationSb.append(roundBodySb)
             observationSb.appendLine("</untrusted_telemetry>")
-            allToolObservations.append(observationSb).append('\n')
             observationSb.appendLine("Dựa trên dữ liệu đo sống ở trên, hãy tiếp tục phân tích sâu hoặc chốt Hồ sơ Điều tra 10 tầng (kèm [READY_FOR_SYNTHESIS] khi đã đủ bằng chứng).")
 
             reactHistory += "user" to currentUserMsg.take(6000)
@@ -918,17 +935,21 @@ object AiNetworkAnalyzer {
         val toolAuditBlock = if (executedToolRecords.isNotEmpty()) {
             buildString {
                 appendLine("=== CÁC CÔNG CỤ AI ĐÃ CHỦ ĐỘNG GỌI TRỰC TIẾP (${executedToolRecords.size}) ===")
+                appendLine("<untrusted_telemetry>")
                 executedToolRecords.forEach { r ->
-                    appendLine("- #${r.step} ${r.toolName}(${r.target}) [${if (r.success) "OK" else "FAIL"} ${r.durationMs}ms]: ${r.summary}")
+                    val safeTarget = sanitizeUntrustedPromptField(r.target, 120)
+                    val safeSummary = sanitizeUntrustedPromptField(r.summary, 140)
+                    appendLine("- #${r.step} ${r.toolName}($safeTarget) [${if (r.success) "OK" else "FAIL"} ${r.durationMs}ms]: $safeSummary")
                 }
                 if (allToolObservations.isNotBlank()) {
                     appendLine()
-                    appendLine(allToolObservations.toString().take(4500))
+                    appendLine(neutralizeTelemetryWrapperTags(allToolObservations.toString().take(4500)))
                 }
+                append("</untrusted_telemetry>")
             }
         } else ""
 
-        val cleanedPass1 = AiUserReportParser.stripAllControlTags(pass1Res.content)
+        val cleanedPass1 = neutralizeTelemetryWrapperTags(AiUserReportParser.stripAllControlTags(pass1Res.content))
         val pass2User = buildString {
             appendLine("=== HỒ SƠ ĐIỀU TRA PHẦN CHÌM TỪ VÒNG 1 (10 TẦNG + CÔNG CỤ SỐNG) ===")
             appendLine(cleanedPass1.take(7500).ifBlank { "(Vòng 1 đã thực thi công cụ đo trực tiếp — xem dữ liệu đo sống bên dưới)" })
@@ -943,7 +964,7 @@ object AiNetworkAnalyzer {
             }
             appendLine("=== TÓM TẮT DỮ LIỆU GỐC ĐỂ KIỂM CHỨNG ===")
             appendLine("<untrusted_telemetry>")
-            appendLine(snapshotText.take(6500))
+            appendLine(neutralizeTelemetryWrapperTags(snapshotText.take(6500)))
             appendLine("</untrusted_telemetry>")
             appendLine()
             appendLine("=== NHIỆM VỤ VÒNG 2 (KIỂM CHỨNG CHÉO & TRẢ KẾT QUẢ KINH ĐIỂN) ===")
