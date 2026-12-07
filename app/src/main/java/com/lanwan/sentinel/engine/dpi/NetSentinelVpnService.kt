@@ -25,7 +25,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.nio.channels.SocketChannel
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -246,6 +245,86 @@ class NetSentinelVpnService : VpnService() {
         fun size(): Int = out.size()
     }
 
+    /**
+     * Bounded async outbound queue with race-free graceful half-close draining.
+     * Guarantees every queued upload chunk is written before [onShutdownOutput] runs even when client FIN
+     * arrives while the queue is 100% full.
+     */
+    class OutboundHalfCloseQueue(val capacity: Int = OUTBOUND_QUEUE_CAPACITY) {
+        private val queue = ArrayBlockingQueue<ByteArray>(capacity)
+
+        @Volatile
+        var pendingShutdownOutput: Boolean = false
+            private set
+
+        @Volatile
+        private var aborted: Boolean = false
+
+        val size: Int get() = queue.size
+
+        fun enqueueData(payload: ByteArray): Boolean {
+            if (aborted || pendingShutdownOutput || payload.isEmpty()) return false
+            return queue.offer(payload)
+        }
+
+        fun requestGracefulHalfClose() {
+            pendingShutdownOutput = true
+            queue.offer(FIN_SENTINEL)
+        }
+
+        fun signalAbortClose() {
+            aborted = true
+            queue.clear()
+            queue.offer(CLOSE_SENTINEL)
+        }
+
+        fun drainStep(
+            timeoutMs: Long,
+            onWrite: (ByteArray) -> Unit,
+            onShutdownOutput: () -> Unit
+        ): Boolean {
+            if (aborted) return false
+            val chunk = try {
+                queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                return false
+            }
+            if (aborted) return false
+            if (chunk == null) {
+                if (pendingShutdownOutput && queue.isEmpty()) {
+                    onShutdownOutput()
+                    return false
+                }
+                return true
+            }
+            if (chunk === CLOSE_SENTINEL) return false
+            if (chunk === FIN_SENTINEL) {
+                onShutdownOutput()
+                return false
+            }
+            onWrite(chunk)
+            if (pendingShutdownOutput && queue.isEmpty()) {
+                onShutdownOutput()
+                return false
+            }
+            return true
+        }
+    }
+
+    enum class SubsequentPayloadOutcome {
+        BLOCKED_BEFORE_ENQUEUE,
+        BACKPRESSURE_ZERO_WINDOW,
+        SESSION_CLOSED_OR_SEQ_MISMATCH,
+        ENQUEUED_AND_ADVANCED
+    }
+
+    data class SubsequentPayloadEvaluation(
+        val outcome: SubsequentPayloadOutcome,
+        val verdict: DpiInspector.DpiVerdict,
+        val hostToCheck: String,
+        val ruleMatch: FirewallDlpEngine.RuleMatch
+    )
+
     private class EngineGeneration(
         val active: AtomicBoolean = AtomicBoolean(true),
         val pool: ExecutorService
@@ -322,10 +401,9 @@ class NetSentinelVpnService : VpnService() {
         val profileEpoch: Long,
         val control: TcpProxyControl,
         val stateLock: ReentrantLock = ReentrantLock(),
-        val outboundQueue: ArrayBlockingQueue<ByteArray> = ArrayBlockingQueue(OUTBOUND_QUEUE_CAPACITY),
+        val outboundQueue: OutboundHalfCloseQueue = OutboundHalfCloseQueue(OUTBOUND_QUEUE_CAPACITY),
         val dpiBuffer: InitialDpiBuffer = InitialDpiBuffer(),
         @Volatile var hostOrSni: String = "",
-        @Volatile var channel: SocketChannel? = null,
         @Volatile var socket: Socket? = null,
         @Volatile var closed: Boolean = false,
         @Volatile var dpiInspected: Boolean = false,
@@ -333,6 +411,7 @@ class NetSentinelVpnService : VpnService() {
         @Volatile var lastActiveMs: Long = System.currentTimeMillis()
     ) {
         val ackOrCloseCond = stateLock.newCondition()
+        val pendingShutdownOutput: Boolean get() = outboundQueue.pendingShutdownOutput
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1055,7 +1134,7 @@ class NetSentinelVpnService : VpnService() {
             val payload = raw.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
             var seqMatches = false
             var sessionClosed = false
-            var canAcceptQueue = false
+            var alreadyInspected = false
 
             session.stateLock.withLock {
                 if (session.closed || session.control.state == TcpState.CONNECTING || session.control.state == TcpState.CLOSED) {
@@ -1064,16 +1143,9 @@ class NetSentinelVpnService : VpnService() {
                     seqMatches = false
                 } else {
                     seqMatches = true
-                    if (!session.dpiInspected) {
-                        canAcceptQueue = true
+                    alreadyInspected = session.dpiInspected
+                    if (!alreadyInspected) {
                         session.control.clientSeq = (session.control.clientSeq + tcp.payloadLength.toLong()) and 0xFFFFFFFFL
-                    } else if (session.outboundQueue.offer(payload)) {
-                        canAcceptQueue = true
-                        session.control.clientSeq = (session.control.clientSeq + tcp.payloadLength.toLong()) and 0xFFFFFFFFL
-                    } else {
-                        // Outbound queue full -> backpressure via zero-window ACK (do NOT advance clientSeq)
-                        canAcceptQueue = false
-                        session.zeroWindowAdvertised = true
                     }
                 }
             }
@@ -1082,13 +1154,9 @@ class NetSentinelVpnService : VpnService() {
                 sendTcpAck(session, generation)
                 return
             }
-            if (!canAcceptQueue) {
-                sendTcpAck(session, generation, overrideWindow = 0)
-                return
-            }
 
             // Multi-segment initial DPI reassembly (up to 8 KB) for TLS 1.3 PQ SNI / split HTTP headers
-            if (!session.dpiInspected) {
+            if (!alreadyInspected) {
                 val reassembled = session.dpiBuffer.append(payload)
                 if (reassembled == null) {
                     // Still waiting for second TCP segment of TLS ClientHello / HTTP headers: ACK segment 1 immediately!
@@ -1107,29 +1175,47 @@ class NetSentinelVpnService : VpnService() {
                     sendTcpAck(session, generation)
                 }
             } else {
-                // Subsequent payload already queued asynchronously; run lightweight DLP volume & secret checks
-                val verdict = DpiInspector.inspect(
-                    ipProto = PacketCodec.PROTO_TCP,
+                // Subsequent payloads: inspect & enforce firewall rules BEFORE enqueuing or advancing clientSeq!
+                val eval = evaluateAndEnqueueSubsequentTcpPayload(
+                    firewallEngine = firewallEngine,
+                    rules = repo.rules.value,
                     srcIp = ip.srcIp,
                     srcPort = tcp.srcPort,
-                    dstIp = session.actualDstIp,
+                    actualDstIp = session.actualDstIp,
                     dstPort = tcp.dstPort,
-                    payload = payload
+                    sessionHostOrSni = session.hostOrSni,
+                    payload = payload,
+                    expectedSeq = tcp.seqNum,
+                    stateLock = session.stateLock,
+                    isSessionClosed = { session.closed },
+                    control = session.control,
+                    outboundQueue = session.outboundQueue
                 )
-                if (verdict.hostOrSni.isNotBlank() && session.hostOrSni.isBlank()) {
-                    session.hostOrSni = verdict.hostOrSni
+                if (eval.verdict.hostOrSni.isNotBlank() && session.hostOrSni.isBlank()) {
+                    session.hostOrSni = eval.verdict.hostOrSni
                 }
-                val hostToCheck = verdict.hostOrSni.ifBlank { session.hostOrSni }
-                val ruleMatch = firewallEngine.evaluateRules(repo.rules.value, session.actualDstIp, tcp.dstPort, hostToCheck)
-                if (verdict.risk.weight >= RiskLevel.MEDIUM.weight || ruleMatch.blocked) {
-                    recordTcpPacketAndAlerts(repo, session, ip, tcp, payload, verdict, hostToCheck, ruleMatch, epoch)
+                if (eval.verdict.risk.weight >= RiskLevel.MEDIUM.weight || eval.ruleMatch.blocked) {
+                    recordTcpPacketAndAlerts(repo, session, ip, tcp, payload, eval.verdict, eval.hostToCheck, eval.ruleMatch, epoch)
                 }
-                if (ruleMatch.blocked) {
-                    closeTcpSession(key, session, sendRst = true, generation = generation)
-                    return
+                when (eval.outcome) {
+                    SubsequentPayloadOutcome.BLOCKED_BEFORE_ENQUEUE -> {
+                        closeTcpSession(key, session, sendRst = true, generation = generation)
+                        return
+                    }
+                    SubsequentPayloadOutcome.BACKPRESSURE_ZERO_WINDOW -> {
+                        session.zeroWindowAdvertised = true
+                        sendTcpAck(session, generation, overrideWindow = 0)
+                        return
+                    }
+                    SubsequentPayloadOutcome.SESSION_CLOSED_OR_SEQ_MISMATCH -> {
+                        if (!session.closed) sendTcpAck(session, generation)
+                        return
+                    }
+                    SubsequentPayloadOutcome.ENQUEUED_AND_ADVANCED -> {
+                        recordTcpOutboundDlp(repo, session, ip.srcIp, eval.hostToCheck, payload.size.toLong(), epoch)
+                        sendTcpAck(session, generation)
+                    }
                 }
-                recordTcpOutboundDlp(repo, session, ip.srcIp, hostToCheck, payload.size.toLong(), epoch)
-                sendTcpAck(session, generation)
             }
         }
 
@@ -1164,10 +1250,8 @@ class NetSentinelVpnService : VpnService() {
                 FinResult.IGNORED_OUT_OF_ORDER -> sendTcpAck(session, generation)
                 FinResult.ENTERED_CLOSE_WAIT_SEND_ACK -> {
                     ackPkt?.let { writeToTun(it, generation) }
-                    // Queue graceful shutdownOutput sentinel AFTER queued outbound payloads drain
-                    if (!session.outboundQueue.offer(FIN_SENTINEL)) {
-                        runCatching { session.socket?.shutdownOutput() }
-                    }
+                    // Defer shutdownOutput() until tcpWriteLoop finishes draining every queued chunk (never drop queued data!)
+                    session.outboundQueue.requestGracefulHalfClose()
                 }
                 FinResult.CLOSED_SEND_ACK -> {
                     ackPkt?.let { writeToTun(it, generation) }
@@ -1180,8 +1264,7 @@ class NetSentinelVpnService : VpnService() {
     private fun enqueueOutboundChunks(session: TcpSession, data: ByteArray): Boolean {
         if (data.isEmpty()) return true
         // Deliver full reassembled payload atomically to tcpWriteLoop
-        if (session.outboundQueue.offer(data)) return true
-        return false
+        return session.outboundQueue.enqueueData(data)
     }
 
     private fun inspectAndEnforceTcpPayload(
@@ -1324,38 +1407,47 @@ class NetSentinelVpnService : VpnService() {
     }
 
     private fun connectTcpUpstream(session: TcpSession, generation: EngineGeneration) {
-        var channel: SocketChannel? = null
+        var sock: Socket? = null
         try {
-            // Allocate native OS FD via SocketChannel.open() BEFORE VpnService.protect()!
-            channel = SocketChannel.open()
-            val sock = channel.socket()
-            if (!protect(sock)) {
+            // Allocate native OS FD via PlainSocketImpl (Socket().bind(null)) BEFORE VpnService.protect()
+            // to guarantee full-duplex read/write concurrency without Android ojluni SocketAdaptor blockingLock() deadlocks.
+            val created = createBoundFullDuplexTcpSocket()
+            sock = created
+            if (!protect(created)) {
                 throw java.io.IOException("VpnService.protect() thất bại cho TCP socket")
             }
-            sock.tcpNoDelay = true
-            sock.soTimeout = 30_000
-            sock.connect(InetSocketAddress(session.actualDstIp, session.key.dstPort), 7_000)
+            created.tcpNoDelay = true
+            created.soTimeout = 30_000
 
-            var synAck: ByteArray? = null
+            // Attach session.socket under stateLock BEFORE connect() so closeTcpSession() can immediately
+            // interrupt an in-flight connect during eviction or VPN teardown.
             val attached = session.stateLock.withLock {
                 if (session.closed || !generation.active.get()) {
                     false
                 } else {
-                    session.channel = channel
-                    session.socket = sock
+                    session.socket = created
                     true
                 }
             }
             if (!attached) {
-                runCatching { channel.close() }
+                runCatching { created.close() }
+                return
+            }
+
+            created.connect(InetSocketAddress(session.actualDstIp, session.key.dstPort), 7_000)
+
+            val stillAlive = session.stateLock.withLock { !session.closed && generation.active.get() }
+            if (!stillAlive) {
+                runCatching { created.close() }
                 return
             }
 
             // Start dedicated async outbound writer task BEFORE sending SYN-ACK to client
-            if (!submitIoTask(generation) { tcpWriteLoop(session, sock, generation) }) {
+            if (!submitIoTask(generation) { tcpWriteLoop(session, created, generation) }) {
                 throw java.io.IOException("Không đủ worker thread cho TCP outbound writer")
             }
 
+            var synAck: ByteArray? = null
             session.stateLock.withLock {
                 if (session.closed || !generation.active.get()) {
                     return
@@ -1378,7 +1470,7 @@ class NetSentinelVpnService : VpnService() {
             synAck?.let { writeToTun(it, generation) }
 
             // Relay upstream -> TUN client with receive-window throttling & retransmission
-            val input = sock.getInputStream()
+            val input = created.getInputStream()
             val buf = ByteArray(TCP_MSS)
             while (generation.active.get() && !session.closed) {
                 // Throttle upstream read when unacked in-flight bytes exceed client receive window
@@ -1496,7 +1588,7 @@ class NetSentinelVpnService : VpnService() {
                 )
             }
         } finally {
-            runCatching { channel?.close() }
+            runCatching { sock?.close() }
             closeTcpSession(session.key, session, sendRst = false, generation = generation)
         }
     }
@@ -1540,26 +1632,22 @@ class NetSentinelVpnService : VpnService() {
         try {
             val out = sock.getOutputStream()
             while (generation.active.get() && !session.closed) {
-                val chunk = try {
-                    session.outboundQueue.poll(500L, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    break
-                } ?: continue
-
-                if (chunk === CLOSE_SENTINEL) break
-                if (chunk === FIN_SENTINEL || chunk.isEmpty()) {
-                    runCatching { sock.shutdownOutput() }
-                    break
-                }
-
-                out.write(chunk)
-                session.lastActiveMs = System.currentTimeMillis()
-
-                // Reopen advertised receive window once outbound queue drains below backpressure watermark
-                if (session.zeroWindowAdvertised && (OUTBOUND_QUEUE_CAPACITY - session.outboundQueue.size) >= 8) {
-                    session.zeroWindowAdvertised = false
-                    sendTcpAck(session, generation)
-                }
+                val keepRunning = session.outboundQueue.drainStep(
+                    timeoutMs = 500L,
+                    onWrite = { chunk ->
+                        out.write(chunk)
+                        session.lastActiveMs = System.currentTimeMillis()
+                        // Reopen advertised receive window once outbound queue drains below backpressure watermark
+                        if (session.zeroWindowAdvertised && (OUTBOUND_QUEUE_CAPACITY - session.outboundQueue.size) >= 8) {
+                            session.zeroWindowAdvertised = false
+                            sendTcpAck(session, generation)
+                        }
+                    },
+                    onShutdownOutput = {
+                        runCatching { sock.shutdownOutput() }
+                    }
+                )
+                if (!keepRunning) break
             }
         } catch (_: Exception) {
             closeTcpSession(session.key, session, sendRst = true, generation = generation)
@@ -1624,15 +1712,12 @@ class NetSentinelVpnService : VpnService() {
         }
         var rstSeq = -1L
         var rstAck = 0L
-        var chToClose: SocketChannel? = null
         var sockToClose: Socket? = null
         session.stateLock.withLock {
             val alreadyClosed = session.closed
             session.closed = true
             session.control.state = TcpState.CLOSED
-            chToClose = session.channel
             sockToClose = session.socket
-            session.channel = null
             session.socket = null
             if (sendRst && !alreadyClosed) {
                 rstSeq = session.control.serverSeq
@@ -1640,8 +1725,7 @@ class NetSentinelVpnService : VpnService() {
             }
             session.ackOrCloseCond.signalAll()
         }
-        session.outboundQueue.clear()
-        session.outboundQueue.offer(CLOSE_SENTINEL)
+        session.outboundQueue.signalAbortClose()
         if (rstSeq >= 0L) {
             sendTcpRst(
                 session.dstIpBytes,
@@ -1653,7 +1737,6 @@ class NetSentinelVpnService : VpnService() {
                 generation
             )
         }
-        runCatching { chToClose?.close() }
         runCatching { sockToClose?.close() }
     }
 
@@ -1919,6 +2002,70 @@ class NetSentinelVpnService : VpnService() {
                 (ipBytes[1].toInt() and 0xFF) == 255 &&
                 (ipBytes[2].toInt() and 0xFF) == 255 &&
                 (ipBytes[3].toInt() and 0xFF) == 255
+        }
+
+        /**
+         * Creates a plain [Socket] (PlainSocketImpl, NOT SocketChannel/SocketAdaptor) and binds it to an
+         * ephemeral port so the native OS file descriptor is allocated BEFORE [VpnService.protect] while
+         * preserving full-duplex read/write concurrency without shared `blockingLock()`.
+         */
+        fun createBoundFullDuplexTcpSocket(): Socket =
+            Socket().apply { bind(null) }
+
+        /**
+         * Evaluates DPI and firewall rules on subsequent (post-handshake) TCP payloads BEFORE enqueueing
+         * to [outboundQueue] or advancing `clientSeq`, preventing blocked mid-session requests (e.g., HTTP
+         * keep-alive) from leaking upstream before session RST.
+         */
+        fun evaluateAndEnqueueSubsequentTcpPayload(
+            firewallEngine: FirewallDlpEngine,
+            rules: List<FirewallRule>,
+            srcIp: String,
+            srcPort: Int,
+            actualDstIp: String,
+            dstPort: Int,
+            sessionHostOrSni: String,
+            payload: ByteArray,
+            expectedSeq: Long,
+            stateLock: ReentrantLock,
+            isSessionClosed: () -> Boolean,
+            control: TcpProxyControl,
+            outboundQueue: OutboundHalfCloseQueue
+        ): SubsequentPayloadEvaluation {
+            val verdict = DpiInspector.inspect(
+                ipProto = PacketCodec.PROTO_TCP,
+                srcIp = srcIp,
+                srcPort = srcPort,
+                dstIp = actualDstIp,
+                dstPort = dstPort,
+                payload = payload
+            )
+            val hostToCheck = verdict.hostOrSni.ifBlank { sessionHostOrSni }
+            val ruleMatch = firewallEngine.evaluateRules(rules, actualDstIp, dstPort, hostToCheck)
+            if (ruleMatch.blocked) {
+                return SubsequentPayloadEvaluation(
+                    outcome = SubsequentPayloadOutcome.BLOCKED_BEFORE_ENQUEUE,
+                    verdict = verdict,
+                    hostToCheck = hostToCheck,
+                    ruleMatch = ruleMatch
+                )
+            }
+            val outcome = stateLock.withLock {
+                if (isSessionClosed() || expectedSeq != control.clientSeq) {
+                    SubsequentPayloadOutcome.SESSION_CLOSED_OR_SEQ_MISMATCH
+                } else if (!outboundQueue.enqueueData(payload)) {
+                    SubsequentPayloadOutcome.BACKPRESSURE_ZERO_WINDOW
+                } else {
+                    control.clientSeq = (control.clientSeq + payload.size.toLong()) and 0xFFFFFFFFL
+                    SubsequentPayloadOutcome.ENQUEUED_AND_ADVANCED
+                }
+            }
+            return SubsequentPayloadEvaluation(
+                outcome = outcome,
+                verdict = verdict,
+                hostToCheck = hostToCheck,
+                ruleMatch = ruleMatch
+            )
         }
     }
 }

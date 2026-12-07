@@ -15,11 +15,17 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * NetSentinel OS v2.6.1 Superpowers Hardening — Task 2 TDD Suite.
@@ -776,5 +782,174 @@ class SuperpowersTask2VpnDpiSocTest {
         assertTrue("Different alert key on same epoch must be allowed", cd.shouldAllowAndRecord(1L, "EVIL_TWIN", t0 + 5 * 60_000L))
         assertTrue("Same alert key on NEW profile epoch must be allowed immediately", cd.shouldAllowAndRecord(2L, "WAN_OUTAGE", t0 + 5 * 60_000L))
         assertTrue("Same alert key after 15m cooldown elapsed must be allowed", cd.shouldAllowAndRecord(1L, "WAN_OUTAGE", t0 + 15 * 60_000L))
+    }
+
+    // ==================== 11. FIX ROUND 1 REGRESSION TESTS (FINDINGS #1, #2, #3) ====================
+
+    @Test(timeout = 10_000)
+    fun test_14_vpnTcpSocket_plainBoundFullDuplex_noBlockingLockDeadlock() {
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
+            val client = NetSentinelVpnService.createBoundFullDuplexTcpSocket()
+            try {
+                // Must be a real bound PlainSocketImpl Socket (NOT a SocketChannel SocketAdaptor!)
+                assertTrue("Socket must already be bound so native OS FD exists prior to protect()", client.isBound)
+                assertNull("Socket must NOT wrap a SocketChannel (avoids Android ojluni blockingLock deadlock)", client.channel)
+
+                client.tcpNoDelay = true
+                client.soTimeout = 30_000
+                client.connect(InetSocketAddress("127.0.0.1", server.localPort), 3_000)
+
+                val accepted = server.accept()
+                accepted.soTimeout = 3_000
+                try {
+                    val readerStarted = CountDownLatch(1)
+                    val readerDone = CountDownLatch(1)
+                    val readerThread = Thread {
+                        readerStarted.countDown()
+                        runCatching {
+                            // Blocks waiting for server bytes (with 30s soTimeout)
+                            client.getInputStream().read(ByteArray(64))
+                        }
+                        readerDone.countDown()
+                    }.apply { isDaemon = true; start() }
+
+                    assertTrue(readerStarted.await(2, TimeUnit.SECONDS))
+                    Thread.sleep(60L) // Let reader enter blocking read()
+
+                    // Concurrently write on another thread while reader is blocked in 30s read():
+                    // must succeed immediately (< 1s) without blocking on a shared blockingLock!
+                    val t0 = System.nanoTime()
+                    val msg = "FULL_DUPLEX_OK".toByteArray(Charsets.US_ASCII)
+                    client.getOutputStream().write(msg)
+                    client.getOutputStream().flush()
+                    val writeMs = (System.nanoTime() - t0) / 1_000_000L
+                    assertTrue("Concurrent write while blocked in 30s read() must not deadlock (took ${writeMs}ms)", writeMs < 1_000L)
+
+                    val recvBuf = ByteArray(msg.size)
+                    var off = 0
+                    while (off < msg.size) {
+                        val r = accepted.getInputStream().read(recvBuf, off, msg.size - off)
+                        assertTrue(r > 0)
+                        off += r
+                    }
+                    assertEquals("FULL_DUPLEX_OK", String(recvBuf, Charsets.US_ASCII))
+
+                    // Closing client socket immediately unblocks the reader thread
+                    client.close()
+                    assertTrue("Closing socket must immediately unblock reader", readerDone.await(2, TimeUnit.SECONDS))
+                    readerThread.join(1_000)
+                } finally {
+                    runCatching { accepted.close() }
+                }
+            } finally {
+                runCatching { client.close() }
+            }
+        }
+    }
+
+    @Test
+    fun test_15_vpnOutboundHalfCloseQueue_fullQueueDefersShutdownUntilAllChunksDrained() {
+        // 1. Full queue when client FIN arrives: MUST drain every single queued chunk BEFORE calling shutdownOutput()
+        val q = NetSentinelVpnService.OutboundHalfCloseQueue(capacity = 4)
+        assertTrue(q.enqueueData("chunk-1".toByteArray()))
+        assertTrue(q.enqueueData("chunk-2".toByteArray()))
+        assertTrue(q.enqueueData("chunk-3".toByteArray()))
+        assertTrue(q.enqueueData("chunk-4".toByteArray()))
+        assertFalse("5th chunk rejected when full", q.enqueueData("overflow".toByteArray()))
+
+        // Client FIN arrives while outboundQueue is 100% full (FIN_SENTINEL cannot be offered!)
+        q.requestGracefulHalfClose()
+        assertTrue("pendingShutdownOutput must be set when FIN arrives on full queue", q.pendingShutdownOutput)
+
+        val written = mutableListOf<String>()
+        val shutdownCalls = AtomicInteger(0)
+
+        // Drain step 1..3: shutdownOutput must NOT be called yet
+        repeat(3) { idx ->
+            val keepGoing = q.drainStep(
+                timeoutMs = 50L,
+                onWrite = { written += String(it) },
+                onShutdownOutput = { shutdownCalls.incrementAndGet() }
+            )
+            assertTrue("Must keep draining while chunks remain (step ${idx + 1})", keepGoing)
+            assertEquals("Must NOT call shutdownOutput() prematurely before queue empties", 0, shutdownCalls.get())
+        }
+
+        // Drain step 4: writes last chunk AND immediately calls shutdownOutput() once queue becomes empty!
+        val afterLast = q.drainStep(
+            timeoutMs = 50L,
+            onWrite = { written += String(it) },
+            onShutdownOutput = { shutdownCalls.incrementAndGet() }
+        )
+        assertFalse("Writer loop must stop cleanly after draining final chunk + shutdownOutput()", afterLast)
+        assertEquals(listOf("chunk-1", "chunk-2", "chunk-3", "chunk-4"), written)
+        assertEquals("shutdownOutput() must be called exactly once after all chunks drain", 1, shutdownCalls.get())
+
+        // 2. Empty queue when client FIN arrives: wakes immediately via FIN_SENTINEL and calls shutdownOutput() once
+        val emptyQ = NetSentinelVpnService.OutboundHalfCloseQueue(capacity = 4)
+        emptyQ.requestGracefulHalfClose()
+        val emptyShutdown = AtomicInteger(0)
+        val keepRunning = emptyQ.drainStep(
+            timeoutMs = 500L,
+            onWrite = { fail("No data expected on empty queue") },
+            onShutdownOutput = { emptyShutdown.incrementAndGet() }
+        )
+        assertFalse(keepRunning)
+        assertEquals(1, emptyShutdown.get())
+    }
+
+    @Test
+    fun test_16_vpnSubsequentTcpPayload_blockedKeepAliveEvaluatedBeforeEnqueue() {
+        val fw = FirewallDlpEngine()
+        val rules = listOf(FirewallRule("r-paste", RuleType.BLOCK_DOMAIN, "*.pastebin.com"))
+        val lock = ReentrantLock()
+        val ctrl = NetSentinelVpnService.TcpProxyControl(initialClientSeq = 5000L, initialServerSeq = 9000L)
+        ctrl.onSynAckSent(byteArrayOf(1), nowMs = 100L)
+        ctrl.onClientAck(9001L, 65535)
+        val outbound = NetSentinelVpnService.OutboundHalfCloseQueue(capacity = 4)
+
+        // Mid-session HTTP keep-alive request to a BLOCKED domain on an already dpiInspected connection
+        val blockedKeepAlive = "GET /raw/leak HTTP/1.1\r\nHost: raw.pastebin.com:80\r\nConnection: keep-alive\r\n\r\n".toByteArray()
+        val blockedEval = NetSentinelVpnService.evaluateAndEnqueueSubsequentTcpPayload(
+            firewallEngine = fw,
+            rules = rules,
+            srcIp = "10.215.0.1",
+            srcPort = 52000,
+            actualDstIp = "104.20.1.1",
+            dstPort = 80,
+            sessionHostOrSni = "allowed-cdn.example.com",
+            payload = blockedKeepAlive,
+            expectedSeq = 5000L,
+            stateLock = lock,
+            isSessionClosed = { false },
+            control = ctrl,
+            outboundQueue = outbound
+        )
+        assertEquals(NetSentinelVpnService.SubsequentPayloadOutcome.BLOCKED_BEFORE_ENQUEUE, blockedEval.outcome)
+        assertTrue(blockedEval.ruleMatch.blocked)
+        assertEquals("Blocked keep-alive payload MUST NOT be enqueued to outboundQueue!", 0, outbound.size)
+        assertEquals("Blocked keep-alive payload MUST NOT advance clientSeq!", 5000L, ctrl.clientSeq)
+
+        // Allowed subsequent HTTP keep-alive payload MUST enqueue cleanly and advance clientSeq
+        val allowedKeepAlive = "GET /ok HTTP/1.1\r\nHost: allowed-cdn.example.com\r\n\r\n".toByteArray()
+        val allowedEval = NetSentinelVpnService.evaluateAndEnqueueSubsequentTcpPayload(
+            firewallEngine = fw,
+            rules = rules,
+            srcIp = "10.215.0.1",
+            srcPort = 52000,
+            actualDstIp = "104.20.1.1",
+            dstPort = 80,
+            sessionHostOrSni = "allowed-cdn.example.com",
+            payload = allowedKeepAlive,
+            expectedSeq = 5000L,
+            stateLock = lock,
+            isSessionClosed = { false },
+            control = ctrl,
+            outboundQueue = outbound
+        )
+        assertEquals(NetSentinelVpnService.SubsequentPayloadOutcome.ENQUEUED_AND_ADVANCED, allowedEval.outcome)
+        assertFalse(allowedEval.ruleMatch.blocked)
+        assertEquals(1, outbound.size)
+        assertEquals(5000L + allowedKeepAlive.size.toLong(), ctrl.clientSeq)
     }
 }
