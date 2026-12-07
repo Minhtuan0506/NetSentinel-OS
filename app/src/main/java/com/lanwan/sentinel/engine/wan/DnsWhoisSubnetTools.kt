@@ -7,15 +7,19 @@ import com.lanwan.sentinel.model.LocalNetworkSnapshot
 import com.lanwan.sentinel.model.NetworkDevice
 import com.lanwan.sentinel.model.SecurityAlert
 import com.lanwan.sentinel.model.WanTelemetry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -24,7 +28,7 @@ import kotlin.random.Random
 /**
  * Specialized IT Pro Network Utilities:
  * - RFC 1035 Raw DNS Dig client (A, AAAA, MX, NS, TXT, CNAME, PTR, SOA, SRV)
- * - Raw TCP 43 WHOIS client with automatic IANA referral following
+ * - Raw TCP 43 WHOIS client with automatic IANA referral following (SSRF-guarded)
  * - IPv4 CIDR / Subnet / VLSM Calculator
  * - Raw TCP / UDP Socket Payload Crafter & Inspector
  * - Enterprise Security Audit Report Exporter (Markdown/CSV)
@@ -75,6 +79,8 @@ object DnsWhoisSubnetTools {
         "SRV" to 33
     )
 
+    private val SAFE_WHOIS_HOST_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
     fun buildDnsQueryPacket(domain: String, qType: Int, txId: Int = Random.nextInt(1, 65535)): ByteArray {
         val out = ByteArrayOutputStream()
         out.write((txId ushr 8) and 0xFF)
@@ -107,24 +113,48 @@ object DnsWhoisSubnetTools {
         dnsServer: String = "1.1.1.1",
         timeoutMs: Int = 3000
     ): DnsDigResult = withContext(Dispatchers.IO) {
-        val cleanDomain = domain.trim().removePrefix("https://").removePrefix("http://").substringBefore("/")
-        val qType = recordTypeMap[recordType.uppercase()] ?: 1
-        val query = buildDnsQueryPacket(cleanDomain, qType)
-        val t0 = System.nanoTime()
+        val stripped = domain.trim()
+            .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+            .substringBefore("/")
+            .substringBefore("?")
+            .substringBefore("#")
+            .let { hostPort ->
+                if (hostPort.startsWith("[")) hostPort.substringAfter("[").substringBefore("]")
+                else hostPort.substringBefore(":")
+            }
+            .trim()
+        val upperType = recordType.trim().uppercase()
+        val qType = recordTypeMap[upperType] ?: 1
+        val safeTimeout = timeoutMs.coerceIn(100, 15_000)
 
         try {
+            val txId = Random.nextInt(1, 65535)
+            val query = buildDnsQueryPacket(stripped, qType, txId)
+            val serverAddr = InetAddress.getByName(dnsServer.trim())
+            val t0 = System.nanoTime()
+
             val respBytes = DatagramSocket().use { sock ->
-                sock.soTimeout = timeoutMs
-                sock.send(DatagramPacket(query, query.size, InetAddress.getByName(dnsServer), 53))
+                sock.send(DatagramPacket(query, query.size, serverAddr, 53))
                 val buf = ByteArray(4096)
-                val dp = DatagramPacket(buf, buf.size)
-                sock.receive(dp)
-                buf.copyOf(dp.length)
+                val deadlineNs = System.nanoTime() + safeTimeout.toLong() * 1_000_000L
+                while (System.nanoTime() < deadlineNs) {
+                    val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(1)
+                    sock.soTimeout = remainingMs
+                    val dp = DatagramPacket(buf, buf.size)
+                    sock.receive(dp)
+                    if (dp.address != serverAddr || dp.length < 12) continue
+                    val respTxId = PacketCodec.readU16(buf, 0)
+                    if (respTxId != txId) continue
+                    return@use buf.copyOf(dp.length)
+                }
+                throw SocketTimeoutException("Hết thời gian chờ phản hồi DNS từ $dnsServer")
             }
             val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-            parseDnsDigResponse(cleanDomain, recordType.uppercase(), dnsServer, rtt, respBytes)
+            parseDnsDigResponse(stripped, upperType, dnsServer, rtt, respBytes)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            DnsDigResult(cleanDomain, recordType.uppercase(), dnsServer, -1, "TIMEOUT/ERR", emptyList(), e.message)
+            DnsDigResult(stripped, upperType, dnsServer, -1, "TIMEOUT/ERR", emptyList(), e.message ?: "Lỗi truy vấn DNS")
         }
     }
 
@@ -150,22 +180,24 @@ object DnsWhoisSubnetTools {
         val anCount = PacketCodec.readU16(data, 6)
 
         var pos = 12
-        repeat(qdCount) {
+        for (i in 0 until qdCount.coerceAtMost(32)) {
+            if (pos >= data.size) return DnsDigResult(domain, recordType, server, rttMs, rcode, emptyList())
             val n = DpiInspector.readDnsName(data, pos) ?: return DnsDigResult(domain, recordType, server, rttMs, rcode, emptyList())
             pos = n.second + 4
+            if (pos > data.size) return DnsDigResult(domain, recordType, server, rttMs, rcode, emptyList())
         }
 
         val answers = mutableListOf<DnsAnswerRecord>()
-        repeat(anCount) {
-            if (pos >= data.size) return@repeat
-            val namePair = DpiInspector.readDnsName(data, pos) ?: return@repeat
+        for (i in 0 until anCount.coerceAtMost(128)) {
+            if (pos >= data.size) break
+            val namePair = DpiInspector.readDnsName(data, pos) ?: break
             pos = namePair.second
-            if (pos + 10 > data.size) return@repeat
+            if (pos + 10 > data.size) break
             val rType = PacketCodec.readU16(data, pos)
             val ttl = PacketCodec.readU32(data, pos + 4)
             val rdLen = PacketCodec.readU16(data, pos + 8)
             pos += 10
-            if (pos + rdLen > data.size) return@repeat
+            if (pos + rdLen > data.size) break
 
             val value = when (rType) {
                 1 -> if (rdLen == 4) PacketCodec.formatIpv4(data.copyOfRange(pos, pos + 4)) else ""
@@ -192,15 +224,14 @@ object DnsWhoisSubnetTools {
                     "$pref $exch"
                 } else ""
                 16 -> {
+                    // RFC 7208 §3.3: concatenate multiple character-strings in a TXT RR with ZERO separator!
                     val sb = StringBuilder()
                     var p = pos
                     val end = pos + rdLen
                     while (p < end) {
                         val l = data[p++].toInt() and 0xFF
-                        if (p + l <= end) {
-                            if (sb.isNotEmpty()) sb.append(" ")
-                            sb.append(String(data, p, l, Charsets.UTF_8))
-                        }
+                        if (p + l > end) break
+                        sb.append(String(data, p, l, Charsets.UTF_8))
                         p += l
                     }
                     sb.toString()
@@ -221,17 +252,65 @@ object DnsWhoisSubnetTools {
         return DnsDigResult(domain, recordType, server, rttMs, rcode, answers)
     }
 
+    fun isSafeWhoisReferHost(host: String): Boolean {
+        val clean = host.trim().trim('[', ']').removeSuffix(".").lowercase(Locale.ROOT)
+        if (clean.isEmpty() || clean.length > 253) return false
+        if (clean == "localhost" || clean.endsWith(".localhost") || clean.endsWith(".local") ||
+            clean.endsWith(".lan") || clean.endsWith(".internal") || clean.endsWith(".home.arpa")
+        ) return false
+        // Reject raw IPv6 literals targeting loopback/link-local/ULA/multicast/unspecified
+        if (clean.contains(':')) {
+            if (clean == "::" || clean == "::1" || clean.startsWith("fe80:") ||
+                clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("ff")
+            ) return false
+            return false // WHOIS referrals should be public hostnames, not raw IPv6 literals
+        }
+        val ipv4 = PacketCodec.parseIpv4Bytes(clean)
+        if (ipv4 != null) {
+            val a = ipv4[0].toInt() and 0xFF
+            val b = ipv4[1].toInt() and 0xFF
+            if (PacketCodec.isPrivateOrLanIp(clean) || (a == 100 && b in 64..127)) return false
+            return true
+        }
+        return SAFE_WHOIS_HOST_REGEX.matches(clean) && clean.contains('.')
+    }
+
+    private fun isPublicRoutableAddress(addr: InetAddress): Boolean {
+        if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress || addr.isMulticastAddress
+        ) return false
+        if (addr is Inet4Address) {
+            val host = addr.hostAddress.orEmpty()
+            val b = PacketCodec.parseIpv4Bytes(host) ?: return false
+            val first = b[0].toInt() and 0xFF
+            val second = b[1].toInt() and 0xFF
+            if (PacketCodec.isPrivateOrLanIp(host) || (first == 100 && second in 64..127)) return false
+        } else if (addr is Inet6Address) {
+            val firstByte = addr.address.firstOrNull()?.toInt()?.and(0xFF) ?: return false
+            if ((firstByte and 0xFE) == 0xFC) return false // ULA fc00::/7
+        }
+        return true
+    }
+
     suspend fun whoisLookup(query: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val clean = query.trim().removePrefix("https://").removePrefix("http://").substringBefore("/")
+        try {
+            val clean = query.trim()
+                .replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+                .substringBefore("/")
+                .substringBefore(":")
+                .trim()
             val ianaText = queryWhoisServer("whois.iana.org", clean)
             val refer = Regex("(?i)^refer:\\s*(\\S+)", RegexOption.MULTILINE).find(ianaText)?.groupValues?.get(1)?.trim()
-            if (!refer.isNullOrBlank()) {
+            if (!refer.isNullOrBlank() && isSafeWhoisReferHost(refer)) {
                 val authText = queryWhoisServer(refer, clean)
-                "=== WHOIS ($refer) ===\n$authText"
+                Result.success("=== WHOIS ($refer) ===\n$authText")
             } else {
-                "=== WHOIS (whois.iana.org) ===\n$ianaText"
+                Result.success("=== WHOIS (whois.iana.org) ===\n$ianaText")
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -240,8 +319,13 @@ object DnsWhoisSubnetTools {
     private fun queryWhoisServer(server: String, query: String): String {
         val safeQuery = query.replace(Regex("[\\r\\n]+"), "").trim()
         require(safeQuery.isNotEmpty() && safeQuery.length <= 253) { "Truy vấn WHOIS không hợp lệ" }
+        require(isSafeWhoisReferHost(server)) { "Máy chủ WHOIS không hợp lệ hoặc thuộc mạng nội bộ: $server" }
+        val resolved = InetAddress.getAllByName(server)
+        require(resolved.isNotEmpty() && resolved.all { isPublicRoutableAddress(it) }) {
+            "Máy chủ WHOIS phân giải ra địa chỉ nội bộ/loopback bị chặn: $server"
+        }
         Socket().use { s ->
-            s.connect(InetSocketAddress(server, 43), 5000)
+            s.connect(InetSocketAddress(resolved.first(), 43), 5000)
             s.soTimeout = 6000
             s.getOutputStream().write("$safeQuery\r\n".toByteArray(Charsets.US_ASCII))
             s.getOutputStream().flush()
@@ -290,8 +374,12 @@ object DnsWhoisSubnetTools {
         val lastHost = if (prefix >= 31) broadcastLong else broadcastLong - 1L
 
         val firstOctet = bytes[0].toInt() and 0xFF
+        val secondOctet = bytes[1].toInt() and 0xFF
         val ipClass = when {
-            PacketCodec.isPrivateOrLanIp(ipStr) -> "Private LAN (RFC 1918 / Local)"
+            firstOctet == 127 -> "Loopback (127.0.0.0/8)"
+            firstOctet == 0 -> "Reserved (0.0.0.0/8)"
+            firstOctet == 100 && secondOctet in 64..127 -> "CGNAT (RFC 6598 100.64.0.0/10)"
+            PacketCodec.isLanNonLoopbackIp(ipStr) -> "Private LAN (RFC 1918 / Link-Local)"
             firstOctet in 1..126 -> "Public Class A"
             firstOctet in 128..191 -> "Public Class B"
             firstOctet in 192..223 -> "Public Class C"
@@ -336,7 +424,7 @@ object DnsWhoisSubnetTools {
         payloadText: String,
         isHex: Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val bytes = if (isHex) {
                 val hex = payloadText.replace(Regex("[^0-9A-Fa-f]"), "")
                 require(hex.length % 2 == 0) { "Chuỗi HEX phải có độ dài chẵn" }
@@ -346,7 +434,7 @@ object DnsWhoisSubnetTools {
             }
 
             val t0 = System.nanoTime()
-            if (isUdp) {
+            val outText = if (isUdp) {
                 DatagramSocket().use { sock ->
                     sock.soTimeout = 3000
                     sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(host), port))
@@ -382,6 +470,55 @@ object DnsWhoisSubnetTools {
                     }
                 }
             }
+            Result.success(outText)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun escapeMarkdownCell(value: String): String =
+        value.replace("\r\n", " ")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("|", "\\|")
+            .trim()
+
+    fun buildSecurityAuditMarkdown(
+        localNet: LocalNetworkSnapshot,
+        wan: WanTelemetry,
+        devices: List<NetworkDevice>,
+        alerts: List<SecurityAlert>
+    ): String = buildString {
+        appendLine("# BÁO CÁO KIỂM TOÁN MẠNG LAN / WAN — NetSentinel OS")
+        appendLine("Thời gian xuất: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
+        appendLine()
+        appendLine("## 1. Thông số LAN & WAN")
+        appendLine("- Giao diện: ${localNet.transportType} (${localNet.interfaceName}) • Subnet: ${localNet.subnetCidr}")
+        appendLine("- IP nội bộ: ${localNet.localIp} • Gateway: ${localNet.gatewayIp} (MAC: ${localNet.gatewayMac.ifBlank { "N/A" }})")
+        appendLine("- DNS Servers: ${localNet.dnsServers.joinToString()}")
+        appendLine("- Public WAN IP: ${wan.publicIp} • ISP: ${wan.isp} (${wan.asn}) • ${wan.city}, ${wan.country}")
+        appendLine("- Toàn vẹn DNS: ${wan.dnsIntegrityNote}")
+        appendLine()
+        appendLine("## 2. Kiểm kê Thiết bị (${devices.size} thiết bị, ${devices.count { !it.isTrusted }} chưa tin cậy)")
+        appendLine("| IP | MAC | Tên / Hãng | Loại | Trạng thái | Rủi ro | Cổng mở |")
+        appendLine("|---|---|---|---|---|---|---|")
+        for (d in devices) {
+            val ports = d.openPorts.joinToString(",") { "${it.port}/${it.service}" }.ifBlank { "—" }
+            val trust = if (d.isTrusted) "Tin cậy" else "LẠ!"
+            val statusCell = "${if (d.isOnline) "Online" else "Offline"} ($trust)"
+            appendLine(
+                "| ${escapeMarkdownCell(d.ip)} | ${escapeMarkdownCell(d.mac.ifBlank { "—" })} | ${escapeMarkdownCell(d.displayName)} | " +
+                    "${escapeMarkdownCell(d.category.labelVi)} | ${escapeMarkdownCell(statusCell)} | " +
+                    "${escapeMarkdownCell(d.riskLevel.labelVi)} | ${escapeMarkdownCell(ports)} |"
+            )
+        }
+        appendLine()
+        appendLine("## 3. Cảnh báo An ninh & Xâm nhập (${alerts.size})")
+        for (a in alerts.take(80)) {
+            val ts = SimpleDateFormat("HH:mm:ss dd/MM", Locale.US).format(Date(a.timestampMs))
+            appendLine("- [$ts] **[${a.severity.labelVi}] [${a.category.labelVi}]** ${a.title} — ${a.detail}")
         }
     }
 
@@ -395,34 +532,7 @@ object DnsWhoisSubnetTools {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val dir = File(context.filesDir, "exports").apply { mkdirs() }
         val file = File(dir, "NetSentinel_Audit_$stamp.md")
-
-        val report = buildString {
-            appendLine("# BÁO CÁO KIỂM TOÁN MẠNG LAN / WAN — NetSentinel OS")
-            appendLine("Thời gian xuất: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
-            appendLine()
-            appendLine("## 1. Thông số LAN & WAN")
-            appendLine("- Giao diện: ${localNet.transportType} (${localNet.interfaceName}) • Subnet: ${localNet.subnetCidr}")
-            appendLine("- IP nội bộ: ${localNet.localIp} • Gateway: ${localNet.gatewayIp} (MAC: ${localNet.gatewayMac.ifBlank { "N/A" }})")
-            appendLine("- DNS Servers: ${localNet.dnsServers.joinToString()}")
-            appendLine("- Public WAN IP: ${wan.publicIp} • ISP: ${wan.isp} (${wan.asn}) • ${wan.city}, ${wan.country}")
-            appendLine("- Toàn vẹn DNS: ${wan.dnsIntegrityNote}")
-            appendLine()
-            appendLine("## 2. Kiểm kê Thiết bị (${devices.size} thiết bị, ${devices.count { !it.isTrusted }} chưa tin cậy)")
-            appendLine("| IP | MAC | Tên / Hãng | Loại | Trạng thái | Rủi ro | Cổng mở |")
-            appendLine("|---|---|---|---|---|---|---|")
-            for (d in devices) {
-                val ports = d.openPorts.joinToString(",") { "${it.port}/${it.service}" }.ifBlank { "—" }
-                val trust = if (d.isTrusted) "Tin cậy" else "LẠ!"
-                appendLine("| ${d.ip} | ${d.mac.ifBlank { "—" }} | ${d.displayName} | ${d.category.labelVi} | ${if (d.isOnline) "Online" else "Offline"} ($trust) | ${d.riskLevel.labelVi} | $ports |")
-            }
-            appendLine()
-            appendLine("## 3. Cảnh báo An ninh & Xâm nhập (${alerts.size})")
-            for (a in alerts.take(80)) {
-                val ts = SimpleDateFormat("HH:mm:ss dd/MM", Locale.US).format(Date(a.timestampMs))
-                appendLine("- [$ts] **[${a.severity.labelVi}] [${a.category.labelVi}]** ${a.title} — ${a.detail}")
-            }
-        }
-        file.writeText(report)
+        file.writeText(buildSecurityAuditMarkdown(localNet, wan, devices, alerts))
         return file
     }
 

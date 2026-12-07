@@ -306,27 +306,68 @@ object OuiDatabase {
         "94:9F:3E" to ("Sonos Smart Speaker" to DeviceCategory.SMART_TV_MEDIA)
     )
 
+    fun isUnknownOrRandomVendor(vendor: String): Boolean {
+        val v = vendor.trim()
+        return v.isEmpty() || v.startsWith("Không xác định") || v.startsWith("MAC Ngẫu nhiên")
+    }
+
     fun lookup(mac: String): Pair<String, DeviceCategory> {
         val cleaned = normalizeMac(mac)
         if (cleaned.length < 8) return "Không xác định" to DeviceCategory.UNKNOWN
         val prefix = cleaned.substring(0, 8)
         ouiMap[prefix]?.let { return it }
 
-        // Check locally administered bit (randomized MAC often used by modern phones)
+        // Check locally administered bit (0x02): APs/Routers/Mesh often set LAA on virtual BSSIDs;
+        // try clearing bit 0x02 to recover infrastructure vendor before labeling generic random mobile MAC.
         val firstOctet = prefix.substring(0, 2).toIntOrNull(16) ?: 0
         if ((firstOctet and 0x02) != 0 && (firstOctet and 0x01) == 0) {
+            val baseFirst = firstOctet and 0xFD
+            val basePrefix = "%02X%s".format(baseFirst, prefix.substring(2))
+            val baseMatch = ouiMap[basePrefix]
+            if (baseMatch != null && baseMatch.second in setOf(
+                    DeviceCategory.ROUTER,
+                    DeviceCategory.SWITCH_AP,
+                    DeviceCategory.MESH_NODE,
+                    DeviceCategory.MODEM
+                )
+            ) {
+                return baseMatch
+            }
             return "MAC Ngẫu nhiên (Private/Random)" to DeviceCategory.MOBILE
         }
         return "Không xác định ($prefix)" to DeviceCategory.UNKNOWN
     }
 
     fun normalizeMac(mac: String): String {
-        val hex = mac.uppercase().replace("-", ":").trim()
-        if (hex.length == 12 && !hex.contains(":")) {
-            return hex.chunked(2).joinToString(":")
+        val trimmed = mac.trim().uppercase()
+        if (trimmed.isEmpty()) return ""
+        // Cisco dot notation: 000c.4211.2233 -> 00:0C:42:11:22:33
+        if (trimmed.contains('.') && !trimmed.contains(':') && !trimmed.contains('-')) {
+            val dotParts = trimmed.split('.')
+            if (dotParts.size == 3 && dotParts.all { p -> p.length in 1..4 && p.all { it in "0123456789ABCDEF" } }) {
+                val hex12 = dotParts.joinToString("") { it.padStart(4, '0') }
+                return hex12.chunked(2).joinToString(":")
+            }
         }
-        return hex
+        val colonForm = trimmed.replace('-', ':')
+        if (colonForm.contains(':')) {
+            val octets = colonForm.split(':')
+            if (octets.size == 6 && octets.all { o -> o.length in 1..2 && o.all { it in "0123456789ABCDEF" } }) {
+                return octets.joinToString(":") { it.padStart(2, '0') }
+            }
+            return colonForm
+        }
+        if (colonForm.length == 12 && colonForm.all { it in "0123456789ABCDEF" }) {
+            return colonForm.chunked(2).joinToString(":")
+        }
+        return colonForm
     }
+
+    private val HTTP_SERVER_LABEL_REGEX = Regex("""(?i)\bserver\s*:""")
+    private val EXPLICIT_SERVER_KEYWORD_REGEX = Regex(
+        """(?i)\b(synology|qnap|proxmox|esxi|truenas|unraid|supermicro|poweredge|proliant|nas|(?:windows|ubuntu|debian|linux|file|db|mail|app|media|home)\s+server)\b"""
+    )
+    private val SERVER_HOSTNAME_REGEX = Regex("""(?i)(?:^|[-_.])(srv|server|nas)(?:[-_.0-9]|$)""")
 
     fun inferCategoryFromSignals(
         vendorCategory: DeviceCategory,
@@ -337,9 +378,10 @@ object OuiDatabase {
         modelName: String = ""
     ): DeviceCategory {
         if (isGateway) return DeviceCategory.ROUTER
-        val svcJoined = (services.joinToString(" ") + " " + hostname + " " + modelName).lowercase()
+        val cleanedServices = services.map { HTTP_SERVER_LABEL_REGEX.replace(it, "httphdr:") }
+        val svcJoined = (cleanedServices.joinToString(" ") + " " + hostname + " " + modelName).lowercase()
 
-        if (554 in openPorts || 8000 in openPorts || 37777 in openPorts ||
+        if (554 in openPorts || 37777 in openPorts ||
             34567 in openPorts || svcJoined.contains("onvif") ||
             svcJoined.contains("hikvision") || svcJoined.contains("dahua") ||
             svcJoined.contains("ezviz") || svcJoined.contains("imou") ||
@@ -362,16 +404,15 @@ object OuiDatabase {
         }
 
         if (8001 in openPorts || 8002 in openPorts || 8008 in openPorts || 8009 in openPorts ||
-            3000 in openPorts || 3001 in openPorts || 7000 in openPorts || 8060 in openPorts ||
-            6466 in openPorts || 6467 in openPorts || 9197 in openPorts || 1400 in openPorts ||
-            55000 in openPorts ||
+            8060 in openPorts || 6466 in openPorts || 6467 in openPorts || 9197 in openPorts ||
+            1400 in openPorts || 55000 in openPorts ||
             svcJoined.contains("smart tv") || svcJoined.contains("smarttv") ||
             svcJoined.contains("bravia") || svcJoined.contains("webos") ||
             svcJoined.contains("tizen") || svcJoined.contains("chromecast") ||
             svcJoined.contains("googlecast") || svcJoined.contains("android tv") ||
             svcJoined.contains("androidtv") || svcJoined.contains("google tv") ||
             svcJoined.contains("apple tv") || svcJoined.contains("appletv") ||
-            svcJoined.contains("airplay") || svcJoined.contains("mediarenderer") ||
+            svcJoined.contains("mediarenderer") ||
             svcJoined.contains("dial-multiscreen") || svcJoined.contains("dlna") ||
             svcJoined.contains("roku") || svcJoined.contains("firetv") ||
             svcJoined.contains("mibox") || svcJoined.contains("mitv") ||
@@ -414,8 +455,7 @@ object OuiDatabase {
 
         if (svcJoined.contains("iphone") || svcJoined.contains("ipad") ||
             svcJoined.contains("android") || svcJoined.contains("galaxy") ||
-            svcJoined.contains("xiaomi") || svcJoined.contains("redmi") ||
-            svcJoined.contains("airplay")
+            svcJoined.contains("xiaomi") || svcJoined.contains("redmi")
         ) {
             return DeviceCategory.MOBILE
         }
@@ -435,9 +475,8 @@ object OuiDatabase {
 
         if (3306 in openPorts || 5432 in openPorts || 6379 in openPorts ||
             8006 in openPorts || 5000 in openPorts || 2049 in openPorts ||
-            svcJoined.contains("synology") || svcJoined.contains("qnap") ||
-            svcJoined.contains("proxmox") || svcJoined.contains("esxi") ||
-            svcJoined.contains("truenas") || svcJoined.contains("nas") || svcJoined.contains("server")
+            EXPLICIT_SERVER_KEYWORD_REGEX.containsMatchIn(svcJoined) ||
+            SERVER_HOSTNAME_REGEX.containsMatchIn(hostname)
         ) {
             return DeviceCategory.SERVER_NAS
         }

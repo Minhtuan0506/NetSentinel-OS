@@ -154,6 +154,16 @@ object NetworkContextManager {
         val hwModel = gatewaySig?.modelHint.orEmpty().trim()
         val profModel = profile.gatewayModel.trim()
 
+        // Strong Layer-2 & globally-unique hardware anchors
+        val hasCertMatch = certFp.isNotBlank() && certFp == profCertFp
+        val hasGwMacMatch = gwMac.isNotBlank() && gwMac.equals(profile.gatewayMac, ignoreCase = true)
+        val hasBssidMatch = bssid.isNotBlank() && bssid.equals(profile.bssid, ignoreCase = true)
+        val hasSsidMatch = ssid.isNotBlank() && !ssid.equals("<unknown ssid>", true) &&
+            profile.ssid.isNotBlank() && profile.ssid.equals(ssid, ignoreCase = true)
+        val hasStrongLayer2Match = hasSsidMatch && (hasBssidMatch || hasGwMacMatch)
+        // Only globally unique hardware anchors qualify (NEVER generic HTTP/model hwSig!)
+        val hasStrongHardwareMatch = hasCertMatch || hasGwMacMatch || hasBssidMatch
+
         // --- HARD CONFLICT VETOES (different physical networks MUST NEVER false-merge!) ---
         if (ssid.isNotBlank() && !ssid.equals("<unknown ssid>", true) &&
             profile.ssid.isNotBlank() && !profile.ssid.equals(ssid, ignoreCase = true)
@@ -163,28 +173,37 @@ object NetworkContextManager {
             !profile.gatewayMac.equals(gwMac, ignoreCase = true)
         ) return Int.MIN_VALUE
 
-        if (certFp.isNotBlank() && profCertFp.isNotBlank() && certFp != profCertFp) return Int.MIN_VALUE
-
-        if (hwModel.isNotBlank() && profModel.isNotBlank() && !profModel.equals(hwModel, ignoreCase = true)) {
-            return Int.MIN_VALUE
-        }
-        if (hwSig.isNotBlank() && profHwSig.isNotBlank() && hwSig != profHwSig) {
-            return Int.MIN_VALUE
-        }
-
-        if (normAsn.isNotBlank() && profAsn.isNotBlank() && normAsn != profAsn) return Int.MIN_VALUE
-
         if (cidr.isNotBlank() && profile.subnetCidr.isNotBlank() && profile.subnetCidr != cidr) {
             return Int.MIN_VALUE
         }
 
-        // Anonymous Wi-Fi with no hardware cert/model/MAC match yet: different WAN IP is a hard conflict!
-        val hasStrongHardwareMatch =
-            (certFp.isNotBlank() && certFp == profCertFp) ||
-                (gwMac.isNotBlank() && gwMac.equals(profile.gatewayMac, ignoreCase = true)) ||
-                (bssid.isNotBlank() && bssid.equals(profile.bssid, ignoreCase = true)) ||
-                (hwSig.isNotBlank() && hwSig == profHwSig)
+        // When strong Layer-2 anchors (SSID + BSSID/gwMac) already match, cert renewal, transient SNMP hwSig drops,
+        // or dual-WAN ASN failover apply a moderate penalty instead of hard-vetoing the user's Home profile!
+        var softPenalty = 0
+        if (certFp.isNotBlank() && profCertFp.isNotBlank() && certFp != profCertFp) {
+            if (!hasStrongLayer2Match) return Int.MIN_VALUE
+            softPenalty += 25
+        }
 
+        if (hwModel.isNotBlank() && profModel.isNotBlank() && !profModel.equals(hwModel, ignoreCase = true)) {
+            if (!hasStrongLayer2Match) return Int.MIN_VALUE
+            softPenalty += 20
+        }
+
+        if (hwSig.isNotBlank() && profHwSig.isNotBlank() && hwSig != profHwSig) {
+            if (!hasStrongLayer2Match && !hasStrongHardwareMatch) {
+                softPenalty += 25
+            } else {
+                softPenalty += 15
+            }
+        }
+
+        if (normAsn.isNotBlank() && profAsn.isNotBlank() && normAsn != profAsn) {
+            if (!hasStrongLayer2Match) return Int.MIN_VALUE
+            softPenalty += 20
+        }
+
+        // Anonymous Wi-Fi with no unique cert/MAC/BSSID match: different WAN IP is a hard conflict!
         if (!hasStrongHardwareMatch && isAnonymousWifiSnapshot(snapshot) &&
             validWan.isNotBlank() && isValidPublicWanIp(profile.lastPublicIp) &&
             profile.lastPublicIp != validWan
@@ -194,28 +213,36 @@ object NetworkContextManager {
 
         // --- POSITIVE WEIGHTED SCORING ---
         var score = 0
-        if (certFp.isNotBlank() && certFp == profCertFp) score += 95
-        if (bssid.isNotBlank() && bssid.equals(profile.bssid, ignoreCase = true)) score += 90
-        if (gwMac.isNotBlank() && gwMac.equals(profile.gatewayMac, ignoreCase = true)) score += 85
+        if (hasCertMatch) score += 95
+        if (hasBssidMatch) score += 90
+        if (hasGwMacMatch) score += 85
 
-        if (ssid.isNotBlank() && !ssid.equals("<unknown ssid>", true) && profile.ssid.equals(ssid, ignoreCase = true)) {
-            score += 75
-        }
-        if (hwSig.isNotBlank() && hwSig == profHwSig) score += 60
-        else if (hwModel.isNotBlank() && profModel.equals(hwModel, ignoreCase = true)) score += 50
+        if (hasSsidMatch) score += 75
+        if (hwSig.isNotBlank() && hwSig == profHwSig) score += 35
+        else if (hwModel.isNotBlank() && profModel.equals(hwModel, ignoreCase = true)) score += 25
 
-        if (validWan.isNotBlank() && profile.lastPublicIp == validWan) score += 55
-        else if (wanPrefix.isNotBlank() && profile.wanIpPrefix == wanPrefix) score += 20
+        val hasExactWanIpMatch = validWan.isNotBlank() && profile.lastPublicIp == validWan
+        if (hasExactWanIpMatch) score += 55
+        else if (wanPrefix.isNotBlank() && profile.wanIpPrefix == wanPrefix) score += 15
 
-        if (normAsn.isNotBlank() && normAsn == profAsn) score += 25
-        if (dnsSig.isNotBlank() && profile.dnsSignature == dnsSig) score += 15
+        if (normAsn.isNotBlank() && normAsn == profAsn) score += 20
+        if (dnsSig.isNotBlank() && profile.dnsSignature == dnsSig) score += 10
         if (cidr.isNotBlank() && profile.subnetCidr == cidr && gw.isNotBlank() && profile.gatewayIp == gw) {
             score += 10
         }
 
         // Exact key bonus when no conflicts exist
         val liveKey = computeNetworkKey(snapshot, validWan, gatewaySig, normAsn)
-        if (liveKey.isNotBlank() && profile.networkKey == liveKey) score += 25
+        if (liveKey.isNotBlank() && profile.networkKey == liveKey) score += 15
+
+        score = (score - softPenalty).coerceAtLeast(0)
+
+        // Require at least ONE unique anchor (certFp, gwMac, bssid, exact publicIp, or explicit non-anonymous SSID)
+        // so generic ISP+subnet defaults alone (ASN + DNS + CIDR/GW + generic modem model) CANNOT cross MIN_MATCH_SCORE!
+        val hasUniqueAnchor = hasCertMatch || hasGwMacMatch || hasBssidMatch || hasSsidMatch || hasExactWanIpMatch
+        if (!hasUniqueAnchor) {
+            return minOf(score, MIN_MATCH_SCORE - 1).coerceAtLeast(0)
+        }
 
         return score
     }
@@ -346,6 +373,9 @@ object NetworkContextManager {
         if (gwMac.isNotBlank() && gwMac != "00:00:00:00:00:00") {
             eligible.firstOrNull { it.mac.equals(gwMac, ignoreCase = true) }?.let { return it }
         }
+        // Do NOT match unbound legacy routers across unrelated networks by generic 192.168.1.1 when an active profile exists!
+        if (activeProfileId.isNotBlank()) return null
+
         if (gwIp.isNotBlank()) {
             eligible.firstOrNull { extractHost(it.urlOrHost).equals(gwIp, ignoreCase = true) }?.let { return it }
         }
@@ -358,13 +388,22 @@ object NetworkContextManager {
         return null
     }
 
-    fun extractHost(urlOrHost: String): String =
-        urlOrHost.trim()
-            .removePrefix("https://")
-            .removePrefix("http://")
+    fun extractHost(urlOrHost: String): String {
+        val cleaned = urlOrHost.trim()
+            .replace(Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://"), "")
             .substringBefore("/")
-            .substringBefore(":")
+            .substringBefore("?")
+            .substringBefore("#")
+            .substringAfterLast("@")
             .trim()
+        if (cleaned.startsWith("[")) {
+            val close = cleaned.indexOf(']')
+            return if (close > 1) cleaned.substring(1, close).trim() else cleaned.trim('[', ']')
+        }
+        // Bare IPv6 literal (contains 2+ colons)
+        if (cleaned.count { it == ':' } >= 2) return cleaned
+        return cleaned.substringBefore(":").trim()
+    }
 
     fun isSameSubnet(ipA: String, ipB: String, prefixLength: Int): Boolean {
         if (!isValidIpv4(ipA) || !isValidIpv4(ipB)) return false
@@ -372,9 +411,5 @@ object NetworkContextManager {
             LocalNetworkInfoProvider.networkAddress(ipB, prefixLength)
     }
 
-    fun isValidIpv4(host: String): Boolean {
-        val parts = host.split(".")
-        if (parts.size != 4) return false
-        return parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
-    }
+    fun isValidIpv4(host: String): Boolean = PacketCodec.parseIpv4Bytes(host) != null
 }

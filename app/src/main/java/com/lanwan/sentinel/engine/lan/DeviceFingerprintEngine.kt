@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.lan
 
 import com.lanwan.sentinel.data.OuiDatabase
+import com.lanwan.sentinel.engine.dpi.DpiInspector
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
 import com.lanwan.sentinel.model.DeviceCategory
@@ -14,6 +15,8 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.MulticastSocket
+import java.net.NetworkInterface
 import java.net.Socket
 import java.net.URL
 import java.security.SecureRandom
@@ -23,6 +26,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+import kotlin.random.Random
 
 /**
  * Multi-Protocol Active & Passive Device Fingerprinting Engine:
@@ -113,9 +117,38 @@ object DeviceFingerprintEngine {
                 "_matter._tcp.local",
                 "_esphomelib._tcp.local"
             )
-            DatagramSocket().use { sock ->
+            val group = InetAddress.getByName("224.0.0.251")
+            val lanIf = runCatching {
+                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                    .filter { it.isUp && !it.isLoopback && it.supportsMulticast() && !LocalNetworkInfoProvider.isExcludedLanInterfaceName(it.name) }
+                    .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
+                    .firstOrNull()
+            }.getOrNull()
+
+            var mcastSock: MulticastSocket? = null
+            var joinedGroup = false
+            val sock: DatagramSocket = runCatching {
+                MulticastSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(5353))
+                    if (lanIf != null) runCatching { networkInterface = lanIf }
+                    if (lanIf != null) {
+                        joinGroup(InetSocketAddress(group, 5353), lanIf)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        joinGroup(group)
+                    }
+                    joinedGroup = true
+                    mcastSock = this
+                }
+            }.getOrElse {
+                runCatching { mcastSock?.close() }
+                mcastSock = null
+                DatagramSocket()
+            }
+
+            try {
                 sock.soTimeout = 1000
-                val group = InetAddress.getByName("224.0.0.251")
                 for (q in queries) {
                     val pkt = buildMdnsPtrQuery(q)
                     sock.send(DatagramPacket(pkt, pkt.size, group, 5353))
@@ -128,14 +161,29 @@ object DeviceFingerprintEngine {
                         sock.receive(dp)
                         val senderIp = dp.address.hostAddress.orEmpty()
                         if (senderIp.isBlank() || senderIp.contains(":")) continue
-                        val parsed = parseMdnsResponseNames(dp.data, dp.length)
-                        if (parsed.isNotEmpty()) {
-                            outByIp.computeIfAbsent(senderIp) { mutableListOf() }.addAll(parsed)
+                        val parsedByIp = parseMdnsResponseByIp(dp.data, dp.length, senderIp)
+                        parsedByIp.forEach { (targetIp, tokens) ->
+                            if (tokens.isNotEmpty()) {
+                                val list = outByIp.computeIfAbsent(targetIp) { java.util.Collections.synchronizedList(mutableListOf()) }
+                                list.addAll(tokens)
+                            }
                         }
                     } catch (_: Exception) {
                         break
                     }
                 }
+            } finally {
+                if (joinedGroup && mcastSock != null) {
+                    runCatching {
+                        if (lanIf != null) {
+                            mcastSock?.leaveGroup(InetSocketAddress(group, 5353), lanIf)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            mcastSock?.leaveGroup(group)
+                        }
+                    }
+                }
+                runCatching { sock.close() }
             }
         }
     }
@@ -157,59 +205,90 @@ object DeviceFingerprintEngine {
     }
 
     /**
-     * Parses mDNS/DNS response answers & additionals safely (with compression loop guard) to extract hostnames/instances.
+     * Parses mDNS/DNS response answers & additionals safely using DpiInspector's cycle-safe & reserved-label-safe
+     * DNS name parser. Attributes records to A-record RDATA IPv4 targets when present (preventing Bonjour Sleep Proxy
+     * misattribution to the proxy's sender IP).
      */
-    fun parseMdnsResponseNames(data: ByteArray, len: Int): List<String> {
-        if (len < 12) return emptyList()
-        val qdCount = PacketCodec.readU16(data, 4)
-        val anCount = PacketCodec.readU16(data, 6)
-        val nsCount = PacketCodec.readU16(data, 8)
-        val arCount = PacketCodec.readU16(data, 10)
+    fun parseMdnsResponseByIp(data: ByteArray, len: Int, senderIp: String): Map<String, List<String>> {
+        val safeLen = minOf(len, data.size)
+        if (safeLen < 12) return emptyMap()
+        val slice = if (safeLen == data.size) data else data.copyOf(safeLen)
+        val qdCount = PacketCodec.readU16(slice, 4)
+        if (qdCount > 16) return emptyMap()
+        val anCount = PacketCodec.readU16(slice, 6)
+        val nsCount = PacketCodec.readU16(slice, 8)
+        val arCount = PacketCodec.readU16(slice, 10)
         val totalRr = (anCount + nsCount + arCount).coerceAtMost(48)
         var off = 12
 
-        // Skip questions
-        for (i in 0 until qdCount.coerceAtMost(16)) {
-            val (_, next) = readDnsNameSafe(data, len, off)
-            if (next < 0 || next + 4 > len) return emptyList()
-            off = next + 4
+        // Skip questions strictly
+        for (i in 0 until qdCount) {
+            val qRes = DpiInspector.readDnsName(slice, off) ?: return emptyMap()
+            val next = qRes.second + 4
+            if (next > safeLen) return emptyMap()
+            off = next
         }
 
-        val names = LinkedHashSet<String>()
-        for (i in 0 until totalRr) {
-            if (off >= len) break
-            val (rrName, afterName) = readDnsNameSafe(data, len, off)
-            if (afterName < 0 || afterName + 10 > len) break
-            val rrType = PacketCodec.readU16(data, afterName)
-            val rdLen = PacketCodec.readU16(data, afterName + 8)
-            val rdataOff = afterName + 10
-            if (rdataOff + rdLen > len) break
+        val hostToIp = LinkedHashMap<String, String>()
+        val instanceToTargetHost = LinkedHashMap<String, String>()
+        // Pair(ownerKeyLower, token)
+        val pendingTokens = mutableListOf<Pair<String, String>>()
+        val outByIp = LinkedHashMap<String, LinkedHashSet<String>>()
 
+        for (i in 0 until totalRr) {
+            if (off >= safeLen) break
+            val nameRes = DpiInspector.readDnsName(slice, off) ?: break
+            val rrName = nameRes.first
+            val afterName = nameRes.second
+            if (afterName + 10 > safeLen) break
+            val rrType = PacketCodec.readU16(slice, afterName)
+            val rdLen = PacketCodec.readU16(slice, afterName + 8)
+            val rdataOff = afterName + 10
+            if (rdataOff + rdLen > safeLen) break
+
+            val ownerLower = rrName.trim().lowercase()
             when (rrType) {
-                1 -> { // A record -> real hostname!
+                1 -> { // A record -> real hostname + target IPv4
                     val clean = rrName.removeSuffix(".local").trim()
-                    if (clean.isNotBlank() && !clean.startsWith("_")) names += "HOST:$clean"
+                    val ipStr = if (rdLen == 4) PacketCodec.formatIpv4(slice.copyOfRange(rdataOff, rdataOff + 4)) else ""
+                    val validTargetIp = ipStr.takeIf { PacketCodec.isLanNonLoopbackIp(it) }
+                    if (validTargetIp != null) {
+                        hostToIp[ownerLower] = validTargetIp
+                        if (clean.isNotBlank() && !clean.startsWith("_")) {
+                            outByIp.getOrPut(validTargetIp) { LinkedHashSet() }.add("HOST:$clean")
+                        }
+                    } else if (clean.isNotBlank() && !clean.startsWith("_")) {
+                        pendingTokens += ownerLower to "HOST:$clean"
+                    }
                 }
                 12 -> { // PTR -> instance name like "Canon MF643Cdw._ipp._tcp.local"
-                    val (target, _) = readDnsNameSafe(data, len, rdataOff)
+                    val target = DpiInspector.readDnsName(slice, rdataOff)?.first.orEmpty()
                     val instance = target.substringBefore("._").removeSuffix(".local").trim()
-                    if (instance.isNotBlank() && !instance.startsWith("_")) names += "SVC:$instance"
+                    if (instance.isNotBlank() && !instance.startsWith("_")) {
+                        pendingTokens += target.trim().lowercase() to "SVC:$instance"
+                    }
                 }
                 33 -> { // SRV -> priority(2), weight(2), port(2), target
                     if (rdLen > 6) {
-                        val (target, _) = readDnsNameSafe(data, len, rdataOff + 6)
+                        val target = DpiInspector.readDnsName(slice, rdataOff + 6)?.first.orEmpty()
+                        val targetLower = target.trim().lowercase()
+                        if (ownerLower.isNotBlank() && targetLower.isNotBlank()) {
+                            instanceToTargetHost[ownerLower] = targetLower
+                        }
                         val cleanHost = target.removeSuffix(".local").trim()
-                        if (cleanHost.isNotBlank() && !cleanHost.startsWith("_")) names += "HOST:$cleanHost"
+                        if (cleanHost.isNotBlank() && !cleanHost.startsWith("_")) {
+                            pendingTokens += targetLower to "HOST:$cleanHost"
+                        }
                     }
                 }
                 16 -> { // TXT -> key=value pairs like model=MacBookPro18,3, ty=HP LaserJet, md=Chromecast
                     var p = rdataOff
                     val end = rdataOff + rdLen
                     while (p < end) {
-                        val sl = data[p].toInt() and 0xFF
+                        val sl = slice[p].toInt() and 0xFF
                         p++
                         if (sl <= 0 || p + sl > end) break
-                        val kv = String(data, p, sl, Charsets.UTF_8)
+                        val kv = String(slice, p, sl, Charsets.UTF_8)
                         p += sl
                         val lower = kv.lowercase()
                         if (lower.startsWith("model=") || lower.startsWith("md=") ||
@@ -217,45 +296,39 @@ object DeviceFingerprintEngine {
                             lower.startsWith("usb_mdl=") || lower.startsWith("am=")
                         ) {
                             val v = kv.substringAfter("=").trim()
-                            if (v.isNotBlank() && v.length <= 64) names += "MODEL:$v"
+                            if (v.isNotBlank() && v.length <= 64) pendingTokens += ownerLower to "MODEL:$v"
                         } else if (lower.startsWith("fn=")) {
                             val v = kv.substringAfter("=").trim()
-                            if (v.isNotBlank() && v.length <= 64) names += "HOST:$v"
+                            if (v.isNotBlank() && v.length <= 64) pendingTokens += ownerLower to "HOST:$v"
                         }
                     }
                 }
             }
             off = rdataOff + rdLen
         }
-        return names.toList()
-    }
 
-    private fun readDnsNameSafe(data: ByteArray, len: Int, startOff: Int): Pair<String, Int> {
-        val sb = StringBuilder()
-        var pos = startOff
-        var nextPos = -1
-        var jumps = 0
-        while (pos in 0 until len && jumps < 32) {
-            val b = data[pos].toInt() and 0xFF
-            if (b == 0) {
-                if (nextPos < 0) nextPos = pos + 1
-                break
-            }
-            if ((b and 0xC0) == 0xC0) {
-                if (pos + 1 >= len) return "" to -1
-                val ptr = ((b and 0x3F) shl 8) or (data[pos + 1].toInt() and 0xFF)
-                if (nextPos < 0) nextPos = pos + 2
-                pos = ptr
-                jumps++
-            } else {
-                pos++
-                if (pos + b > len) return "" to -1
-                if (sb.isNotEmpty()) sb.append('.')
-                sb.append(String(data, pos, b, Charsets.UTF_8))
-                pos += b
+        val uniqueIps = hostToIp.values.toSet()
+        val singlePacketIp = if (uniqueIps.size == 1) uniqueIps.first() else null
+        for ((ownerLower, token) in pendingTokens) {
+            val resolvedIp = hostToIp[ownerLower]
+                ?: instanceToTargetHost[ownerLower]?.let { hostToIp[it] }
+                ?: singlePacketIp
+                ?: senderIp
+            if (resolvedIp.isNotBlank()) {
+                outByIp.getOrPut(resolvedIp) { LinkedHashSet() }.add(token)
             }
         }
-        return sb.toString() to nextPos
+        return outByIp.mapValues { it.value.toList() }
+    }
+
+    /**
+     * Parses mDNS/DNS response answers & additionals safely (cycle-safe, reserved-label-safe) to extract hostnames/instances.
+     */
+    fun parseMdnsResponseNames(data: ByteArray, len: Int): List<String> {
+        val byIp = parseMdnsResponseByIp(data, len, senderIp = "_self")
+        val merged = LinkedHashSet<String>()
+        byIp.values.forEach { merged.addAll(it) }
+        return merged.toList()
     }
 
     /**
@@ -276,15 +349,19 @@ object DeviceFingerprintEngine {
             try {
                 if (conn.responseCode !in 200..299) return null
                 val xml = conn.inputStream.use { inp ->
+                    val maxBytes = 32 * 1024
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(4096)
                     var total = 0
                     while (true) {
                         val r = inp.read(buf)
                         if (r <= 0) break
-                        total += r
-                        if (total > 32 * 1024) break
-                        out.write(buf, 0, r)
+                        val take = minOf(r, maxBytes - total)
+                        if (take > 0) {
+                            out.write(buf, 0, take)
+                            total += take
+                        }
+                        if (total >= maxBytes) break
                     }
                     out.toString("UTF-8")
                 }
@@ -370,7 +447,8 @@ object DeviceFingerprintEngine {
             .find(headerBlock)?.groupValues?.get(1)?.trim().orEmpty()
         val realm = Regex("""realm="([^"]+)"""", RegexOption.IGNORE_CASE)
             .find(wwwAuth)?.groupValues?.get(1)?.trim().orEmpty().take(64)
-        val basicCleartext = wwwAuth.startsWith("Basic", ignoreCase = true) && (port == 80 || port == 8080 || port == 8000 || port == 5000)
+        val basicCleartext = wwwAuth.startsWith("Basic", ignoreCase = true) &&
+            (port in setOf(80, 8080, 8000, 5000, 8899, 9090))
         val title = Regex("(?is)<title[^>]*>([^<]{1,120})</title>")
             .find(bodyBlock)?.groupValues?.get(1)
             ?.replace(Regex("\\s+"), " ")
@@ -429,25 +507,77 @@ object DeviceFingerprintEngine {
     }
 
     /**
+     * Strictly distinguishes confirmed unauthenticated RTSP live streams (DESCRIBE 200 OK with SDP v=0 / m=video)
+     * from routine RFC 2326 OPTIONS 200 OK capability responses (which authenticated cameras also return!).
+     */
+    fun isConfirmedUnauthRtspBanner(rtspBanner: String): Boolean {
+        if (rtspBanner.isBlank()) return false
+        if (!rtspBanner.contains("200 OK", ignoreCase = true)) return false
+        if (rtspBanner.contains("401", ignoreCase = true)) return false
+        val hasSdp = rtspBanner.contains("v=0", ignoreCase = true) ||
+            rtspBanner.contains("m=video", ignoreCase = true)
+        return hasSdp
+    }
+
+    /**
      * Grabs SSH (22), FTP (21), Telnet (23), or RTSP (554) service banner quickly during discovery.
      */
     fun probeTextServiceBanner(ip: String, port: Int, timeoutMs: Int = 450): String {
         return runCatching {
-            Socket().use { sock ->
-                sock.connect(InetSocketAddress(ip, port), timeoutMs)
-                sock.soTimeout = timeoutMs
-                if (port == 554 || port == 8554) {
-                    sock.getOutputStream().write("OPTIONS rtsp://$ip:$port/ RTSP/1.0\r\nCSeq: 1\r\n\r\n".toByteArray())
-                    sock.getOutputStream().flush()
-                    val br = BufferedReader(InputStreamReader(sock.getInputStream()))
-                    val lines = mutableListOf<String>()
-                    for (i in 0 until 6) {
-                        val l = runCatching { br.readLine() }.getOrNull() ?: break
-                        if (l.isEmpty()) break
-                        lines += l.trim()
+            if (port == 554 || port == 8554) {
+                val optionsSummary = runCatching {
+                    Socket().use { sock ->
+                        sock.connect(InetSocketAddress(ip, port), timeoutMs)
+                        sock.soTimeout = timeoutMs
+                        sock.getOutputStream().write("OPTIONS rtsp://$ip:$port/ RTSP/1.0\r\nCSeq: 1\r\n\r\n".toByteArray())
+                        sock.getOutputStream().flush()
+                        val br = BufferedReader(InputStreamReader(sock.getInputStream()))
+                        val lines = mutableListOf<String>()
+                        for (i in 0 until 6) {
+                            val l = runCatching { br.readLine() }.getOrNull() ?: break
+                            if (l.isEmpty()) break
+                            lines += l.trim()
+                        }
+                        lines.joinToString(" | ")
                     }
-                    lines.joinToString(" | ").take(120)
+                }.getOrDefault("")
+                // Close OPTIONS socket BEFORE opening DESCRIBE socket (avoids single-conn embedded camera rejections)
+                val describeSdp = runCatching {
+                    Socket().use { ds ->
+                        ds.connect(InetSocketAddress(ip, port), timeoutMs)
+                        ds.soTimeout = timeoutMs
+                        ds.getOutputStream().write(
+                            "DESCRIBE rtsp://$ip:$port/ RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n\r\n"
+                                .toByteArray(Charsets.US_ASCII)
+                        )
+                        ds.getOutputStream().flush()
+                        val buf = ByteArray(1024)
+                        var total = 0
+                        val inp = ds.getInputStream()
+                        while (total < buf.size) {
+                            val r = try { inp.read(buf, total, buf.size - total) } catch (_: java.net.SocketTimeoutException) { break }
+                            if (r <= 0) break
+                            total += r
+                        }
+                        val text = if (total > 0) String(buf, 0, total, Charsets.ISO_8859_1) else ""
+                        if (text.contains("200 OK", ignoreCase = true) &&
+                            !text.contains("401", ignoreCase = true) &&
+                            (text.contains("v=0", ignoreCase = true) || text.contains("m=video", ignoreCase = true))
+                        ) {
+                            "DESCRIBE 200 OK SDP (v=0/m=video)"
+                        } else ""
+                    }
+                }.getOrDefault("")
+                val combined = if (describeSdp.isNotBlank()) {
+                    if (optionsSummary.isNotBlank()) "$optionsSummary | $describeSdp" else describeSdp
                 } else {
+                    optionsSummary
+                }
+                combined.take(140)
+            } else {
+                Socket().use { sock ->
+                    sock.connect(InetSocketAddress(ip, port), timeoutMs)
+                    sock.soTimeout = timeoutMs
                     val buf = ByteArray(256)
                     val r = sock.getInputStream().read(buf)
                     if (r > 0) {
@@ -462,28 +592,90 @@ object DeviceFingerprintEngine {
     }
 
     /**
+     * Pure validator for fast SNMPv2c GET responses: verifies exact BER requestId match,
+     * errorStatus == 0, and rejects SNMP exception values (NoSuchObject/NoSuchInstance/EndOfMibView).
+     */
+    fun extractSnmpQuickValue(data: ByteArray, expectedReqId: Int): String? {
+        if (data.size < 16) return null
+        fun readBerTlv(buf: ByteArray, posRef: IntArray): Pair<Int, ByteArray>? {
+            var pos = posRef[0]
+            if (pos >= buf.size) return null
+            val tag = buf[pos++].toInt() and 0xFF
+            if (pos >= buf.size) return null
+            val firstLen = buf[pos++].toInt() and 0xFF
+            val len = if ((firstLen and 0x80) == 0) {
+                firstLen
+            } else {
+                val n = firstLen and 0x7F
+                if (n == 0 || n > 4 || pos + n > buf.size) return null
+                var v = 0
+                repeat(n) { v = (v shl 8) or (buf[pos++].toInt() and 0xFF) }
+                v
+            }
+            if (len < 0 || pos + len > buf.size) return null
+            val value = buf.copyOfRange(pos, pos + len)
+            posRef[0] = pos + len
+            return tag to value
+        }
+        fun decodeSignedInt(v: ByteArray): Long {
+            if (v.isEmpty()) return 0L
+            var res = if ((v[0].toInt() and 0x80) != 0) -1L else 0L
+            for (b in v) res = (res shl 8) or (b.toLong() and 0xFFL)
+            return res
+        }
+
+        val outerPos = intArrayOf(0)
+        val seq = readBerTlv(data, outerPos) ?: return null
+        if (seq.first != 0x30) return null
+        val msgPos = intArrayOf(0)
+        readBerTlv(seq.second, msgPos) ?: return null // version
+        val comm = readBerTlv(seq.second, msgPos) ?: return null
+        if (comm.first != 0x04) return null
+        val pdu = readBerTlv(seq.second, msgPos) ?: return null
+        if (pdu.first != SnmpClient.PDU_GET_RESPONSE) return null
+
+        val pduPos = intArrayOf(0)
+        val reqIdTlv = readBerTlv(pdu.second, pduPos) ?: return null
+        if (decodeSignedInt(reqIdTlv.second) != expectedReqId.toLong()) return null
+        val errStatusTlv = readBerTlv(pdu.second, pduPos) ?: return null
+        if (decodeSignedInt(errStatusTlv.second) != 0L) return null
+
+        val vb = SnmpClient.decodeSnmpResponse(data).firstOrNull() ?: return null
+        if (vb.type in setOf("NoSuchObject", "NoSuchInstance", "EndOfMibView", "Null")) return null
+        if (vb.value in setOf("NoSuchObject", "NoSuchInstance", "EndOfMibView", "NULL")) return null
+        return vb.value.trim().takeIf { it.isNotBlank() }
+    }
+
+    /**
      * Ultra-fast SNMPv2c GET for sysDescr & sysName with community "public" (300ms timeout).
-     * Identifies Switches/Routers/Printers/UPS accurately and detects default "public" SNMP exposure!
+     * Verifies source IP, requestId, and rejects SNMP exception values.
      */
     fun probeSnmpQuickIdentity(ip: String): SnmpQuickIdentity? {
         return runCatching {
             DatagramSocket().use { sock ->
-                sock.soTimeout = 300
                 val addr = InetAddress.getByName(ip)
-                val reqDescr = SnmpClient.encodeSnmpPacket(1, "public", SnmpClient.PDU_GET_REQUEST, 1001, "1.3.6.1.2.1.1.1.0")
-                sock.send(DatagramPacket(reqDescr, reqDescr.size, addr, 161))
                 val buf = ByteArray(1500)
-                val dp = DatagramPacket(buf, buf.size)
-                sock.receive(dp)
-                val descr = SnmpClient.decodeSnmpResponse(dp.data.copyOf(dp.length)).firstOrNull()?.value.orEmpty()
 
-                val reqName = SnmpClient.encodeSnmpPacket(1, "public", SnmpClient.PDU_GET_REQUEST, 1002, "1.3.6.1.2.1.1.5.0")
-                sock.send(DatagramPacket(reqName, reqName.size, addr, 161))
-                val dp2 = DatagramPacket(buf, buf.size)
-                val name = runCatching {
-                    sock.receive(dp2)
-                    SnmpClient.decodeSnmpResponse(dp2.data.copyOf(dp2.length)).firstOrNull()?.value.orEmpty()
-                }.getOrDefault("")
+                fun queryOne(oid: String, reqId: Int): String {
+                    val req = SnmpClient.encodeSnmpPacket(1, "public", SnmpClient.PDU_GET_REQUEST, reqId, oid)
+                    sock.send(DatagramPacket(req, req.size, addr, 161))
+                    val deadlineNs = System.nanoTime() + 300_000_000L
+                    while (System.nanoTime() < deadlineNs) {
+                        val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(1)
+                        sock.soTimeout = remMs
+                        val dp = DatagramPacket(buf, buf.size)
+                        val received = runCatching { sock.receive(dp); true }.getOrDefault(false)
+                        if (!received) break
+                        if (dp.address != addr) continue
+                        val parsed = extractSnmpQuickValue(dp.data.copyOf(dp.length), expectedReqId = reqId)
+                        if (parsed != null) return parsed
+                    }
+                    return ""
+                }
+
+                val baseId = Random.nextInt(1000, 60000)
+                val descr = queryOne("1.3.6.1.2.1.1.1.0", baseId)
+                val name = queryOne("1.3.6.1.2.1.1.5.0", baseId + 1)
 
                 if (descr.isBlank() && name.isBlank()) null else SnmpQuickIdentity(name.trim(), descr.trim().take(120))
             }
@@ -527,20 +719,27 @@ object DeviceFingerprintEngine {
             }
         }
         // Only classify :3000/:3001 as LG webOS after REAL wire verification (prevents misclassifying Grafana/Node/AdGuard/Routers!)
+        // If HTTP 3000 does not confirm webOS and TLS 3001 is also open, fall back to checking TLS 3001.
         if (3000 in openPorts || 3001 in openPorts) {
-            val p = if (3000 in openPorts) 3000 else 3001
-            val h = if (p == 3000) probeHttpIdentity(ip, 3000, timeoutMs = 400) else null
-            val tls = if (p == 3001) probeTlsCertificateIdentity(ip, 3001, timeoutMs = 450) else null
-            val looksWebOs = (h != null && (h.serverHeader.contains("webOS", true) || h.serverHeader.contains("LGE", true) || h.title.contains("webOS", true))) ||
-                (tls != null && (tls.organization.contains("LG", true) || tls.commonName.contains("webOS", true) || tls.commonName.contains("LGE", true)))
-            if (looksWebOs) {
+            var verifiedPort: Int? = null
+            if (3000 in openPorts) {
+                val h = probeHttpIdentity(ip, 3000, timeoutMs = 400)
+                val httpWebOs = h != null && (h.serverHeader.contains("webOS", true) || h.serverHeader.contains("LGE", true) || h.title.contains("webOS", true))
+                if (httpWebOs) verifiedPort = 3000
+            }
+            if (verifiedPort == null && 3001 in openPorts) {
+                val tls = probeTlsCertificateIdentity(ip, 3001, timeoutMs = 450)
+                val tlsWebOs = tls != null && (tls.organization.contains("LG", true) || tls.commonName.contains("webOS", true) || tls.commonName.contains("LGE", true))
+                if (tlsWebOs) verifiedPort = 3001
+            }
+            if (verifiedPort != null) {
                 return SmartTvIdentity(
-                    port = p,
+                    port = verifiedPort,
                     friendlyName = "LG webOS Smart TV",
                     vendor = "LG Electronics",
                     modelName = "LG webOS TV",
                     osHint = "LG webOS Smart TV",
-                    detailNote = "Verified LG webOS API on port $p"
+                    detailNote = "Verified LG webOS API on port $verifiedPort"
                 )
             }
         }
@@ -576,15 +775,19 @@ object DeviceFingerprintEngine {
         try {
             if (conn.responseCode !in 200..299) return null
             conn.inputStream.use { inp ->
+                val maxBytes = 16 * 1024
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(2048)
                 var total = 0
                 while (true) {
                     val r = inp.read(buf)
                     if (r <= 0) break
-                    total += r
-                    if (total > 16 * 1024) break
-                    out.write(buf, 0, r)
+                    val take = minOf(r, maxBytes - total)
+                    if (take > 0) {
+                        out.write(buf, 0, take)
+                        total += take
+                    }
+                    if (total >= maxBytes) break
                 }
                 out.toString("UTF-8")
             }
@@ -720,7 +923,7 @@ object DeviceFingerprintEngine {
             sources += "HTTP"
             val info = listOfNotNull(
                 httpIdentity.title.takeIf { it.isNotBlank() }?.let { "Title: $it" },
-                httpIdentity.serverHeader.takeIf { it.isNotBlank() }?.let { "Server: $it" },
+                httpIdentity.serverHeader.takeIf { it.isNotBlank() }?.let { "HttpHdr: $it" },
                 httpIdentity.authRealm.takeIf { it.isNotBlank() }?.let { "Realm: $it" }
             ).joinToString(" • ")
             if (info.isNotBlank()) extraServices += "HTTP/${httpIdentity.port}: $info"
@@ -740,7 +943,7 @@ object DeviceFingerprintEngine {
         if (rtspBanner.isNotBlank()) {
             sources += "RTSP"
             extraServices += "RTSP: ${rtspBanner.take(70)}"
-            if (rtspBanner.contains("200 OK", ignoreCase = true) && !rtspBanner.contains("401", ignoreCase = true)) {
+            if (isConfirmedUnauthRtspBanner(rtspBanner)) {
                 faults += "Luồng RTSP Camera phản hồi 200 OK không yêu cầu xác thực — kiểm tra ngay rò rỉ hình ảnh!"
             }
         }
@@ -831,14 +1034,15 @@ object DeviceFingerprintEngine {
             else -> ""
         }
 
-        // 4. Resolve Vendor: OUI MAC first, then real observed manufacturer from UPnP/HTTP/TLS/SSH/SNMP!
+        // 4. Resolve Vendor: known OUI MAC first, then wire-verified manufacturer from SmartTV/UPnP/HTTP/TLS/SSH/SNMP!
+        // Treat "MAC Ngẫu nhiên" as unknown during fallback so wire-verified vendors always win.
         val (ouiVendor, ouiCat) = OuiDatabase.lookup(mac)
         val observedVendor = when {
-            !ouiVendor.startsWith("Không xác định") -> ouiVendor
+            !OuiDatabase.isUnknownOrRandomVendor(ouiVendor) -> ouiVendor
             smartTvIdentity?.vendor?.isNotBlank() == true -> smartTvIdentity.vendor
             upnpMeta?.manufacturer?.isNotBlank() == true -> upnpMeta.manufacturer
             lowerAll.contains("mikrotik") || lowerAll.contains("routeros") || 8291 in openPortNums -> "MikroTik"
-            lowerAll.contains("hikvision") || lowerAll.contains("dnvrs-webs") || 8000 in openPortNums -> "Hikvision"
+            lowerAll.contains("hikvision") || lowerAll.contains("dnvrs-webs") -> "Hikvision"
             lowerAll.contains("dahua") || 37777 in openPortNums -> "Dahua Technology"
             lowerAll.contains("unifi") || lowerAll.contains("ubiquiti") -> "Ubiquiti Networks"
             lowerAll.contains("cisco") -> "Cisco Systems"

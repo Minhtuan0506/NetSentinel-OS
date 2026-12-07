@@ -81,6 +81,7 @@ object PrivilegedKernelBridge {
         return out
     }
 
+    @Suppress("DEPRECATION")
     suspend fun probeSystemKernel(context: Context): PrivilegedKernelReport = withContext(Dispatchers.IO) {
         val rootOk = isRootAvailableFast()
         val diag = StringBuilder()
@@ -141,19 +142,45 @@ object PrivilegedKernelBridge {
             .take(60)
         val establishedCount = sockets.count { it.state == "ESTABLISHED" }
 
-        // 4. Wi-Fi PHY Driver telemetry (Root `iw` if available)
-        val wifiPhy = if (rootOk) {
-            val iwOut = runShellBounded(listOf("su", "-c", "iw dev wlan0 link 2>/dev/null"), timeoutMs = 1500L)
-            iwOut.lines().map { it.trim() }.filter { it.isNotBlank() }.take(12).joinToString(" | ")
-        } else ""
-
-        // 5. Android ConnectivityManager ALL active networks + Private DNS + HTTP Proxy audit
+        // 4. Android ConnectivityManager ALL active networks + Private DNS + HTTP Proxy audit (unwrap physical non-VPN network!)
         val androidNets = mutableListOf<String>()
         var privateDnsMode = "Không xác định"
         var sysHttpProxy = ""
+        var activeWifiIface = "wlan0"
+        val safeIfaceRegex = Regex("^[a-zA-Z0-9_.-]{1,16}$")
         runCatching {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             val allNets = cm?.allNetworks.orEmpty()
+            var targetNet = cm?.activeNetwork
+            val activeCaps = targetNet?.let { cm?.getNetworkCapabilities(it) }
+            val activeLp = targetNet?.let { cm?.getLinkProperties(it) }
+            val isVpnActive = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true ||
+                activeLp?.linkAddresses?.any { it.address.hostAddress?.startsWith("10.215.0.") == true } == true
+            if (isVpnActive) {
+                val physical = allNets
+                    .filter { net ->
+                        val nc = cm?.getNetworkCapabilities(net)
+                        nc != null && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                            nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                            nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    }
+                    .sortedWith(
+                        compareByDescending<android.net.Network> { net ->
+                            cm?.getNetworkCapabilities(net)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                        }.thenByDescending { net ->
+                            val nc = cm?.getNetworkCapabilities(net)
+                            when {
+                                nc?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> 3
+                                nc?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 2
+                                nc?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> 1
+                                else -> 0
+                            }
+                        }
+                    )
+                    .firstOrNull()
+                if (physical != null) targetNet = physical
+            }
+
             for (net in allNets) {
                 val caps = cm?.getNetworkCapabilities(net)
                 val lp = cm?.getLinkProperties(net)
@@ -168,7 +195,14 @@ object PrivilegedKernelBridge {
                 val dns = lp?.dnsServers?.joinToString(",") { it.hostAddress.orEmpty() }.orEmpty()
                 androidNets += "[$transports] $iface • IP: $addrs • DNS: $dns"
 
-                if (net == cm?.activeNetwork && lp != null) {
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    safeIfaceRegex.matches(iface)
+                ) {
+                    activeWifiIface = iface
+                }
+
+                if (net == targetNet && lp != null) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         privateDnsMode = when {
                             !lp.isPrivateDnsActive -> "Tắt (DNS thường)"
@@ -183,6 +217,12 @@ object PrivilegedKernelBridge {
                 }
             }
         }
+
+        // 5. Wi-Fi PHY Driver telemetry (Root `iw` on dynamically resolved Wi-Fi interface)
+        val wifiPhy = if (rootOk && safeIfaceRegex.matches(activeWifiIface)) {
+            val iwOut = runShellBounded(listOf("su", "-c", "iw dev $activeWifiIface link 2>/dev/null"), timeoutMs = 1500L)
+            iwOut.lines().map { it.trim() }.filter { it.isNotBlank() }.take(12).joinToString(" | ")
+        } else ""
 
         val privLabel = when {
             rootOk -> "ROOT (uid=0 • Toàn quyền Kernel)"
@@ -390,6 +430,8 @@ object PrivilegedKernelBridge {
     private fun runShellBounded(cmd: List<String>, timeoutMs: Long): String {
         return runCatching {
             val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            // Close child stdin immediately so interactive tools / su prompts never block waiting on stdin!
+            runCatching { proc.outputStream.close() }
             val maxBytes = 64 * 1024
             val captured = java.io.ByteArrayOutputStream()
             val readerThread = Thread {

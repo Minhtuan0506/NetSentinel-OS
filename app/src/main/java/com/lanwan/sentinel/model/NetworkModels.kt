@@ -591,7 +591,9 @@ data class WifiApRecord(
     val capabilities: String,
     val securitySummary: String,
     val isInsecure: Boolean,
-    val isCurrentAp: Boolean = false
+    val isCurrentAp: Boolean = false,
+    val centerFreq0Mhz: Int = 0,
+    val centerFreq1Mhz: Int = 0
 )
 
 @Serializable

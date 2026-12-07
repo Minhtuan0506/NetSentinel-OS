@@ -24,6 +24,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -31,6 +32,7 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.math.abs
+import kotlin.random.Random
 
 /**
  * Under-the-Surface Deep Network Forensics & Hardware Fingerprinting Engine (v2.1).
@@ -256,7 +258,7 @@ object DeepNetworkForensicsEngine {
             val mtuJob = async {
                 if (cfLat.avgMs > 0.0 && cfLat.lossPercent < 99.0) probePathMtu() else (true to "")
             }
-            val ipv6Job = async { probeIpv6DualStack(vpnRunning) }
+            val ipv6Job = async { probeIpv6DualStack(vpnRunning, localNet.interfaceName) }
             Triple(bloatJob.await(), mtuJob.await(), ipv6Job.await())
         }
         val (bloatDeltaMs, bloatGrade, bloatExplain) = classifyBufferbloat(cfLat.avgMs, bloatLoadedMs)
@@ -332,7 +334,12 @@ object DeepNetworkForensicsEngine {
                 add("Độ trễ Internet 1.1.1.1 (5 nhịp): avg=${fmtMs(cfLat.avgMs)}, jitter=${fmtMs(cfLat.jitterMs)}, mất gói=${fmtPct(cfLat.lossPercent)}")
             }
             if (dnsBench.localDnsMs > 0 || dnsBench.cloudflareDnsMs > 0) {
-                add("Tốc độ tra DNS: DNS hiện tại=${if (dnsBench.localDnsMs > 0) "${dnsBench.localDnsMs}ms" else "lỗi"} vs 1.1.1.1=${if (dnsBench.cloudflareDnsMs > 0) "${dnsBench.cloudflareDnsMs}ms" else "lỗi"} | NXDOMAIN Hijack=${dnsBench.hijackSuspected}")
+                val localLabel = when {
+                    dnsBench.localDnsMs > 0 -> "${dnsBench.localDnsMs}ms"
+                    dnsBench.localDnsMs == -2L -> "N/A"
+                    else -> "lỗi"
+                }
+                add("Tốc độ tra DNS: DNS hiện tại=$localLabel vs 1.1.1.1=${if (dnsBench.cloudflareDnsMs > 0) "${dnsBench.cloudflareDnsMs}ms" else "lỗi"} | NXDOMAIN Hijack=${dnsBench.hijackSuspected}")
             }
             if (natSummary.isNotBlank()) {
                 add("Định tuyến NAT/WAN: $natSummary")
@@ -409,12 +416,34 @@ object DeepNetworkForensicsEngine {
     }
 
     /**
-     * Classifies Path-MTU / PPPoE fragmentation health from DF-bit 1472B vs 1300B probe results.
+     * Classifies Path-MTU / PPPoE fragmentation health from DF-bit 1472B (MTU 1500),
+     * 1464B (standard Vietnamese FTTH PPPoE MTU 1492), and 1300B probe results.
      */
-    fun classifyPathMtu(mtu1472Ok: Boolean, mtu1300Ok: Boolean): Pair<Boolean, String> = when {
+    fun classifyPathMtu(
+        mtu1472Ok: Boolean,
+        mtu1300Ok: Boolean,
+        mtu1464Ok: Boolean? = null
+    ): Pair<Boolean, String> = when {
         mtu1472Ok -> true to "Chuẩn Ethernet 1500B thông suốt (không phân mảnh)"
+        mtu1464Ok == true -> true to "PPPoE MTU 1492 chuẩn (1464B DF thông suốt — chuẩn cáp quang FTTH)"
         !mtu1472Ok && mtu1300Ok -> false to "Phát hiện nghẽn/phân mảnh gói tin Path-MTU (< 1500B, có thể do PPPoE/VPN thiếu MSS Clamping — dễ đứng trang web hoặc lỗi TLS)"
         else -> true to "Không thể kiểm tra DF-MTU (ICMP bị chặn dọc đường)"
+    }
+
+    /**
+     * Filters interface-tagged IPv6 addresses to the active transport interface when known,
+     * excluding background cellular VoLTE interfaces (rmnet/ccmni/v4-/pdp/wwan) to prevent false IPv6 leak alerts.
+     */
+    fun filterIpv6Interfaces(
+        entries: List<Pair<String, String>>,
+        activeInterfaceName: String
+    ): List<String> {
+        val cleanActive = activeInterfaceName.trim()
+        return if (cleanActive.isNotBlank()) {
+            entries.filter { (iface, _) -> iface.equals(cleanActive, ignoreCase = true) }.map { it.second }
+        } else {
+            entries.filter { (iface, _) -> !LocalNetworkInfoProvider.isExcludedLanInterfaceName(iface) }.map { it.second }
+        }
     }
 
     /**
@@ -472,8 +501,9 @@ object DeepNetworkForensicsEngine {
                 "Hệ thống tên miền (DNS) đang bị chuyển hướng bất thường khi tra tên miền không tồn tại."
         }
 
+        val localDnsWasQueried = localDnsLookupMs != -2L
         val wanHealthy = cloudflareLatency.sent > 0 && cloudflareLatency.avgMs in 0.1..65.0 && cloudflareLatency.lossPercent < 5.0
-        if (wanHealthy && (localDnsLookupMs < 0 || localDnsLookupMs >= 220L) && cloudflareDnsLookupMs in 1L..120L) {
+        if (wanHealthy && localDnsWasQueried && (localDnsLookupMs < 0 || localDnsLookupMs >= 220L) && cloudflareDnsLookupMs in 1L..120L) {
             return BottleneckOrigin.DNS_BOTTLENECK to
                 "Đường truyền nhà mạng vẫn nhanh (${fmtMs(cloudflareLatency.avgMs)}), nhưng DNS đang phân giải quá chậm (${if (localDnsLookupMs < 0) "timeout" else "${localDnsLookupMs}ms"} so với 1.1.1.1 chỉ ${cloudflareDnsLookupMs}ms)."
         }
@@ -602,13 +632,23 @@ object DeepNetworkForensicsEngine {
             ?: aps.firstOrNull { localNet.wifiBssid.isNotBlank() && it.bssid.equals(localNet.wifiBssid, ignoreCase = true) }
             ?: aps.firstOrNull { localNet.wifiSsid.isNotBlank() && it.ssid.equals(localNet.wifiSsid, ignoreCase = true) }
 
-        val curBand = currentAp?.band ?: if (localNet.frequencyMhz >= 4900) "5 GHz" else "2.4 GHz"
-        val curCh = currentAp?.channel ?: WifiSpectrumAnalyzer.frequencyToBandAndChannel(localNet.frequencyMhz).second
+        val (derivedBand, derivedCh) = WifiSpectrumAnalyzer.frequencyToBandAndChannel(localNet.frequencyMhz)
+        val curBand = currentAp?.band ?: derivedBand.takeIf { it != "Khác" } ?: "2.4 GHz"
+        val curCh = currentAp?.channel ?: derivedCh
         val rssi = currentAp?.rssiDbm ?: localNet.rssiDbm
 
         val sameBandAps = aps.filter { it.band == curBand && it.bssid != currentAp?.bssid }
         val overlapping = sameBandAps.count { other ->
-            if (curBand == "2.4 GHz") abs(other.channel - curCh) <= 3 else other.channel == curCh
+            if (currentAp != null && currentAp.frequencyMhz > 0 && other.frequencyMhz > 0) {
+                WifiSpectrumAnalyzer.intervalsOverlap(
+                    WifiSpectrumAnalyzer.rfSpectrumIntervals(currentAp),
+                    WifiSpectrumAnalyzer.rfSpectrumIntervals(other)
+                )
+            } else if (curBand == "2.4 GHz") {
+                abs(other.channel - curCh) <= 3
+            } else {
+                other.channel == curCh
+            }
         }
 
         var score = 0
@@ -663,7 +703,7 @@ object DeepNetworkForensicsEngine {
     private fun benchmarkAndAuditDns(localDnsIp: String): DnsAuditOutcome {
         val localMs = if (NetworkContextManager.isValidIpv4(localDnsIp)) {
             measureRawDnsAQuery(localDnsIp, "cloudflare.com")
-        } else -1L
+        } else -2L // -2L = localDns not applicable / not queried (distinct from -1L timeout)
         val cfMs = measureRawDnsAQuery("1.1.1.1", "cloudflare.com")
 
         // NXDOMAIN Sinkhole / Hijack trap against local DNS
@@ -682,33 +722,51 @@ object DeepNetworkForensicsEngine {
 
     private fun measureRawDnsAQuery(serverIp: String, domain: String): Long {
         return runCatching {
+            val txId = Random.nextInt(1, 65535)
+            val query = DnsWhoisSubnetTools.buildDnsQueryPacket(domain, 1, txId)
+            val serverAddr = InetAddress.getByName(serverIp)
             val t0 = System.nanoTime()
-            val query = DnsWhoisSubnetTools.buildDnsQueryPacket(domain, 1)
             DatagramSocket().use { sock ->
-                sock.soTimeout = 1500
-                sock.send(DatagramPacket(query, query.size, InetAddress.getByName(serverIp), 53))
+                sock.send(DatagramPacket(query, query.size, serverAddr, 53))
                 val buf = ByteArray(512)
-                val dp = DatagramPacket(buf, buf.size)
-                sock.receive(dp)
-                val parsed = DpiInspector.parseDnsPacket(dp.data.copyOf(dp.length))
-                if (parsed != null && parsed.isResponse) {
-                    ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                } else -1L
+                val deadlineNs = System.nanoTime() + 1_500_000_000L
+                while (System.nanoTime() < deadlineNs) {
+                    val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(1)
+                    sock.soTimeout = remMs
+                    val dp = DatagramPacket(buf, buf.size)
+                    sock.receive(dp)
+                    if (dp.address != serverAddr || dp.length < 12) continue
+                    val parsed = DpiInspector.parseDnsPacket(dp.data.copyOf(dp.length)) ?: continue
+                    if (parsed.isResponse && parsed.transactionId == txId) {
+                        return@use ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                    }
+                }
+                -1L
             }
         }.getOrDefault(-1L)
     }
 
     private fun queryRawDnsAnswers(serverIp: String, domain: String): List<String> {
         return runCatching {
-            val query = DnsWhoisSubnetTools.buildDnsQueryPacket(domain, 1)
+            val txId = Random.nextInt(1, 65535)
+            val query = DnsWhoisSubnetTools.buildDnsQueryPacket(domain, 1, txId)
+            val serverAddr = InetAddress.getByName(serverIp)
             DatagramSocket().use { sock ->
-                sock.soTimeout = 1500
-                sock.send(DatagramPacket(query, query.size, InetAddress.getByName(serverIp), 53))
+                sock.send(DatagramPacket(query, query.size, serverAddr, 53))
                 val buf = ByteArray(512)
-                val dp = DatagramPacket(buf, buf.size)
-                sock.receive(dp)
-                val parsed = DpiInspector.parseDnsPacket(dp.data.copyOf(dp.length))
-                parsed?.answerIps.orEmpty()
+                val deadlineNs = System.nanoTime() + 1_500_000_000L
+                while (System.nanoTime() < deadlineNs) {
+                    val remMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(1)
+                    sock.soTimeout = remMs
+                    val dp = DatagramPacket(buf, buf.size)
+                    sock.receive(dp)
+                    if (dp.address != serverAddr || dp.length < 12) continue
+                    val parsed = DpiInspector.parseDnsPacket(dp.data.copyOf(dp.length)) ?: continue
+                    if (parsed.isResponse && parsed.transactionId == txId) {
+                        return@use parsed.answerIps
+                    }
+                }
+                emptyList()
             }
         }.getOrDefault(emptyList())
     }
@@ -732,14 +790,15 @@ object DeepNetworkForensicsEngine {
     }.getOrDefault(false)
 
     private suspend fun probeBufferbloatLoadedRtt(): Double = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(5000L) {
+        val samples = CopyOnWriteArrayList<Long>()
+        val connRef = java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>(null)
+        withTimeoutOrNull(5500L) {
             coroutineScope {
-                val connRef = java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>(null)
                 val loadJob = async {
                     runCatching {
-                        val conn = (URL("https://speed.cloudflare.com/__down?bytes=2000000").openConnection() as HttpURLConnection).apply {
+                        val conn = (URL("https://speed.cloudflare.com/__down?bytes=10000000").openConnection() as HttpURLConnection).apply {
                             connectTimeout = 2000
-                            readTimeout = 2800
+                            readTimeout = 3000
                             requestMethod = "GET"
                             setRequestProperty("User-Agent", "NetSentinelOS/2.5")
                         }
@@ -748,7 +807,7 @@ object DeepNetworkForensicsEngine {
                             val buf = ByteArray(16 * 1024)
                             var total = 0
                             conn.inputStream.use { inp ->
-                                while (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true && total < 1_500_000) {
+                                while (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true && total < 10_000_000) {
                                     val n = inp.read(buf)
                                     if (n <= 0) break
                                     total += n
@@ -761,25 +820,26 @@ object DeepNetworkForensicsEngine {
                     }
                 }
                 // Brief ramp-up so TCP congestion window fills link before sampling loaded RTT
-                kotlinx.coroutines.delay(220L)
-                val samples = mutableListOf<Long>()
+                kotlinx.coroutines.delay(250L)
                 repeat(3) {
                     val rtt = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1)
                     if (rtt >= 0) samples += rtt
                 }
-                // Disconnect active stream BEFORE cancel so slow links don't block coroutineScope until 4500ms timeout!
+                // Disconnect active stream BEFORE cancel so slow links don't block coroutineScope!
                 runCatching { connRef.getAndSet(null)?.disconnect() }
                 loadJob.cancel()
-                if (samples.isEmpty()) -1.0 else samples.average()
             }
-        } ?: -1.0
+        }
+        runCatching { connRef.getAndSet(null)?.disconnect() }
+        if (samples.isEmpty()) -1.0 else samples.average()
     }
 
     private fun probePathMtu(): Pair<Boolean, String> {
         fun pingDf(payloadSize: Int): Boolean = runCatching {
-            val proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-M", "do", "-s", payloadSize.toString(), "-W", "1", "1.1.1.1")
+            val proc = ProcessBuilder("/system/bin/ping", "-n", "-c", "1", "-M", "do", "-s", payloadSize.toString(), "-W", "1", "1.1.1.1")
                 .redirectErrorStream(true)
                 .start()
+            runCatching { proc.outputStream.close() }
             try {
                 val finished = proc.waitFor(1500, TimeUnit.MILLISECONDS)
                 if (!finished) {
@@ -797,15 +857,15 @@ object DeepNetworkForensicsEngine {
             }
         }.getOrDefault(false)
 
-        val ok1472 = pingDf(1472)
-        if (ok1472) return classifyPathMtu(mtu1472Ok = true, mtu1300Ok = true)
+        if (pingDf(1472)) return classifyPathMtu(mtu1472Ok = true, mtu1300Ok = true, mtu1464Ok = true)
+        if (pingDf(1464)) return classifyPathMtu(mtu1472Ok = false, mtu1300Ok = true, mtu1464Ok = true)
         val ok1300 = pingDf(1300)
-        return classifyPathMtu(mtu1472Ok = false, mtu1300Ok = ok1300)
+        return classifyPathMtu(mtu1472Ok = false, mtu1300Ok = ok1300, mtu1464Ok = false)
     }
 
-    private fun probeIpv6DualStack(vpnRunning: Boolean): Pair<Boolean, String> {
-        val addrs = runCatching {
-            val out = mutableListOf<String>()
+    private fun probeIpv6DualStack(vpnRunning: Boolean, activeInterfaceName: String = ""): Pair<Boolean, String> {
+        val entries = runCatching {
+            val out = mutableListOf<Pair<String, String>>()
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching out
             while (ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
@@ -814,13 +874,14 @@ object DeepNetworkForensicsEngine {
                 while (inetAddrs.hasMoreElements()) {
                     val addr = inetAddrs.nextElement()
                     if (addr is Inet6Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isSiteLocalAddress) {
-                        addr.hostAddress?.let { out += it }
+                        addr.hostAddress?.let { out += iface.name to it }
                     }
                 }
             }
             out
         }.getOrDefault(emptyList())
-        return classifyIpv6DualStack(addrs, vpnRunning)
+        val filteredAddrs = filterIpv6Interfaces(entries, activeInterfaceName)
+        return classifyIpv6DualStack(filteredAddrs, vpnRunning)
     }
 
     private suspend fun probeNatPathHops(): List<WanMonitorEngine.TracerouteHop> {

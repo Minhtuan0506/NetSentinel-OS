@@ -82,12 +82,14 @@ object UpnpIgdAuditor {
         for (loc in locations) {
             val xml = fetchLanXml(loc) ?: continue
             val wanSvc = extractIgdControlService(xml, loc)
-            if (wanSvc != null) {
+            val wanHostOk = wanSvc != null && runCatching { URL(wanSvc.second).host == gatewayIp }.getOrDefault(false)
+            if (wanSvc != null && wanHostOk) {
                 chosenLocation = loc
                 serviceType = wanSvc.first
                 controlUrl = wanSvc.second
                 val linkSvc = extractIgdCommonLinkService(xml, loc)
-                if (linkSvc != null) {
+                val linkHostOk = linkSvc != null && runCatching { URL(linkSvc.second).host == gatewayIp }.getOrDefault(false)
+                if (linkSvc != null && linkHostOk) {
                     commonLinkType = linkSvc.first
                     commonLinkUrl = linkSvc.second
                 }
@@ -200,14 +202,29 @@ object UpnpIgdAuditor {
         return findings
     }
 
+    private val RISKY_DESC_REGEX = Regex(
+        """(?i)(?:^|[^a-z0-9])(rdp|ssh|cam|camera|dvr|nvr|adb|telnet|vnc|smb)(?:$|[^a-z0-9])"""
+    )
+
     fun isRiskyMapping(m: UpnpPortMapping): Boolean {
         return m.externalPort in dangerousExternalPorts ||
             m.internalPort in dangerousExternalPorts ||
-            m.description.contains("rdp", true) ||
-            m.description.contains("ssh", true) ||
-            m.description.contains("cam", true) ||
-            m.description.contains("dvr", true) ||
-            m.description.contains("adb", true)
+            RISKY_DESC_REGEX.containsMatchIn(m.description)
+    }
+
+    /**
+     * Strictly filters discovered SSDP IGD LOCATION URLs to those hosted on the actual gatewayIp
+     * (preventing rogue LAN devices from spoofing Gateway UPnP IGD descriptions!).
+     */
+    fun filterGatewayIgdLocations(locations: List<String>, gatewayIp: String): List<String> {
+        val cleanGw = gatewayIp.trim()
+        if (!PacketCodec.isLanNonLoopbackIp(cleanGw)) return emptyList()
+        return locations.distinct().filter { loc ->
+            runCatching {
+                val u = URL(loc.trim())
+                u.protocol.equals("http", ignoreCase = true) && u.host == cleanGw
+            }.getOrDefault(false)
+        }
     }
 
     // ==================== PURE XML & SOAP PARSERS ====================
@@ -269,8 +286,11 @@ object UpnpIgdAuditor {
     }
 
     fun extractXmlTag(xml: String, tagName: String): String {
-        return Regex("<(?:[a-zA-Z0-9_]+:)?$tagName[^>]*>([^<]*)</(?:[a-zA-Z0-9_]+:)?$tagName>", RegexOption.IGNORE_CASE)
-            .find(xml)?.groupValues?.get(1)?.trim().orEmpty()
+        val escaped = Regex.escape(tagName)
+        return Regex(
+            "<(?:[a-zA-Z0-9_-]+:)?$escaped(?:\\s[^>]*)?>([^<]*)</(?:[a-zA-Z0-9_-]+:)?$escaped\\s*>",
+            RegexOption.IGNORE_CASE
+        ).find(xml)?.groupValues?.get(1)?.trim().orEmpty()
     }
 
     private fun resolveUrlSafe(baseUrl: String, relativeOrFull: String): String? {
@@ -313,12 +333,12 @@ object UpnpIgdAuditor {
                     try {
                         val dp = DatagramPacket(buf, buf.size)
                         sock.receive(dp)
+                        if (dp.address.hostAddress != gatewayIp) continue
                         val text = String(dp.data, 0, dp.length, Charsets.ISO_8859_1)
                         val loc = Regex("(?i)^LOCATION:\\s*(.+)$", RegexOption.MULTILINE)
                             .find(text)?.groupValues?.get(1)?.trim().orEmpty()
                         if (loc.startsWith("http://", true)) {
-                            val host = runCatching { URL(loc).host }.getOrDefault("")
-                            if (PacketCodec.isLanNonLoopbackIp(host)) out += loc
+                            out += loc
                         }
                     } catch (_: Exception) {
                         break
@@ -326,8 +346,8 @@ object UpnpIgdAuditor {
                 }
             }
         }
-        // Prioritize exact gateway IP locations first (avoids 192.168.1.1 matching 192.168.1.100)
-        return out.sortedByDescending { runCatching { URL(it).host == gatewayIp }.getOrDefault(false) }
+        // Strictly filter to exact gatewayIp locations so rogue LAN hosts cannot spoof Gateway IGD!
+        return filterGatewayIgdLocations(out.toList(), gatewayIp)
     }
 
     private fun fetchLanXml(urlStr: String): String? {
@@ -392,9 +412,12 @@ object UpnpIgdAuditor {
             while (true) {
                 val r = s.read(buf)
                 if (r <= 0) break
-                total += r
-                if (total > maxBytes) break
-                out.write(buf, 0, r)
+                val take = minOf(r, maxBytes - total)
+                if (take > 0) {
+                    out.write(buf, 0, take)
+                    total += take
+                }
+                if (total >= maxBytes) break
             }
         }
         return out.toString("UTF-8")

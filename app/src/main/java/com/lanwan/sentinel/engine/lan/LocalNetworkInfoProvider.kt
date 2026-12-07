@@ -58,17 +58,22 @@ object LocalNetworkInfoProvider {
                 .filter { net ->
                     val nc = cm.getNetworkCapabilities(net)
                     nc != null && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                        nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                        nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 }
-                .sortedByDescending { net ->
-                    val nc = cm.getNetworkCapabilities(net)
-                    when {
-                        nc?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> 3
-                        nc?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 2
-                        nc?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> 1
-                        else -> 0
+                .sortedWith(
+                    compareByDescending<android.net.Network> { net ->
+                        cm.getNetworkCapabilities(net)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    }.thenByDescending { net ->
+                        val nc = cm.getNetworkCapabilities(net)
+                        when {
+                            nc?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> 3
+                            nc?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 2
+                            nc?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> 1
+                            else -> 0
+                        }
                     }
-                }
+                )
                 .firstOrNull()
             if (underlying != null) {
                 targetNetwork = underlying
@@ -144,28 +149,36 @@ object LocalNetworkInfoProvider {
         if (!isWifiTransport) {
             liveCallbackWifiInfo = null
         }
-        val modernWifiInfo: WifiInfo? = if (isWifiTransport && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            (caps?.transportInfo as? WifiInfo) ?: liveCallbackWifiInfo
+        // Android 12-16: caps.transportInfo is frequently a redacted WifiInfo (<unknown ssid> / 02:00:00:00:00:00).
+        // Check liveCallbackWifiInfo (from FLAG_INCLUDE_LOCATION_INFO) FIRST, then caps.transportInfo, then legacy connectionInfo!
+        val callbackWifiInfo: WifiInfo? = if (isWifiTransport) liveCallbackWifiInfo else null
+        val capsWifiInfo: WifiInfo? = if (isWifiTransport && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            caps?.transportInfo as? WifiInfo
         } else null
         val legacyWifiInfo: WifiInfo? = if (isWifiTransport) runCatching { wm?.connectionInfo }.getOrNull() else null
-        val wifiInfo = modernWifiInfo ?: legacyWifiInfo
+        val wifiInfo = callbackWifiInfo ?: capsWifiInfo ?: legacyWifiInfo
 
-        fun cleanSsid(info: WifiInfo?): String {
-            val raw = info?.ssid.orEmpty().trim('"').trim()
-            return if (raw.isBlank() || raw.equals("<unknown ssid>", ignoreCase = true)) "" else raw
-        }
-        fun cleanBssid(info: WifiInfo?): String {
-            val raw = info?.bssid.orEmpty().trim().uppercase()
-            return if (raw.isBlank() || raw == "02:00:00:00:00:00" || raw == "00:00:00:00:00:00") "" else raw
-        }
+        val ssid = if (isWifiTransport) {
+            resolveFirstValidSsid(callbackWifiInfo?.ssid, capsWifiInfo?.ssid, legacyWifiInfo?.ssid)
+        } else ""
+        val bssid = if (isWifiTransport) {
+            resolveFirstValidBssid(callbackWifiInfo?.bssid, capsWifiInfo?.bssid, legacyWifiInfo?.bssid)
+        } else ""
+        val rssi = if (isWifiTransport) {
+            listOfNotNull(callbackWifiInfo?.rssi, capsWifiInfo?.rssi, legacyWifiInfo?.rssi)
+                .firstOrNull { it in -126..-1 } ?: (wifiInfo?.rssi ?: 0)
+        } else 0
+        val speed = if (isWifiTransport) {
+            listOfNotNull(callbackWifiInfo?.linkSpeed, capsWifiInfo?.linkSpeed, legacyWifiInfo?.linkSpeed)
+                .firstOrNull { it > 0 } ?: (wifiInfo?.linkSpeed ?: 0)
+        } else 0
+        val freq = if (isWifiTransport) {
+            listOfNotNull(callbackWifiInfo?.frequency, capsWifiInfo?.frequency, legacyWifiInfo?.frequency)
+                .firstOrNull { it > 0 } ?: (wifiInfo?.frequency ?: 0)
+        } else 0
 
-        val ssid = if (isWifiTransport) cleanSsid(modernWifiInfo).ifBlank { cleanSsid(legacyWifiInfo) } else ""
-        val bssid = if (isWifiTransport) cleanBssid(modernWifiInfo).ifBlank { cleanBssid(legacyWifiInfo) } else ""
-        val rssi = if (isWifiTransport) (wifiInfo?.rssi ?: 0) else 0
-        val speed = if (isWifiTransport) (wifiInfo?.linkSpeed ?: 0) else 0
-        val freq = if (isWifiTransport) (wifiInfo?.frequency ?: 0) else 0
-
-        val arpMap = if (transport != "CELLULAR") readArpTable() else emptyMap()
+        // Passive snapshot reads MUST NOT spawn blocking `su -c id` / Magisk prompts!
+        val arpMap = if (transport != "CELLULAR") readArpTable(allowRootProbe = false) else emptyMap()
         val gwMac = if (gatewayIp.isNotBlank()) arpMap[gatewayIp].orEmpty() else ""
         val maskStr = prefixToSubnetMask(prefixLen)
         val cidr = if (transport != "CELLULAR" && localIp.isNotBlank()) "${networkAddress(localIp, prefixLen)}/$prefixLen" else ""
@@ -189,11 +202,41 @@ object LocalNetworkInfoProvider {
         )
     }.getOrDefault(LocalNetworkSnapshot())
 
+    private val EXCLUDED_LAN_IFACE_PREFIXES = listOf(
+        "tun", "tap", "ppp", "rmnet", "ccmni", "v4-", "pdp", "svnet", "wwan", "clat", "dummy", "epdg", "ipsec", "lo"
+    )
+
+    fun resolveFirstValidSsid(vararg candidates: String?): String {
+        for (rawCandidate in candidates) {
+            val raw = rawCandidate.orEmpty().trim().trim('"').trim()
+            if (raw.isNotBlank() && !raw.equals("<unknown ssid>", ignoreCase = true)) {
+                return raw
+            }
+        }
+        return ""
+    }
+
+    fun resolveFirstValidBssid(vararg candidates: String?): String {
+        for (rawCandidate in candidates) {
+            val raw = rawCandidate.orEmpty().trim().uppercase()
+            if (raw.isNotBlank() && raw != "02:00:00:00:00:00" && raw != "00:00:00:00:00:00") {
+                return raw
+            }
+        }
+        return ""
+    }
+
+    fun isExcludedLanInterfaceName(name: String): Boolean {
+        val lower = name.trim().lowercase()
+        if (lower.isEmpty()) return true
+        return EXCLUDED_LAN_IFACE_PREFIXES.any { lower.startsWith(it) }
+    }
+
     private fun findLanInterface(): Triple<String, Int, String>? {
         return try {
             val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             val preferred = ifaces.filter {
-                it.isUp && !it.isLoopback && !it.name.startsWith("tun") && !it.name.startsWith("rmnet")
+                it.isUp && !it.isLoopback && !isExcludedLanInterfaceName(it.name)
             }.sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
 
             for (ni in preferred) {
@@ -216,9 +259,10 @@ object LocalNetworkInfoProvider {
     /**
      * Reads IPv4 -> MAC mappings from /proc/net/arp, `ip neigh show`, and optional Root `su -c ip neigh`
      * via PrivilegedKernelBridge for maximum MAC recovery across Android 8..16.
+     * Defaults [allowRootProbe] to false so passive UI snapshots never trigger blocking Magisk/su prompts.
      */
-    fun readArpTable(): Map<String, String> {
-        return PrivilegedKernelBridge.readKernelArpNeighbors(allowRootProbe = true)
+    fun readArpTable(allowRootProbe: Boolean = false): Map<String, String> {
+        return PrivilegedKernelBridge.readKernelArpNeighbors(allowRootProbe = allowRootProbe)
     }
 
     fun prefixToSubnetMask(prefix: Int): String {

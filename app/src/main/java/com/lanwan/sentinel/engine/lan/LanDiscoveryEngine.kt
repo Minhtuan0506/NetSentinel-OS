@@ -2,14 +2,18 @@ package com.lanwan.sentinel.engine.lan
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -18,6 +22,7 @@ import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 
 /**
  * Deep Multi-Protocol Enterprise LAN Asset Discovery & Fingerprinting Engine (v1.6):
@@ -29,6 +34,11 @@ import java.util.concurrent.atomic.AtomicInteger
  * 6) Active Identity Probing per discovered host: HTTP <title>/Server/Auth, TLS Cert CN/Org, SSH/RTSP Banner, Fast SNMP sysName/sysDescr
  */
 object LanDiscoveryEngine {
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val scanDispatcher = Dispatchers.IO.limitedParallelism(32)
+
+    private val coreFastDiscoveryPorts = listOf(80, 443, 22, 445, 554, 3389, 8080, 8008, 7000, 9100)
 
     private val quickDiscoveryPorts = listOf(
         80, 443, 22, 554, 445, 3389, 8080, 8291, 8728, 8729, 8000, 8443, 5000, 5001, 8006, 9100,
@@ -52,7 +62,7 @@ object LanDiscoveryEngine {
         context: Context,
         snapshot: LocalNetworkSnapshot,
         onProgress: (Float, String) -> Unit
-    ): List<NetworkDevice> = withContext(Dispatchers.IO) {
+    ): List<NetworkDevice> = withContext(scanDispatcher) {
         if (!snapshot.isConnected || snapshot.localIp.isBlank()) {
             return@withContext emptyList()
         }
@@ -86,8 +96,8 @@ object LanDiscoveryEngine {
                     }
                 }
 
-                val targets = computeScanHosts(snapshot.localIp, snapshot.prefixLength, maxHosts = 512)
-                val semaphore = Semaphore(64)
+                val targets = computeScanHosts(snapshot.localIp, snapshot.prefixLength, maxHosts = 512, gatewayIp = snapshot.gatewayIp)
+                val semaphore = Semaphore(32)
                 val total = targets.size.coerceAtLeast(1)
                 val completed = AtomicInteger(0)
 
@@ -115,11 +125,11 @@ object LanDiscoveryEngine {
 
             onProgress(0.66f, "Đọc ARP/Kernel/SNMP Router & nhận diện sâu Model/OS/Lỗi từng thiết bị...")
             val arpTable = LinkedHashMap<String, String>().apply {
-                putAll(LocalNetworkInfoProvider.readArpTable())
+                putAll(LocalNetworkInfoProvider.readArpTable(allowRootProbe = false))
                 // Fuse real MACs harvested straight from Router's SNMP ipNetToMedia table (bypasses Android 11+ ARP block!)
                 snmpArpMacs.forEach { (ip, mac) -> if (mac.isNotBlank()) putIfAbsent(ip, mac) }
             }
-            val effectivePrefix = snapshot.prefixLength.coerceIn(16, 30)
+            val effectivePrefix = snapshot.prefixLength.coerceIn(8, 30)
 
             // Merge ONLY IPs belonging to the CURRENT LAN subnet (prevents stale kernel ARP entries from previous Wi-Fi bleeding in!)
             (arpTable.keys + mdnsNames.keys + ssdpRecords.keys + onvifRecords.keys + listOfNotNull(
@@ -152,15 +162,15 @@ object LanDiscoveryEngine {
                             val isSelf = host.ip == snapshot.localIp
                             val openPortNumbers = host.openPorts.map { it.port }.toSet()
 
-                            // NetBIOS + rDNS
+                            // NetBIOS + bounded UDP PTR rDNS (never blocks Dispatchers.IO on slow getnameinfo!)
                             val nb = if (!isSelf) queryNetBios(host.ip) else null
                             val mac = arpTable[host.ip].orEmpty().ifBlank { nb?.second.orEmpty() }
-                            val rdns = if (!isSelf) {
-                                runCatching {
-                                    val addr = InetAddress.getByName(host.ip)
-                                    val ch = addr.canonicalHostName
-                                    if (ch != host.ip) ch else ""
-                                }.getOrDefault("")
+                            val dnsForPtr = snapshot.dnsServers.firstOrNull { NetworkContextManager.isValidIpv4(it) }
+                                ?: snapshot.gatewayIp.takeIf { NetworkContextManager.isValidIpv4(it) }.orEmpty()
+                            val rdns = if (!isSelf && dnsForPtr.isNotBlank()) {
+                                withTimeoutOrNull(350L) {
+                                    queryReverseDnsPtr(host.ip, dnsForPtr, timeoutMs = 300)
+                                }.orEmpty()
                             } else ""
 
                             // UPnP XML description fetch (if SSDP LOCATION present)
@@ -221,7 +231,7 @@ object LanDiscoveryEngine {
                                     }
                                     pf.port == 22 && sshBanner.isNotBlank() -> pf.copy(banner = sshBanner)
                                     pf.port == 554 && rtspBanner.isNotBlank() -> {
-                                        val unauth = rtspBanner.contains("200 OK", true) && !rtspBanner.contains("401", true)
+                                        val unauth = DeviceFingerprintEngine.isConfirmedUnauthRtspBanner(rtspBanner)
                                         pf.copy(banner = rtspBanner, risk = if (unauth) RiskLevel.CRITICAL else pf.risk)
                                     }
                                     else -> pf
@@ -337,21 +347,46 @@ object LanDiscoveryEngine {
             bestRtt = ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(1L)
         }
 
-        // Fast TCP connect probe on key infrastructure + Smart TV + Mesh ports (catches devices blocking ICMP ping!)
+        // Fast TCP connect probe: if host failed ICMP isReachable, test core fast ports first so dead IPs fail fast;
+        // once a core port responds, sweep the remaining quickDiscoveryPorts so live ICMP-blocking hosts have zero blind spots.
         val openPorts = mutableListOf<PortFinding>()
-        val probeList = if (isGateway || reachable) {
-            quickDiscoveryPorts
+        val openPortSet = HashSet<Int>()
+        if (isGateway || reachable) {
+            for (port in quickDiscoveryPorts) {
+                val t0 = System.nanoTime()
+                if (tryTcpConnect(ip, port, 150)) {
+                    val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                    if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
+                    reachable = true
+                    if (openPortSet.add(port)) {
+                        openPorts += PortVulnerabilityScanner.classifyOpenPort(port, "")
+                    }
+                }
+            }
         } else {
-            listOf(80, 443, 22, 554, 445, 3389, 8080, 8291, 8000, 8001, 8008, 3000, 7000, 8060, 5555, 9100, 49152)
-        }
-        for (port in probeList) {
-            val t0 = System.nanoTime()
-            val connected = tryTcpConnect(ip, port, if (reachable) 160 else 100)
-            if (connected) {
-                val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
-                reachable = true
-                openPorts += PortVulnerabilityScanner.classifyOpenPort(port, "")
+            for (port in coreFastDiscoveryPorts) {
+                val t0 = System.nanoTime()
+                if (tryTcpConnect(ip, port, 75)) {
+                    val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                    if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
+                    reachable = true
+                    if (openPortSet.add(port)) {
+                        openPorts += PortVulnerabilityScanner.classifyOpenPort(port, "")
+                    }
+                }
+            }
+            if (reachable) {
+                for (port in quickDiscoveryPorts) {
+                    if (port in openPortSet) continue
+                    val t0 = System.nanoTime()
+                    if (tryTcpConnect(ip, port, 120)) {
+                        val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                        if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
+                        if (openPortSet.add(port)) {
+                            openPorts += PortVulnerabilityScanner.classifyOpenPort(port, "")
+                        }
+                    }
+                }
             }
         }
 
@@ -545,32 +580,85 @@ object LanDiscoveryEngine {
         return m?.groupValues?.get(1)?.trim()?.split(Regex("\\s+"))?.firstOrNull { it.startsWith("http") }
     }
 
-    fun computeScanHosts(localIp: String, prefixLength: Int, maxHosts: Int = 512): List<String> {
-        val parts = localIp.split(".").mapNotNull { it.toIntOrNull() }
-        if (parts.size != 4 || parts.any { it !in 0..255 }) return emptyList()
-        val ipLong = ((parts[0].toLong() and 0xFFL) shl 24) or
-            ((parts[1].toLong() and 0xFFL) shl 16) or
-            ((parts[2].toLong() and 0xFFL) shl 8) or
-            (parts[3].toLong() and 0xFFL)
+    private fun queryReverseDnsPtr(ip: String, dnsServer: String, timeoutMs: Int = 300): String {
+        val bytes = PacketCodec.parseIpv4Bytes(ip) ?: return ""
+        val arpaName = "${bytes[3].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[0].toInt() and 0xFF}.in-addr.arpa"
+        return runCatching {
+            val txId = Random.nextInt(1, 65535)
+            val query = DnsWhoisSubnetTools.buildDnsQueryPacket(arpaName, 12, txId)
+            val serverAddr = InetAddress.getByName(dnsServer)
+            DatagramSocket().use { sock ->
+                sock.soTimeout = timeoutMs
+                sock.send(DatagramPacket(query, query.size, serverAddr, 53))
+                val buf = ByteArray(512)
+                val dp = DatagramPacket(buf, buf.size)
+                sock.receive(dp)
+                if (dp.address != serverAddr || dp.length < 12) return ""
+                if (PacketCodec.readU16(buf, 0) != txId) return ""
+                val res = DnsWhoisSubnetTools.parseDnsDigResponse(arpaName, "PTR", dnsServer, 1L, buf.copyOf(dp.length))
+                res.answers.firstOrNull { it.type == "PTR" }?.value?.trim()?.takeIf { it != ip }.orEmpty()
+            }
+        }.getOrDefault("")
+    }
+
+    fun computeScanHosts(
+        localIp: String,
+        prefixLength: Int,
+        maxHosts: Int = 512,
+        gatewayIp: String = ""
+    ): List<String> {
+        val bytes = PacketCodec.parseIpv4Bytes(localIp) ?: return emptyList()
+        val ipLong = ((bytes[0].toLong() and 0xFFL) shl 24) or
+            ((bytes[1].toLong() and 0xFFL) shl 16) or
+            ((bytes[2].toLong() and 0xFFL) shl 8) or
+            (bytes[3].toLong() and 0xFFL)
+        val realPrefix = prefixLength.coerceIn(8, 30)
+        val realMask = (0xFFFFFFFFL shl (32 - realPrefix)) and 0xFFFFFFFFL
+        val realNetwork = ipLong and realMask
+        val realBroadcast = realNetwork or (realMask.inv() and 0xFFFFFFFFL)
+
         val effectivePrefix = prefixLength.coerceIn(22, 30)
         val mask = (0xFFFFFFFFL shl (32 - effectivePrefix)) and 0xFFFFFFFFL
         val network = ipLong and mask
         val broadcast = network or (mask.inv() and 0xFFFFFFFFL)
         val totalHosts = (broadcast - network - 1L).coerceAtLeast(0L)
         val result = LinkedHashSet<String>()
-        if (totalHosts <= maxHosts.toLong()) {
+
+        // Always prioritize the active gateway first even on wide /8../22 subnets!
+        val cleanGw = gatewayIp.trim()
+        val gwBytes = if (cleanGw.isNotEmpty()) PacketCodec.parseIpv4Bytes(cleanGw) else null
+        if (gwBytes != null && result.size < maxHosts) {
+            result += cleanGw
+        }
+
+        if (totalHosts <= maxHosts.toLong() && realPrefix >= 22) {
             var curr = network + 1L
             while (curr < broadcast && result.size < maxHosts) {
                 result += "${(curr ushr 24) and 0xFF}.${(curr ushr 16) and 0xFF}.${(curr ushr 8) and 0xFF}.${curr and 0xFF}"
                 curr++
             }
         } else {
-            // For large /22 or /23 enterprise subnets, cover gateway /24 block + local /24 block up to maxHosts!
+            // For large /8../22 enterprise subnets, cover gateway /24 block + local /24 block up to maxHosts!
             val localBlockStart = (ipLong and 0xFFFFFF00L) + 1L
             for (i in 0L until 254L) {
+                if (result.size >= maxHosts) break
                 val cur = localBlockStart + i
-                if (cur in (network + 1L) until broadcast) {
+                if (cur in (realNetwork + 1L) until realBroadcast) {
                     result += "${(cur ushr 24) and 0xFF}.${(cur ushr 16) and 0xFF}.${(cur ushr 8) and 0xFF}.${cur and 0xFF}"
+                }
+            }
+            if (gwBytes != null && result.size < maxHosts) {
+                val gwLong = ((gwBytes[0].toLong() and 0xFFL) shl 24) or
+                    ((gwBytes[1].toLong() and 0xFFL) shl 16) or
+                    ((gwBytes[2].toLong() and 0xFFL) shl 8) or
+                    (gwBytes[3].toLong() and 0xFFL)
+                val gwBlockStart = (gwLong and 0xFFFFFF00L) + 1L
+                for (i in 0L until 254L) {
+                    if (result.size >= maxHosts) break
+                    val cur = gwBlockStart + i
+                    if (cur in (realNetwork + 1L) until realBroadcast) {
+                        result += "${(cur ushr 24) and 0xFF}.${(cur ushr 16) and 0xFF}.${(cur ushr 8) and 0xFF}.${cur and 0xFF}"
+                    }
                 }
             }
             var curr = network + 1L

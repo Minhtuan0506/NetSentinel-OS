@@ -1,47 +1,100 @@
 package com.lanwan.sentinel.engine.lan
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.model.ChannelCongestionInfo
 import com.lanwan.sentinel.model.WifiApRecord
 import com.lanwan.sentinel.model.WifiScanSnapshot
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Wi-Fi RF Spectrum, Access Point Security & Channel Overlap Analyzer.
- * Handles Android Wi-Fi scan throttling, reports stale data clearly, never crashes when permissions are denied.
+ * Handles Android Wi-Fi scan throttling, awaits SCAN_RESULTS_AVAILABLE_ACTION, checks real beacon age,
+ * computes true IEEE 802.11 2.4/5/6 GHz spectrum intervals (centerFreq0/1 & bonded blocks),
+ * and never crashes when permissions or Location are disabled.
  */
 object WifiSpectrumAnalyzer {
+
+    private const val CHANNEL_WIDTH_320MHZ_COMPAT = 5
 
     @Suppress("DEPRECATION")
     suspend fun scanWifiEnvironment(context: Context, currentBssid: String = ""): WifiScanSnapshot =
         withContext(Dispatchers.IO) {
-            val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            val hasNearby = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
-            } else false
+            val hasFine = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
 
-            if (!hasFine && !hasNearby) {
+            if (!hasFine) {
                 return@withContext WifiScanSnapshot(
                     scannedAtMs = System.currentTimeMillis(),
                     isStaleWarning = true,
                     permissionGranted = false,
-                    statusNote = "Chưa cấp quyền Vị trí / Thiết bị Wi-Fi lân cận — dữ liệu quét AP bị giới hạn bởi Android (các tính năng khác vẫn hoạt động bình thường)."
+                    statusNote = "Chưa cấp quyền Vị trí chính xác (ACCESS_FINE_LOCATION) — Android yêu cầu quyền này để đọc danh sách AP Wi-Fi/Mesh."
                 )
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val lm = context.applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                val locEnabled = runCatching { lm?.isLocationEnabled ?: true }.getOrDefault(true)
+                if (!locEnabled) {
+                    return@withContext WifiScanSnapshot(
+                        scannedAtMs = System.currentTimeMillis(),
+                        isStaleWarning = true,
+                        permissionGranted = false,
+                        statusNote = "Dịch vụ Vị trí (Location/GPS) trên Android đang TẮT — hãy bật Vị trí để quét sóng Wi-Fi và cụm Mesh."
+                    )
+                }
             }
 
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                 ?: return@withContext WifiScanSnapshot(statusNote = "Thiết bị không có WifiManager")
 
-            val triggerAccepted = runCatching { wm.startScan() }.getOrDefault(false)
+            val appCtx = context.applicationContext
+            val scanDone = CompletableDeferred<Boolean>()
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val updated = intent?.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false) ?: false
+                    scanDone.complete(updated)
+                }
+            }
+
+            var receiverRegistered = false
+            var triggerAccepted = false
+            var scanCallbackUpdated = false
+            try {
+                runCatching {
+                    val filter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
+                    ContextCompat.registerReceiver(appCtx, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+                    receiverRegistered = true
+                }
+                triggerAccepted = runCatching { wm.startScan() }.getOrDefault(false)
+                if (triggerAccepted && receiverRegistered) {
+                    scanCallbackUpdated = withTimeoutOrNull(2500L) { scanDone.await() } ?: false
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                if (receiverRegistered) {
+                    runCatching { appCtx.unregisterReceiver(receiver) }
+                }
+            }
+
             val rawResults: List<ScanResult> = try {
                 wm.scanResults.orEmpty()
             } catch (_: SecurityException) {
@@ -49,11 +102,18 @@ object WifiSpectrumAnalyzer {
                     scannedAtMs = System.currentTimeMillis(),
                     isStaleWarning = true,
                     permissionGranted = false,
-                    statusNote = "Hệ thống từ chối truy cập Wi-Fi ScanResults — hãy cấp quyền Vị trí + bật GPS/Location trên Android."
+                    statusNote = "Hệ thống từ chối truy cập Wi-Fi ScanResults — hãy cấp quyền Vị trí chính xác + bật GPS/Location trên Android."
                 )
             }
 
             val now = System.currentTimeMillis()
+            val nowBootUs = runCatching { SystemClock.elapsedRealtimeNanos() / 1000L }.getOrDefault(0L)
+            val newestBeaconAgeMs = if (nowBootUs > 0L && rawResults.isNotEmpty()) {
+                rawResults.minOfOrNull { sr ->
+                    if (sr.timestamp > 0L) ((nowBootUs - sr.timestamp) / 1000L).coerceAtLeast(0L) else Long.MAX_VALUE
+                } ?: Long.MAX_VALUE
+            } else 0L
+
             val aps = rawResults.map { sr ->
                 val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     sr.wifiSsid?.toString()?.trim('"').orEmpty()
@@ -68,6 +128,7 @@ object WifiSpectrumAnalyzer {
                     ScanResult.CHANNEL_WIDTH_40MHZ -> 40
                     ScanResult.CHANNEL_WIDTH_80MHZ -> 80
                     ScanResult.CHANNEL_WIDTH_160MHZ, ScanResult.CHANNEL_WIDTH_80MHZ_PLUS_MHZ -> 160
+                    CHANNEL_WIDTH_320MHZ_COMPAT -> 320
                     else -> 20
                 }
                 val rawCaps = sr.capabilities.orEmpty()
@@ -109,21 +170,25 @@ object WifiSpectrumAnalyzer {
                     capabilities = caps,
                     securitySummary = secSummary,
                     isInsecure = insecure,
-                    isCurrentAp = currentBssid.isNotBlank() && bssid.equals(currentBssid, ignoreCase = true)
+                    isCurrentAp = currentBssid.isNotBlank() && bssid.equals(currentBssid, ignoreCase = true),
+                    centerFreq0Mhz = sr.centerFreq0,
+                    centerFreq1Mhz = sr.centerFreq1
                 )
             }
             val dedupedAps = deduplicateAccessPoints(aps)
 
             val analysis = analyzeChannelOverlap(dedupedAps)
+            val isStale = !triggerAccepted || (receiverRegistered && !scanCallbackUpdated && newestBeaconAgeMs > 15_000L) || newestBeaconAgeMs > 30_000L
+            val ageSec = (newestBeaconAgeMs / 1000L).coerceAtLeast(0L)
             val note = when {
                 dedupedAps.isEmpty() -> "Android trả về 0 AP (kiểm tra đã bật Wi-Fi và Dịch vụ Vị trí/GPS trên máy chưa)."
-                !triggerAccepted -> "Đang hiển thị dữ liệu Wi-Fi cache từ Android (bị giới hạn tần suất quét 4 lần/2 phút) — ${dedupedAps.size} AP."
+                isStale -> "Đang hiển thị dữ liệu Wi-Fi cache từ Android (${if (ageSec > 0) "tuổi ${ageSec}s, " else ""}giới hạn tần suất quét 4 lần/2 phút) — ${dedupedAps.size} AP."
                 else -> "Quét trực tiếp thành công: ${dedupedAps.size} AP (${dedupedAps.count { it.isInsecure }} AP bảo mật yếu/Mở)."
             }
 
             WifiScanSnapshot(
                 scannedAtMs = now,
-                isStaleWarning = !triggerAccepted,
+                isStaleWarning = isStale,
                 permissionGranted = true,
                 statusNote = note,
                 accessPoints = dedupedAps,
@@ -152,6 +217,7 @@ object WifiSpectrumAnalyzer {
         freqMhz == 2484 -> "2.4 GHz" to 14
         freqMhz in 2412..2472 -> "2.4 GHz" to ((freqMhz - 2407) / 5)
         freqMhz in 5160..5885 -> "5 GHz" to ((freqMhz - 5000) / 5)
+        freqMhz == 5935 -> "6 GHz" to 2
         freqMhz in 5955..7115 -> "6 GHz" to ((freqMhz - 5950) / 5)
         else -> "Khác" to 0
     }
@@ -160,6 +226,7 @@ object WifiSpectrumAnalyzer {
         val u = capabilities.uppercase()
         return when {
             u.contains("SAE") || u.contains("WPA3") -> "WPA3 (Mạnh)" to false
+            u.contains("OWE") -> "OWE (Enhanced Open)" to false
             u.contains("WPA2") && u.contains("EAP") -> "WPA2-Enterprise" to false
             u.contains("WPA2") || u.contains("RSN") -> {
                 if (u.contains("WPS")) "WPA2 + WPS (Nên tắt WPS)" to true
@@ -171,6 +238,121 @@ object WifiSpectrumAnalyzer {
         }
     }
 
+    /**
+     * Computes true IEEE 802.11 RF spectrum interval(s) `[lowMhz..highMhz]` for an AP.
+     * Uses Android's `centerFreq0Mhz`/`centerFreq1Mhz` when available, otherwise derives standard
+     * IEEE 802.11n/ac/ax/be bonded block centers from primary `frequencyMhz` + `channelWidthMhz`.
+     */
+    fun rfSpectrumIntervals(ap: WifiApRecord): List<IntRange> {
+        val freq = ap.frequencyMhz
+        if (freq <= 0) return emptyList()
+        val width = ap.channelWidthMhz.coerceIn(20, 320)
+
+        // Explicit 80+80 MHz non-contiguous segments
+        if (ap.centerFreq0Mhz > 0 && ap.centerFreq1Mhz > 0) {
+            return listOf(
+                (ap.centerFreq0Mhz - 40)..(ap.centerFreq0Mhz + 40),
+                (ap.centerFreq1Mhz - 40)..(ap.centerFreq1Mhz + 40)
+            )
+        }
+
+        // Explicit centerFreq0Mhz within matching band
+        val c0 = ap.centerFreq0Mhz
+        val validC0 = when {
+            freq in 2412..2484 -> c0 in 2412..2484
+            freq in 5160..5885 -> c0 in 5160..5885
+            freq in 5925..7125 -> c0 in 5925..7125
+            else -> false
+        }
+        if (validC0) {
+            val half = width / 2
+            return listOf((c0 - half)..(c0 + half))
+        }
+
+        // Fallback derivation when centerFreq0Mhz == 0
+        if (freq in 2412..2484) {
+            val effW = if (width >= 40) 40 else 20
+            val half = effW / 2
+            return listOf((freq - half)..(freq + half))
+        }
+
+        if (freq in 5160..5885) {
+            val ch = (freq - 5000) / 5
+            val center = derive5GhzBlockCenter(ch, width) ?: freq
+            val half = width / 2
+            return listOf((center - half)..(center + half))
+        }
+
+        if (freq == 5935) {
+            return listOf(5925..5945)
+        }
+
+        if (freq in 5955..7115) {
+            val effW = when {
+                width >= 320 -> 320
+                width >= 160 -> 160
+                width >= 80 -> 80
+                width >= 40 -> 40
+                else -> 20
+            }
+            val blockIdx = ((freq - 5945).coerceAtLeast(0)) / effW
+            val lo = 5945 + blockIdx * effW
+            return listOf(lo..(lo + effW))
+        }
+
+        val half = width / 2
+        return listOf((freq - half)..(freq + half))
+    }
+
+    private fun derive5GhzBlockCenter(ch: Int, widthMhz: Int): Int? = when (widthMhz) {
+        40 -> when (ch) {
+            36, 40 -> 5190
+            44, 48 -> 5230
+            52, 56 -> 5270
+            60, 64 -> 5310
+            100, 104 -> 5510
+            108, 112 -> 5550
+            116, 120 -> 5590
+            124, 128 -> 5630
+            132, 136 -> 5670
+            140, 144 -> 5710
+            149, 153 -> 5755
+            157, 161 -> 5795
+            165, 169 -> 5835
+            else -> null
+        }
+        80 -> when (ch) {
+            in 36..48 -> 5210
+            in 52..64 -> 5290
+            in 100..112 -> 5530
+            in 116..128 -> 5610
+            in 132..144 -> 5690
+            in 149..161 -> 5775
+            in 165..177 -> 5855
+            else -> null
+        }
+        160 -> when (ch) {
+            in 36..64 -> 5250
+            in 100..128 -> 5570
+            in 149..177 -> 5815
+            else -> null
+        }
+        else -> null
+    }
+
+    /**
+     * Strict interior RF overlap check: `[5170..5250]` and `[5250..5330]` touch at boundary 5250 MHz
+     * and do NOT overlap, while `[5170..5250]` and `[5230..5250]` share 20 MHz and DO overlap.
+     */
+    fun intervalsOverlap(a: List<IntRange>, b: List<IntRange>): Boolean {
+        for (ra in a) {
+            for (rb in b) {
+                if (ra.first < rb.last && rb.first < ra.last) return true
+            }
+        }
+        return false
+    }
+
     fun analyzeChannelOverlap(aps: List<WifiApRecord>): Triple<List<ChannelCongestionInfo>, Int, Int> {
         val congestion = mutableListOf<ChannelCongestionInfo>()
 
@@ -180,9 +362,12 @@ object WifiSpectrumAnalyzer {
         var best24Score = Int.MAX_VALUE
 
         for (ch in nonOverlap24) {
+            val candFreq = if (ch == 14) 2484 else 2407 + ch * 5
+            val candRange = listOf((candFreq - 10)..(candFreq + 10))
             val exact = ap24.count { it.channel == ch }
-            val overlap = ap24.count { abs(it.channel - ch) in 1..3 }
-            val strongest = ap24.filter { abs(it.channel - ch) <= 3 }.maxOfOrNull { it.rssiDbm } ?: -100
+            val overlap = ap24.count { it.channel != ch && intervalsOverlap(candRange, rfSpectrumIntervals(it)) }
+            val strongest = ap24.filter { it.channel == ch || intervalsOverlap(candRange, rfSpectrumIntervals(it)) }
+                .maxOfOrNull { it.rssiDbm } ?: -100
             congestion += ChannelCongestionInfo("2.4 GHz", ch, exact, overlap, strongest)
             val score = exact * 10 + overlap * 6 + (strongest + 100) / 8
             if (score < best24Score) {
@@ -196,13 +381,16 @@ object WifiSpectrumAnalyzer {
         var best5 = 36
         var best5Score = Int.MAX_VALUE
         for (ch in common5) {
+            val candFreq = 5000 + ch * 5
+            val candRange = listOf((candFreq - 10)..(candFreq + 10))
             val exact = ap5.count { it.channel == ch }
-            val overlap = ap5.count { it.channel != ch && abs(it.channel - ch) <= 4 && it.channelWidthMhz >= 40 }
-            val strongest = ap5.filter { it.channel == ch }.maxOfOrNull { it.rssiDbm } ?: -100
-            if (exact > 0 || ch in listOf(36, 44, 149, 157)) {
+            val overlap = ap5.count { it.channel != ch && intervalsOverlap(candRange, rfSpectrumIntervals(it)) }
+            val strongest = ap5.filter { it.channel == ch || intervalsOverlap(candRange, rfSpectrumIntervals(it)) }
+                .maxOfOrNull { it.rssiDbm } ?: -100
+            if (exact > 0 || overlap > 0 || ch in listOf(36, 44, 149, 157)) {
                 congestion += ChannelCongestionInfo("5 GHz", ch, exact, overlap, strongest)
             }
-            val score = exact * 10 + overlap * 5 + (strongest + 100) / 10
+            val score = exact * 10 + overlap * 7 + (strongest + 100) / 10
             if (score < best5Score) {
                 best5Score = score
                 best5 = ch
