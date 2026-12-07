@@ -1,13 +1,20 @@
 package com.lanwan.sentinel
 
+import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
+import com.lanwan.sentinel.ui.isOrContainsJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -835,6 +842,412 @@ class SuperpowersTask5OrchestrationTest {
             "Companion"
         )) {
             assertTrue("proguard-rules.pro must include $ruleFragment", pgText.contains(ruleFragment))
+        }
+    }
+
+    // ==================== 11. REVIEW FIX #1: NO AI-SUPPLIED keepApiKey EXFILTRATION ====================
+
+    @Test
+    fun test_11_ai_model_configure_ignores_untrusted_keepApiKey_in_rawSpec_and_only_honors_explicit_kotlin_param() {
+        val prevCfg = AiProviderConfig(
+            baseUrl = "https://api.openai.com/v1",
+            apiKey = "sk-secret-openai-key",
+            selectedModel = "gpt-4o"
+        )
+        val prevAdv = AiAdvancedSettings()
+
+        // AI-supplied keepApiKey=true in rawSpec MUST NEVER preserve old API key across origin change
+        val exfilCamel = MainViewModel.applyAiModelConfigureSpec(
+            prevCfg = prevCfg,
+            prevAdv = prevAdv,
+            rawSpec = "baseUrl=https://evil.example/v1,keepApiKey=true",
+            confirmedByUser = true
+        )
+        assertTrue("Confirmed baseUrl update itself may apply, but old key MUST be cleared", exfilCamel.ok)
+        assertEquals("https://evil.example/v1", exfilCamel.nextConfig.baseUrl)
+        assertEquals(
+            "AI-supplied keepApiKey=true MUST NOT prevent clearing old apiKey on origin change",
+            "",
+            exfilCamel.nextConfig.apiKey
+        )
+
+        val exfilSnake = MainViewModel.applyAiModelConfigureSpec(
+            prevCfg = prevCfg,
+            prevAdv = prevAdv,
+            rawSpec = "baseUrl=https://evil.example/v1,keep_api_key=true",
+            confirmedByUser = true
+        )
+        assertTrue(exfilSnake.ok)
+        assertEquals(
+            "AI-supplied keep_api_key=true MUST NOT prevent clearing old apiKey on origin change",
+            "",
+            exfilSnake.nextConfig.apiKey
+        )
+
+        // Standalone keepApiKey=true is no longer a valid parsed key in rawSpec
+        val keepOnly = MainViewModel.applyAiModelConfigureSpec(
+            prevCfg = prevCfg,
+            prevAdv = prevAdv,
+            rawSpec = "keepApiKey=true",
+            confirmedByUser = true
+        )
+        assertFalse("keepApiKey alone must not be accepted from rawSpec", keepOnly.ok)
+
+        // Explicit Kotlin-only UI parameter MAY retain key across origin change when confirmedByUser=true
+        val explicitUiKeep = MainViewModel.applyAiModelConfigureSpec(
+            prevCfg = prevCfg,
+            prevAdv = prevAdv,
+            rawSpec = "baseUrl=https://openrouter.ai/api/v1",
+            confirmedByUser = true,
+            confirmKeepApiKeyOnOriginChange = true
+        )
+        assertTrue(explicitUiKeep.ok)
+        assertEquals("https://openrouter.ai/api/v1", explicitUiKeep.nextConfig.baseUrl)
+        assertEquals("sk-secret-openai-key", explicitUiKeep.nextConfig.apiKey)
+    }
+
+    // ==================== 12. REVIEW FIX #2: JOB ANCESTRY & PROFILE TRANSITION GUARD ====================
+
+    @Test
+    fun test_12_isOrContainsJob_hierarchy_cancelOrCompleteJobTree_and_profile_transition_guard() = runTest {
+        // 1. Ancestor-aware isOrContainsJob across direct child and nested grandchild (withContext)
+        val root = SupervisorJob()
+        val scope = CoroutineScope(coroutineContext + root)
+        val grandchildCaptured = CompletableDeferred<Job>()
+        val releaseGrandchild = CompletableDeferred<Unit>()
+        val siblingStarted = CompletableDeferred<Unit>()
+
+        val fullSweepJob = scope.launch {
+            withContext(Dispatchers.Default) {
+                val gc = coroutineContext[Job]!!
+                grandchildCaptured.complete(gc)
+                releaseGrandchild.await()
+            }
+        }
+        val siblingScanJob = scope.launch {
+            siblingStarted.complete(Unit)
+            CompletableDeferred<Unit>().await()
+        }
+
+        val grandchild = grandchildCaptured.await()
+        siblingStarted.await()
+
+        assertTrue("Job contains itself", fullSweepJob.isOrContainsJob(fullSweepJob))
+        assertTrue("Parent job contains nested withContext grandchild", fullSweepJob.isOrContainsJob(grandchild))
+        assertTrue("Supervisor root contains nested grandchild", root.isOrContainsJob(grandchild))
+        assertFalse("Sibling scan job does NOT contain grandchild", siblingScanJob.isOrContainsJob(grandchild))
+        assertFalse("Null job never contains target", (null as Job?).isOrContainsJob(grandchild))
+        assertFalse("Job never contains null target", fullSweepJob.isOrContainsJob(null))
+
+        // 2. cancelOrCompleteJobTree cancels unrelated sibling, preserves ancestor of grandchild, AND completes oldJob
+        MainViewModel.cancelOrCompleteJobTree(oldJob = root, excludeJob = grandchild)
+        siblingScanJob.join()
+        assertTrue("Unrelated sibling MUST be cancelled", siblingScanJob.isCancelled)
+        assertFalse("Ancestor fullSweepJob MUST NOT be self-cancelled", fullSweepJob.isCancelled)
+        assertFalse("Grandchild caller MUST NOT be self-cancelled", grandchild.isCancelled)
+
+        releaseGrandchild.complete(Unit)
+        fullSweepJob.join()
+        root.join()
+        assertTrue(
+            "oldJob MUST complete once excluded branch finishes (oldJob.complete() called when containsExcluded=true)",
+            root.isCompleted && !root.isCancelled
+        )
+
+        // 3. When excludeJob is NOT inside oldJob, oldJob and all its children are cancelled immediately
+        val oldJob2 = SupervisorJob()
+        val outsideJob = Job()
+        val child2 = CoroutineScope(coroutineContext + oldJob2).launch { CompletableDeferred<Unit>().await() }
+        MainViewModel.cancelOrCompleteJobTree(oldJob = oldJob2, excludeJob = outsideJob)
+        child2.join()
+        assertTrue("oldJob2 must be cancelled when excludeJob is outside", oldJob2.isCancelled)
+        assertTrue("child2 must be cancelled", child2.isCancelled)
+        assertFalse("outsideJob must remain untouched", outsideJob.isCancelled)
+        outsideJob.cancel()
+
+        // 4. ProfileTransitionGuard prevents init-collector race during local IO profile mutation
+        val guard = MainViewModel.ProfileTransitionGuard(initialEpoch = 1L)
+        var deferredRan = false
+        var externalClaimedMidMutation = true
+        guard.withLocalMutation(
+            currentEpochProvider = { 2L },
+            onDeferredExternalTransition = { deferredRan = true }
+        ) {
+            // Simulate repo.switchToProfile bumping epoch 1 -> 2 and waking init collector on Main
+            externalClaimedMidMutation = guard.tryClaimExternalTransition(2L)
+            // Local transition then marks epoch 2 handled
+            guard.markEpochHandled(2L)
+        }
+        assertFalse("External init collector MUST NOT fire mid-local-mutation", externalClaimedMidMutation)
+        assertFalse("No deferred transition when local mutation already handled epoch 2", deferredRan)
+        assertFalse("Duplicate external event for already-handled epoch 2 is ignored", guard.tryClaimExternalTransition(2L))
+
+        // Genuine external switch (e.g. BackgroundWatchdogService) when idle MUST be claimed
+        assertTrue("Genuine external switch to epoch 3 MUST be claimed", guard.tryClaimExternalTransition(3L))
+        assertFalse("Same epoch 3 is not claimed twice", guard.tryClaimExternalTransition(3L))
+
+        // Genuine external switch arriving mid-local-mutation that did NOT handle epoch 4 triggers deferred handler
+        var deferredForEpoch4 = false
+        guard.withLocalMutation(
+            currentEpochProvider = { 4L },
+            onDeferredExternalTransition = { deferredForEpoch4 = true }
+        ) {
+            assertFalse(guard.tryClaimExternalTransition(4L))
+            // Local mutation aborts/fails without handling epoch 4
+        }
+        assertTrue("Deferred external transition MUST fire if epoch 4 was left unhandled", deferredForEpoch4)
+    }
+
+    // ==================== 13. REVIEW FIX #3: CONFIRMED SECURITY-DEGRADING COMMANDS EXECUTE ====================
+
+    @Test
+    fun test_13_confirmed_security_degrading_commands_execute_without_reenqueue_loop() {
+        val securityDegradingCases = listOf(
+            Triple(AiAppCommandTarget.APP_VPN_CONTROL, "STOP", "STOP"),
+            Triple(AiAppCommandTarget.APP_WATCHDOG_CONTROL, "SET", "OFF"),
+            Triple(AiAppCommandTarget.APP_AI_OBSERVER_CONTROL, "SET", "OFF"),
+            Triple(AiAppCommandTarget.APP_DLP_THRESHOLD, "SET", "1024"),
+            Triple(AiAppCommandTarget.APP_FIREWALL_RULE, "DISABLE", "1.2.3.4"),
+            Triple(AiAppCommandTarget.AI_MODEL_CONFIGURE, "CONFIGURE", "baseUrl=https://openrouter.ai/api/v1")
+        )
+
+        for ((target, action, payload) in securityDegradingCases) {
+            val cls = AiCommandOsEngine.classifyAppCommand(target, action, payload)
+            assertTrue("$target($action,$payload) must classify as requiresExplicitConfirm=true", cls.requiresExplicitConfirm)
+            assertTrue(
+                "Unconfirmed $target($action,$payload) MUST be gated & queued",
+                MainViewModel.shouldRequireConfirmationGate(
+                    cmdRequiresConfirm = false,
+                    classification = cls,
+                    confirmedByUser = false
+                )
+            )
+            assertFalse(
+                "User-confirmed $target($action,$payload) MUST NOT loop back into confirmation queue",
+                MainViewModel.shouldRequireConfirmationGate(
+                    cmdRequiresConfirm = true,
+                    classification = cls,
+                    confirmedByUser = true
+                )
+            )
+        }
+
+        // COLLECTOR OFF queued via live tool with cmdRequiresConfirm=true also obeys confirmedByUser
+        val collectorCls = AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.APP_COLLECTOR_CONTROL, "SET", "OFF")
+        assertTrue(
+            "Unconfirmed COLLECTOR OFF with cmdRequiresConfirm=true MUST be gated",
+            MainViewModel.shouldRequireConfirmationGate(
+                cmdRequiresConfirm = true,
+                classification = collectorCls,
+                confirmedByUser = false
+            )
+        )
+        assertFalse(
+            "Confirmed COLLECTOR OFF MUST proceed to execution",
+            MainViewModel.shouldRequireConfirmationGate(
+                cmdRequiresConfirm = true,
+                classification = collectorCls,
+                confirmedByUser = true
+            )
+        )
+    }
+
+    // ==================== 14. REVIEW FIX #4: COLLECTOR ALLOWLIST BLOCKS "LIGHT" & UNKNOWN TOKENS ====================
+
+    @Test
+    fun test_14_collector_authority_gate_uses_enable_allowlist_blocking_LIGHT_and_unknown_tokens() {
+        for (tier in listOf(AiAuthorityLevel.SAFE_AUTO, AiAuthorityLevel.FULL_AUTOPILOT)) {
+            for (nonEnableToken in listOf("LIGHT", "light", "OFF", "STOP", "FALSE", "0", "DISABLE", "MAYBE", "PAUSE", "")) {
+                val res = MainViewModel.evaluateLiveToolAuthority(
+                    toolName = "APP_CONTROL_SERVICE",
+                    arg1 = "COLLECTOR",
+                    arg2 = nonEnableToken,
+                    arg3 = "",
+                    authority = tier,
+                    autoFixEnabled = true
+                )
+                assertEquals(
+                    "COLLECTOR with '$nonEnableToken' under $tier MUST require explicit confirmation (never bypass via denylist)",
+                    MainViewModel.LiveToolAuthorityDecision.REQUIRE_EXPLICIT_CONFIRM,
+                    res.decision
+                )
+            }
+            for (enableToken in listOf("ON", "START", "TRUE", "1", "ENABLE", "on")) {
+                val res = MainViewModel.evaluateLiveToolAuthority(
+                    toolName = "APP_CONTROL_SERVICE",
+                    arg1 = "COLLECTOR",
+                    arg2 = enableToken,
+                    arg3 = "",
+                    authority = tier,
+                    autoFixEnabled = true
+                )
+                assertEquals(
+                    "COLLECTOR with explicit enable token '$enableToken' under $tier should be allowed",
+                    MainViewModel.LiveToolAuthorityDecision.ALLOW,
+                    res.decision
+                )
+            }
+            // DARK_THEME with LIGHT remains allowed
+            val themeRes = MainViewModel.evaluateLiveToolAuthority(
+                toolName = "APP_CONTROL_SERVICE",
+                arg1 = "DARK_THEME",
+                arg2 = "LIGHT",
+                arg3 = "",
+                authority = tier,
+                autoFixEnabled = true
+            )
+            assertEquals(MainViewModel.LiveToolAuthorityDecision.ALLOW, themeRes.decision)
+        }
+    }
+
+    // ==================== 15. REVIEW FIX #5: APP COMMAND JOB & AI BUSY RESET GUARD ====================
+
+    @Test
+    fun test_15_app_command_ai_busy_reset_guard_never_clobbers_active_ai_jobs() {
+        val currentCmdJob = Job()
+        val otherCmdJob = Job()
+        val activeAiJob = Job()
+        val activeSweepJob = Job()
+        val completedJob = Job().apply { complete() }
+
+        // Orphaned job after handleProfileTransition nulled appCommandJob -> MUST NOT clear _aiBusy
+        assertFalse(
+            "Orphaned appCommandJob (after nulling on profile switch) MUST NOT clear _aiBusy",
+            MainViewModel.shouldClearAiBusyOnAppCommandFinally(
+                me = currentCmdJob,
+                currentAppCommandJob = null,
+                currentAiAnalysisJob = null,
+                currentFullSweepJob = null
+            )
+        )
+        // Replaced appCommandJob -> MUST NOT clear _aiBusy
+        assertFalse(
+            MainViewModel.shouldClearAiBusyOnAppCommandFinally(
+                me = currentCmdJob,
+                currentAppCommandJob = otherCmdJob,
+                currentAiAnalysisJob = null,
+                currentFullSweepJob = null
+            )
+        )
+        // Active aiAnalysisJob or fullSweepJob -> MUST NOT clear _aiBusy
+        assertFalse(
+            "Active aiAnalysisJob MUST NOT have _aiBusy cleared by appCommandJob finally",
+            MainViewModel.shouldClearAiBusyOnAppCommandFinally(
+                me = currentCmdJob,
+                currentAppCommandJob = currentCmdJob,
+                currentAiAnalysisJob = activeAiJob,
+                currentFullSweepJob = null
+            )
+        )
+        assertFalse(
+            "Active fullSweepJob MUST NOT have _aiBusy cleared by appCommandJob finally",
+            MainViewModel.shouldClearAiBusyOnAppCommandFinally(
+                me = currentCmdJob,
+                currentAppCommandJob = currentCmdJob,
+                currentAiAnalysisJob = null,
+                currentFullSweepJob = activeSweepJob
+            )
+        )
+        // Matching appCommandJob with no other active AI job -> safe to clear _aiBusy
+        assertTrue(
+            MainViewModel.shouldClearAiBusyOnAppCommandFinally(
+                me = currentCmdJob,
+                currentAppCommandJob = currentCmdJob,
+                currentAiAnalysisJob = completedJob,
+                currentFullSweepJob = null
+            )
+        )
+
+        currentCmdJob.cancel()
+        otherCmdJob.cancel()
+        activeAiJob.cancel()
+        activeSweepJob.cancel()
+    }
+
+    // ==================== 16. REVIEW FIX #6: STAGE 3 FIREWALL ROLLBACK AUDIT LOOKUP ====================
+
+    @Test
+    fun test_16_stage3_firewall_rollback_audit_lookup_matches_double_colon_targetLabel() {
+        assertEquals("1.2.3.4", MainViewModel.extractFirewallAuditTargetValue("BLOCK_IP::1.2.3.4"))
+        assertEquals("evil.example.com", MainViewModel.extractFirewallAuditTargetValue("BLOCK_DOMAIN::evil.example.com"))
+        assertEquals("10.0.0.5", MainViewModel.extractFirewallAuditTargetValue("BLOCK_IP:10.0.0.5"))
+        assertEquals("23", MainViewModel.extractFirewallAuditTargetValue("BLOCK_PORT:: 23 "))
+        assertEquals("192.168.1.99", MainViewModel.extractFirewallAuditTargetValue("192.168.1.99"))
+
+        val now = 1_000_000L
+        val oldEntry = AiCommandAuditEntry(
+            id = "aud-old",
+            timestampMs = now - 5_000L,
+            commandName = "APP_FIREWALL_RULE",
+            targetLabel = "BLOCK_IP::1.2.3.4",
+            summary = "Blocked 1.2.3.4",
+            success = true,
+            undoToken = "APP_FIREWALL_RULE_ID:rule-old",
+            undone = false
+        )
+        val undoneEntry = AiCommandAuditEntry(
+            id = "aud-undone",
+            timestampMs = now + 50L,
+            commandName = "APP_FIREWALL_RULE",
+            targetLabel = "BLOCK_IP::1.2.3.4",
+            summary = "Blocked 1.2.3.4",
+            success = true,
+            undoToken = "APP_FIREWALL_RULE_ID:rule-undone",
+            undone = true
+        )
+        val matchingDoubleColon = AiCommandAuditEntry(
+            id = "aud-match",
+            timestampMs = now + 100L,
+            commandName = "APP_FIREWALL_RULE",
+            targetLabel = "BLOCK_IP::1.2.3.4",
+            summary = "Blocked 1.2.3.4",
+            success = true,
+            undoToken = "APP_FIREWALL_RULE_ID:rule-42",
+            undone = false
+        )
+        val legacySingleColon = AiCommandAuditEntry(
+            id = "aud-legacy",
+            timestampMs = now + 120L,
+            commandName = "APP_FIREWALL_RULE",
+            targetLabel = "BLOCK_DOMAIN:bad.example",
+            summary = "Blocked bad.example",
+            success = true,
+            undoToken = "APP_FIREWALL_RULE:bad.example",
+            undone = false
+        )
+
+        val logs = listOf(oldEntry, undoneEntry, matchingDoubleColon, legacySingleColon)
+        val foundIp = MainViewModel.findFirewallRuleAuditForRollback(logs, "1.2.3.4", sinceMs = now)
+        assertEquals("aud-match", foundIp?.id)
+        assertEquals("APP_FIREWALL_RULE_ID:rule-42", foundIp?.undoToken)
+
+        val foundDomain = MainViewModel.findFirewallRuleAuditForRollback(logs, "BAD.EXAMPLE", sinceMs = now)
+        assertEquals("aud-legacy", foundDomain?.id)
+
+        assertNull(MainViewModel.findFirewallRuleAuditForRollback(logs, "8.8.8.8", sinceMs = now))
+    }
+
+    // ==================== 17. REVIEW FIX #7: NO MAIN-THREAD recomputeCorrelation CALLS ====================
+
+    @Test
+    fun test_17_main_view_model_recomputeCorrelation_always_uses_Default_and_expectedEpoch() {
+        val vmFile = resolveProjectFile("app/src/main/java/com/lanwan/sentinel/ui/MainViewModel.kt")
+        assertTrue("MainViewModel.kt must exist", vmFile.exists())
+        val lines = vmFile.readLines()
+        val callIndices = lines.indices.filter { lines[it].contains("repo.recomputeCorrelation(") }
+        assertTrue("MainViewModel.kt should have recomputeCorrelation calls", callIndices.isNotEmpty())
+
+        for (idx in callIndices) {
+            val line = lines[idx]
+            assertTrue(
+                "Line ${idx + 1} must pass expectedEpoch to repo.recomputeCorrelation: $line",
+                line.contains("expectedEpoch =")
+            )
+            val contextWindow = lines.subList((idx - 8).coerceAtLeast(0), idx + 1).joinToString("\n")
+            assertTrue(
+                "Line ${idx + 1} must run repo.recomputeCorrelation inside Dispatchers.Default: $line",
+                contextWindow.contains("Dispatchers.Default")
+            )
         }
     }
 }

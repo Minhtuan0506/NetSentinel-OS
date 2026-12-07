@@ -73,6 +73,14 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
+/**
+ * Ancestor-aware coroutine job containment check. Prevents self-cancellation when a profile
+ * transition is triggered from a nested child/grandchild coroutine (e.g. `withContext(Dispatchers.IO)`
+ * inside `executeAiLiveTool` running under `fullSweepJob`).
+ */
+fun Job?.isOrContainsJob(target: Job?): Boolean =
+    this != null && target != null && (this === target || children.any { it.isOrContainsJob(target) })
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val repo = SentinelApplication.instance.repository
@@ -289,8 +297,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val advancedSettings: AiAdvancedSettings
     )
 
-    @Volatile
-    private var lastHandledProfileEpoch: Long = repo.currentProfileEpoch()
+    private val profileTransitionGuard = ProfileTransitionGuard(repo.currentProfileEpoch())
 
     private val aiConfigSnapshots = BoundedLruMap<String, AiConfigSnapshot>(maxEntries = 64)
 
@@ -327,6 +334,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var vpsJob: Job? = null
     private var otaJob: Job? = null
     private var appCommandJob: Job? = null
+    private var appCommandAiJob: Job? = null
     private val refreshNetworkJobRef = AtomicReference<Job?>(null)
     private val networkChangeDebounceJobRef = AtomicReference<Job?>(null)
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
@@ -351,28 +359,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             profileJob = nextJob
             profileScope = CoroutineScope(viewModelScope.coroutineContext + nextJob)
         }
-        if (excludeJob == null) {
-            oldJob.cancel()
-        } else {
-            var containsExcluded = false
-            for (child in oldJob.children) {
-                if (child === excludeJob) {
-                    containsExcluded = true
-                } else {
-                    child.cancel()
-                }
-            }
-            if (!containsExcluded) {
-                oldJob.cancel()
-            }
-        }
+        cancelOrCompleteJobTree(oldJob, excludeJob)
     }
+
+    private inline fun <T> runLocalProfileMutation(block: () -> T): T =
+        profileTransitionGuard.withLocalMutation(
+            currentEpochProvider = { repo.currentProfileEpoch() },
+            onDeferredExternalTransition = {
+                viewModelScope.launch {
+                    val curEpoch = repo.currentProfileEpoch()
+                    if (profileTransitionGuard.tryClaimExternalTransition(curEpoch)) {
+                        handleProfileTransition(repo.localNetwork.value, cancelLanScan = true, cancelFullSweep = true)
+                    }
+                }
+            },
+            block = block
+        )
 
     init {
         viewModelScope.launch {
             repo.activeProfileId.collect {
                 val curEpoch = repo.currentProfileEpoch()
-                if (curEpoch != lastHandledProfileEpoch) {
+                if (profileTransitionGuard.tryClaimExternalTransition(curEpoch)) {
                     handleProfileTransition(repo.localNetwork.value, cancelLanScan = true, cancelFullSweep = true)
                 }
             }
@@ -443,132 +451,140 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelRefreshJob: Boolean = false,
         callerJob: Job? = null
     ) {
-        lastHandledProfileEpoch = repo.currentProfileEpoch()
+        profileTransitionGuard.markEpochHandled(repo.currentProfileEpoch())
         resetProfileScope(excludeJob = callerJob)
 
         if (cancelRefreshJob) {
-            val prevRefresh = refreshNetworkJobRef.getAndSet(null)
-            if (prevRefresh !== callerJob) prevRefresh?.cancel()
-            val prevDebounce = networkChangeDebounceJobRef.getAndSet(null)
-            if (prevDebounce !== callerJob) prevDebounce?.cancel()
+            val prevRefresh = refreshNetworkJobRef.get()
+            if (!prevRefresh.isOrContainsJob(callerJob)) {
+                if (refreshNetworkJobRef.compareAndSet(prevRefresh, null)) prevRefresh?.cancel()
+            }
+            val prevDebounce = networkChangeDebounceJobRef.get()
+            if (!prevDebounce.isOrContainsJob(callerJob)) {
+                if (networkChangeDebounceJobRef.compareAndSet(prevDebounce, null)) prevDebounce?.cancel()
+            }
         }
-        if (cancelLanScan && lanScanJob !== callerJob) {
+        if (cancelLanScan && !lanScanJob.isOrContainsJob(callerJob)) {
             lanScanJob?.cancel()
             lanScanJob = null
             _isScanningLan.value = false
         }
-        if (cancelFullSweep && fullSweepJob !== callerJob) {
+        if (cancelFullSweep && !fullSweepJob.isOrContainsJob(callerJob)) {
             fullSweepJob?.cancel()
             fullSweepJob = null
             _fullSweepBusy.value = false
-            _aiBusy.value = false
         }
-        if (aiAnalysisJob !== callerJob) {
+        if (!aiAnalysisJob.isOrContainsJob(callerJob)) {
             aiAnalysisJob?.cancel()
             aiAnalysisJob = null
-            if (fullSweepJob !== callerJob) _aiBusy.value = false
         }
-        if (deepAuditJob !== callerJob) {
+        if (!deepAuditJob.isOrContainsJob(callerJob)) {
             deepAuditJob?.cancel()
             deepAuditJob = null
             _deepAuditBusy.value = false
         }
-        if (forensicsJob !== callerJob) {
+        if (!forensicsJob.isOrContainsJob(callerJob)) {
             forensicsJob?.cancel()
             forensicsJob = null
             _forensicsBusy.value = false
         }
-        if (meshJob !== callerJob) {
+        if (!meshJob.isOrContainsJob(callerJob)) {
             meshJob?.cancel()
             meshJob = null
             _meshBusy.value = false
         }
-        if (hostAuditJob !== callerJob) {
+        if (!hostAuditJob.isOrContainsJob(callerJob)) {
             hostAuditJob?.cancel()
             hostAuditJob = null
             _hostAuditBusy.value = false
         }
-        if (portScanJob !== callerJob) {
+        if (!portScanJob.isOrContainsJob(callerJob)) {
             portScanJob?.cancel()
             portScanJob = null
             _isScanningPorts.value = false
             _portScanProgress.value = 0f
         }
-        if (speedTestJob !== callerJob) {
+        if (!speedTestJob.isOrContainsJob(callerJob)) {
             speedTestJob?.cancel()
             speedTestJob = null
             _speedTestBusy.value = false
         }
-        if (slaJob !== callerJob) {
+        if (!slaJob.isOrContainsJob(callerJob)) {
             slaJob?.cancel()
             slaJob = null
             _slaMonitoring.value = false
         }
-        if (wifiScanJob !== callerJob) {
+        if (!wifiScanJob.isOrContainsJob(callerJob)) {
             wifiScanJob?.cancel()
             wifiScanJob = null
             _wifiScanning.value = false
         }
-        if (pingToolJob !== callerJob) {
+        if (!pingToolJob.isOrContainsJob(callerJob)) {
             pingToolJob?.cancel()
             pingToolJob = null
             _pingRunning.value = false
         }
 
         // Clear all profile-scoped tool job references & busy spinners
-        if (mikrotikRestJob !== callerJob) {
+        if (!mikrotikRestJob.isOrContainsJob(callerJob)) {
             mikrotikRestJob = null
             _mikrotikRestBusy.value = false
         }
-        if (mikrotikBinaryJob !== callerJob) {
+        if (!mikrotikBinaryJob.isOrContainsJob(callerJob)) {
             mikrotikBinaryJob = null
             _mikrotikBusy.value = false
         }
-        if (sshJob !== callerJob) {
+        if (!sshJob.isOrContainsJob(callerJob)) {
             sshJob = null
             _sshBusy.value = false
         }
-        if (snmpJob !== callerJob) {
+        if (!snmpJob.isOrContainsJob(callerJob)) {
             snmpJob = null
             _snmpBusy.value = false
         }
-        if (onvifJob !== callerJob) {
+        if (!onvifJob.isOrContainsJob(callerJob)) {
             onvifJob = null
             _onvifBusy.value = false
         }
-        if (sslJob !== callerJob) {
+        if (!sslJob.isOrContainsJob(callerJob)) {
             sslJob = null
             _sslBusy.value = false
         }
-        if (tracerouteJob !== callerJob) {
+        if (!tracerouteJob.isOrContainsJob(callerJob)) {
             tracerouteJob = null
             _tracerouteRunning.value = false
         }
-        if (toolJob !== callerJob) {
+        if (!toolJob.isOrContainsJob(callerJob)) {
             toolJob = null
             _toolBusy.value = false
         }
-        if (browserAiJob !== callerJob) {
+        if (!browserAiJob.isOrContainsJob(callerJob)) {
             browserAiJob = null
             _browserAiBusy.value = false
         }
-        if (routerActionJob !== callerJob) {
+        if (!routerActionJob.isOrContainsJob(callerJob)) {
             routerActionJob = null
             _routerActionBusy.value = false
         }
-        if (vpsJob !== callerJob) {
+        if (!vpsJob.isOrContainsJob(callerJob)) {
             vpsJob = null
             _vpsBusy.value = false
         }
-        if (appCommandJob !== callerJob) {
+        if (!appCommandJob.isOrContainsJob(callerJob)) {
+            appCommandJob?.cancel()
+            appCommandJob = null
+            appCommandAiJob = null
             _appCommandBusy.value = false
         }
+        if (fullSweepJob?.isActive != true && aiAnalysisJob?.isActive != true && appCommandAiJob?.isActive != true) {
+            _aiBusy.value = false
+        }
 
-        if (cancelLanScan && lanScanJob !== callerJob) _scanProgress.value = 0f
-        if (cancelFullSweep && fullSweepJob !== callerJob) _autopilotProgress.value = 0f
-        if (lanScanJob !== callerJob) _scanStatus.value = "Sẵn sàng quét toàn bộ LAN"
-        if (cancelFullSweep && fullSweepJob !== callerJob) _fullSweepStatus.value = "Sẵn sàng để AI kiểm tra & xử lý mạng"
-        if (deepAuditJob !== callerJob) _deepAuditStatus.value = "Sẵn sàng Kiểm Toán Tư Thế Phòng Thủ (Kernel • UPnP NAT • Gateway TLS/HTTP • Port Posture)"
+        if (cancelLanScan && !lanScanJob.isOrContainsJob(callerJob)) _scanProgress.value = 0f
+        if (cancelFullSweep && !fullSweepJob.isOrContainsJob(callerJob)) _autopilotProgress.value = 0f
+        if (!lanScanJob.isOrContainsJob(callerJob)) _scanStatus.value = "Sẵn sàng quét toàn bộ LAN"
+        if (cancelFullSweep && !fullSweepJob.isOrContainsJob(callerJob)) _fullSweepStatus.value = "Sẵn sàng để AI kiểm tra & xử lý mạng"
+        if (!deepAuditJob.isOrContainsJob(callerJob)) _deepAuditStatus.value = "Sẵn sàng Kiểm Toán Tư Thế Phòng Thủ (Kernel • UPnP NAT • Gateway TLS/HTTP • Port Posture)"
         _aiStatusNote.value = ""
         lastDetailDeviceIp = ""
 
@@ -590,7 +606,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _hostAuditFindings.value = emptyMap()
         _customPortScanOutput.value = ""
         _toolboxGwAudit.value = null
-        if (fullSweepJob !== callerJob) _liveAiToolEvents.value = emptyList()
+        if (!fullSweepJob.isOrContainsJob(callerJob)) _liveAiToolEvents.value = emptyList()
         _lastConfigDiff.value = ""
         _browserAiReply.value = ""
         _browserWebActions.value = emptyList()
@@ -624,13 +640,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val snap = withContext(Dispatchers.IO) {
             LocalNetworkInfoProvider.readSnapshot(getApplication())
         }
-        val prevRefresh = refreshNetworkJobRef.getAndSet(null)
-        if (prevRefresh !== callerJob) prevRefresh?.cancel()
-        val prevDebounce = networkChangeDebounceJobRef.getAndSet(null)
-        if (prevDebounce !== callerJob) prevDebounce?.cancel()
-        val switched = repo.switchToProfile(profileId) ?: return@withLock null
-        val epoch = repo.currentProfileEpoch()
-        handleProfileTransition(snap, cancelRefreshJob = true, callerJob = callerJob)
+        val prevRefresh = refreshNetworkJobRef.get()
+        if (!prevRefresh.isOrContainsJob(callerJob)) {
+            if (refreshNetworkJobRef.compareAndSet(prevRefresh, null)) prevRefresh?.cancel()
+        }
+        val prevDebounce = networkChangeDebounceJobRef.get()
+        if (!prevDebounce.isOrContainsJob(callerJob)) {
+            if (networkChangeDebounceJobRef.compareAndSet(prevDebounce, null)) prevDebounce?.cancel()
+        }
+        val (switched, epoch) = runLocalProfileMutation {
+            val res = repo.switchToProfile(profileId) ?: return@runLocalProfileMutation (null to repo.currentProfileEpoch())
+            val ep = repo.currentProfileEpoch()
+            handleProfileTransition(snap, cancelRefreshJob = true, callerJob = callerJob)
+            res to ep
+        }
+        if (switched == null) return@withLock null
         val matchesLiveNetwork = snap.isConnected && (
             (switched.networkKey.isNotBlank() && switched.networkKey == NetworkContextManager.computeNetworkKey(snap)) ||
                 NetworkContextManager.scoreProfileMatch(switched, snap) >= 50
@@ -658,9 +682,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = withContext(Dispatchers.IO) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
-                val newProfile = repo.createNewProfile(name, bindCurrentNetwork, liveSnapshot = snap)
-                val caller = currentCoroutineContext()[Job]
-                handleProfileTransition(snap, cancelRefreshJob = true, callerJob = caller)
+                val newProfile = runLocalProfileMutation {
+                    val createdProfile = repo.createNewProfile(name, bindCurrentNetwork, liveSnapshot = snap)
+                    val caller = currentCoroutineContext()[Job]
+                    handleProfileTransition(snap, cancelRefreshJob = true, callerJob = caller)
+                    createdProfile
+                }
                 if (bindCurrentNetwork && snap.isConnected) {
                     val epoch0 = repo.currentProfileEpoch()
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epoch0)
@@ -678,9 +705,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             wanJob.await() to gwJob.await()
                         }
                         if (epoch != repo.currentProfileEpoch()) return@launch
-                        val hwWanSwitched = repo.reconcileActiveProfileWithHardwareAndWan(gwSig, freshWan, snap, expectedEpoch = epoch)
+                        val hwWanSwitched = runLocalProfileMutation {
+                            val didSwitch = repo.reconcileActiveProfileWithHardwareAndWan(gwSig, freshWan, snap, expectedEpoch = epoch)
+                            if (didSwitch) {
+                                handleProfileTransition(snap, cancelRefreshJob = false, callerJob = currentCoroutineContext()[Job])
+                            }
+                            didSwitch
+                        }
                         if (hwWanSwitched) {
-                            handleProfileTransition(snap, cancelRefreshJob = false, callerJob = currentCoroutineContext()[Job])
                             epoch = repo.currentProfileEpoch()
                             initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epoch)
                             scanWifiSpectrum()
@@ -721,11 +753,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
                 val wasActive = repo.activeProfileId.value == profileId
-                val ok = repo.deleteProfile(profileId)
-                if (ok && wasActive) {
-                    val epoch = repo.currentProfileEpoch()
-                    handleProfileTransition(snap, cancelRefreshJob = true, callerJob = currentCoroutineContext()[Job])
-                    initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epoch)
+                val ok = runLocalProfileMutation {
+                    val deletedOk = repo.deleteProfile(profileId)
+                    if (deletedOk && wasActive) {
+                        val epoch = repo.currentProfileEpoch()
+                        handleProfileTransition(snap, cancelRefreshJob = true, callerJob = currentCoroutineContext()[Job])
+                        initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epoch)
+                    }
+                    deletedOk
                 }
                 ok
             }
@@ -740,15 +775,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val bound = profileMutationMutex.withLock {
                 val prevProfileId = repo.activeProfileId.value
                 val prevEpoch = repo.currentProfileEpoch()
-                val res = repo.bindCurrentNetworkToProfile(profileId)
-                if (res != null) {
-                    val snap = repo.localNetwork.value
-                    val epochNow = repo.currentProfileEpoch()
-                    // M3: Only trigger full profile transition when activeProfileId or profileEpoch actually changed
-                    if (repo.activeProfileId.value != prevProfileId || epochNow != prevEpoch) {
-                        handleProfileTransition(snap, cancelRefreshJob = true, callerJob = currentCoroutineContext()[Job])
-                        initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epochNow)
+                val res = runLocalProfileMutation {
+                    val boundProfile = repo.bindCurrentNetworkToProfile(profileId)
+                    if (boundProfile != null) {
+                        val snap = repo.localNetwork.value
+                        val epochNow = repo.currentProfileEpoch()
+                        // M3: Only trigger full profile transition when activeProfileId or profileEpoch actually changed
+                        if (repo.activeProfileId.value != prevProfileId || epochNow != prevEpoch) {
+                            handleProfileTransition(snap, cancelRefreshJob = true, callerJob = currentCoroutineContext()[Job])
+                            initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epochNow)
+                        }
                     }
+                    boundProfile
                 }
                 res
             }
@@ -782,10 +820,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = withContext(Dispatchers.IO) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
-                repo.resetCurrentNetworkData()
-                val epoch = repo.currentProfileEpoch()
-                handleProfileTransition(snap, cancelRefreshJob = true, callerJob = currentCoroutineContext()[Job])
-                repo.updateLocalNetwork(snap)
+                val epoch = runLocalProfileMutation {
+                    repo.resetCurrentNetworkData()
+                    val caller = currentCoroutineContext()[Job]
+                    handleProfileTransition(snap, cancelRefreshJob = true, callerJob = caller)
+                    if (repo.updateLocalNetwork(snap)) {
+                        handleProfileTransition(snap, cancelRefreshJob = true, callerJob = caller)
+                    }
+                    repo.currentProfileEpoch()
+                }
                 initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epoch)
                 scanWifiSpectrum()
                 refreshNetworkAndWan(autoScanIfSwitched = false)
@@ -1580,8 +1623,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = withContext(Dispatchers.IO) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
-                val switched = repo.updateLocalNetwork(snap)
-                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                val switched = runLocalProfileMutation {
+                    val didSwitch = repo.updateLocalNetwork(snap)
+                    if (didSwitch) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                    didSwitch
+                }
                 var epoch = repo.currentProfileEpoch()
                 initDefaultSlaTargets(snap, forceReplaceDefaults = switched, expectedEpoch = epoch)
 
@@ -1618,9 +1664,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     wanJob.await() to gwJob.await()
                 }
-                val wanSwitched = repo.reconcileActiveProfileWithHardwareAndWan(gwSigQuick, updatedWan, snap, expectedEpoch = epoch)
+                val wanSwitched = runLocalProfileMutation {
+                    val didSwitch = repo.reconcileActiveProfileWithHardwareAndWan(gwSigQuick, updatedWan, snap, expectedEpoch = epoch)
+                    if (didSwitch) {
+                        handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                    }
+                    didSwitch
+                }
                 if (wanSwitched) {
-                    handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
                     epoch = repo.currentProfileEpoch()
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epoch)
                     if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
@@ -1916,7 +1967,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // Auto-execute safe/moderate [APP_CMD:...] directives
                         for (appCmd in autoAppCmds) {
                             if (epoch != repo.currentProfileEpoch()) break
-                            val (okApp, msgApp) = executeAiAppCommandInternal(appCmd, epoch, autoExecuted = true)
+                            val (okApp, msgApp, _) = executeAiAppCommandInternal(appCmd, epoch, autoExecuted = true)
                             if (okApp) {
                                 succeededAppCmds += appCmd
                                 val friendly = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(appCmd)
@@ -2065,14 +2116,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (missingRules.isNotEmpty()) {
                                 var rolledBackCount = 0
                                 for (missingVal in missingRules) {
-                                    val ruleAudit = repo.aiCommandAuditLogs.value.firstOrNull {
-                                        it.timestampMs >= autopilotStartedAtMs &&
-                                            !it.undone &&
-                                            it.commandName == "APP_FIREWALL_RULE" &&
-                                            it.undoToken.isNotBlank() &&
-                                            (it.undoToken.substringAfter(":").equals(missingVal, ignoreCase = true) ||
-                                                it.targetLabel.substringAfter(":").equals(missingVal, ignoreCase = true))
-                                    }
+                                    val ruleAudit = findFirewallRuleAuditForRollback(
+                                        logs = repo.aiCommandAuditLogs.value,
+                                        missingVal = missingVal,
+                                        sinceMs = autopilotStartedAtMs
+                                    )
                                     if (ruleAudit != null) {
                                         val (rbOk, _) = performRollbackByUndoToken(ruleAudit.undoToken)
                                         if (rbOk) {
@@ -2257,7 +2305,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     if (epoch != repo.currentProfileEpoch()) return@launch
 
-                    val postCorr = repo.recomputeCorrelation()
+                    val postCorr = withContext(Dispatchers.Default) {
+                        repo.recomputeCorrelation(expectedEpoch = epoch)
+                    }
+                    if (epoch != repo.currentProfileEpoch()) return@launch
                     val overallScore = minOf(repo.computeSecurityScore(), postCorr.healthScore).coerceIn(0, 100)
                     val fallbackStatus = when {
                         postCorr.findings.any { it.severity == AlertSeverity.CRITICAL } || overallScore < 55 -> SimpleHealthStatus.NGUY_HIEM
@@ -2380,8 +2431,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = withContext(Dispatchers.IO) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
-                val switched = repo.updateLocalNetwork(snap)
-                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                val switched = runLocalProfileMutation {
+                    val didSwitch = repo.updateLocalNetwork(snap)
+                    if (didSwitch) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                    didSwitch
+                }
                 var epoch = repo.currentProfileEpoch()
                 initDefaultSlaTargets(snap, forceReplaceDefaults = switched, expectedEpoch = epoch)
 
@@ -2416,9 +2470,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     wanJob.await() to gwJob.await()
                 }
-                val wanSwitched = repo.reconcileActiveProfileWithHardwareAndWan(gwSig, updatedWan, snap, expectedEpoch = epoch)
+                val wanSwitched = runLocalProfileMutation {
+                    val didSwitch = repo.reconcileActiveProfileWithHardwareAndWan(gwSig, updatedWan, snap, expectedEpoch = epoch)
+                    if (didSwitch) {
+                        handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                    }
+                    didSwitch
+                }
                 if (wanSwitched) {
-                    handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
                     epoch = repo.currentProfileEpoch()
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epoch)
                     if (snap.isConnected && !snap.transportType.equals("CELLULAR", ignoreCase = true)) {
@@ -2862,9 +2921,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val snap = withContext(Dispatchers.IO) {
                 LocalNetworkInfoProvider.readSnapshot(getApplication())
             }
-            val switched = repo.updateLocalNetwork(snap)
+            val switched = runLocalProfileMutation {
+                val didSwitch = repo.updateLocalNetwork(snap)
+                if (didSwitch) {
+                    handleProfileTransition(snap, callerJob = myJob)
+                }
+                didSwitch
+            }
             if (switched) {
-                handleProfileTransition(snap, callerJob = myJob)
                 val profName = repo.activeProfile()?.name ?: NetworkContextManager.describeNetworkLabel(snap)
                 postToast("Đã chuyển Profile mạng: $profName — tách riêng dữ liệu mạng cũ")
                 scanWifiSpectrum()
@@ -2889,9 +2953,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     wanJob.await() to gwJob.await()
                 }
-                val hwWanSwitched = repo.reconcileActiveProfileWithHardwareAndWan(gwSig, updatedWan, snap, expectedEpoch = epoch)
+                val hwWanSwitched = runLocalProfileMutation {
+                    val didSwitch = repo.reconcileActiveProfileWithHardwareAndWan(gwSig, updatedWan, snap, expectedEpoch = epoch)
+                    if (didSwitch) {
+                        handleProfileTransition(snap, callerJob = myJob)
+                    }
+                    didSwitch
+                }
                 if (hwWanSwitched) {
-                    handleProfileTransition(snap, callerJob = myJob)
                     epoch = repo.currentProfileEpoch()
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = epoch)
                     val profName = repo.activeProfile()?.name ?: NetworkContextManager.describeNetworkLabel(snap)
@@ -3063,9 +3132,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = withContext(Dispatchers.IO) {
                     LocalNetworkInfoProvider.readSnapshot(getApplication())
                 }
-                val switched = repo.updateLocalNetwork(snap)
+                val switched = runLocalProfileMutation {
+                    val didSwitch = repo.updateLocalNetwork(snap)
+                    if (didSwitch) {
+                        handleProfileTransition(snap, cancelLanScan = false, cancelFullSweep = true, callerJob = myJob)
+                    }
+                    didSwitch
+                }
                 if (switched) {
-                    handleProfileTransition(snap, cancelLanScan = false, cancelFullSweep = true, callerJob = myJob)
                     initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = repo.currentProfileEpoch())
                 }
                 val epoch = repo.currentProfileEpoch()
@@ -3601,8 +3675,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _meshBusy.value = true
             try {
                 val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
-                val switched = repo.updateLocalNetwork(snap)
-                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                runLocalProfileMutation {
+                    val switched = repo.updateLocalNetwork(snap)
+                    if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                }
                 val epoch = repo.currentProfileEpoch()
                 val wifi = WifiSpectrumAnalyzer.scanWifiEnvironment(getApplication(), snap.wifiBssid)
                 if (epoch != repo.currentProfileEpoch()) return@launch
@@ -3797,14 +3873,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     postToast("Không kết nối được Model AI: ${fb.error}")
                 }
             } finally {
-                if (appCommandJob === currentCoroutineContext()[Job]) {
+                val me = currentCoroutineContext()[Job]
+                if (appCommandJob === me) {
+                    val clearAi = shouldClearAiBusyOnAppCommandFinally(me, appCommandJob, aiAnalysisJob, fullSweepJob)
+                    appCommandJob = null
+                    if (appCommandAiJob === me) appCommandAiJob = null
                     _appCommandBusy.value = false
-                    _aiBusy.value = false
+                    if (clearAi) {
+                        _aiBusy.value = false
+                    }
                 }
             }
         }
         appCommandJob?.cancel()
         appCommandJob = newJob
+        appCommandAiJob = newJob
         newJob.start()
     }
 
@@ -3972,11 +4055,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             _appCommandBusy.value = true
             try {
-                val (ok, msg) = executeAiAppCommandInternal(cmd, epoch, autoExecuted = false)
+                val (ok, msg, _) = executeAiAppCommandInternal(cmd, epoch, autoExecuted = false)
                 _aiStatusNote.value = msg
                 postToast(if (ok) msg else "Lỗi: $msg")
             } finally {
                 if (appCommandJob === currentCoroutineContext()[Job]) {
+                    appCommandJob = null
                     _appCommandBusy.value = false
                 }
             }
@@ -3989,27 +4073,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun executeAiAppCommandInternal(
         cmd: AiAppCommand,
         epoch: Long,
-        autoExecuted: Boolean
-    ): Pair<Boolean, String> {
+        autoExecuted: Boolean,
+        confirmedByUser: Boolean = false,
+        recordAudit: Boolean = true
+    ): Triple<Boolean, String, String> {
         if (!isValidCurrentExecutionIdentity(cmd) || epoch != repo.currentProfileEpoch()) {
             val rejectMsg = "Lệnh AI không hợp lệ, đã hết hạn hoặc thuộc Profile/phiên khác — từ chối thực thi"
-            recordAiAudit(
-                subsystem = cmd.target.subsystem,
-                commandName = cmd.target.name,
-                targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
-                summary = rejectMsg,
-                success = false,
-                riskLevel = cmd.riskLevel,
-                autoExecuted = autoExecuted,
-                epoch = repo.currentProfileEpoch()
-            )
-            return false to rejectMsg
+            if (recordAudit) {
+                recordAiAudit(
+                    subsystem = cmd.target.subsystem,
+                    commandName = cmd.target.name,
+                    targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
+                    summary = rejectMsg,
+                    success = false,
+                    riskLevel = cmd.riskLevel,
+                    autoExecuted = autoExecuted,
+                    epoch = repo.currentProfileEpoch()
+                )
+            }
+            return Triple(false, rejectMsg, "")
         }
         val cls = AiCommandOsEngine.classifyAppCommand(cmd.target, cmd.action, cmd.payload)
         if (cls.riskLevel == CommandRiskLevel.BLOCKED) {
-            return false to cls.safetyReason
+            return Triple(false, cls.safetyReason, "")
         }
-        if (cmd.requiresExplicitConfirm || cls.requiresExplicitConfirm) {
+        if (shouldRequireConfirmationGate(cmd.requiresExplicitConfirm, cls, confirmedByUser)) {
             val primaryRouterId = if (cmd.target in ROUTER_HIGH_RISK_TARGETS) {
                 repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
             } else ""
@@ -4021,7 +4109,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ),
                 expectedEpoch = epoch
             )
-            return false to "Thao tác '${cmd.target.labelVi}' yêu cầu xác nhận thủ công từ người dùng."
+            return Triple(false, "Thao tác '${cmd.target.labelVi}' yêu cầu xác nhận thủ công từ người dùng.", "")
         }
 
         val t0 = System.nanoTime()
@@ -4094,7 +4182,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             AiAppCommandTarget.AI_MODEL_CONFIGURE -> {
                 val spec = cmd.payload.ifBlank { cmd.action }
-                val (cOk, cMsg, cUndo) = executeAiAppModelConfigure(spec, confirmedByUser = false)
+                val (cOk, cMsg, cUndo) = executeAiAppModelConfigure(spec, confirmedByUser = confirmedByUser)
                 if (cOk) undoToken = cUndo
                 cOk to cMsg
             }
@@ -4193,8 +4281,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
                     else -> RuleType.BLOCK_IP
                 }
-                when {
-                    cmd.action.equals("DISABLE", true) -> {
+                val verb = when {
+                    cmd.action.equals("DISABLE", true) || cmd.action.equals("OFF", true) || typeStr == "DISABLE" || typeStr == "OFF" -> "DISABLE"
+                    cmd.action.equals("DELETE", true) || cmd.action.equals("REMOVE", true) || typeStr == "DELETE" || typeStr == "REMOVE" -> "DELETE"
+                    cmd.action.equals("ENABLE", true) || typeStr == "ENABLE" -> "ENABLE"
+                    cmd.action.equals("TOGGLE", true) || typeStr == "TOGGLE" -> "TOGGLE"
+                    else -> "ADD"
+                }
+                when (verb) {
+                    "DISABLE" -> {
                         val existing = repo.rules.value.firstOrNull { it.id == valueStr || it.value.equals(valueStr, true) }
                         if (existing != null) {
                             val wasEnabled = existing.enabled
@@ -4205,7 +4300,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             false to "Không tìm thấy luật '$valueStr'"
                         }
                     }
-                    cmd.action.equals("ENABLE", true) -> {
+                    "DELETE" -> {
+                        val existing = repo.rules.value.firstOrNull { it.id == valueStr || it.value.equals(valueStr, true) }
+                        if (existing != null) {
+                            repo.deleteFirewallRule(existing.id)
+                            true to "Đã xóa luật tường lửa '${existing.value}'"
+                        } else {
+                            false to "Không tìm thấy luật '$valueStr'"
+                        }
+                    }
+                    "ENABLE" -> {
                         val existing = repo.rules.value.firstOrNull { it.id == valueStr || it.value.equals(valueStr, true) }
                         if (existing != null) {
                             val wasEnabled = existing.enabled
@@ -4216,7 +4320,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             false to "Không tìm thấy luật '$valueStr'"
                         }
                     }
-                    cmd.action.equals("TOGGLE", true) -> {
+                    "TOGGLE" -> {
                         val existing = repo.rules.value.firstOrNull { it.id == valueStr || it.value.equals(valueStr, true) }
                         if (existing != null) {
                             val wasEnabled = existing.enabled
@@ -4266,22 +4370,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val recordEpoch = if (cmd.target == AiAppCommandTarget.PROFILE_SWITCH || cmd.target == AiAppCommandTarget.PROFILE_CREATE) {
             repo.currentProfileEpoch()
         } else epoch
+        val finalUndo = if (ok) undoToken else ""
 
-        recordAiAudit(
-            subsystem = cmd.target.subsystem,
-            commandName = cmd.target.name,
-            targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
-            summary = msg,
-            success = ok,
-            riskLevel = cls.riskLevel,
-            autoExecuted = autoExecuted,
-            requiresConfirm = false,
-            rollbackHint = cmd.rollbackHint.ifBlank { cls.defaultRollbackHint },
-            undoToken = if (ok) undoToken else "",
-            durationMs = durMs,
-            epoch = recordEpoch
-        )
-        return ok to msg
+        if (recordAudit) {
+            recordAiAudit(
+                subsystem = cmd.target.subsystem,
+                commandName = cmd.target.name,
+                targetLabel = cmd.payload.ifBlank { cmd.action }.take(60),
+                summary = msg,
+                success = ok,
+                riskLevel = cls.riskLevel,
+                autoExecuted = autoExecuted,
+                requiresConfirm = false,
+                rollbackHint = cmd.rollbackHint.ifBlank { cls.defaultRollbackHint },
+                undoToken = finalUndo,
+                durationMs = durMs,
+                epoch = recordEpoch
+            )
+        }
+        return Triple(ok, msg, finalUndo)
     }
 
     fun approveHighRiskCommand(cmd: AiAppCommand) {
@@ -4355,11 +4462,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             } else {
                                 val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
                                 val wasActive = repo.activeProfileId.value == target.id
-                                val deleted = repo.deleteProfile(target.id)
-                                if (deleted && wasActive) {
-                                    val nextEpoch = repo.currentProfileEpoch()
-                                    handleProfileTransition(snap, cancelRefreshJob = true, callerJob = myJob)
-                                    initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
+                                val deleted = runLocalProfileMutation {
+                                    val didDelete = repo.deleteProfile(target.id)
+                                    if (didDelete && wasActive) {
+                                        val nextEpoch = repo.currentProfileEpoch()
+                                        handleProfileTransition(snap, cancelRefreshJob = true, callerJob = myJob)
+                                        initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
+                                    }
+                                    didDelete
                                 }
                                 if (deleted) true to "Đã xóa vĩnh viễn Profile '${target.name}'"
                                 else false to "Không thể xóa Profile '${target.name}'"
@@ -4369,10 +4479,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     AiAppCommandTarget.PROFILE_RESET_DATA -> {
                         profileMutationMutex.withLock {
                             val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
-                            repo.resetCurrentNetworkData()
-                            val nextEpoch = repo.currentProfileEpoch()
-                            handleProfileTransition(snap, cancelRefreshJob = true, callerJob = myJob)
-                            repo.updateLocalNetwork(snap)
+                            val nextEpoch = runLocalProfileMutation {
+                                repo.resetCurrentNetworkData()
+                                handleProfileTransition(snap, cancelRefreshJob = true, callerJob = myJob)
+                                if (repo.updateLocalNetwork(snap)) {
+                                    handleProfileTransition(snap, cancelRefreshJob = true, callerJob = myJob)
+                                }
+                                repo.currentProfileEpoch()
+                            }
                             initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
                             true to "Đã xóa sạch dữ liệu mạng của Profile hiện tại"
                         }
@@ -4406,11 +4520,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         cOk to cMsg
                     }
                     else -> {
-                        executeAiAppCommandInternal(
-                            cmd.copy(requiresExplicitConfirm = false),
-                            epoch,
-                            autoExecuted = false
+                        val (cOk, cMsg, cUndo) = executeAiAppCommandInternal(
+                            cmd = cmd,
+                            epoch = epoch,
+                            autoExecuted = false,
+                            confirmedByUser = true,
+                            recordAudit = false
                         )
+                        if (cOk) undoToken = cUndo
+                        cOk to cMsg
                     }
                 }
 
@@ -4436,6 +4554,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 postToast(msg)
             } finally {
                 if (appCommandJob === currentCoroutineContext()[Job]) {
+                    appCommandJob = null
                     _appCommandBusy.value = false
                 }
             }
@@ -4917,8 +5036,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val valClean = (inlineArg ?: rawValue).trim()
         val valUp = valClean.uppercase()
         val wantOn = when (valUp) {
-            "ON", "START", "TRUE", "1", "ENABLE", "DARK" -> true
-            "OFF", "STOP", "FALSE", "0", "DISABLE", "LIGHT" -> false
+            "ON", "START", "TRUE", "1", "ENABLE" -> true
+            "OFF", "STOP", "FALSE", "0", "DISABLE" -> false
+            "DARK" -> if (key == "DARK_THEME") true else null
+            "LIGHT" -> if (key == "DARK_THEME") false else null
             else -> null
         }
 
@@ -5164,21 +5285,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } ?: return@withLock Triple(false, "Không tìm thấy Profile '$query'", "")
                     val prevId = repo.activeProfileId.value
                     val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
-                    val switched = repo.switchToProfile(target.id) ?: return@withLock Triple(false, "Không thể chuyển sang Profile '$query'", "")
-                    val nextEpoch = repo.currentProfileEpoch()
-                    handleProfileTransition(snap, cancelRefreshJob = true, callerJob = caller)
-                    initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
-                    Triple(true, "Đã chuyển sang Profile '${switched.name}' (${switched.devices.size} thiết bị).", if (prevId.isNotBlank()) "PROFILE_SWITCH:$prevId" else "")
+                    runLocalProfileMutation {
+                        val switched = repo.switchToProfile(target.id)
+                            ?: return@runLocalProfileMutation Triple(false, "Không thể chuyển sang Profile '$query'", "")
+                        val nextEpoch = repo.currentProfileEpoch()
+                        withContext(Dispatchers.Main.immediate) {
+                            handleProfileTransition(snap, cancelRefreshJob = true, callerJob = caller)
+                            initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
+                        }
+                        Triple(true, "Đã chuyển sang Profile '${switched.name}' (${switched.devices.size} thiết bị).", if (prevId.isNotBlank()) "PROFILE_SWITCH:$prevId" else "")
+                    }
                 }
                 up.startsWith("CREATE:") -> {
                     val name = clean.substringAfter(":").trim().ifBlank { "Profile AI mới" }
                     val prevId = repo.activeProfileId.value
                     val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
-                    val created = repo.createNewProfile(name, bindCurrentNetwork = true, liveSnapshot = snap)
-                    val nextEpoch = repo.currentProfileEpoch()
-                    handleProfileTransition(snap, cancelRefreshJob = true, callerJob = caller)
-                    initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
-                    Triple(true, "Đã tạo Profile mới sạch trắng '${created.name}' (id=${created.id}).", if (prevId.isNotBlank()) "PROFILE_SWITCH:$prevId" else "")
+                    runLocalProfileMutation {
+                        val created = repo.createNewProfile(name, bindCurrentNetwork = true, liveSnapshot = snap)
+                        val nextEpoch = repo.currentProfileEpoch()
+                        withContext(Dispatchers.Main.immediate) {
+                            handleProfileTransition(snap, cancelRefreshJob = true, callerJob = caller)
+                            initDefaultSlaTargets(snap, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
+                        }
+                        Triple(true, "Đã tạo Profile mới sạch trắng '${created.name}' (id=${created.id}).", if (prevId.isNotBlank()) "PROFILE_SWITCH:$prevId" else "")
+                    }
                 }
                 up.startsWith("RENAME:") -> {
                     val arg = clean.substringAfter(":").trim()
@@ -5196,16 +5326,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val targetId = clean.substringAfter(":", "").trim().ifBlank { repo.activeProfileId.value }
                     val prevProfileId = repo.activeProfileId.value
                     val prevEpoch = repo.currentProfileEpoch()
-                    val bound = repo.bindCurrentNetworkToProfile(targetId)
-                    if (bound != null) {
-                        val nextEpoch = repo.currentProfileEpoch()
-                        if (repo.activeProfileId.value != prevProfileId || nextEpoch != prevEpoch) {
-                            handleProfileTransition(repo.localNetwork.value, cancelRefreshJob = true, callerJob = caller)
-                            initDefaultSlaTargets(repo.localNetwork.value, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
+                    runLocalProfileMutation {
+                        val bound = repo.bindCurrentNetworkToProfile(targetId)
+                        if (bound != null) {
+                            val nextEpoch = repo.currentProfileEpoch()
+                            if (repo.activeProfileId.value != prevProfileId || nextEpoch != prevEpoch) {
+                                withContext(Dispatchers.Main.immediate) {
+                                    handleProfileTransition(repo.localNetwork.value, cancelRefreshJob = true, callerJob = caller)
+                                    initDefaultSlaTargets(repo.localNetwork.value, forceReplaceDefaults = true, expectedEpoch = nextEpoch)
+                                }
+                            }
+                            Triple(true, "Đã gắn mạng hiện tại vào Profile '${bound.name}'.", "")
+                        } else {
+                            Triple(false, "Cần kết nối mạng và chọn Profile hợp lệ để gắn.", "")
                         }
-                        Triple(true, "Đã gắn mạng hiện tại vào Profile '${bound.name}'.", "")
-                    } else {
-                        Triple(false, "Cần kết nối mạng và chọn Profile hợp lệ để gắn.", "")
                     }
                 }
                 else -> Triple(false, "Tham số APP_PROFILE_MANAGE: LIST, SWITCH:<id/tên>, CREATE:<tên>, RENAME:<tên>, BIND_CURRENT", "")
@@ -5868,8 +6002,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _forensicsBusy.value = true
             try {
                 val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
-                val switched = repo.updateLocalNetwork(snap)
-                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                runLocalProfileMutation {
+                    val switched = repo.updateLocalNetwork(snap)
+                    if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                }
                 val epoch = repo.currentProfileEpoch()
                 val (report, audited) = DeepNetworkForensicsEngine.runDeepForensics(
                     localNet = snap,
@@ -5881,7 +6017,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (epoch == repo.currentProfileEpoch()) {
                     if (audited.isNotEmpty()) repo.upsertDevices(audited, markMissingOffline = false, expectedEpoch = epoch)
                     repo.updateForensicsReport(report, expectedEpoch = epoch)
-                    repo.recomputeCorrelation(expectedEpoch = epoch)
+                    withContext(Dispatchers.Default) {
+                        repo.recomputeCorrelation(expectedEpoch = epoch)
+                    }
                     postToast("Deep Forensics xong: ${report.bottleneckOrigin.labelVi} • ${report.hiddenFaults.size} lỗi ẩn")
                 }
             } finally {
@@ -6114,8 +6252,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _deepAuditStatus.value = "Khởi chạy Kiểm Toán Tư Thế Phòng Thủ (Kernel • UPnP NAT • Gateway TLS/HTTP • Port Posture)..."
             try {
                 val snap = withContext(Dispatchers.IO) { LocalNetworkInfoProvider.readSnapshot(getApplication()) }
-                val switched = repo.updateLocalNetwork(snap)
-                if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                runLocalProfileMutation {
+                    val switched = repo.updateLocalNetwork(snap)
+                    if (switched) handleProfileTransition(snap, cancelLanScan = true, cancelFullSweep = false, callerJob = myJob)
+                }
                 val epoch = repo.currentProfileEpoch()
 
                 val report = runDefensivePostureAuditInternal(snap, repo.devices.value) { st ->
@@ -6134,7 +6274,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     repo.updateDeepAuditReport(report, expectedEpoch = epoch)
-                    repo.recomputeCorrelation(expectedEpoch = epoch)
+                    withContext(Dispatchers.Default) {
+                        repo.recomputeCorrelation(expectedEpoch = epoch)
+                    }
                     _deepAuditStatus.value = report.summaryLine
                     postToast(report.summaryLine)
                 }
@@ -6382,6 +6524,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Thread-safe coordinator that prevents `init`'s external `activeProfileId` collector from
+     * racing mid-mutation (e.g. from `Dispatchers.IO`) and cancelling an in-flight local profile
+     * transition before `lastHandledEpoch` is updated, while still guaranteeing that genuine
+     * external switches (such as `BackgroundWatchdogService`) are never missed.
+     */
+    class ProfileTransitionGuard(initialEpoch: Long = 0L) {
+        private val lock = Any()
+        private var lastHandledEpoch: Long = initialEpoch
+        private var activeLocalMutations: Int = 0
+        private var deferredExternalCheck: Boolean = false
+
+        inline fun <T> withLocalMutation(
+            currentEpochProvider: () -> Long,
+            onDeferredExternalTransition: () -> Unit = {},
+            block: () -> T
+        ): T {
+            enterLocalMutation()
+            return try {
+                block()
+            } finally {
+                val shouldRunDeferred = exitLocalMutation(currentEpochProvider())
+                if (shouldRunDeferred) {
+                    onDeferredExternalTransition()
+                }
+            }
+        }
+
+        fun enterLocalMutation() {
+            synchronized(lock) {
+                activeLocalMutations++
+            }
+        }
+
+        fun markEpochHandled(epoch: Long) {
+            synchronized(lock) {
+                if (epoch > lastHandledEpoch) {
+                    lastHandledEpoch = epoch
+                }
+            }
+        }
+
+        fun exitLocalMutation(currentEpoch: Long): Boolean = synchronized(lock) {
+            activeLocalMutations = (activeLocalMutations - 1).coerceAtLeast(0)
+            if (activeLocalMutations == 0 && deferredExternalCheck) {
+                deferredExternalCheck = false
+                currentEpoch != lastHandledEpoch
+            } else {
+                false
+            }
+        }
+
+        fun tryClaimExternalTransition(currentEpoch: Long): Boolean = synchronized(lock) {
+            if (activeLocalMutations > 0) {
+                deferredExternalCheck = true
+                return false
+            }
+            if (currentEpoch == lastHandledEpoch) {
+                return false
+            }
+            lastHandledEpoch = currentEpoch
+            true
+        }
+    }
+
     companion object {
         private const val MAX_CUSTOM_SLA_TARGETS = 16
         private const val MAX_HOST_AUDIT_ENTRIES = 64
@@ -6396,7 +6603,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private val EXPERIENCE_IT_PRO_TOKENS = setOf("IT_PRO", "IT", "PRO", "ADVANCED", "EXPERT", "ENGINEER")
         private val EXPERIENCE_SIMPLE_TOKENS = setOf("SIMPLE", "CONSUMER", "BASIC", "EASY", "NORMAL")
         private val TOKEN_SPLIT_REGEX = Regex("[^A-Za-z0-9_]+")
-        private val DISABLE_TOKENS = setOf("OFF", "STOP", "FALSE", "0", "DISABLE")
+        private val SERVICE_ENABLE_ALLOWLIST = setOf("ON", "START", "TRUE", "1", "ENABLE")
         private val ROUTER_SERVICE_DEFAULT_PORTS = mapOf(
             "telnet" to 23,
             "ftp" to 21,
@@ -6619,8 +6826,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             "SET",
                             svcVal,
                             "Syslog/NetFlow Collector: $svcVal",
-                            forceHighImpactReason = if (valUp in DISABLE_TOKENS) {
-                                "Tắt Syslog/NetFlow Collector làm giảm khả năng giám sát — bắt buộc người dùng xác nhận."
+                            forceHighImpactReason = if (valUp !in SERVICE_ENABLE_ALLOWLIST) {
+                                "Tắt hoặc thay đổi không rõ trạng thái bật Syslog/NetFlow Collector làm giảm khả năng giám sát — bắt buộc người dùng xác nhận."
                             } else null
                         )
                         "AI_OBSERVER" -> enforceClassification(
@@ -6750,12 +6957,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
          * B1/I1: Pure AI_MODEL_CONFIGURE applicator enforcing classification, explicit confirmation for
          * `baseUrl`/`apiKey` mutations, and clearing stale `apiKey` whenever `baseUrl` changes origin
          * without a new `apiKey` in the same payload.
+         *
+         * Security invariant: retaining an existing API key across an origin change is NEVER parsed
+         * from untrusted `rawSpec` text — it can only be opted into via [confirmKeepApiKeyOnOriginChange]
+         * from an explicit Kotlin UI control.
          */
         fun applyAiModelConfigureSpec(
             prevCfg: AiProviderConfig,
             prevAdv: AiAdvancedSettings,
             rawSpec: String,
-            confirmedByUser: Boolean
+            confirmedByUser: Boolean,
+            confirmKeepApiKeyOnOriginChange: Boolean = false
         ): ModelConfigureResult {
             val cls = AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.AI_MODEL_CONFIGURE, "CONFIGURE", rawSpec)
             if (cls.riskLevel == CommandRiskLevel.BLOCKED) {
@@ -6783,7 +6995,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val applied = mutableListOf<String>()
             val safetyRejectMsg = "Không cho phép AI tự thay đổi quyền hạn hoặc tắt lớp bảo vệ an toàn"
             var suppliedNewApiKey = false
-            var keepApiKeyExplicit = false
             var changedBaseUrl = false
 
             for (pair in pairs) {
@@ -6829,11 +7040,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             suppliedNewApiKey = true
                             applied += "apiKey=***UPDATED***"
                         }
-                    }
-                    "keepapikey", "keep_api_key" -> {
-                        val b = parseBooleanSettingStatic(v)
-                            ?: return ModelConfigureResult(false, "keepApiKey phải là true/false", prevCfg, prevAdv, changed = false)
-                        keepApiKeyExplicit = b
                     }
                     "temperature", "temp" -> {
                         val f = v.toFloatOrNull()?.coerceIn(0.0f, 1.0f)
@@ -6909,7 +7115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // B1/I1: Prevent sending an old API key to a different origin when baseUrl changes without a new apiKey
-            if (changedBaseUrl && !suppliedNewApiKey && !keepApiKeyExplicit && prevCfg.apiKey.isNotBlank()) {
+            if (changedBaseUrl && !suppliedNewApiKey && !confirmKeepApiKeyOnOriginChange && prevCfg.apiKey.isNotBlank()) {
                 val oldOrigin = normalizedOriginOf(prevCfg.baseUrl)
                 val newOrigin = normalizedOriginOf(cfg.baseUrl)
                 if (oldOrigin != newOrigin) {
@@ -7118,6 +7324,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 currentProfileId,
                 currentProfileEpoch
             )
+        }
+
+        /**
+         * Ancestor-aware profile scope teardown: cancels every child of [oldJob] that does not
+         * contain [excludeJob]. When [excludeJob] is a descendant, calls `oldJob.complete()` so
+         * the old SupervisorJob finishes once the preserved branch completes (no leaked active job).
+         */
+        fun cancelOrCompleteJobTree(oldJob: CompletableJob, excludeJob: Job?) {
+            if (excludeJob == null) {
+                oldJob.cancel()
+                return
+            }
+            var containsExcluded = false
+            for (child in oldJob.children) {
+                if (child.isOrContainsJob(excludeJob)) {
+                    containsExcluded = true
+                } else {
+                    child.cancel()
+                }
+            }
+            if (containsExcluded) {
+                oldJob.complete()
+            } else {
+                oldJob.cancel()
+            }
+        }
+
+        /**
+         * Returns true when [executeAiAppCommandInternal] must gate & enqueue the command for
+         * explicit user confirmation. Once [confirmedByUser] is true (exclusively after exact-match
+         * pending-queue + identity validation in [approveHighRiskCommand]), non-BLOCKED commands
+         * execute instead of looping back into the pending queue.
+         */
+        fun shouldRequireConfirmationGate(
+            cmdRequiresConfirm: Boolean,
+            classification: AiCommandOsEngine.AppCommandClassification,
+            confirmedByUser: Boolean
+        ): Boolean = !confirmedByUser && (cmdRequiresConfirm || classification.requiresExplicitConfirm)
+
+        /**
+         * Guard preventing an orphaned or displaced `appCommandJob` `finally` block from clearing
+         * `_aiBusy` when a profile switch or another active AI job (`aiAnalysisJob`/`fullSweepJob`)
+         * owns the busy indicator.
+         */
+        fun shouldClearAiBusyOnAppCommandFinally(
+            me: Job?,
+            currentAppCommandJob: Job?,
+            currentAiAnalysisJob: Job?,
+            currentFullSweepJob: Job?
+        ): Boolean =
+            me != null &&
+                currentAppCommandJob === me &&
+                currentAiAnalysisJob?.isActive != true &&
+                currentFullSweepJob?.isActive != true
+
+        /**
+         * Extracts the normalized rule value from an `APP_FIREWALL_RULE` audit `targetLabel`,
+         * properly handling both `BLOCK_IP::1.2.3.4` (`::`) and legacy `BLOCK_IP:1.2.3.4` (`:`).
+         */
+        fun extractFirewallAuditTargetValue(targetLabel: String): String =
+            targetLabel.substringAfter("::", targetLabel.substringAfter(":")).trim()
+
+        /**
+         * Finds the matching un-undone `APP_FIREWALL_RULE` audit entry for Stage 3 auto-rollback.
+         */
+        fun findFirewallRuleAuditForRollback(
+            logs: List<AiCommandAuditEntry>,
+            missingVal: String,
+            sinceMs: Long
+        ): AiCommandAuditEntry? = logs.firstOrNull {
+            it.timestampMs >= sinceMs &&
+                !it.undone &&
+                it.commandName == "APP_FIREWALL_RULE" &&
+                it.undoToken.isNotBlank() &&
+                (it.undoToken.substringAfter(":").equals(missingVal, ignoreCase = true) ||
+                    extractFirewallAuditTargetValue(it.targetLabel).equals(missingVal, ignoreCase = true))
         }
 
         /**
