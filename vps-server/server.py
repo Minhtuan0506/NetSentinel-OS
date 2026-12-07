@@ -1,5 +1,5 @@
 """
-NetSentinel OS — VPS SOC Telemetry Server, Web Dashboard & OTA Auto-Update Hub (v2.3.0)
+NetSentinel OS — VPS SOC Telemetry Server, Web Dashboard & OTA Auto-Update Hub (v2.6.1 hardened)
 Deployed at https://soc.tuannguyenminh.com
 Endpoints:
   GET       /                                 -> HyperOS 4 Dark Web SOC Portal + Fleet + Policy + APK Download
@@ -8,11 +8,12 @@ Endpoints:
   POST      /api/v1/sentinel/snapshots        -> Receive redacted LAN/WAN/SOC snapshots (Bearer auth, 400 JSON guard, WAL pruning)
   GET       /api/v1/sentinel/snapshots        -> List recent snapshots (Bearer auth)
   GET       /api/v1/sentinel/snapshots/{id}   -> Read a single stored snapshot detail (Bearer auth)
-  GET       /api/v1/sentinel/policy           -> Pull centralized Firewall blocklist rules (Bearer auth)
-  POST      /api/v1/sentinel/policy           -> Add centralized Firewall blocklist rule (Bearer auth, strict input validation)
+  GET       /api/v1/sentinel/policy           -> Pull centralized Firewall blocklist rules (Bearer auth, LIMIT 500)
+  POST      /api/v1/sentinel/policy           -> Add centralized Firewall blocklist rule (Bearer auth, Android-aligned validation, MAX 500)
   DELETE    /api/v1/sentinel/policy/{id}      -> Delete centralized Firewall rule (Bearer auth)
-  GET/HEAD  /downloads/NetSentinelOS.apk      -> Direct HTTPS APK distribution + OTA target
+  GET/HEAD  /downloads/NetSentinelOS.apk      -> Direct HTTPS APK distribution + OTA target (sanitized headers + X-APK-SHA256)
 """
+from collections import deque
 from contextlib import contextmanager
 import hashlib
 import html
@@ -25,7 +26,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Deque, Dict, Iterator, Optional
 
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -41,10 +42,45 @@ RELEASE_META_PATH = DATA_DIR / "release.json"
 PUBLIC_BASE_URL = os.getenv("SENTINEL_PUBLIC_URL", "https://soc.tuannguyenminh.com").rstrip("/")
 API_TOKEN = os.getenv("SENTINEL_API_TOKEN", "").strip()
 MAX_SNAPSHOTS_KEPT = 500
+MAX_POLICY_RULES = 500
 MAX_SNAPSHOT_BODY_BYTES = 512 * 1024
+
+AUTH_FAIL_LIMIT = 20
+AUTH_FAIL_WINDOW_SEC = 60.0
+API_RATE_LIMIT = 600
+API_RATE_WINDOW_SEC = 60.0
+MAX_RATE_TRACKED_IPS = 1024
+
 _SHA256_LOCK = threading.Lock()
 _SHA256_CACHE: Dict[str, Any] = {"mtime_ns": -1, "size": -1, "sha256": ""}
+_RATE_LOCK = threading.Lock()
+_AUTH_FAIL_BUCKETS: Dict[str, Deque[float]] = {}
+_API_REQ_BUCKETS: Dict[str, Deque[float]] = {}
+
 _PORT_TOKEN_RE = re.compile(r"^\d{1,5}(-\d{1,5})?$")
+_STRICT_IPV4_CIDR_RE = re.compile(r"^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}(?:/(?:[1-9]|[12]\d|3[0-2]))?$")
+_STRICT_DOMAIN_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})$"
+)
+_SAFE_VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
+
+DASHBOARD_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
 
 if not API_TOKEN:
     raise RuntimeError("SENTINEL_API_TOKEN environment variable MUST be set before starting server!")
@@ -52,9 +88,60 @@ if not API_TOKEN:
 app = FastAPI(title="NetSentinel OS SOC & OTA Hub", version=SERVER_VERSION)
 
 
+def _client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return "unknown"
+
+
+def _prune_and_check_bucket(
+    store: Dict[str, Deque[float]],
+    key: str,
+    limit: int,
+    window_sec: float,
+    record_hit: bool,
+) -> bool:
+    """Returns True if allowed, False if rate limit exceeded."""
+    now = time.monotonic()
+    with _RATE_LOCK:
+        dq = store.get(key)
+        if dq is None:
+            if len(store) >= MAX_RATE_TRACKED_IPS:
+                oldest_key = next(iter(store))
+                store.pop(oldest_key, None)
+            dq = deque()
+            store[key] = dq
+        cutoff = now - window_sec
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            return False
+        if record_hit:
+            dq.append(now)
+        return True
+
+
+def _record_auth_failure(ip: str) -> bool:
+    """Records an auth failure and returns True if the IP has now exceeded AUTH_FAIL_LIMIT."""
+    now = time.monotonic()
+    with _RATE_LOCK:
+        dq = _AUTH_FAIL_BUCKETS.get(ip)
+        if dq is None:
+            if len(_AUTH_FAIL_BUCKETS) >= MAX_RATE_TRACKED_IPS:
+                oldest_key = next(iter(_AUTH_FAIL_BUCKETS))
+                _AUTH_FAIL_BUCKETS.pop(oldest_key, None)
+            dq = deque()
+            _AUTH_FAIL_BUCKETS[ip] = dq
+        cutoff = now - AUTH_FAIL_WINDOW_SEC
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        dq.append(now)
+        return len(dq) > AUTH_FAIL_LIMIT
+
+
 @contextmanager
 def open_db() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0, isolation_level=None)
     try:
         conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -63,63 +150,130 @@ def open_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+@contextmanager
+def write_tx(conn: sqlite3.Connection) -> Iterator[None]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+
+
 def init_db() -> None:
     with open_db() as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                received_at INTEGER NOT NULL,
-                agent_name TEXT NOT NULL,
-                site_name TEXT NOT NULL,
-                health_score INTEGER NOT NULL,
-                threat_level TEXT NOT NULL,
-                public_ip TEXT,
-                device_count INTEGER,
-                alert_count INTEGER,
-                payload_json TEXT NOT NULL
+        with write_tx(conn):
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    received_at INTEGER NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    site_name TEXT NOT NULL,
+                    health_score INTEGER NOT NULL,
+                    threat_level TEXT NOT NULL,
+                    public_ip TEXT,
+                    device_count INTEGER,
+                    alert_count INTEGER,
+                    payload_json TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS policy_rules (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                rule_type TEXT NOT NULL,
-                value TEXT NOT NULL UNIQUE,
-                reason TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rule_type TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(rule_type, value)
+                )
+                """
             )
-            """
-        )
-        conn.commit()
+            # Safely migrate legacy policy_rules tables that had `value TEXT NOT NULL UNIQUE`
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='policy_rules'"
+            ).fetchone()
+            schema_norm = " ".join((row[0] or "").upper().split()) if row and row[0] else ""
+            if "UNIQUE(RULE_TYPE, VALUE)" not in schema_norm:
+                conn.execute(
+                    """
+                    CREATE TABLE policy_rules_v2 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        rule_type TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        UNIQUE(rule_type, value)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO policy_rules_v2 (id, rule_type, value, reason, created_at)
+                    SELECT id, rule_type, value, reason, created_at FROM policy_rules
+                    """
+                )
+                conn.execute("DROP TABLE policy_rules")
+                conn.execute("ALTER TABLE policy_rules_v2 RENAME TO policy_rules")
 
 
 init_db()
 
 
+def _sanitize_header_version(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if _SAFE_VERSION_NAME_RE.match(text):
+        return text[:64]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip(".-_")
+    return (cleaned[:64]) if cleaned else "release"
+
+
+def _sanitize_sha256(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    return text if _SAFE_SHA256_RE.match(text) else ""
+
+
+def _safe_version_code(raw: Any, default: int = 0) -> int:
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def compute_apk_sha256() -> str:
-    if not APK_PATH.exists():
+    try:
+        with APK_PATH.open("rb") as f:
+            st = os.fstat(f.fileno())
+            with _SHA256_LOCK:
+                if (
+                    _SHA256_CACHE["mtime_ns"] == st.st_mtime_ns
+                    and _SHA256_CACHE["size"] == st.st_size
+                    and _SHA256_CACHE["sha256"]
+                ):
+                    return _SHA256_CACHE["sha256"]
+            h = hashlib.sha256()
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+            digest = h.hexdigest()
+            with _SHA256_LOCK:
+                _SHA256_CACHE["mtime_ns"] = st.st_mtime_ns
+                _SHA256_CACHE["size"] = st.st_size
+                _SHA256_CACHE["sha256"] = digest
+            return digest
+    except FileNotFoundError:
+        with _SHA256_LOCK:
+            _SHA256_CACHE["mtime_ns"] = -1
+            _SHA256_CACHE["size"] = -1
+            _SHA256_CACHE["sha256"] = ""
         return ""
-    st = APK_PATH.stat()
-    with _SHA256_LOCK:
-        if (
-            _SHA256_CACHE["mtime_ns"] == st.st_mtime_ns
-            and _SHA256_CACHE["size"] == st.st_size
-            and _SHA256_CACHE["sha256"]
-        ):
-            return _SHA256_CACHE["sha256"]
-    h = hashlib.sha256()
-    with APK_PATH.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    digest = h.hexdigest()
-    with _SHA256_LOCK:
-        _SHA256_CACHE["mtime_ns"] = st.st_mtime_ns
-        _SHA256_CACHE["size"] = st.st_size
-        _SHA256_CACHE["sha256"] = digest
-    return digest
 
 
 def load_release_meta() -> Dict[str, Any]:
@@ -137,6 +291,7 @@ def load_release_meta() -> Dict[str, Any]:
         "releaseNotes": notes,
         "changelog": notes,
         "mandatory": False,
+        "apkAvailable": False,
     }
     loaded_notes = ""
     loaded_changelog = ""
@@ -160,17 +315,34 @@ def load_release_meta() -> Dict[str, Any]:
             default_meta["releaseNotes"] = str(default_meta.get("changelog") or "").strip() or notes
         if not str(default_meta.get("changelog") or "").strip():
             default_meta["changelog"] = str(default_meta.get("releaseNotes") or "").strip() or notes
-    if not default_meta.get("sha256"):
-        default_meta["sha256"] = compute_apk_sha256()
+
+    default_meta["versionCode"] = _safe_version_code(default_meta.get("versionCode"), default=21)
+    declared_sha = _sanitize_sha256(default_meta.get("sha256"))
+    actual_sha = compute_apk_sha256()
+
+    if not actual_sha:
+        # Missing APK: never advertise an uninstallable update
+        default_meta["apkAvailable"] = False
+        default_meta["versionCode"] = 0
+        default_meta["sha256"] = ""
+    elif declared_sha and declared_sha != actual_sha:
+        # Fail closed when release.json sha256 disagrees with the actual APK on disk
+        default_meta["apkAvailable"] = False
+        default_meta["versionCode"] = 0
+        default_meta["sha256"] = ""
+    else:
+        default_meta["apkAvailable"] = True
+        default_meta["sha256"] = actual_sha
     return default_meta
 
 
 def _is_valid_port_spec(val: str) -> bool:
-    parts = [p.strip() for p in val.split(",") if p.strip()]
-    if not parts:
+    raw_tokens = re.split(r"[,;]", val)
+    if not raw_tokens or len(raw_tokens) > 32:
         return False
-    for part in parts:
-        if not _PORT_TOKEN_RE.match(part):
+    for raw_part in raw_tokens:
+        part = raw_part.strip()
+        if not part or not _PORT_TOKEN_RE.match(part):
             return False
         if "-" in part:
             lo_s, hi_s = part.split("-", 1)
@@ -184,11 +356,46 @@ def _is_valid_port_spec(val: str) -> bool:
     return True
 
 
-def verify_token(authorization: Optional[str] = Header(default=None)) -> None:
+def _is_valid_ip_or_cidr(val: str) -> bool:
+    if any(ch.isspace() for ch in val):
+        return False
+    if not _STRICT_IPV4_CIDR_RE.match(val):
+        return False
+    try:
+        net = ipaddress.ip_network(val, strict=False)
+        if net.version != 4 or net.prefixlen < 8:
+            return False
+        # Reject 0.0.0.0 and any 0.0.0.0/8 network (matches Android SentinelRepository)
+        if (int(net.network_address) >> 24) == 0:
+            return False
+        return True
+    except ValueError:
+        return False
+
+
+def _is_valid_domain_pattern(val: str) -> bool:
+    if any(ch.isspace() for ch in val) or "://" in val:
+        return False
+    core = val[2:] if val.startswith("*.") else val
+    if not core or len(core) > 253 or "*" in core:
+        return False
+    return bool(_STRICT_DOMAIN_RE.match(core))
+
+
+def verify_token(request: Request, authorization: Optional[str] = Header(default=None)) -> None:
+    ip = _client_ip(request)
+    if not _prune_and_check_bucket(_AUTH_FAIL_BUCKETS, ip, AUTH_FAIL_LIMIT, AUTH_FAIL_WINDOW_SEC, record_hit=False):
+        raise HTTPException(status_code=429, detail="Too many authentication failures")
+    if not _prune_and_check_bucket(_API_REQ_BUCKETS, ip, API_RATE_LIMIT, API_RATE_WINDOW_SEC, record_hit=True):
+        raise HTTPException(status_code=429, detail="API rate limit exceeded")
     if not authorization or not authorization.startswith("Bearer "):
+        if _record_auth_failure(ip):
+            raise HTTPException(status_code=429, detail="Too many authentication failures")
         raise HTTPException(status_code=401, detail="Missing Bearer token")
     token = authorization.removeprefix("Bearer ").strip()
     if not secrets.compare_digest(token, API_TOKEN):
+        if _record_auth_failure(ip):
+            raise HTTPException(status_code=429, detail="Too many authentication failures")
         raise HTTPException(status_code=403, detail="Invalid Bearer token")
 
 
@@ -208,7 +415,7 @@ def health() -> Dict[str, Any]:
         "domain": PUBLIC_BASE_URL,
         "latestVersion": meta["versionName"],
         "latestVersionCode": meta["versionCode"],
-        "apkAvailable": APK_PATH.exists(),
+        "apkAvailable": bool(meta.get("apkAvailable")),
         "timestampMs": int(time.time() * 1000),
     }
 
@@ -222,19 +429,19 @@ def _insert_snapshot_sync(
     now_ms: int, agent: str, site: str, score: int, threat: str, pub_ip: str, dev_cnt: int, alert_cnt: int, payload_text: str
 ) -> Optional[int]:
     with open_db() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO snapshots (received_at, agent_name, site_name, health_score, threat_level, public_ip, device_count, alert_count, payload_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (now_ms, agent, site, score, threat, pub_ip, dev_cnt, alert_cnt, payload_text),
-        )
-        conn.execute(
-            "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT ?)",
-            (MAX_SNAPSHOTS_KEPT,),
-        )
-        conn.commit()
-        return cur.lastrowid
+        with write_tx(conn):
+            cur = conn.execute(
+                """
+                INSERT INTO snapshots (received_at, agent_name, site_name, health_score, threat_level, public_ip, device_count, alert_count, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now_ms, agent, site, score, threat, pub_ip, dev_cnt, alert_cnt, payload_text),
+            )
+            conn.execute(
+                "DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT ?)",
+                (MAX_SNAPSHOTS_KEPT,),
+            )
+            return cur.lastrowid
 
 
 @app.post("/api/v1/sentinel/snapshots", dependencies=[Depends(verify_token)])
@@ -335,7 +542,10 @@ def get_snapshot_detail(snapshot_id: int) -> Dict[str, Any]:
 @app.get("/api/v1/sentinel/policy", dependencies=[Depends(verify_token)])
 def get_policy() -> Dict[str, Any]:
     with open_db() as conn:
-        rows = conn.execute("SELECT id, rule_type, value, reason FROM policy_rules ORDER BY id DESC").fetchall()
+        rows = conn.execute(
+            "SELECT id, rule_type, value, reason FROM policy_rules ORDER BY id DESC LIMIT ?",
+            (MAX_POLICY_RULES,),
+        ).fetchall()
     return {"rules": [{"id": r[0], "type": r[1], "value": r[2], "reason": r[3]} for r in rows]}
 
 
@@ -352,32 +562,45 @@ def add_policy(rule: PolicyRuleIn) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Invalid rule type or value")
     if rtype == "BLOCK_PORT" and not _is_valid_port_spec(val):
         raise HTTPException(status_code=400, detail="Invalid port or port range (expected 1-65535)")
-    if rtype == "BLOCK_IP":
-        if any(ch.isspace() for ch in val):
-            raise HTTPException(status_code=400, detail="IP/CIDR must not contain whitespace")
-        try:
-            net = ipaddress.ip_network(val, strict=False)
-            if net.version != 4 or net.prefixlen < 8:
-                raise ValueError("Only IPv4 hosts or prefixes >= /8 are permitted")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid IPv4/CIDR policy target: {exc}")
-    if rtype == "BLOCK_DOMAIN" and (any(ch.isspace() for ch in val) or "://" in val):
-        raise HTTPException(status_code=400, detail="Domain pattern must not contain whitespace or URL scheme")
+    if rtype == "BLOCK_IP" and not _is_valid_ip_or_cidr(val):
+        raise HTTPException(status_code=400, detail="Invalid IPv4/CIDR policy target (requires IPv4 /8../32, non-zero)")
+    if rtype == "BLOCK_DOMAIN" and not _is_valid_domain_pattern(val):
+        raise HTTPException(status_code=400, detail="Invalid domain pattern (RFC domain or *.domain required)")
+
+    clean_reason = rule.reason.strip()[:160]
+    now_ms = int(time.time() * 1000)
     with open_db() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO policy_rules (rule_type, value, reason, created_at) VALUES (?, ?, ?, ?)",
-            (rtype, val, rule.reason.strip()[:160], int(time.time() * 1000)),
-        )
-        conn.commit()
+        with write_tx(conn):
+            existing = conn.execute(
+                "SELECT id FROM policy_rules WHERE rule_type = ? AND value = ?",
+                (rtype, val),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    "UPDATE policy_rules SET reason = ?, created_at = ? WHERE id = ?",
+                    (clean_reason, now_ms, existing[0]),
+                )
+            else:
+                cnt_row = conn.execute("SELECT COUNT(*) FROM policy_rules").fetchone()
+                total_count = int(cnt_row[0]) if cnt_row else 0
+                if total_count >= MAX_POLICY_RULES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Policy rule limit reached (max {MAX_POLICY_RULES})",
+                    )
+                conn.execute(
+                    "INSERT INTO policy_rules (rule_type, value, reason, created_at) VALUES (?, ?, ?, ?)",
+                    (rtype, val, clean_reason, now_ms),
+                )
     return {"ok": True}
 
 
 @app.delete("/api/v1/sentinel/policy/{rule_id}", dependencies=[Depends(verify_token)])
 def delete_policy(rule_id: int) -> Dict[str, Any]:
     with open_db() as conn:
-        cur = conn.execute("DELETE FROM policy_rules WHERE id = ?", (rule_id,))
-        conn.commit()
-        deleted = cur.rowcount > 0
+        with write_tx(conn):
+            cur = conn.execute("DELETE FROM policy_rules WHERE id = ?", (rule_id,))
+            deleted = cur.rowcount > 0
     return {"ok": True, "deletedId": rule_id, "deleted": deleted}
 
 
@@ -386,7 +609,13 @@ def download_apk(request: Request):
     if not APK_PATH.exists():
         raise HTTPException(status_code=404, detail="APK chưa được tải lên /data/NetSentinelOS.apk")
     meta = load_release_meta()
-    filename = f"NetSentinelOS-v{meta['versionName']}.apk"
+    safe_ver = _sanitize_header_version(meta.get("versionName"))
+    safe_sha = _sanitize_sha256(meta.get("sha256"))
+    filename = f"NetSentinelOS-v{safe_ver}.apk"
+    common_headers = {
+        "X-APK-SHA256": safe_sha,
+        "X-Content-Type-Options": "nosniff",
+    }
     if request.method == "HEAD":
         return Response(
             status_code=200,
@@ -394,36 +623,39 @@ def download_apk(request: Request):
                 "Content-Type": "application/vnd.android.package-archive",
                 "Content-Length": str(APK_PATH.stat().st_size),
                 "Content-Disposition": f'attachment; filename="{filename}"',
-                "X-APK-SHA256": meta.get("sha256", ""),
+                **common_headers,
             },
         )
     return FileResponse(
         path=APK_PATH,
         media_type="application/vnd.android.package-archive",
         filename=filename,
+        headers=common_headers,
     )
 
 
 @app.get("/", response_class=HTMLResponse)
-def web_dashboard() -> str:
+def web_dashboard() -> HTMLResponse:
     meta = load_release_meta()
-    size_mb = f"{APK_PATH.stat().st_size / (1024 * 1024):.2f} MB" if APK_PATH.exists() else "N/A"
-    sha_full = str(meta.get("sha256") or "")
+    apk_exists = APK_PATH.exists()
+    size_mb = f"{APK_PATH.stat().st_size / (1024 * 1024):.2f} MB" if apk_exists else "N/A"
+    sha_full = _sanitize_sha256(meta.get("sha256"))
     sha_short = sha_full[:24] + "..." if sha_full else "N/A"
     safe_sha_full = html.escape(sha_full, quote=True)
-    safe_ver = html.escape(str(meta["versionName"]))
+    safe_ver = html.escape(str(meta.get("versionName") or ""))
+    safe_ver_code = _safe_version_code(meta.get("versionCode"), default=0)
     safe_notes = html.escape(str(meta.get("releaseNotes", "")))
     apk_btn = (
         f'<a class="btn" href="/downloads/NetSentinelOS.apk">Tải APK v{safe_ver} ({size_mb})</a>'
-        if APK_PATH.exists()
+        if apk_exists
         else '<span class="pill warn">Chưa upload APK vào /data/NetSentinelOS.apk</span>'
     )
     copy_sha_btn = (
-        f' <button class="btn btn-subtle" onclick="copySha()">Copy SHA-256</button>'
+        ' <button class="btn btn-subtle" onclick="copySha()">Copy SHA-256</button>'
         if sha_full
         else ""
     )
-    return f"""<!DOCTYPE html>
+    html_body = f"""<!DOCTYPE html>
 <html lang="vi">
 <head>
 <meta charset="utf-8"/>
@@ -454,7 +686,7 @@ def web_dashboard() -> str:
 <div class="wrap">
   <div class="card">
     <span class="pill">HyperOS 4 SOC</span>
-    <span class="pill">v{safe_ver} (Build {int(meta['versionCode'])})</span>
+    <span class="pill">v{safe_ver} (Build {safe_ver_code})</span>
     <span class="pill">Hub v{SERVER_VERSION}</span>
     <span class="pill">OTA Online Ready</span>
     <h1>NetSentinel OS • Enterprise LAN/WAN SOC</h1>
@@ -543,3 +775,4 @@ async function delRule(id){{
 </script>
 </body>
 </html>"""
+    return HTMLResponse(content=html_body, headers=DASHBOARD_SECURITY_HEADERS)

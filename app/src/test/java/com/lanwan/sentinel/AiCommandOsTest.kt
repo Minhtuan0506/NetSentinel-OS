@@ -928,13 +928,15 @@ class AiCommandOsTest {
             WebDomAction(type = WebDomActionType.CLICK, selectorOrTarget = "#apply", description = "Lưu cấu hình"),
             WebDomAction(type = WebDomActionType.NAVIGATE, selectorOrTarget = "http://192.168.1.1/wlan.htm", description = "Mở WLAN"),
             WebDomAction(type = WebDomActionType.NAVIGATE, selectorOrTarget = "https://10.0.0.1/status", description = "Mở Gateway"),
-            WebDomAction(type = WebDomActionType.NAVIGATE, selectorOrTarget = "http://localhost:8080/cfg", description = "Mở localhost"),
-            WebDomAction(type = WebDomActionType.NAVIGATE, selectorOrTarget = "http://127.0.0.1/login", description = "Mở loopback"),
             WebDomAction(type = WebDomActionType.NAVIGATE, selectorOrTarget = "https://router.corp.local/admin/wifi.html", description = "Cùng host")
         )
         safeActions.forEach { act ->
             assertTrue("Expected safe web action to be allowlisted: ${act.type} ${act.selectorOrTarget}", WebViewAiBridge.isAllowlistedWebAction(act, currentUrl))
         }
+
+        // Hardened v2.6.1 (D1): loopback targets (localhost / 127.0.0.1 / ::1) MUST be rejected
+        assertFalse(WebViewAiBridge.isAllowlistedWebAction(WebDomAction(type = WebDomActionType.NAVIGATE, selectorOrTarget = "http://localhost:8080/cfg", description = "Loopback"), currentUrl))
+        assertFalse(WebViewAiBridge.isAllowlistedWebAction(WebDomAction(type = WebDomActionType.NAVIGATE, selectorOrTarget = "http://127.0.0.1/login", description = "Loopback IP"), currentUrl))
 
         // XSS / script / control-char / oversize / external NAVIGATE MUST be rejected
         val unsafeActions = listOf(
@@ -1157,7 +1159,6 @@ class AiCommandOsTest {
         val allowedBrowserUrls = listOf(
             "http://192.168.1.1",
             "https://10.0.0.1:8443/login",
-            "http://localhost:8080",
             "https://router.corp.local/wireless"
         )
         allowedBrowserUrls.forEach { url ->
@@ -1168,6 +1169,8 @@ class AiCommandOsTest {
         }
 
         val rejectedBrowserUrls = listOf(
+            "http://localhost:8080",
+            "http://127.0.0.1/admin",
             "https://attacker.example/phish",
             "javascript:alert(1)",
             "file:///etc/passwd",

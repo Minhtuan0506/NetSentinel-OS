@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.engine.mgmt
 
+import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.WebDomAction
 import com.lanwan.sentinel.model.WebDomActionType
@@ -9,14 +10,14 @@ import java.net.URL
 import java.util.UUID
 
 /**
- * Embedded Enterprise Browser <-> AI Co-Pilot Bridge (v1.8).
+ * Embedded Enterprise Browser <-> AI Co-Pilot Bridge (v2.6.1 hardened).
  *
  * Capabilities:
- * 1) Password-redacted DOM & iframe snapshot extractor so AI can inspect ANY Router/Modem/Camera/NAS Web UI.
- * 2) Structured [WEB_ACTION:TYPE|TARGET|VALUE|DESCRIPTION] parser emitted by AI.
- * 3) Safe, framework-compatible JS DOM actuator (supports legacy modem framesets, LuCI, RouterOS WebFig,
- *    TP-Link, VNPT iGate, Viettel ZTE/Huawei, Hikvision/Dahua, React/Vue SPAs).
- * 4) Explicit user-triggered Keystore credential autofill helper.
+ * 1) Password & text-secret redacted DOM & iframe snapshot extractor with CSS.escape selectors.
+ * 2) O(n) ReDoS-proof [WEB_ACTION:TYPE|TARGET|VALUE|DESCRIPTION] parser emitted by AI.
+ * 3) Strict RFC1918/RFC3927 LAN-only + exact-origin URL allowlist (no loopback/octal/downgrade/port-pivot).
+ * 4) Safe, framework-compatible JS DOM actuator enforcing allowlist for ALL action types and exact CLICK matching.
+ * 5) Explicit user-triggered Keystore credential autofill gated on presence of a password input.
  */
 object WebViewAiBridge {
 
@@ -24,11 +25,22 @@ object WebViewAiBridge {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     /**
-     * Extracts clean, password-redacted DOM snapshot across main document + same-origin frames.
+     * Extracts clean, secret-redacted DOM snapshot across main document + same-origin frames.
+     * Uses CSS.escape for safe IDs and redacts password/passphrase/psk/secret/key/token fields
+     * even when rendered as type="text".
      */
     val DOM_SNAPSHOT_JS: String = """
         (function() {
           try {
+            function cssEsc(v) {
+              var s = String(v || '');
+              if (window.CSS && typeof CSS.escape === 'function') return CSS.escape(s);
+              return s.replace(/([^\w-])/g, '\\$1');
+            }
+            function attrEsc(v) {
+              return String(v || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+            }
+            var secretRe = /(pass(word|phrase)?|pwd|psk|secret|token|wpa.*key|pre[-_ ]?shared|api[-_ ]?key|auth[-_ ]?key|\bkey\b)/i;
             function collectDocs(win, acc) {
               try {
                 if (win && win.document) acc.push(win.document);
@@ -49,20 +61,26 @@ object WebViewAiBridge {
                 if (inputs.length >= 40) return;
                 var type = (el.type || el.tagName).toLowerCase();
                 if (type === 'hidden') return;
-                var sel = el.id ? ('#' + el.id) : (el.name ? ('[name="' + el.name + '"]') : el.tagName.toLowerCase());
+                var sel = el.id ? ('#' + cssEsc(el.id)) : (el.name ? ('[name="' + attrEsc(el.name) + '"]') : el.tagName.toLowerCase());
                 var label = el.placeholder || el.getAttribute('aria-label') || el.name || el.id || '';
                 if (!label && el.id) {
-                  var lb = doc.querySelector('label[for="' + el.id + '"]');
-                  if (lb) label = (lb.innerText || '').trim();
+                  try {
+                    var lb = doc.querySelector('label[for="' + attrEsc(el.id) + '"]');
+                    if (lb) label = (lb.innerText || '').trim();
+                  } catch (e) {}
                 }
-                var val = type === 'password' ? '***REDACTED***' : (type === 'checkbox' || type === 'radio' ? String(el.checked) : String(el.value || '').slice(0, 60));
+                var fieldMeta = [el.name || '', el.id || '', label || '', el.placeholder || ''].join(' ');
+                var isSensitive = (type === 'password') || secretRe.test(fieldMeta);
+                var val = isSensitive
+                  ? '***REDACTED***'
+                  : (type === 'checkbox' || type === 'radio' ? String(el.checked) : String(el.value || '').slice(0, 60));
                 inputs.push(sel + ' | type=' + type + ' | label=' + label.slice(0, 40) + ' | val=' + val);
               });
               doc.querySelectorAll('button,input[type="submit"],input[type="button"],a[href]').forEach(function(el) {
                 if (buttons.length >= 30) return;
                 var t = (el.innerText || el.value || el.title || '').replace(/\s+/g, ' ').trim();
                 if (!t || t.length > 50) return;
-                var sel = el.id ? ('#' + el.id) : (el.name ? ('[name="' + el.name + '"]') : t);
+                var sel = el.id ? ('#' + cssEsc(el.id)) : (el.name ? ('[name="' + attrEsc(el.name) + '"]') : t);
                 buttons.push(sel + ' => ' + t);
               });
               var bodyTxt = (doc.body && doc.body.innerText) ? doc.body.innerText.replace(/\s+/g, ' ').trim() : '';
@@ -126,34 +144,57 @@ object WebViewAiBridge {
         return DOM_EVENT_HANDLER_REGEX.containsMatchIn(text)
     }
 
-    private fun extractHostSafe(rawUrl: String): String {
+    private data class ParsedOrigin(val scheme: String, val host: String, val effectivePort: Int)
+
+    private fun parseOriginSafe(rawUrl: String): ParsedOrigin? {
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty()) return ""
-        return runCatching {
-            val u = URL(trimmed)
-            if (u.protocol.lowercase() !in setOf("http", "https")) ""
-            else u.host.trim().trim('[', ']')
-        }.getOrDefault("")
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return null
+        val u = runCatching { URL(trimmed) }.getOrNull() ?: return null
+        val scheme = u.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        if (!u.userInfo.isNullOrBlank()) return null
+        val host = u.host.trim().trim('[', ']').lowercase()
+        if (host.isEmpty()) return null
+        val port = if (u.port != -1) {
+            if (u.port !in 1..65535) return null
+            u.port
+        } else {
+            if (scheme == "https") 443 else 80
+        }
+        return ParsedOrigin(scheme, host, port)
+    }
+
+    private fun isLoopbackOrSpecialHost(host: String): Boolean {
+        val h = host.trim().trim('[', ']').lowercase()
+        if (h == "localhost" || h.endsWith(".localhost") || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "::") {
+            return true
+        }
+        if (h.startsWith("127.") || h.startsWith("0.") || h.startsWith("0x") || h.startsWith("+") || h.startsWith("-")) {
+            return true
+        }
+        // Reject octal-like IPv4 literals (e.g., 0177.0.0.1 or 192.168.01.1)
+        val parts = h.split('.')
+        if (parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it in '0'..'9' } }) {
+            if (PacketCodec.parseIpv4Bytes(h) == null) return true
+        }
+        return false
     }
 
     internal fun isAllowlistedNavigateTarget(rawTargetUrl: String, currentPageUrl: String = ""): Boolean {
         val trimmed = rawTargetUrl.trim()
         if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return false
         if (containsUnsafeDomToken(trimmed)) return false
-        val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return false
-        val scheme = parsed.protocol.lowercase()
-        if (scheme != "http" && scheme != "https") return false
-        if (!parsed.userInfo.isNullOrBlank()) return false
-        val host = parsed.host.trim().trim('[', ']')
-        if (host.isEmpty()) return false
-        if (host.equals("localhost", ignoreCase = true) || host == "127.0.0.1" || host == "::1") {
+        val targetOrigin = parseOriginSafe(trimmed) ?: return false
+        if (isLoopbackOrSpecialHost(targetOrigin.host)) return false
+
+        // D1: Strict RFC1918 / RFC3927 LAN non-loopback IPv4 only (no loopback, no octal/signed IP)
+        if (PacketCodec.isLanNonLoopbackIp(targetOrigin.host)) {
             return true
         }
-        if (PacketCodec.isPrivateOrLanIp(host) && !host.startsWith("0.") && !host.startsWith("255.")) {
-            return true
-        }
-        val currentHost = extractHostSafe(currentPageUrl)
-        return currentHost.isNotBlank() && host.equals(currentHost, ignoreCase = true)
+        // Exact origin match (scheme + host + effectivePort) — prevents HTTPS->HTTP downgrade & port pivoting
+        val currentOrigin = parseOriginSafe(currentPageUrl) ?: return false
+        if (isLoopbackOrSpecialHost(currentOrigin.host)) return false
+        return targetOrigin == currentOrigin
     }
 
     fun isAllowlistedBrowserUrl(rawUrl: String, currentPageUrl: String = ""): Boolean {
@@ -178,7 +219,7 @@ object WebViewAiBridge {
     }
 
     /**
-     * Parses AI directives for embedded browser automation:
+     * Parses AI directives for embedded browser automation using strict O(n) balanced bracket scanning:
      *   [WEB_ACTION:FILL|#dns1|1.1.1.1|Điền DNS chính 1.1.1.1]
      *   [WEB_ACTION:SELECT|#wifi_channel|11|Chuyển Wi-Fi sang kênh 11]
      *   [WEB_ACTION:TOGGLE|#wps_enable|false|Tắt WPS để chống dò mật khẩu]
@@ -186,14 +227,13 @@ object WebViewAiBridge {
      *   [WEB_ACTION:NAVIGATE|http://192.168.1.1/wlan.htm||Mở trang cấu hình Wi-Fi]
      */
     fun extractWebActions(aiText: String, currentPageUrl: String = ""): List<WebDomAction> {
-        // Supports nested [...] such as [name="dns1"] or input[name="ssid"] inside selector/value/description
-        val regex = Regex(
-            """\[WEB_ACTION:(FILL|CLICK|SELECT|TOGGLE|NAVIGATE)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^|\]])*)\|((?:\[[^\]]*\]|[^\]])+)\]""",
-            RegexOption.IGNORE_CASE
-        )
+        val tags = AiUserReportParser.scanControlTags(aiText, allowedTags = setOf("WEB_ACTION"))
+        if (tags.isEmpty()) return emptyList()
         val out = mutableListOf<WebDomAction>()
-        for (m in regex.findAll(aiText)) {
-            val type = when (m.groupValues[1].uppercase()) {
+        for (tag in tags) {
+            val parts = AiUserReportParser.splitTopLevelPipe(tag.payload)
+            if (parts.size < 4) continue
+            val type = when (parts[0].trim().uppercase()) {
                 "FILL" -> WebDomActionType.FILL
                 "CLICK" -> WebDomActionType.CLICK
                 "SELECT" -> WebDomActionType.SELECT
@@ -201,9 +241,9 @@ object WebViewAiBridge {
                 "NAVIGATE" -> WebDomActionType.NAVIGATE
                 else -> continue
             }
-            val target = m.groupValues[2].trim()
-            val value = m.groupValues[3].trim()
-            val desc = m.groupValues[4].trim()
+            val target = parts[1].trim()
+            val value = parts[2].trim()
+            val desc = parts.subList(3, parts.size).joinToString("|").trim()
             if (target.isBlank() || desc.isBlank()) continue
             val candidate = WebDomAction(
                 id = "web-${UUID.randomUUID().toString().take(8)}",
@@ -218,8 +258,16 @@ object WebViewAiBridge {
         return out.distinctBy { "${it.type}:${it.selectorOrTarget}:${it.value}" }.take(10)
     }
 
+    private val CAMEL_SPLIT_REGEX = Regex("([a-z])([A-Z])")
+    private val NON_ALNUM_SPLIT_REGEX = Regex("[^a-z0-9]+")
+
+    private val SECURITY_SELECT_TOGGLE_KEYWORDS = listOf(
+        "firewall", "wpa", "encrypt", "security", "open", "disable",
+        "dmz", "upnp", "remote", "wan", "telnet", "ssh", "admin", "dns"
+    )
+
     /**
-     * Classifies potentially destructive or credential-mutating Web DOM actions
+     * Classifies potentially destructive or security-sensitive Web DOM actions
      * so UI / auto-drive ALWAYS prompts explicit user confirmation before running them.
      */
     fun isHighRiskWebAction(action: WebDomAction): Boolean {
@@ -240,18 +288,30 @@ object WebViewAiBridge {
                 )
                 clickRiskKeywords.any { hay.contains(it) }
             }
+            WebDomActionType.SELECT, WebDomActionType.TOGGLE -> {
+                val expanded = CAMEL_SPLIT_REGEX.replace(
+                    "${action.selectorOrTarget} ${action.value} ${action.description}",
+                    "$1 $2"
+                ).lowercase()
+                val tokens = expanded.split(NON_ALNUM_SPLIT_REGEX).filter { it.isNotEmpty() }
+                tokens.any { tok ->
+                    SECURITY_SELECT_TOGGLE_KEYWORDS.any { kw ->
+                        tok == kw || (kw.length >= 4 && tok.startsWith(kw))
+                    }
+                }
+            }
             else -> false
         }
     }
 
     /**
      * Generates safe iframe-aware JavaScript to execute a single WebDomAction inside WebView.
+     * Enforces `isAllowlistedWebAction` for ALL action types (not just NAVIGATE) and uses exact
+     * target matching (no dangerous substring `indexOf` fallback on CLICK).
      */
     fun buildActionExecutionJs(action: WebDomAction, currentPageUrl: String = ""): String {
-        if (action.type == WebDomActionType.NAVIGATE) {
-            if (!isAllowlistedNavigateTarget(action.selectorOrTarget, currentPageUrl)) {
-                return "(function(){ return 'BLOCKED: Chỉ cho phép điều hướng URL http:// hoặc https:// nội bộ hoặc cùng máy chủ'; })();"
-            }
+        if (!isAllowlistedWebAction(action, currentPageUrl)) {
+            return "(function(){ return 'BLOCKED: Thao tác Web DOM không hợp lệ hoặc bị chặn bởi lớp bảo vệ an toàn'; })();"
         }
         val targetJs = jsStringLiteral(action.selectorOrTarget)
         val valueJs = jsStringLiteral(action.value)
@@ -278,7 +338,8 @@ object WebViewAiBridge {
                   var nodes = d.querySelectorAll('button,a,input[type="submit"],input[type="button"],label,span,li');
                   for (var j = 0; j < nodes.length; j++) {
                     var t = (nodes[j].innerText || nodes[j].value || nodes[j].title || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                    if (t === lower || (lower.length >= 3 && t.indexOf(lower) !== -1)) return nodes[j];
+                    var aria = (nodes[j].getAttribute && (nodes[j].getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (t === lower || (aria && aria === lower)) return nodes[j];
                   }
                 }
                 return null;
@@ -307,7 +368,7 @@ object WebViewAiBridge {
                 var matched = false;
                 if (el.options) {
                   for (var k = 0; k < el.options.length; k++) {
-                    if (el.options[k].value === val || (el.options[k].text || '').toLowerCase().indexOf(val.toLowerCase()) !== -1) {
+                    if (el.options[k].value === val || (el.options[k].text || '').toLowerCase() === val.toLowerCase()) {
                       el.selectedIndex = k;
                       matched = true;
                       break;
@@ -340,6 +401,7 @@ object WebViewAiBridge {
 
     /**
      * Explicit user-triggered credential autofill into standard Router/Modem/Camera login forms.
+     * Only autofills username in a document/form that actually contains a password input.
      */
     fun buildCredentialAutofillJs(username: String, password: String): String {
         val uJs = jsStringLiteral(username)
@@ -364,17 +426,22 @@ object WebViewAiBridge {
               var filledUser = false, filledPass = false;
               docs.forEach(function(d) {
                 var pws = d.querySelectorAll('input[type="password"]');
+                if (!pws || pws.length === 0) return;
+                var targetPw = null;
                 for (var i = 0; i < pws.length && !filledPass; i++) {
                   if (!pws[i].disabled && pws[i].offsetParent !== null) {
                     setInputVal(pws[i], $pJs);
+                    targetPw = pws[i];
                     filledPass = true;
                   }
                 }
                 if (!filledPass && pws.length > 0) {
                   setInputVal(pws[0], $pJs);
+                  targetPw = pws[0];
                   filledPass = true;
                 }
-                var usrs = d.querySelectorAll('input[name*="user" i],input[id*="user" i],input[name*="login" i],input[name*="account" i],input[type="text"]');
+                var scope = (targetPw && targetPw.form) ? targetPw.form : d;
+                var usrs = scope.querySelectorAll('input[name*="user" i],input[id*="user" i],input[name*="login" i],input[name*="account" i],input[type="text"]');
                 for (var j = 0; j < usrs.length && !filledUser; j++) {
                   if (!usrs[j].disabled && usrs[j].offsetParent !== null) {
                     setInputVal(usrs[j], $uJs);
@@ -394,15 +461,16 @@ object WebViewAiBridge {
     fun jsStringLiteral(s: String): String {
         val sb = StringBuilder("\"")
         for (ch in s) {
-            when (ch) {
-                '\\' -> sb.append("\\\\")
-                '"' -> sb.append("\\\"")
-                '<' -> sb.append("\\u003c")
-                '\n' -> sb.append("\\n")
-                '\r' -> sb.append("\\r")
-                '\t' -> sb.append("\\t")
-                '\u2028' -> sb.append("\\u2028")
-                '\u2029' -> sb.append("\\u2029")
+            when {
+                ch == '\\' -> sb.append("\\\\")
+                ch == '"' -> sb.append("\\\"")
+                ch == '<' -> sb.append("\\u003c")
+                ch == '\n' -> sb.append("\\n")
+                ch == '\r' -> sb.append("\\r")
+                ch == '\t' -> sb.append("\\t")
+                ch == '\u2028' -> sb.append("\\u2028")
+                ch == '\u2029' -> sb.append("\\u2029")
+                ch.code < 0x20 -> sb.append(String.format("\\u%04x", ch.code))
                 else -> sb.append(ch)
             }
         }

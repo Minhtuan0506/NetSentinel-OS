@@ -507,10 +507,12 @@ class Matrix10RoundsExhaustiveTest {
             var oomRejected = false
             try {
                 MikroTikApiClient.readSentence(ByteArrayInputStream(oomWord))
-            } catch (_: IllegalStateException) {
-                oomRejected = true
+            } catch (e: Exception) {
+                if (e is java.io.IOException || e is IllegalStateException) {
+                    oomRejected = true
+                }
             }
-            assertTrue("Round $round: MikroTik >1MB OOM word MUST throw IllegalStateException", oomRejected)
+            assertTrue("Round $round: MikroTik >1MB OOM word MUST throw IOException/IllegalStateException", oomRejected)
 
             // 5. NetFlow v5 forged count=65535 on 24-byte header
             val nfForged = ByteArray(24)
@@ -590,7 +592,9 @@ class Matrix10RoundsExhaustiveTest {
             assertTrue(WebViewAiBridge.buildActionExecutionJs(evilDom).contains("BLOCKED"))
             val evilFill = WebDomAction(id = "e2", type = WebDomActionType.FILL, selectorOrTarget = "#pw", value = "\";alert(1);</script>", description = "Inject")
             val js = WebViewAiBridge.buildActionExecutionJs(evilFill)
-            assertTrue("Round $round: Double quote & < must be escaped in JS fill!", js.contains("\\\";alert(1);\\u003c/script>"))
+            assertTrue("Round $round: Unsafe FILL containing </script> MUST be BLOCKED by buildActionExecutionJs!", js.contains("BLOCKED:"))
+            val escapedLit = WebViewAiBridge.jsStringLiteral("\";alert(1);</script>")
+            assertTrue("Round $round: Double quote & < must be escaped in jsStringLiteral!", escapedLit.contains("\\\";alert(1);\\u003c/script>"))
 
             assertFalse("Round $round: Plaintext HTTP AI provider MUST be rejected", SecurityConfigValidator.validateAiProvider("http://9r.nobihome.vn/v1", "sk-1", "gpt-4o").ok)
             assertTrue(SecurityConfigValidator.validateAiProvider("https://9r.nobihome.vn/v1", "sk-1", "gpt-4o").ok)

@@ -2,11 +2,20 @@ package com.lanwan.sentinel.engine.mgmt
 
 /**
  * Pure-Kotlin Config Snapshot Line-by-Line Diff Engine for IT Router/Firewall Change Auditing & Rollback.
+ *
+ * Hardening (v2.6.1):
+ * - Strips matching prefix and suffix lines in O(n) before diffing changed hunks.
+ * - Uses 2-row Hirschberg divide-and-conquer LCS (O(n) memory, zero OOM) for up to 2,000 changed lines.
+ * - Explicitly flags order-insensitive multiset fallback when changed slice exceeds positional threshold.
  */
 object ConfigDiffEngine {
 
+    const val FALLBACK_INFO_NOTE = "Order-insensitive summary (config too large for positional diff)"
+    private const val MAX_POSITIONAL_CHANGED_LINES = 2_000
+    private const val MAX_POSITIONAL_CELLS = 4_000_000L
+
     data class DiffLine(
-        val prefix: Char, // ' ', '+', '-'
+        val prefix: Char, // ' ', '+', '-', '#' (info note)
         val lineNumber: Int,
         val text: String
     )
@@ -15,13 +24,20 @@ object ConfigDiffEngine {
         val addedCount: Int,
         val removedCount: Int,
         val unchangedCount: Int,
-        val lines: List<DiffLine>
+        val lines: List<DiffLine>,
+        val isOrderInsensitiveFallback: Boolean = false,
+        val infoNote: String = ""
     ) {
         fun toUnifiedText(): String = buildString {
+            if (infoNote.isNotBlank()) {
+                appendLine(infoNote)
+            }
             appendLine("--- Diff Summary: +$addedCount thêm / -$removedCount xóa / $unchangedCount giữ nguyên ---")
             lines.forEach { l ->
-                if (l.prefix != ' ') {
-                    appendLine("${l.prefix} [L${l.lineNumber}] ${l.text}")
+                when (l.prefix) {
+                    ' ' -> Unit
+                    '#' -> if (infoNote.isBlank()) appendLine(l.text)
+                    else -> appendLine("${l.prefix} [L${l.lineNumber}] ${l.text}")
                 }
             }
             if (addedCount == 0 && removedCount == 0) {
@@ -31,94 +47,249 @@ object ConfigDiffEngine {
     }
 
     /**
-     * Computes exact LCS-based line diff (bounded safely for configs up to 1200 lines;
-     * falls back to multiset line diff for very large exports).
+     * Computes exact positional LCS line diff using prefix/suffix trimming + 2-row Hirschberg LCS
+     * for up to 2,000 changed lines; falls back cleanly to an explicitly-annotated multiset diff
+     * for huge diffs beyond that threshold.
      */
     fun computeDiff(oldConfig: String, newConfig: String): DiffSummary {
         val oldLines = oldConfig.lines()
         val newLines = newConfig.lines()
 
-        if (oldLines.size.toLong() * newLines.size.toLong() > 400_000L) {
-            return fastSetDiff(oldLines, newLines)
+        var prefix = 0
+        while (prefix < oldLines.size && prefix < newLines.size && oldLines[prefix] == newLines[prefix]) {
+            prefix++
+        }
+        var suffix = 0
+        while (suffix < (oldLines.size - prefix) &&
+            suffix < (newLines.size - prefix) &&
+            oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
+        ) {
+            suffix++
         }
 
-        val m = oldLines.size
-        val n = newLines.size
-        val dp = Array(m + 1) { IntArray(n + 1) }
-        for (i in m - 1 downTo 0) {
-            for (j in n - 1 downTo 0) {
-                dp[i][j] = if (oldLines[i] == newLines[j]) {
-                    dp[i + 1][j + 1] + 1
-                } else {
-                    maxOf(dp[i + 1][j], dp[i][j + 1])
-                }
-            }
+        val midOldLen = oldLines.size - prefix - suffix
+        val midNewLen = newLines.size - prefix - suffix
+
+        if (midOldLen == 0 && midNewLen == 0) {
+            val allUnchanged = newLines.mapIndexed { idx, s -> DiffLine(' ', idx + 1, s) }
+            return DiffSummary(0, 0, newLines.size, allUnchanged)
         }
 
-        val result = mutableListOf<DiffLine>()
-        var i = 0
-        var j = 0
+        if (midOldLen > MAX_POSITIONAL_CHANGED_LINES ||
+            midNewLen > MAX_POSITIONAL_CHANGED_LINES ||
+            midOldLen.toLong() * midNewLen.toLong() > MAX_POSITIONAL_CELLS
+        ) {
+            return fastSetDiff(oldLines, newLines, prefix, suffix)
+        }
+
+        val result = ArrayList<DiffLine>(oldLines.size + newLines.size)
+        for (i in 0 until prefix) {
+            result += DiffLine(' ', i + 1, newLines[i])
+        }
+
+        val midOut = mutableListOf<DiffLine>()
+        hirschbergDiff(
+            oldLines = oldLines,
+            oldStart = prefix,
+            oldLen = midOldLen,
+            newLines = newLines,
+            newStart = prefix,
+            newLen = midNewLen,
+            out = midOut
+        )
+        result.addAll(midOut)
+
+        val suffixNewStart = newLines.size - suffix
+        for (k in 0 until suffix) {
+            result += DiffLine(' ', suffixNewStart + k + 1, newLines[suffixNewStart + k])
+        }
+
         var added = 0
         var removed = 0
         var unchanged = 0
-
-        while (i < m && j < n) {
-            when {
-                oldLines[i] == newLines[j] -> {
-                    result += DiffLine(' ', j + 1, newLines[j])
-                    unchanged++
-                    i++; j++
-                }
-                dp[i + 1][j] >= dp[i][j + 1] -> {
-                    result += DiffLine('-', i + 1, oldLines[i])
-                    removed++
-                    i++
-                }
-                else -> {
-                    result += DiffLine('+', j + 1, newLines[j])
-                    added++
-                    j++
-                }
+        for (line in result) {
+            when (line.prefix) {
+                '+' -> added++
+                '-' -> removed++
+                ' ' -> unchanged++
             }
         }
-        while (i < m) {
-            result += DiffLine('-', i + 1, oldLines[i])
-            removed++; i++
-        }
-        while (j < n) {
-            result += DiffLine('+', j + 1, newLines[j])
-            added++; j++
-        }
-
         return DiffSummary(added, removed, unchanged, result)
     }
 
-    private fun fastSetDiff(oldLines: List<String>, newLines: List<String>): DiffSummary {
-        val oldCounts = oldLines.groupingBy { it }.eachCount().toMutableMap()
-        val newCounts = newLines.groupingBy { it }.eachCount().toMutableMap()
+    private fun hirschbergDiff(
+        oldLines: List<String>,
+        oldStart: Int,
+        oldLen: Int,
+        newLines: List<String>,
+        newStart: Int,
+        newLen: Int,
+        out: MutableList<DiffLine>
+    ) {
+        if (oldLen == 0) {
+            for (j in 0 until newLen) {
+                out += DiffLine('+', newStart + j + 1, newLines[newStart + j])
+            }
+            return
+        }
+        if (newLen == 0) {
+            for (i in 0 until oldLen) {
+                out += DiffLine('-', oldStart + i + 1, oldLines[oldStart + i])
+            }
+            return
+        }
+        if (oldLen == 1) {
+            val target = oldLines[oldStart]
+            var matchJ = -1
+            for (j in 0 until newLen) {
+                if (newLines[newStart + j] == target) {
+                    matchJ = j
+                    break
+                }
+            }
+            if (matchJ >= 0) {
+                for (j in 0 until matchJ) out += DiffLine('+', newStart + j + 1, newLines[newStart + j])
+                out += DiffLine(' ', newStart + matchJ + 1, target)
+                for (j in matchJ + 1 until newLen) out += DiffLine('+', newStart + j + 1, newLines[newStart + j])
+            } else {
+                out += DiffLine('-', oldStart + 1, target)
+                for (j in 0 until newLen) out += DiffLine('+', newStart + j + 1, newLines[newStart + j])
+            }
+            return
+        }
+        if (newLen == 1) {
+            val target = newLines[newStart]
+            var matchI = -1
+            for (i in 0 until oldLen) {
+                if (oldLines[oldStart + i] == target) {
+                    matchI = i
+                    break
+                }
+            }
+            if (matchI >= 0) {
+                for (i in 0 until matchI) out += DiffLine('-', oldStart + i + 1, oldLines[oldStart + i])
+                out += DiffLine(' ', newStart + 1, target)
+                for (i in matchI + 1 until oldLen) out += DiffLine('-', oldStart + i + 1, oldLines[oldStart + i])
+            } else {
+                for (i in 0 until oldLen) out += DiffLine('-', oldStart + i + 1, oldLines[oldStart + i])
+                out += DiffLine('+', newStart + 1, target)
+            }
+            return
+        }
+
+        val mid = oldLen / 2
+        val scoreL = lcsRowForward(oldLines, oldStart, mid, newLines, newStart, newLen)
+        val scoreR = lcsRowBackward(oldLines, oldStart + mid, oldLen - mid, newLines, newStart, newLen)
+
+        var bestSplit = 0
+        var bestScore = -1
+        for (k in 0..newLen) {
+            val total = scoreL[k] + scoreR[k]
+            if (total > bestScore) {
+                bestScore = total
+                bestSplit = k
+            }
+        }
+
+        hirschbergDiff(oldLines, oldStart, mid, newLines, newStart, bestSplit, out)
+        hirschbergDiff(oldLines, oldStart + mid, oldLen - mid, newLines, newStart + bestSplit, newLen - bestSplit, out)
+    }
+
+    private fun lcsRowForward(
+        oldLines: List<String>,
+        oldStart: Int,
+        oldLen: Int,
+        newLines: List<String>,
+        newStart: Int,
+        newLen: Int
+    ): IntArray {
+        var prev = IntArray(newLen + 1)
+        var curr = IntArray(newLen + 1)
+        for (i in 0 until oldLen) {
+            val a = oldLines[oldStart + i]
+            curr[0] = 0
+            for (j in 0 until newLen) {
+                curr[j + 1] = if (a == newLines[newStart + j]) {
+                    prev[j] + 1
+                } else {
+                    maxOf(prev[j + 1], curr[j])
+                }
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev
+    }
+
+    private fun lcsRowBackward(
+        oldLines: List<String>,
+        oldStart: Int,
+        oldLen: Int,
+        newLines: List<String>,
+        newStart: Int,
+        newLen: Int
+    ): IntArray {
+        var next = IntArray(newLen + 1)
+        var curr = IntArray(newLen + 1)
+        for (i in oldLen - 1 downTo 0) {
+            val a = oldLines[oldStart + i]
+            curr[newLen] = 0
+            for (j in newLen - 1 downTo 0) {
+                curr[j] = if (a == newLines[newStart + j]) {
+                    next[j + 1] + 1
+                } else {
+                    maxOf(next[j], curr[j + 1])
+                }
+            }
+            val tmp = next
+            next = curr
+            curr = tmp
+        }
+        return next
+    }
+
+    private fun fastSetDiff(
+        oldLines: List<String>,
+        newLines: List<String>,
+        prefix: Int,
+        suffix: Int
+    ): DiffSummary {
+        val midOld = oldLines.subList(prefix, oldLines.size - suffix)
+        val midNew = newLines.subList(prefix, newLines.size - suffix)
+        val oldCounts = midOld.groupingBy { it }.eachCount().toMutableMap()
+        val newCounts = midNew.groupingBy { it }.eachCount().toMutableMap()
         val out = mutableListOf<DiffLine>()
+        out += DiffLine('#', 0, FALLBACK_INFO_NOTE)
         var added = 0
         var removed = 0
-        var same = 0
-        oldLines.forEachIndexed { idx, l ->
+        var same = prefix + suffix
+        midOld.forEachIndexed { idx, l ->
             val remNew = newCounts[l] ?: 0
             if (remNew > 0) {
                 newCounts[l] = remNew - 1
             } else {
-                out += DiffLine('-', idx + 1, l)
+                out += DiffLine('-', prefix + idx + 1, l)
                 removed++
             }
         }
-        newLines.forEachIndexed { idx, l ->
+        midNew.forEachIndexed { idx, l ->
             val remOld = oldCounts[l] ?: 0
             if (remOld > 0) {
                 oldCounts[l] = remOld - 1
                 same++
             } else {
-                out += DiffLine('+', idx + 1, l)
+                out += DiffLine('+', prefix + idx + 1, l)
                 added++
             }
         }
-        return DiffSummary(added, removed, same, out)
+        return DiffSummary(
+            addedCount = added,
+            removedCount = removed,
+            unchangedCount = same,
+            lines = out,
+            isOrderInsensitiveFallback = true,
+            infoNote = FALLBACK_INFO_NOTE
+        )
     }
 }

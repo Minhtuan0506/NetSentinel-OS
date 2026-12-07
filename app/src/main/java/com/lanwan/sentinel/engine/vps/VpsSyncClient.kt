@@ -2,25 +2,33 @@ package com.lanwan.sentinel.engine.vps
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.model.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Hardened HTTPS Cloud / VPS Fleet Sync Client (pre-configured for https://tuannguyenminh.com).
+ * Hardened HTTPS Cloud / VPS Fleet Sync Client (pre-configured for https://soc.tuannguyenminh.com).
  * - Strictly enforces HTTPS (no userinfo/query/fragment)
- * - Uses Bearer token stored encrypted inside Android Keystore (vps-sync.enc)
- * - Pushes ONLY password-redacted LAN/WAN/SOC snapshots (never pushes Router/SSH/AI secrets!)
+ * - Uses Bearer token stored encrypted inside Android Keystore (vps-sync.enc) ONLY on authenticated endpoints
+ * - Bounded exponential backoff (2 retries on IOException / 5xx) with CancellationException preservation
+ * - Pushes ONLY password-redacted LAN/WAN/SOC snapshots strictly bounded < 480 KB UTF-8
  * - Pulls centralized company Firewall blocklist policies from VPS.
  */
 object VpsSyncClient {
 
+    private const val CLIENT_VERSION = "2.6.1"
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 15_000
     private const val MAX_RESPONSE_BYTES = 256 * 1024
+    private const val MAX_TELEMETRY_PAYLOAD_BYTES = 480 * 1024
+    private const val MAX_RETRIES = 2
+    private const val BASE_BACKOFF_MS = 200L
 
     data class VpsCallResult(
         val ok: Boolean,
@@ -32,12 +40,11 @@ object VpsSyncClient {
     suspend fun testHealth(config: VpsSyncConfig): VpsCallResult = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(config.baseUrl, "URL VPS Sync")
         if (!check.ok) return@withContext VpsCallResult(false, check.error)
-        val tokCheck = SecurityConfigValidator.validateVpsToken(config.apiToken)
-        if (!tokCheck.ok) return@withContext VpsCallResult(false, tokCheck.error)
         val base = SecurityConfigValidator.normalizeBaseUrl(config.baseUrl)
         val t0 = System.nanoTime()
         try {
-            val (code, body) = executeRequest("$base/api/v1/sentinel/health", "GET", config.apiToken, null)
+            // Do NOT send Authorization: Bearer to unauthenticated /api/v1/sentinel/health
+            val (code, body) = executeRequestWithRetry("$base/api/v1/sentinel/health", "GET", token = "", body = null)
             val rtt = (System.nanoTime() - t0) / 1_000_000L
             if (code in 200..299) {
                 VpsCallResult(true, "VPS $base sẵn sàng (HTTP $code • ${rtt}ms)", rtt)
@@ -46,6 +53,8 @@ object VpsSyncClient {
             } else {
                 VpsCallResult(false, "VPS trả HTTP $code (${body.take(120)})", rtt)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             VpsCallResult(false, "Không kết nối được VPS $base: ${e.message}")
         }
@@ -59,7 +68,9 @@ object VpsSyncClient {
         correlation: CorrelationReport,
         devices: List<NetworkDevice>,
         alerts: List<SecurityAlert>,
-        wifiScan: WifiScanSnapshot
+        wifiScan: WifiScanSnapshot,
+        networkProfileId: String = "",
+        networkKey: String = ""
     ): VpsCallResult = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(config.baseUrl, "URL VPS Sync")
         if (!check.ok) return@withContext VpsCallResult(false, check.error)
@@ -76,18 +87,25 @@ object VpsSyncClient {
             correlation = correlation,
             devices = devices,
             alerts = alerts,
-            wifiScan = wifiScan
+            wifiScan = wifiScan,
+            networkProfileId = networkProfileId,
+            networkKey = networkKey
         )
+        if (payload.toByteArray(Charsets.UTF_8).size >= MAX_TELEMETRY_PAYLOAD_BYTES) {
+            return@withContext VpsCallResult(false, "Gói snapshot vượt quá giới hạn an toàn 480 KB")
+        }
 
         val t0 = System.nanoTime()
         try {
-            val (code, body) = executeRequest("$base/api/v1/sentinel/snapshots", "POST", config.apiToken, payload)
+            val (code, body) = executeRequestWithRetry("$base/api/v1/sentinel/snapshots", "POST", config.apiToken, payload)
             val rtt = (System.nanoTime() - t0) / 1_000_000L
             if (code in 200..299) {
                 VpsCallResult(true, "Đã đồng bộ snapshot lên $base (${rtt}ms • ${devices.size} thiết bị, ${alerts.size} cảnh báo)", rtt)
             } else {
                 VpsCallResult(false, "Đồng bộ thất bại HTTP $code: ${body.take(140)}", rtt)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             VpsCallResult(false, "Lỗi gửi dữ liệu tới $base: ${e.message}")
         }
@@ -103,17 +121,101 @@ object VpsSyncClient {
         val base = SecurityConfigValidator.normalizeBaseUrl(config.baseUrl)
         val t0 = System.nanoTime()
         try {
-            val (code, body) = executeRequest("$base/api/v1/sentinel/policy", "GET", config.apiToken, null)
+            val (code, body) = executeRequestWithRetry("$base/api/v1/sentinel/policy", "GET", config.apiToken, null)
             val rtt = (System.nanoTime() - t0) / 1_000_000L
             if (code !in 200..299) {
                 return@withContext VpsCallResult(false, "Không tải được chính sách tường lửa (HTTP $code)", rtt)
             }
             val rules = parsePolicyRules(body)
             VpsCallResult(true, "Đã tải ${rules.size} luật bảo mật từ VPS (${rtt}ms)", rtt, rules)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             VpsCallResult(false, "Lỗi kéo chính sách từ VPS: ${e.message}")
         }
     }
+
+    private fun buildTelemetryJsonWithCaps(
+        agentName: String,
+        siteName: String,
+        localNet: LocalNetworkSnapshot,
+        wan: WanTelemetry,
+        correlation: CorrelationReport,
+        devices: List<NetworkDevice>,
+        alerts: List<SecurityAlert>,
+        wifiScan: WifiScanSnapshot,
+        networkProfileId: String,
+        networkKey: String,
+        maxDevices: Int,
+        maxFindings: Int,
+        maxAlerts: Int,
+        maxTextLen: Int
+    ): String = buildJsonObject {
+        put("schema", "netsentinel-v1.2")
+        put("clientVersion", CLIENT_VERSION)
+        put("timestampMs", System.currentTimeMillis())
+        put("agentName", agentName.trim().ifBlank { "Android-SOC-Admin" }.take(80))
+        put("siteName", siteName.trim().ifBlank { "Default Site" }.take(80))
+        put("networkProfileId", networkProfileId.trim().take(64))
+        put("networkKey", networkKey.trim().take(160))
+        put("healthScore", correlation.healthScore)
+        put("threatLevel", correlation.threatLevelLabel.take(60))
+        putJsonObject("lan") {
+            put("transport", localNet.transportType.take(32))
+            put("localIp", localNet.localIp.take(64))
+            put("subnetCidr", localNet.subnetCidr.take(64))
+            put("gatewayIp", localNet.gatewayIp.take(64))
+            put("gatewayMac", localNet.gatewayMac.take(32))
+            put("ssid", localNet.wifiSsid.take(64))
+        }
+        putJsonObject("wan") {
+            put("publicIp", wan.publicIp.take(64))
+            put("isp", wan.isp.take(80))
+            put("asn", wan.asn.take(32))
+            put("dnsIntegrityOk", wan.dnsIntegrityOk)
+            put("downloadMbps", wan.downloadMbps)
+            put("uploadMbps", wan.uploadMbps)
+        }
+        put("wifiApCount", wifiScan.accessPoints.size)
+        put("recommended24Ch", wifiScan.recommended24Channel)
+        put("recommended5Ch", wifiScan.recommended5Channel)
+        putJsonArray("devices") {
+            devices.take(maxDevices).forEach { d ->
+                addJsonObject {
+                    put("ip", d.ip.take(64))
+                    put("mac", d.mac.take(32))
+                    put("name", d.displayName.take(maxTextLen))
+                    put("vendor", d.vendor.take(maxTextLen))
+                    put("category", d.category.name)
+                    put("online", d.isOnline)
+                    put("trusted", d.isTrusted)
+                    put("risk", d.riskLevel.name)
+                    put("openPorts", d.openPorts.take(16).joinToString(",") { "${it.port}/${it.service.take(24)}" }.take(160))
+                }
+            }
+        }
+        putJsonArray("correlatedFindings") {
+            correlation.findings.take(maxFindings).forEach { f ->
+                addJsonObject {
+                    put("severity", f.severity.name)
+                    put("title", f.title.take(maxTextLen))
+                    put("detail", f.detail.take(maxTextLen * 2))
+                }
+            }
+        }
+        putJsonArray("alerts") {
+            alerts.take(maxAlerts).forEach { a ->
+                addJsonObject {
+                    put("timestampMs", a.timestampMs)
+                    put("severity", a.severity.name)
+                    put("category", a.category.name)
+                    put("title", a.title.take(maxTextLen))
+                    put("detail", a.detail.take(maxTextLen * 2))
+                    put("sourceIp", a.sourceIp.take(64))
+                }
+            }
+        }
+    }.toString()
 
     fun buildRedactedTelemetryJson(
         agentName: String,
@@ -123,70 +225,41 @@ object VpsSyncClient {
         correlation: CorrelationReport,
         devices: List<NetworkDevice>,
         alerts: List<SecurityAlert>,
-        wifiScan: WifiScanSnapshot
-    ): String = buildJsonObject {
-        put("schema", "netsentinel-v1.2")
-        put("timestampMs", System.currentTimeMillis())
-        put("agentName", agentName.ifBlank { "Android-SOC-Admin" })
-        put("siteName", siteName.ifBlank { "Default Site" })
-        put("healthScore", correlation.healthScore)
-        put("threatLevel", correlation.threatLevelLabel)
-        putJsonObject("lan") {
-            put("transport", localNet.transportType)
-            put("localIp", localNet.localIp)
-            put("subnetCidr", localNet.subnetCidr)
-            put("gatewayIp", localNet.gatewayIp)
-            put("gatewayMac", localNet.gatewayMac)
-            put("ssid", localNet.wifiSsid)
-        }
-        putJsonObject("wan") {
-            put("publicIp", wan.publicIp)
-            put("isp", wan.isp)
-            put("asn", wan.asn)
-            put("dnsIntegrityOk", wan.dnsIntegrityOk)
-            put("downloadMbps", wan.downloadMbps)
-            put("uploadMbps", wan.uploadMbps)
-        }
-        put("wifiApCount", wifiScan.accessPoints.size)
-        put("recommended24Ch", wifiScan.recommended24Channel)
-        put("recommended5Ch", wifiScan.recommended5Channel)
-        putJsonArray("devices") {
-            devices.take(150).forEach { d ->
-                addJsonObject {
-                    put("ip", d.ip)
-                    put("mac", d.mac)
-                    put("name", d.displayName)
-                    put("vendor", d.vendor)
-                    put("category", d.category.name)
-                    put("online", d.isOnline)
-                    put("trusted", d.isTrusted)
-                    put("risk", d.riskLevel.name)
-                    put("openPorts", d.openPorts.joinToString(",") { "${it.port}/${it.service}" })
-                }
+        wifiScan: WifiScanSnapshot,
+        networkProfileId: String = "",
+        networkKey: String = ""
+    ): String {
+        val tiers = listOf(
+            intArrayOf(150, 30, 50, 120),
+            intArrayOf(80, 20, 30, 96),
+            intArrayOf(40, 10, 15, 64),
+            intArrayOf(15, 5, 8, 48),
+            intArrayOf(0, 0, 0, 32)
+        )
+        var serialized = ""
+        for (tier in tiers) {
+            serialized = buildTelemetryJsonWithCaps(
+                agentName = agentName,
+                siteName = siteName,
+                localNet = localNet,
+                wan = wan,
+                correlation = correlation,
+                devices = devices,
+                alerts = alerts,
+                wifiScan = wifiScan,
+                networkProfileId = networkProfileId,
+                networkKey = networkKey,
+                maxDevices = tier[0],
+                maxFindings = tier[1],
+                maxAlerts = tier[2],
+                maxTextLen = tier[3]
+            )
+            if (serialized.toByteArray(Charsets.UTF_8).size < MAX_TELEMETRY_PAYLOAD_BYTES) {
+                return serialized
             }
         }
-        putJsonArray("correlatedFindings") {
-            correlation.findings.take(30).forEach { f ->
-                addJsonObject {
-                    put("severity", f.severity.name)
-                    put("title", f.title)
-                    put("detail", f.detail)
-                }
-            }
-        }
-        putJsonArray("alerts") {
-            alerts.take(50).forEach { a ->
-                addJsonObject {
-                    put("timestampMs", a.timestampMs)
-                    put("severity", a.severity.name)
-                    put("category", a.category.name)
-                    put("title", a.title)
-                    put("detail", a.detail)
-                    put("sourceIp", a.sourceIp)
-                }
-            }
-        }
-    }.toString()
+        return serialized
+    }
 
     fun parsePolicyRules(jsonBody: String): List<AiSuggestedRule> {
         val root = Json.parseToJsonElement(jsonBody).jsonObject
@@ -209,7 +282,34 @@ object VpsSyncClient {
         return out
     }
 
-    private fun executeRequest(
+    private suspend fun executeRequestWithRetry(
+        urlStr: String,
+        method: String,
+        token: String,
+        body: String?
+    ): Pair<Int, String> {
+        var lastError: IOException? = null
+        var lastResult: Pair<Int, String>? = null
+        for (attempt in 0..MAX_RETRIES) {
+            try {
+                val res = executeRequestOnce(urlStr, method, token, body)
+                lastResult = res
+                if (res.first !in 500..599 || attempt == MAX_RETRIES) {
+                    return res
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt == MAX_RETRIES) throw e
+            }
+            delay(BASE_BACKOFF_MS shl attempt)
+        }
+        lastResult?.let { return it }
+        throw lastError ?: IOException("VPS request failed after retries")
+    }
+
+    private fun executeRequestOnce(
         urlStr: String,
         method: String,
         token: String,
@@ -221,7 +321,7 @@ object VpsSyncClient {
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "NetSentinelOS/1.2")
+            setRequestProperty("User-Agent", "NetSentinelOS/$CLIENT_VERSION")
             if (token.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer ${token.trim()}")
             }

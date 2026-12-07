@@ -1,5 +1,7 @@
 package com.lanwan.sentinel.engine.mgmt
 
+import com.lanwan.sentinel.engine.dpi.PacketCodec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
@@ -29,16 +31,33 @@ object WakeOnLanSender {
         return packet
     }
 
+    internal fun validateTargetAddressAndPort(broadcastIp: String, port: Int): ByteArray {
+        require(port in 1..65535) { "Cổng Wake-on-LAN phải trong 1..65535 (nhận: $port)" }
+        val cleanIp = broadcastIp.trim()
+        val ipBytes = PacketCodec.parseIpv4Bytes(cleanIp)
+            ?: throw IllegalArgumentException("Địa chỉ IP broadcast Wake-on-LAN không hợp lệ: $broadcastIp")
+        val isGlobalBroadcast = cleanIp == "255.255.255.255"
+        require(isGlobalBroadcast || PacketCodec.isLanNonLoopbackIp(cleanIp)) {
+            "Chỉ cho phép gửi Wake-on-LAN tới broadcast 255.255.255.255 hoặc địa chỉ LAN RFC1918/RFC3927 (từ chối: $cleanIp)"
+        }
+        return ipBytes
+    }
+
     suspend fun send(mac: String, broadcastIp: String = "255.255.255.255", port: Int = 9): Result<String> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val payload = buildMagicPacket(mac)
+                val ipBytes = validateTargetAddressAndPort(broadcastIp, port)
                 DatagramSocket().use { sock ->
                     sock.broadcast = true
-                    val addr = InetAddress.getByName(broadcastIp)
+                    val addr = InetAddress.getByAddress(ipBytes)
                     sock.send(DatagramPacket(payload, payload.size, addr, port))
                 }
-                "Đã gửi gói Wake-on-LAN (102B) tới $mac qua $broadcastIp:$port"
+                Result.success("Đã gửi gói Wake-on-LAN (102B) tới $mac qua ${broadcastIp.trim()}:$port")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
             }
         }
 }

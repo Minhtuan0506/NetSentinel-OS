@@ -1,10 +1,11 @@
 package com.lanwan.sentinel.engine.mgmt
 
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.OnvifProbeResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -23,21 +24,43 @@ import java.util.TimeZone
  */
 object OnvifCameraClient {
 
+    private const val MAX_SOAP_BYTES = 64 * 1024
+    private const val MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
+    private const val MAX_RTSP_HEADER_BYTES = 4096
+    private val RTSP_STATUS_REGEX = Regex("""^RTSP/\d\.\d\s+(\d{3})\b""")
+
     suspend fun probeCamera(
         ip: String,
         port: Int = 80,
         username: String = "admin",
-        password: String = ""
+        password: String = "",
+        allowCleartextBasicFallback: Boolean = false
     ): OnvifProbeResult = withContext(Dispatchers.IO) {
+        val cleanIp = ip.trim()
+        if (PacketCodec.parseIpv4Bytes(cleanIp) == null) {
+            return@withContext OnvifProbeResult(
+                ip = ip,
+                port = port,
+                error = "Địa chỉ IPv4 Camera/ONVIF không hợp lệ: $ip"
+            )
+        }
+        if (port !in 1..65535) {
+            return@withContext OnvifProbeResult(
+                ip = cleanIp,
+                port = port,
+                error = "Cổng ONVIF không hợp lệ (cần 1..65535): $port"
+            )
+        }
+
         val findings = mutableListOf<String>()
-        val xAddr = "http://$ip:$port/onvif/device_service"
+        val xAddr = "http://$cleanIp:$port/onvif/device_service"
         var manufacturer = ""
         var model = ""
         var firmware = ""
         var serial = ""
         var errMsg: String? = null
 
-        // 1. ONVIF SOAP GetDeviceInformation
+        // 1. ONVIF SOAP GetDeviceInformation (WS-Security SHA-1 PasswordDigest)
         try {
             val soap = buildGetDeviceInformationSoap(username, password)
             val conn = (URL(xAddr).openConnection() as HttpURLConnection).apply {
@@ -55,7 +78,7 @@ object OnvifCameraClient {
                 val b = runCatching {
                     val stream = if (c in 200..299) conn.inputStream else conn.errorStream
                     stream?.use { inp ->
-                        val baos = java.io.ByteArrayOutputStream()
+                        val baos = ByteArrayOutputStream()
                         val buf = ByteArray(4096)
                         var total = 0
                         while (true) {
@@ -90,20 +113,22 @@ object OnvifCameraClient {
             } else {
                 errMsg = "ONVIF endpoint HTTP $code"
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             errMsg = "Không phản hồi ONVIF tại $xAddr (${e.message})"
         }
 
         // 2. RTSP Port 554 Security & Stream Probe (try all 4 common vendor paths)
         val rtspCandidates = listOf(
-            "rtsp://$ip:554/Streaming/Channels/101", // Hikvision
-            "rtsp://$ip:554/cam/realmonitor?channel=1&subtype=0", // Dahua
-            "rtsp://$ip:554/stream1",
-            "rtsp://$ip:554/h264/ch1/main/av_stream"
+            "rtsp://$cleanIp:554/Streaming/Channels/101", // Hikvision
+            "rtsp://$cleanIp:554/cam/realmonitor?channel=1&subtype=0", // Dahua
+            "rtsp://$cleanIp:554/stream1",
+            "rtsp://$cleanIp:554/h264/ch1/main/av_stream"
         )
         var rtspStatus = "Không mở RTSP trên cổng 554"
         for (candidate in rtspCandidates) {
-            val res = probeRtspStream(ip, 554, candidate, findings)
+            val res = probeRtspStream(cleanIp, 554, candidate, findings)
             if (res.startsWith("Không mở RTSP")) {
                 rtspStatus = res
                 break
@@ -114,11 +139,11 @@ object OnvifCameraClient {
             }
         }
 
-        // 3. Try HTTP Snapshot grab (if credentials or open snapshot)
-        val snapshot = tryFetchSnapshot(ip, port, username, password, findings)
+        // 3. Try HTTP Snapshot grab (unauthenticated by default; cleartext HTTP Basic requires explicit opt-in)
+        val snapshot = tryFetchSnapshot(cleanIp, port, username, password, allowCleartextBasicFallback, findings)
 
         OnvifProbeResult(
-            ip = ip,
+            ip = cleanIp,
             port = port,
             manufacturer = manufacturer,
             model = model,
@@ -133,6 +158,33 @@ object OnvifCameraClient {
         )
     }
 
+    internal fun parseRtspStatusLine(rawHeader: String): Pair<Int?, String> {
+        val statusLine = rawHeader
+            .lineSequence()
+            .firstOrNull { it.isNotBlank() }
+            ?.trim()
+            .orEmpty()
+        val code = RTSP_STATUS_REGEX.find(statusLine)?.groupValues?.get(1)?.toIntOrNull()
+        return code to statusLine
+    }
+
+    private fun readBoundedRtspHeaders(input: java.io.InputStream): String {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(512)
+        var total = 0
+        while (total < MAX_RTSP_HEADER_BYTES) {
+            val r = input.read(buf, 0, minOf(buf.size, MAX_RTSP_HEADER_BYTES - total))
+            if (r <= 0) break
+            baos.write(buf, 0, r)
+            total += r
+            val textSoFar = baos.toString("ISO-8859-1")
+            if (textSoFar.contains("\r\n\r\n") || textSoFar.contains("\n\n")) {
+                break
+            }
+        }
+        return baos.toString("ISO-8859-1")
+    }
+
     private fun probeRtspStream(ip: String, port: Int, url: String, findings: MutableList<String>): String {
         return try {
             Socket().use { sock ->
@@ -141,21 +193,23 @@ object OnvifCameraClient {
                 val req = "DESCRIBE $url RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n\r\n"
                 sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                 sock.getOutputStream().flush()
-                val br = BufferedReader(InputStreamReader(sock.getInputStream()))
-                val statusLine = br.readLine().orEmpty()
+                val rawHeader = readBoundedRtspHeaders(sock.getInputStream())
+                val (statusCode, statusLine) = parseRtspStatusLine(rawHeader)
                 when {
-                    statusLine.contains("200") -> {
+                    statusCode == 200 -> {
                         findings += "NGUY HIỂM: Luồng RTSP $url mở KHÔNG CẦN MẬT KHẨU (200 OK)!"
                         "MỞ KHÔNG XÁC THỰC: $statusLine"
                     }
-                    statusLine.contains("401") -> {
+                    statusCode == 401 -> {
                         findings += "RTSP bật xác thực (401 Unauthorized - Đạt chuẩn)"
                         "Đã bật xác thực: $statusLine"
                     }
-                    statusLine.isNotBlank() -> statusLine
-                    else -> "Cổng RTSP 554 mở (không có dòng trạng thái)"
+                    statusLine.isNotBlank() -> statusLine.take(180)
+                    else -> "Cổng RTSP $port mở (không có dòng trạng thái)"
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             "Không mở RTSP trên cổng $port"
         }
@@ -166,6 +220,7 @@ object OnvifCameraClient {
         port: Int,
         user: String,
         pass: String,
+        allowCleartextBasicFallback: Boolean,
         findings: MutableList<String>
     ): ByteArray? {
         val paths = listOf(
@@ -174,7 +229,8 @@ object OnvifCameraClient {
             "/onvif-http/snapshot?Profile_1",
             "/snapshot.jpg"
         )
-        val authHeader = if (user.isNotBlank()) {
+        // Do NOT send cleartext HTTP Basic password across HTTP snapshot paths unless explicitly opted in
+        val authHeader = if (allowCleartextBasicFallback && user.isNotBlank()) {
             "Basic " + Base64.getEncoder().encodeToString("$user:$pass".toByteArray(Charsets.UTF_8))
         } else null
 
@@ -188,7 +244,7 @@ object OnvifCameraClient {
                     if (authHeader != null) setRequestProperty("Authorization", authHeader)
                 }
                 if (conn.responseCode == 200 && (conn.contentType?.contains("image") == true)) {
-                    val baos = java.io.ByteArrayOutputStream()
+                    val baos = ByteArrayOutputStream()
                     conn.inputStream.use { inp ->
                         val buf = ByteArray(8192)
                         var total = 0
@@ -202,12 +258,14 @@ object OnvifCameraClient {
                     }
                     val bytes = baos.toByteArray()
                     if (bytes.size > 1000) {
-                        if (pass.isBlank()) {
+                        if (authHeader == null || pass.isBlank()) {
                             findings += "NGUY HIỂM: Lấy được ảnh Snapshot tại $p không cần mật khẩu!"
                         }
                         return bytes
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
             } finally {
                 conn?.disconnect()
@@ -216,15 +274,19 @@ object OnvifCameraClient {
         return null
     }
 
-    private const val MAX_SOAP_BYTES = 64 * 1024
-    private const val MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
-
     private fun escapeXml(raw: String): String = raw
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("\"", "&quot;")
         .replace("'", "&apos;")
+
+    private fun unescapeXml(raw: String): String = raw
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 
     fun buildGetDeviceInformationSoap(username: String, password: String): String {
         val header = if (username.isNotBlank()) {
@@ -274,7 +336,12 @@ object OnvifCameraClient {
     }
 
     fun extractXmlTag(xml: String, tagName: String): String {
-        val m = Regex("<[^>]*$tagName[^>]*>([^<]*)</[^>]*$tagName>", RegexOption.IGNORE_CASE).find(xml)
-        return m?.groupValues?.get(1)?.trim().orEmpty()
+        val escaped = Regex.escape(tagName)
+        val regex = Regex(
+            """<(?:[A-Za-z_][\w.-]*:)?$escaped(?:\s[^>]*)?>([^<]*)</(?:[A-Za-z_][\w.-]*:)?$escaped\s*>""",
+            RegexOption.IGNORE_CASE
+        )
+        val m = regex.find(xml) ?: return ""
+        return unescapeXml(m.groupValues[1].trim())
     }
 }

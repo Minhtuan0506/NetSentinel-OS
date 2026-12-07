@@ -5,32 +5,141 @@ import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.AiAppCommandTarget
 import com.lanwan.sentinel.model.DhcpLeaseEntry
 import com.lanwan.sentinel.model.MikroTikRestSnapshot
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.*
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
+ * Shared LAN TLS self-signed + TOFU leaf-certificate SHA-256 pinning helper
+ * used by MikroTikRestClient, MikroTikApiClient, and EnterpriseConnectors.
+ */
+object LanTlsPinning {
+
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+    private val observedCertSha256 = ConcurrentHashMap<String, String>()
+
+    fun normalizeSha256(raw: String): String =
+        raw.trim().lowercase().replace(":", "").replace(" ", "")
+
+    fun lastObservedCertSha256(host: String): String? =
+        observedCertSha256[host.trim().trim('[', ']').lowercase()]
+
+    fun clearObservedPins() {
+        observedCertSha256.clear()
+    }
+
+    fun computeLeafSha256(cert: X509Certificate): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(cert.encoded)
+            .joinToString("") { "%02x".format(it) }
+
+    fun createSslContextIfNeeded(
+        host: String,
+        allowSelfSignedLan: Boolean,
+        pinnedCertSha256: String = ""
+    ): Pair<SSLContext, Boolean>? {
+        val cleanHost = host.trim().trim('[', ']').lowercase()
+        val cleanPin = normalizeSha256(pinnedCertSha256)
+        if (cleanPin.isNotEmpty() && !SHA256_HEX_REGEX.matches(cleanPin)) {
+            throw SSLPeerUnverifiedException("Mã pin SHA-256 chứng chỉ TLS không hợp lệ (cần đúng 64 ký tự hex)")
+        }
+
+        val isSelfSignedLanAllowed = allowSelfSignedLan && PacketCodec.isPrivateOrLanIp(cleanHost)
+        if (isSelfSignedLanAllowed) {
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    if (chain.isEmpty()) {
+                        throw CertificateException("Máy chủ LAN không cung cấp chứng chỉ TLS")
+                    }
+                    val actualSha = computeLeafSha256(chain[0])
+                    observedCertSha256[cleanHost] = actualSha
+                    if (cleanPin.isNotEmpty() &&
+                        !MessageDigest.isEqual(
+                            actualSha.toByteArray(Charsets.US_ASCII),
+                            cleanPin.toByteArray(Charsets.US_ASCII)
+                        )
+                    ) {
+                        throw CertificateException(
+                            "CẢNH BÁO MITM TLS: Chứng chỉ của $cleanHost không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
+                        )
+                    }
+                }
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val ctx = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf<TrustManager>(tm), SecureRandom())
+            }
+            return ctx to true
+        }
+
+        if (cleanPin.isNotEmpty()) {
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(null as KeyStore?)
+            }
+            val defaultTm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                ?: throw IllegalStateException("Không tìm thấy X509TrustManager mặc định của hệ thống")
+            val wrapped = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) =
+                    defaultTm.checkClientTrusted(chain, authType)
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    defaultTm.checkServerTrusted(chain, authType)
+                    if (chain.isEmpty()) throw CertificateException("Chuỗi chứng chỉ TLS rỗng")
+                    val actualSha = computeLeafSha256(chain[0])
+                    observedCertSha256[cleanHost] = actualSha
+                    if (!MessageDigest.isEqual(
+                            actualSha.toByteArray(Charsets.US_ASCII),
+                            cleanPin.toByteArray(Charsets.US_ASCII)
+                        )
+                    ) {
+                        throw CertificateException(
+                            "CẢNH BÁO MITM TLS: Chứng chỉ của $cleanHost không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
+                        )
+                    }
+                }
+                override fun getAcceptedIssuers(): Array<X509Certificate> = defaultTm.acceptedIssuers
+            }
+            val ctx = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf<TrustManager>(wrapped), SecureRandom())
+            }
+            return ctx to false
+        }
+
+        return null
+    }
+}
+
+/**
  * RouterOS v7+ HTTPS REST API Client (/rest/...).
- * Supports both full telemetry audit AND human-in-the-loop safe configuration actions
- * (IP address-list blocking, disabling cleartext services, DNS hardening, firewall filter rules).
+ * Pure-Kotlin JSON serialization (works cleanly on Android & JVM tests).
  *
  * Security hardening:
  * - Strict HTTPS-only URL validation (no userinfo/query/fragment)
  * - Disables HTTP redirects to prevent Basic Auth credential leakage
+ * - Optional TOFU leaf certificate SHA-256 pinning for LAN self-signed endpoints
  * - Strict timeouts & 128 KB response cap
- * - Hard-blocks destructive endpoints (/system/reset-configuration, /system/reboot, /system/shutdown, /user)
+ * - Hard-blocks destructive endpoints (/system/reset-configuration, /system/reboot, /system/shutdown, /user, /file)
+ *   and excludes Wi-Fi security profiles from general REST writes
+ * - Preserves CancellationException across all suspend paths
  */
 object MikroTikRestClient {
 
@@ -47,12 +156,24 @@ object MikroTikRestClient {
     )
 
     private val SAFE_REST_PATH_REGEX = Regex("^/rest/[a-zA-Z0-9/_.*-]+$")
+    private val WIFI_FORBIDDEN_IFACE_NAMES = setOf("security", "security-profiles")
+
+    fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
+
+    private inline fun <T> runCatchingNonCancel(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
 
     suspend fun fetchRouterSnapshot(
         baseUrl: String,
         username: String,
         password: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): MikroTikRestSnapshot = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) {
@@ -62,41 +183,45 @@ object MikroTikRestClient {
         val authHeader = buildBasicAuth(username, password)
 
         try {
-            val identityJson = runCatching { requestJson("GET", "$cleanBase/rest/system/identity", authHeader, null, allowSelfSignedLan) }.getOrNull()
-            val resourceJson = requestJson("GET", "$cleanBase/rest/system/resource", authHeader, null, allowSelfSignedLan)
-            val ifacesJson = runCatching { requestJson("GET", "$cleanBase/rest/interface", authHeader, null, allowSelfSignedLan) }.getOrNull()
-            val leasesJson = runCatching { requestJson("GET", "$cleanBase/rest/ip/dhcp-server/lease", authHeader, null, allowSelfSignedLan) }.getOrNull()
-            val wifiJson = runCatching { requestJson("GET", "$cleanBase/rest/interface/wifi/registration-table", authHeader, null, allowSelfSignedLan) }
-                .recoverCatching { requestJson("GET", "$cleanBase/rest/interface/wireless/registration-table", authHeader, null, allowSelfSignedLan) }
-                .getOrNull()
-            val ipServicesJson = runCatching { requestJson("GET", "$cleanBase/rest/ip/service", authHeader, null, allowSelfSignedLan) }.getOrNull()
-            val fwFilterJson = runCatching { requestJson("GET", "$cleanBase/rest/ip/firewall/filter", authHeader, null, allowSelfSignedLan) }.getOrNull()
-            val logsJson = runCatching { requestJson("GET", "$cleanBase/rest/log", authHeader, null, allowSelfSignedLan) }.getOrNull()
+            val identityJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/system/identity", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
+            val resourceJson = requestJson("GET", "$cleanBase/rest/system/resource", authHeader, null, allowSelfSignedLan, pinnedCertSha256)
+            val ifacesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
+            val leasesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/dhcp-server/lease", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
+            val wifiJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface/wifi/registration-table", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }
+                .fold(
+                    onSuccess = { it },
+                    onFailure = {
+                        runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface/wireless/registration-table", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
+                    }
+                )
+            val ipServicesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/service", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
+            val fwFilterJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/firewall/filter", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
+            val logsJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/log", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
 
             val idObj = identityJson?.let { parseFirstObject(it) }
             val resObj = parseFirstObject(resourceJson)
-            val ifaceArr = ifacesJson?.let { JSONArray(it) } ?: JSONArray()
-            val leaseArr = leasesJson?.let { JSONArray(it) } ?: JSONArray()
-            val wifiArr = wifiJson?.let { JSONArray(it) } ?: JSONArray()
-            val svcArr = ipServicesJson?.let { JSONArray(it) } ?: JSONArray()
-            val fwArr = fwFilterJson?.let { JSONArray(it) } ?: JSONArray()
-            val logArr = logsJson?.let { JSONArray(it) } ?: JSONArray()
+            val ifaceArr = ifacesJson?.let { parseJsonArray(it) } ?: JsonArray(emptyList())
+            val leaseArr = leasesJson?.let { parseJsonArray(it) } ?: JsonArray(emptyList())
+            val wifiArr = wifiJson?.let { parseJsonArray(it) } ?: JsonArray(emptyList())
+            val svcArr = ipServicesJson?.let { parseJsonArray(it) } ?: JsonArray(emptyList())
+            val fwArr = fwFilterJson?.let { parseJsonArray(it) } ?: JsonArray(emptyList())
+            val logArr = logsJson?.let { parseJsonArray(it) } ?: JsonArray(emptyList())
 
             val ifacesList = mutableListOf<String>()
-            for (i in 0 until minOf(ifaceArr.length(), 25)) {
-                val o = ifaceArr.optJSONObject(i) ?: continue
-                val running = if (o.optString("running") == "true") "UP" else "DOWN"
-                ifacesList += "[$running] ${o.optString("name")} (${o.optString("type")}) RX:${o.optString("rx-byte", "0")} TX:${o.optString("tx-byte", "0")}"
+            for (i in 0 until minOf(ifaceArr.size, 25)) {
+                val o = ifaceArr[i] as? JsonObject ?: continue
+                val running = if (o.optStr("running") == "true") "UP" else "DOWN"
+                ifacesList += "[$running] ${o.optStr("name")} (${o.optStr("type")}) RX:${o.optStr("rx-byte", "0")} TX:${o.optStr("tx-byte", "0")}"
             }
 
             val leaseList = mutableListOf<String>()
             val leaseEntries = mutableListOf<DhcpLeaseEntry>()
-            for (i in 0 until minOf(leaseArr.length(), 100)) {
-                val o = leaseArr.optJSONObject(i) ?: continue
-                val addr = o.optString("address")
-                val mac = o.optString("mac-address")
-                val host = o.optString("host-name", "")
-                val st = o.optString("status")
+            for (i in 0 until minOf(leaseArr.size, 100)) {
+                val o = leaseArr[i] as? JsonObject ?: continue
+                val addr = o.optStr("address")
+                val mac = o.optStr("mac-address")
+                val host = o.optStr("host-name")
+                val st = o.optStr("status")
                 if (addr.isNotBlank()) {
                     leaseEntries += DhcpLeaseEntry(addr, mac, host, st)
                 }
@@ -106,20 +231,21 @@ object MikroTikRestClient {
             }
 
             val wifiList = mutableListOf<String>()
-            for (i in 0 until minOf(wifiArr.length(), 30)) {
-                val o = wifiArr.optJSONObject(i) ?: continue
-                wifiList += "${o.optString("mac-address")} @ ${o.optString("interface")} signal=${o.optString("signal", o.optString("signal-strength"))}dBm"
+            for (i in 0 until minOf(wifiArr.size, 30)) {
+                val o = wifiArr[i] as? JsonObject ?: continue
+                val sig = o.optStr("signal").ifBlank { o.optStr("signal-strength") }
+                wifiList += "${o.optStr("mac-address")} @ ${o.optStr("interface")} signal=${sig}dBm"
             }
 
             val servicesList = mutableListOf<String>()
             val insecureEnabled = mutableListOf<String>()
             val riskyNames = setOf("telnet", "ftp", "www", "api")
-            for (i in 0 until minOf(svcArr.length(), 20)) {
-                val o = svcArr.optJSONObject(i) ?: continue
-                val name = o.optString("name")
-                val port = o.optString("port")
-                val disabled = o.optString("disabled") == "true"
-                val addrLimit = o.optString("address", "").ifBlank { "ANY" }
+            for (i in 0 until minOf(svcArr.size, 20)) {
+                val o = svcArr[i] as? JsonObject ?: continue
+                val name = o.optStr("name")
+                val port = o.optStr("port")
+                val disabled = o.optStr("disabled") == "true"
+                val addrLimit = o.optStr("address").ifBlank { "ANY" }
                 servicesList += "$name:$port (${if (disabled) "DISABLED" else "ENABLED"}, allow=$addrLimit)"
                 if (!disabled && name.lowercase() in riskyNames) {
                     insecureEnabled += "$name:$port"
@@ -127,32 +253,34 @@ object MikroTikRestClient {
             }
 
             val logsList = mutableListOf<String>()
-            val startLog = (logArr.length() - 30).coerceAtLeast(0)
-            for (i in logArr.length() - 1 downTo startLog) {
-                val o = logArr.optJSONObject(i) ?: continue
-                logsList += "[${o.optString("time")}] (${o.optString("topics")}) ${o.optString("message")}"
+            val startLog = (logArr.size - 30).coerceAtLeast(0)
+            for (i in logArr.size - 1 downTo startLog) {
+                val o = logArr[i] as? JsonObject ?: continue
+                logsList += "[${o.optStr("time")}] (${o.optStr("topics")}) ${o.optStr("message")}"
             }
 
             MikroTikRestSnapshot(
                 url = cleanBase,
-                identity = idObj?.optString("name").orEmpty(),
-                version = resObj.optString("version"),
-                boardName = resObj.optString("board-name"),
-                uptime = resObj.optString("uptime"),
-                cpuLoad = resObj.optString("cpu-load", "0"),
-                freeMemory = resObj.optString("free-memory", "0"),
-                totalMemory = resObj.optString("total-memory", "0"),
-                interfacesCount = ifaceArr.length(),
+                identity = idObj?.optStr("name").orEmpty(),
+                version = resObj.optStr("version"),
+                boardName = resObj.optStr("board-name"),
+                uptime = resObj.optStr("uptime"),
+                cpuLoad = resObj.optStr("cpu-load", "0"),
+                freeMemory = resObj.optStr("free-memory", "0"),
+                totalMemory = resObj.optStr("total-memory", "0"),
+                interfacesCount = ifaceArr.size,
                 interfacesSummary = ifacesList,
-                dhcpLeasesCount = leaseArr.length(),
+                dhcpLeasesCount = leaseArr.size,
                 dhcpLeasesSummary = leaseList,
                 dhcpLeaseEntries = leaseEntries,
                 wifiClientsSummary = wifiList,
                 ipServicesSummary = servicesList,
                 enabledInsecureServices = insecureEnabled,
-                firewallFilterCount = fwArr.length(),
+                firewallFilterCount = fwArr.size,
                 recentLogs = logsList
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             MikroTikRestSnapshot(url = cleanBase, error = e.message ?: "Lỗi kết nối MikroTik REST HTTPS")
         }
@@ -165,14 +293,15 @@ object MikroTikRestClient {
         targetIp: String,
         listName: String = "NetSentinel_Block",
         comment: String = "AI-SOC Blocked",
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("list", listName)
             put("address", targetIp.trim())
             put("comment", comment)
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/address-list", body, allowSelfSignedLan)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/address-list", body, allowSelfSignedLan, pinnedCertSha256)
             .map { "Đã chặn $targetIp trong address-list '$listName' qua RouterOS REST HTTPS" }
     }
 
@@ -181,7 +310,8 @@ object MikroTikRestClient {
         username: String,
         password: String,
         serviceName: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
@@ -191,29 +321,32 @@ object MikroTikRestClient {
         if (cleanSvc !in setOf("telnet", "ftp", "www", "api", "winbox", "ssh", "www-ssl", "api-ssl")) {
             return@withContext Result.failure(IllegalArgumentException("Tên dịch vụ RouterOS không hợp lệ: $serviceName"))
         }
-        runCatching {
-            val svcJson = requestJson("GET", "$cleanBase/rest/ip/service", auth, null, allowSelfSignedLan)
-            val arr = JSONArray(svcJson)
+        runCatchingNonCancel {
+            val svcJson = requestJson("GET", "$cleanBase/rest/ip/service", auth, null, allowSelfSignedLan, pinnedCertSha256)
+            val arr = parseJsonArray(svcJson)
             var foundId: String? = null
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                if (o.optString("name").equals(cleanSvc, ignoreCase = true)) {
-                    foundId = o.optString(".id")
+            for (el in arr) {
+                val o = el as? JsonObject ?: continue
+                if (o.optStr("name").equals(cleanSvc, ignoreCase = true)) {
+                    foundId = o.optStr(".id")
                     break
                 }
             }
             val targetId = foundId?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Không tìm thấy dịch vụ '$cleanSvc' trên RouterOS")
-            val setBody = JSONObject().apply {
+            val setBody = buildJsonObject {
                 put(".id", targetId)
                 put("disabled", "true")
             }.toString()
-            runCatching {
-                requestJson("POST", "$cleanBase/rest/ip/service/set", auth, setBody, allowSelfSignedLan)
-            }.recoverCatching {
-                val patchBody = JSONObject().apply { put("disabled", "true") }.toString()
-                requestJson("PATCH", "$cleanBase/rest/ip/service/$targetId", auth, patchBody, allowSelfSignedLan)
-            }.getOrThrow()
+            runCatchingNonCancel {
+                requestJson("POST", "$cleanBase/rest/ip/service/set", auth, setBody, allowSelfSignedLan, pinnedCertSha256)
+            }.fold(
+                onSuccess = { it },
+                onFailure = {
+                    val patchBody = buildJsonObject { put("disabled", "true") }.toString()
+                    requestJson("PATCH", "$cleanBase/rest/ip/service/$targetId", auth, patchBody, allowSelfSignedLan, pinnedCertSha256)
+                }
+            )
             "Đã tắt dịch vụ '$cleanSvc' (.id=$targetId) thành công trên MikroTik REST!"
         }
     }
@@ -222,16 +355,17 @@ object MikroTikRestClient {
         baseUrl: String,
         username: String,
         password: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
         val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
         val auth = buildBasicAuth(username, password)
-        runCatching {
-            val dnsJson = requestJson("GET", "$cleanBase/rest/ip/dns", auth, null, allowSelfSignedLan)
+        runCatchingNonCancel {
+            val dnsJson = requestJson("GET", "$cleanBase/rest/ip/dns", auth, null, allowSelfSignedLan, pinnedCertSha256)
             val obj = parseFirstObject(dnsJson)
-            obj.optString("servers", "").trim()
+            obj.optStr("servers").trim()
         }
     }
 
@@ -240,13 +374,18 @@ object MikroTikRestClient {
         username: String,
         password: String,
         serversCsv: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        allowRemoteRequests: Boolean? = null,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
+        // Important #4: Do NOT hardcode allow-remote-requests=yes (preserves prior setting unless explicitly provided)
+        val body = buildJsonObject {
             put("servers", serversCsv.trim())
-            put("allow-remote-requests", "yes")
+            if (allowRemoteRequests != null) {
+                put("allow-remote-requests", if (allowRemoteRequests) "yes" else "no")
+            }
         }.toString()
-        executeRestWrite(baseUrl, username, password, "POST", "/rest/ip/dns/set", body, allowSelfSignedLan)
+        executeRestWrite(baseUrl, username, password, "POST", "/rest/ip/dns/set", body, allowSelfSignedLan, pinnedCertSha256)
             .map { "Đã cập nhật DNS an toàn ($serversCsv) trên MikroTik REST!" }
     }
 
@@ -258,18 +397,19 @@ object MikroTikRestClient {
         protocol: String,
         dstPort: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeChain = chain.lowercase().takeIf { it in setOf("input", "forward", "output") } ?: "input"
         val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("chain", safeChain)
             put("protocol", safeProto)
             put("dst-port", dstPort.trim())
             put("action", "drop")
             put("comment", comment.ifBlank { "NetSentinel-AI Drop $safeProto/$dstPort" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan, pinnedCertSha256)
             .map { "Đã thêm rule DROP $safeProto/$dstPort (chain=$safeChain) trên MikroTik Firewall!" }
     }
 
@@ -279,16 +419,17 @@ object MikroTikRestClient {
         password: String,
         srcAddress: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("chain", "forward")
             put("src-address", srcAddress.trim())
             put("dst-address-type", "!local")
             put("action", "drop")
             put("comment", comment.ifBlank { "NetSentinel-AI Isolate WAN $srcAddress" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan, pinnedCertSha256)
             .map { "Đã cô lập chiều ra Internet cho $srcAddress trên MikroTik (vẫn truy cập LAN bình thường)!" }
     }
 
@@ -299,15 +440,16 @@ object MikroTikRestClient {
         targetIp: String,
         maxLimit: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("name", "NetSentinel_QoS_${targetIp.replace(".", "_").replace("/", "_")}")
             put("target", targetIp.trim())
             put("max-limit", maxLimit.trim())
             put("comment", comment.ifBlank { "NetSentinel-AI QoS Limit" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/queue/simple", body, allowSelfSignedLan)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/queue/simple", body, allowSelfSignedLan, pinnedCertSha256)
             .map { "Đã giới hạn băng thông $targetIp ở mức $maxLimit trên MikroTik!" }
     }
 
@@ -320,10 +462,11 @@ object MikroTikRestClient {
         lanIp: String,
         lanPort: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("chain", "dstnat")
             put("protocol", safeProto)
             put("dst-port", wanPort.trim())
@@ -332,7 +475,7 @@ object MikroTikRestClient {
             put("to-ports", lanPort.trim())
             put("comment", comment.ifBlank { "NetSentinel-AI PortForward $safeProto/$wanPort -> $lanIp:$lanPort" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/nat", body, allowSelfSignedLan)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/nat", body, allowSelfSignedLan, pinnedCertSha256)
             .map { "Đã mở NAT Port Forward $safeProto:$wanPort -> $lanIp:$lanPort trên MikroTik!" }
     }
 
@@ -343,14 +486,15 @@ object MikroTikRestClient {
         ip: String,
         mac: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("address", ip.trim())
             put("mac-address", mac.trim().uppercase())
             put("comment", comment.ifBlank { "NetSentinel-AI Static Lease" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/dhcp-server/lease", body, allowSelfSignedLan)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/dhcp-server/lease", body, allowSelfSignedLan, pinnedCertSha256)
             .map { "Đã cố định IP $ip cho MAC $mac trên DHCP Server MikroTik!" }
     }
 
@@ -361,18 +505,46 @@ object MikroTikRestClient {
         ifaceName: String,
         ssid: String,
         channelFreq: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        val patch = JSONObject().apply {
+        val cleanIface = ifaceName.trim()
+        if (cleanIface.isEmpty() ||
+            cleanIface.contains('/') ||
+            cleanIface.contains('\\') ||
+            cleanIface.contains("..") ||
+            cleanIface.contains('%') ||
+            cleanIface.contains('?') ||
+            cleanIface.contains('#') ||
+            cleanIface.any { it.isISOControl() } ||
+            cleanIface.lowercase() in WIFI_FORBIDDEN_IFACE_NAMES
+        ) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Tên giao diện Wi-Fi không hợp lệ hoặc chứa ký tự đường dẫn bị cấm: '$ifaceName'")
+            )
+        }
+        val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
+        if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
+
+        val encodedSegment = URLEncoder.encode(cleanIface, "UTF-8").replace("+", "%20")
+        val patch = buildJsonObject {
             if (ssid.isNotBlank()) put("ssid", ssid.trim())
             if (channelFreq.isNotBlank() && !channelFreq.equals("auto", true)) put("frequency", channelFreq.trim())
         }.toString()
-        val path = "/rest/interface/wireless/${ifaceName.trim()}"
-        executeRestWrite(baseUrl, username, password, "PATCH", path, patch, allowSelfSignedLan)
-            .recoverCatching {
-                executeRestWrite(baseUrl, username, password, "PATCH", "/rest/interface/wifi/${ifaceName.trim()}", patch, allowSelfSignedLan).getOrThrow()
-            }
-            .map { "Đã cập nhật Wi-Fi '$ifaceName' (SSID=${ssid.ifBlank { "giữ nguyên" }}, kênh/tần số=${channelFreq.ifBlank { "auto" }}) trên MikroTik!" }
+
+        val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
+        val auth = buildBasicAuth(username, password)
+        runCatchingNonCancel {
+            runCatchingNonCancel {
+                requestJson("PATCH", "$cleanBase/rest/interface/wireless/$encodedSegment", auth, patch, allowSelfSignedLan, pinnedCertSha256)
+            }.fold(
+                onSuccess = { it },
+                onFailure = {
+                    requestJson("PATCH", "$cleanBase/rest/interface/wifi/$encodedSegment", auth, patch, allowSelfSignedLan, pinnedCertSha256)
+                }
+            )
+            "Đã cập nhật Wi-Fi '$cleanIface' (SSID=${ssid.ifBlank { "giữ nguyên" }}, kênh/tần số=${channelFreq.ifBlank { "auto" }}) trên MikroTik!"
+        }
     }
 
     suspend fun executeRestWrite(
@@ -382,7 +554,8 @@ object MikroTikRestClient {
         method: String,
         restPath: String,
         jsonBody: String?,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
@@ -404,8 +577,8 @@ object MikroTikRestClient {
         }
         val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
         val auth = buildBasicAuth(username, password)
-        runCatching {
-            val resp = requestJson(normMethod, "$cleanBase$cleanPath", auth, jsonBody, allowSelfSignedLan)
+        runCatchingNonCancel {
+            val resp = requestJson(normMethod, "$cleanBase$cleanPath", auth, jsonBody, allowSelfSignedLan, pinnedCertSha256)
             if (resp.isBlank()) "OK ($normMethod $cleanPath)" else resp.take(260)
         }
     }
@@ -421,7 +594,8 @@ object MikroTikRestClient {
         password: String,
         actionType: AiAppCommandTarget,
         payload: String = "",
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
@@ -429,20 +603,21 @@ object MikroTikRestClient {
         val auth = buildBasicAuth(username, password)
 
         when (actionType) {
-            AiAppCommandTarget.ROUTER_REBOOT -> runCatching {
-                requestJson("POST", "$cleanBase/rest/system/reboot", auth, "{}", allowSelfSignedLan)
+            AiAppCommandTarget.ROUTER_REBOOT -> runCatchingNonCancel {
+                requestJson("POST", "$cleanBase/rest/system/reboot", auth, "{}", allowSelfSignedLan, pinnedCertSha256)
                 "Đã gửi lệnh khởi động lại RouterOS (/rest/system/reboot) theo xác nhận của bạn."
             }
 
-            AiAppCommandTarget.ROUTER_FACTORY_RESET -> runCatching {
-                val body = JSONObject().apply {
-                    put("no-defaults", "yes")
+            AiAppCommandTarget.ROUTER_FACTORY_RESET -> runCatchingNonCancel {
+                // Important #5: Keep default factory config (no-defaults=no) so IP/DHCP/Wi-Fi are NOT bricked!
+                val body = buildJsonObject {
+                    put("no-defaults", "no")
                 }.toString()
-                requestJson("POST", "$cleanBase/rest/system/reset-configuration", auth, body, allowSelfSignedLan)
+                requestJson("POST", "$cleanBase/rest/system/reset-configuration", auth, body, allowSelfSignedLan, pinnedCertSha256)
                 "Đã gửi lệnh khôi phục cài đặt gốc RouterOS (/rest/system/reset-configuration) theo xác nhận của bạn."
             }
 
-            AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE -> runCatching {
+            AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE -> runCatchingNonCancel {
                 val hasScope = payload.contains("::")
                 val targetName = if (hasScope) payload.substringBefore("::").trim() else ""
                 val newPass = (if (hasScope) payload.substringAfter("::") else payload).trim()
@@ -454,46 +629,46 @@ object MikroTikRestClient {
                 }
 
                 // Try RouterOS v7 Wi-Fi Wave2/CAPsMAN (/rest/interface/wifi/security) first, fallback to legacy wireless security-profiles
-                val wave2Result = runCatching {
-                    val secJson = requestJson("GET", "$cleanBase/rest/interface/wifi/security", auth, null, allowSelfSignedLan)
-                    val arr = JSONArray(secJson)
+                val wave2Result = runCatchingNonCancel {
+                    val secJson = requestJson("GET", "$cleanBase/rest/interface/wifi/security", auth, null, allowSelfSignedLan, pinnedCertSha256)
+                    val arr = parseJsonArray(secJson)
                     var id: String? = null
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val nm = o.optString("name")
+                    for (el in arr) {
+                        val o = el as? JsonObject ?: continue
+                        val nm = o.optStr("name")
                         if (targetName.isNotBlank() && nm.equals(targetName, ignoreCase = true)) {
-                            id = o.optString(".id")
+                            id = o.optStr(".id")
                             break
                         }
-                        if (id == null) id = o.optString(".id")
+                        if (id == null) id = o.optStr(".id")
                     }
                     val targetId = id?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("No wifi security profile")
-                    val patch = JSONObject().apply { put("passphrase", newPass) }.toString()
-                    requestJson("PATCH", "$cleanBase/rest/interface/wifi/security/$targetId", auth, patch, allowSelfSignedLan)
+                    val patch = buildJsonObject { put("passphrase", newPass) }.toString()
+                    requestJson("PATCH", "$cleanBase/rest/interface/wifi/security/$targetId", auth, patch, allowSelfSignedLan, pinnedCertSha256)
                     "Đã đổi mật khẩu Wi-Fi (Wave2 security .id=$targetId) thành công trên MikroTik REST!"
                 }
                 wave2Result.getOrElse {
-                    val legacyJson = requestJson("GET", "$cleanBase/rest/interface/wireless/security-profiles", auth, null, allowSelfSignedLan)
-                    val arr = JSONArray(legacyJson)
+                    val legacyJson = requestJson("GET", "$cleanBase/rest/interface/wireless/security-profiles", auth, null, allowSelfSignedLan, pinnedCertSha256)
+                    val arr = parseJsonArray(legacyJson)
                     var id: String? = null
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val nm = o.optString("name")
+                    for (el in arr) {
+                        val o = el as? JsonObject ?: continue
+                        val nm = o.optStr("name")
                         if ((targetName.isNotBlank() && nm.equals(targetName, ignoreCase = true)) ||
                             (targetName.isBlank() && nm.equals("default", ignoreCase = true))
                         ) {
-                            id = o.optString(".id")
+                            id = o.optStr(".id")
                             break
                         }
-                        if (id == null) id = o.optString(".id")
+                        if (id == null) id = o.optStr(".id")
                     }
                     val targetId = id?.takeIf { it.isNotBlank() }
                         ?: throw IllegalStateException("Không tìm thấy security-profile Wi-Fi trên RouterOS")
-                    val patch = JSONObject().apply {
+                    val patch = buildJsonObject {
                         put("wpa2-pre-shared-key", newPass)
                         put("wpa-pre-shared-key", newPass)
                     }.toString()
-                    requestJson("PATCH", "$cleanBase/rest/interface/wireless/security-profiles/$targetId", auth, patch, allowSelfSignedLan)
+                    requestJson("PATCH", "$cleanBase/rest/interface/wireless/security-profiles/$targetId", auth, patch, allowSelfSignedLan, pinnedCertSha256)
                     "Đã đổi mật khẩu Wi-Fi (security-profile .id=$targetId) thành công trên MikroTik REST!"
                 }
             }
@@ -512,31 +687,31 @@ object MikroTikRestClient {
         urlStr: String,
         authHeader: String,
         jsonBody: String?,
-        allowSelfSignedLan: Boolean
+        allowSelfSignedLan: Boolean,
+        pinnedCertSha256: String = ""
     ): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        val parsedUrl = URL(urlStr)
+        val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
             requestMethod = method
             instanceFollowRedirects = false
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
             setRequestProperty("Authorization", authHeader)
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "NetSentinelOS/2.6")
+            setRequestProperty("User-Agent", "NetSentinelOS/2.6.1")
             if (jsonBody != null && method in setOf("POST", "PUT", "PATCH")) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
         }
-        val parsedUrl = URL(urlStr)
-        if (conn is HttpsURLConnection && allowSelfSignedLan && PacketCodec.isPrivateOrLanIp(parsedUrl.host)) {
-            val tm = arrayOf<TrustManager>(object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            })
-            val ctx = SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
-            conn.sslSocketFactory = ctx.socketFactory
-            conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+        if (conn is HttpsURLConnection) {
+            val sslInfo = LanTlsPinning.createSslContextIfNeeded(parsedUrl.host, allowSelfSignedLan, pinnedCertSha256)
+            if (sslInfo != null) {
+                conn.sslSocketFactory = sslInfo.first.socketFactory
+                if (sslInfo.second) {
+                    conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+                }
+            }
         }
         try {
             if (jsonBody != null && method in setOf("POST", "PUT", "PATCH")) {
@@ -568,12 +743,26 @@ object MikroTikRestClient {
         }
     }
 
-    private fun parseFirstObject(raw: String): JSONObject {
+    private fun parseFirstObject(raw: String): JsonObject {
         val t = raw.trim()
-        return if (t.startsWith("[")) {
-            JSONArray(t).optJSONObject(0) ?: JSONObject()
-        } else {
-            JSONObject(t)
+        if (t.isEmpty()) return JsonObject(emptyMap())
+        return when (val el = Json.parseToJsonElement(t)) {
+            is JsonArray -> (el.firstOrNull() as? JsonObject) ?: JsonObject(emptyMap())
+            is JsonObject -> el
+            else -> JsonObject(emptyMap())
         }
     }
+
+    private fun parseJsonArray(raw: String): JsonArray {
+        val t = raw.trim()
+        if (t.isEmpty()) return JsonArray(emptyList())
+        return when (val el = Json.parseToJsonElement(t)) {
+            is JsonArray -> el
+            is JsonObject -> JsonArray(listOf(el))
+            else -> JsonArray(emptyList())
+        }
+    }
+
+    private fun JsonObject.optStr(key: String, default: String = ""): String =
+        (this[key] as? JsonPrimitive)?.contentOrNull ?: default
 }

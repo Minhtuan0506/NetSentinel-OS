@@ -1,12 +1,15 @@
 package com.lanwan.sentinel.engine.mgmt
 
 import com.lanwan.sentinel.model.SnmpVarBind
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.math.BigInteger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -20,6 +23,8 @@ object SnmpClient {
     const val PDU_GET_REQUEST = 0xA0
     const val PDU_GET_NEXT_REQUEST = 0xA1
     const val PDU_GET_RESPONSE = 0xA2
+
+    private const val MAX_VLQ_BYTES = 9
 
     enum class MibPreset(val labelVi: String, val rootOid: String) {
         SYSTEM("Hệ thống (sysDescr/Uptime/Name)", "1.3.6.1.2.1.1"),
@@ -39,6 +44,19 @@ object SnmpClient {
         "1.3.6.1.2.1.2.1.0" to "ifNumber"
     )
 
+    fun compareOid(a: String, b: String): Int {
+        val partsA = a.trim().removePrefix(".").split('.').filter { it.isNotEmpty() }
+        val partsB = b.trim().removePrefix(".").split('.').filter { it.isNotEmpty() }
+        val minLen = minOf(partsA.size, partsB.size)
+        for (i in 0 until minLen) {
+            val va = partsA[i].toBigIntegerOrNull() ?: return partsA[i].compareTo(partsB[i])
+            val vb = partsB[i].toBigIntegerOrNull() ?: return partsA[i].compareTo(partsB[i])
+            val cmp = va.compareTo(vb)
+            if (cmp != 0) return cmp
+        }
+        return partsA.size.compareTo(partsB.size)
+    }
+
     suspend fun snmpGet(
         host: String,
         port: Int = 161,
@@ -47,31 +65,43 @@ object SnmpClient {
         version2c: Boolean = true,
         timeoutMs: Int = 2500
     ): Result<List<SnmpVarBind>> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            val safeTimeoutMs = timeoutMs.coerceAtLeast(100)
             val reqId = reqIdGen.getAndIncrement()
-            val pkt = encodeSnmpPacket(version = if (version2c) 1 else 0, community = community, pduType = PDU_GET_REQUEST, requestId = reqId, oid = oid)
+            val pkt = encodeSnmpPacket(
+                version = if (version2c) 1 else 0,
+                community = community,
+                pduType = PDU_GET_REQUEST,
+                requestId = reqId,
+                oid = oid
+            )
             DatagramSocket().use { sock ->
-                sock.soTimeout = timeoutMs
                 val addr = InetAddress.getByName(host)
                 sock.send(DatagramPacket(pkt, pkt.size, addr, port))
                 val buf = ByteArray(8192)
-                val deadline = System.currentTimeMillis() + timeoutMs
-                while (true) {
-                    val remaining = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
-                    sock.soTimeout = remaining
+                val deadlineNs = System.nanoTime() + safeTimeoutMs.toLong() * 1_000_000L
+                while (System.nanoTime() < deadlineNs) {
+                    val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(1)
+                    sock.soTimeout = remainingMs
                     val dp = DatagramPacket(buf, buf.size)
                     sock.receive(dp)
-                    if (dp.address != addr) continue
-                    val decoded = decodeSnmpResponseDetailed(buf.copyOf(dp.length), expectedReqId = reqId)
-                        ?: continue
+                    if (dp.address != addr || dp.port != port) continue
+                    val decoded = decodeSnmpResponseDetailed(
+                        data = buf.copyOf(dp.length),
+                        expectedReqId = reqId,
+                        expectedCommunity = community
+                    ) ?: continue
                     if (decoded.errStatus != 0L) {
                         throw IllegalStateException("SNMP Agent trả về mã lỗi status=${decoded.errStatus}")
                     }
-                    return@runCatching decoded.varBinds
+                    return@withContext Result.success(decoded.varBinds)
                 }
+                throw SocketTimeoutException("Hết thời gian chờ phản hồi SNMP từ $host:$port")
             }
-            @Suppress("UNREACHABLE_CODE")
-            emptyList()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -84,33 +114,46 @@ object SnmpClient {
         version2c: Boolean = true,
         timeoutMs: Int = 2000
     ): Result<List<SnmpVarBind>> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
+            val safeTimeoutMs = timeoutMs.coerceAtLeast(100)
             val results = mutableListOf<SnmpVarBind>()
             val cleanRoot = rootOid.trim().removePrefix(".")
             var currentOid = cleanRoot
             val prefix = "$cleanRoot."
 
             DatagramSocket().use { sock ->
-                sock.soTimeout = timeoutMs
                 val addr = InetAddress.getByName(host)
                 val buf = ByteArray(8192)
 
                 for (step in 0 until maxEntries) {
-                    val reqId = reqIdGen.getAndIncrement()
-                    val pkt = encodeSnmpPacket(if (version2c) 1 else 0, community, PDU_GET_NEXT_REQUEST, reqId, currentOid)
-                    sock.send(DatagramPacket(pkt, pkt.size, addr, port))
                     var decoded: DecodedSnmpReply? = null
-                    val deadline = System.currentTimeMillis() + timeoutMs
-                    while (System.currentTimeMillis() < deadline) {
-                        sock.soTimeout = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1)
-                        val dp = DatagramPacket(buf, buf.size)
-                        sock.receive(dp)
-                        if (dp.address != addr) continue
-                        val d = decodeSnmpResponseDetailed(buf.copyOf(dp.length), expectedReqId = reqId)
-                        if (d != null) {
-                            decoded = d
-                            break
+                    // 1 retry per step on UDP timeout so a single dropped packet does not abort the entire walk
+                    for (attempt in 0..1) {
+                        val reqId = reqIdGen.getAndIncrement()
+                        val pkt = encodeSnmpPacket(if (version2c) 1 else 0, community, PDU_GET_NEXT_REQUEST, reqId, currentOid)
+                        sock.send(DatagramPacket(pkt, pkt.size, addr, port))
+                        val deadlineNs = System.nanoTime() + safeTimeoutMs.toLong() * 1_000_000L
+                        try {
+                            while (System.nanoTime() < deadlineNs) {
+                                val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt().coerceAtLeast(1)
+                                sock.soTimeout = remainingMs
+                                val dp = DatagramPacket(buf, buf.size)
+                                sock.receive(dp)
+                                if (dp.address != addr || dp.port != port) continue
+                                val d = decodeSnmpResponseDetailed(
+                                    data = buf.copyOf(dp.length),
+                                    expectedReqId = reqId,
+                                    expectedCommunity = community
+                                )
+                                if (d != null) {
+                                    decoded = d
+                                    break
+                                }
+                            }
+                        } catch (_: SocketTimeoutException) {
+                            // Retry once on attempt 0
                         }
+                        if (decoded != null) break
                     }
                     val reply = decoded ?: break
                     // SNMPv1 signals end-of-MIB with errStatus=2 (noSuchName) -> stop cleanly preserving collected rows
@@ -121,12 +164,16 @@ object SnmpClient {
                     val next = reply.varBinds.firstOrNull() ?: break
                     if (next.type == "EndOfMibView" || next.type == "NoSuchObject" || next.type == "NoSuchInstance") break
                     if (next.oid != cleanRoot && !next.oid.startsWith(prefix)) break
-                    if (next.oid == currentOid) break
+                    if (compareOid(next.oid, currentOid) <= 0) break
                     results += next
                     currentOid = next.oid
                 }
             }
-            results
+            Result.success(results)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -167,18 +214,27 @@ object SnmpClient {
     )
 
     fun decodeSnmpResponse(data: ByteArray): List<SnmpVarBind> =
-        decodeSnmpResponseDetailed(data, expectedReqId = null)
+        decodeSnmpResponseDetailed(data, expectedReqId = null, expectedCommunity = null)
             ?.takeIf { it.errStatus == 0L }
             ?.varBinds
             .orEmpty()
 
-    private fun decodeSnmpResponseDetailed(data: ByteArray, expectedReqId: Int?): DecodedSnmpReply? {
+    private fun decodeSnmpResponseDetailed(
+        data: ByteArray,
+        expectedReqId: Int?,
+        expectedCommunity: String?
+    ): DecodedSnmpReply? {
         val cursor = Cursor(data)
         val seq = readTlv(cursor) ?: return null
         if (seq.tag != 0x30) return null
         val msgCur = Cursor(seq.value)
         readTlv(msgCur) ?: return null // version
-        readTlv(msgCur) ?: return null // community
+        val commTlv = readTlv(msgCur) ?: return null
+        if (commTlv.tag != 0x04) return null
+        if (expectedCommunity != null) {
+            val actualComm = String(commTlv.value, Charsets.UTF_8)
+            if (actualComm != expectedCommunity) return null
+        }
         val pdu = readTlv(msgCur) ?: return null
         if (pdu.tag != PDU_GET_RESPONSE) return null
 
@@ -198,7 +254,8 @@ object SnmpClient {
             val vbCur = Cursor(vb.value)
             val oidTlv = readTlv(vbCur) ?: continue
             val valTlv = readTlv(vbCur) ?: continue
-            val oidStr = decodeOid(oidTlv.value)
+            val oidStr = runCatching { decodeOid(oidTlv.value) }.getOrNull() ?: continue
+            if (oidStr.isEmpty()) continue
             val (typeName, formattedVal) = formatValue(oidStr, valTlv)
             val friendly = friendlyOids[oidStr] ?: oidStr
             out += SnmpVarBind(oid = oidStr, name = friendly, type = typeName, value = formattedVal)
@@ -226,7 +283,7 @@ object SnmpClient {
             }
         }
         0x05 -> "Null" to "NULL"
-        0x06 -> "OID" to decodeOid(tlv.value)
+        0x06 -> "OID" to runCatching { decodeOid(tlv.value) }.getOrDefault("")
         0x40 -> "IpAddress" to if (tlv.value.size == 4) {
             tlv.value.joinToString(".") { (it.toInt() and 0xFF).toString() }
         } else tlv.value.joinToString(":") { "%02X".format(it) }
@@ -240,7 +297,7 @@ object SnmpClient {
             val mins = (secs % 3600) / 60
             "TimeTicks" to "${days}d ${hrs}h ${mins}m (${ticks} ticks)"
         }
-        0x46 -> "Counter64" to decodeUnsignedLong(tlv.value).toString()
+        0x46 -> "Counter64" to if (tlv.value.isEmpty()) "0" else BigInteger(1, tlv.value).toString()
         0x80 -> "NoSuchObject" to "NoSuchObject"
         0x81 -> "NoSuchInstance" to "NoSuchInstance"
         0x82 -> "EndOfMibView" to "EndOfMibView"
@@ -282,37 +339,90 @@ object SnmpClient {
         return tlv(0x02, bytes.toByteArray())
     }
 
-    fun encodeOid(oid: String): ByteArray {
-        val parts = oid.trim().removePrefix(".").split(".").mapNotNull { it.toLongOrNull() }
-        require(parts.size >= 2) { "OID không hợp lệ: $oid" }
-        val out = ByteArrayOutputStream()
-        out.write(((parts[0] * 40) + parts[1]).toInt())
-        for (i in 2 until parts.size) {
-            var v = parts[i]
-            val stack = mutableListOf<Int>()
-            stack.add((v and 0x7F).toInt())
+    private fun writeVlq(out: ByteArrayOutputStream, value: Long) {
+        var v = value
+        val stack = mutableListOf<Int>()
+        stack.add((v and 0x7F).toInt())
+        v = v ushr 7
+        while (v > 0) {
+            stack.add(((v and 0x7F) or 0x80).toInt())
             v = v ushr 7
-            while (v > 0) {
-                stack.add(((v and 0x7F) or 0x80).toInt())
-                v = v ushr 7
+        }
+        for (j in stack.indices.reversed()) {
+            out.write(stack[j])
+        }
+    }
+
+    fun encodeOid(oid: String): ByteArray {
+        val clean = oid.trim().removePrefix(".")
+        require(clean.isNotEmpty()) { "OID không được rỗng" }
+        val rawSegments = clean.split(".")
+        require(rawSegments.size >= 2) { "OID không hợp lệ (cần tối thiểu 2 nhánh): $oid" }
+        val parts = LongArray(rawSegments.size) { idx ->
+            val seg = rawSegments[idx]
+            require(seg.isNotEmpty() && seg.all { it in '0'..'9' }) {
+                "OID chứa phân đoạn không phải số tự nhiên: '$seg' trong '$oid'"
             }
-            for (j in stack.indices.reversed()) out.write(stack[j])
+            val parsed = seg.toLongOrNull()
+                ?: throw IllegalArgumentException("Phân đoạn OID vượt giới hạn Long: '$seg'")
+            require(parsed >= 0L) { "OID không được chứa số âm: $oid" }
+            parsed
+        }
+        val first = parts[0]
+        val second = parts[1]
+        require(first in 0L..2L) { "Nhánh gốc OID phải trong 0..2: $oid" }
+        if (first < 2L) {
+            require(second in 0L..39L) { "Nhánh thứ hai của OID với gốc $first phải trong 0..39: $oid" }
+        }
+        require(second <= Long.MAX_VALUE - 80L) { "Phân đoạn thứ hai OID quá lớn: $oid" }
+
+        val out = ByteArrayOutputStream()
+        writeVlq(out, first * 40L + second)
+        for (i in 2 until parts.size) {
+            writeVlq(out, parts[i])
         }
         return out.toByteArray()
     }
 
     fun decodeOid(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
-        val first = bytes[0].toInt() and 0xFF
-        val out = mutableListOf<Long>((first / 40).toLong(), (first % 40).toLong())
-        var acc = 0L
-        for (i in 1 until bytes.size) {
-            val b = bytes[i].toInt() and 0xFF
-            acc = (acc shl 7) or (b and 0x7F).toLong()
-            if ((b and 0x80) == 0) {
-                out += acc
-                acc = 0L
+        val out = mutableListOf<Long>()
+        var idx = 0
+
+        fun readNextVlq(): Long {
+            var acc = 0L
+            var count = 0
+            while (idx < bytes.size) {
+                val b = bytes[idx++].toInt() and 0xFF
+                count++
+                if (count > MAX_VLQ_BYTES) {
+                    throw IllegalArgumentException("ASN.1 OID VLQ vượt quá $MAX_VLQ_BYTES byte")
+                }
+                acc = (acc shl 7) or (b and 0x7F).toLong()
+                if ((b and 0x80) == 0) {
+                    return acc
+                }
             }
+            throw IllegalArgumentException("ASN.1 OID VLQ bị cắt cụt (thiếu byte kết thúc)")
+        }
+
+        val firstSubId = readNextVlq()
+        when {
+            firstSubId < 40L -> {
+                out += 0L
+                out += firstSubId
+            }
+            firstSubId < 80L -> {
+                out += 1L
+                out += (firstSubId - 40L)
+            }
+            else -> {
+                out += 2L
+                out += (firstSubId - 80L)
+            }
+        }
+        while (idx < bytes.size) {
+            out += readNextVlq()
         }
         return out.joinToString(".")
     }

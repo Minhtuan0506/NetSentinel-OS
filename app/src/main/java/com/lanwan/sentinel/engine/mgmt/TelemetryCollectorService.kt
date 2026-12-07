@@ -21,9 +21,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Pure-Kotlin parsers for Enterprise Router/Firewall Syslog (RFC 3164/5424) and NetFlow v5 binary packets.
+ * Pure-Kotlin parsers, LAN source filter, and token-bucket rate limiter
+ * for Enterprise Router/Firewall Syslog (RFC 3164/5424) and NetFlow v5 binary packets.
  */
 object TelemetryParsers {
+
+    private val SYSLOG_PRI_REGEX = Regex("^<(\\d{1,5})>(.*)$", RegexOption.DOT_MATCHES_ALL)
 
     data class NetFlowV5Record(
         val srcIp: String,
@@ -41,17 +44,65 @@ object TelemetryParsers {
         val severity: Int,
         val message: String,
         val isSecurityAlert: Boolean,
-        val alertHint: String
+        val alertHint: String,
+        val isValidPri: Boolean = true
     )
+
+    /**
+     * Strict LAN source check for UDP telemetry ingestion:
+     * only RFC1918/RFC3927 non-loopback LAN sources (and optional explicit allowlist) are accepted.
+     */
+    fun isAllowedTelemetrySource(senderIp: String, allowedSources: Set<String> = emptySet()): Boolean {
+        val clean = senderIp.trim()
+        if (!PacketCodec.isLanNonLoopbackIp(clean)) return false
+        if (allowedSources.isNotEmpty() && clean !in allowedSources) return false
+        return true
+    }
+
+    /**
+     * Per-source token-bucket rate limiter (bounded source table to prevent memory exhaustion under spoofed LAN floods).
+     */
+    class SourceTokenBucketLimiter(
+        private val capacity: Double = 30.0,
+        private val refillPerSecond: Double = 15.0,
+        private val maxTrackedSources: Int = 128
+    ) {
+        private data class Bucket(var tokens: Double, var lastRefillNs: Long)
+        private val buckets = LinkedHashMap<String, Bucket>(64, 0.75f, true)
+
+        @Synchronized
+        fun tryAcquire(sourceKey: String, nowNs: Long = System.nanoTime()): Boolean {
+            val bucket = buckets[sourceKey]
+            if (bucket == null) {
+                if (buckets.size >= maxTrackedSources) {
+                    val oldestKey = buckets.keys.firstOrNull()
+                    if (oldestKey != null) buckets.remove(oldestKey)
+                }
+                buckets[sourceKey] = Bucket(tokens = (capacity - 1.0).coerceAtLeast(0.0), lastRefillNs = nowNs)
+                return true
+            }
+            val elapsedSec = ((nowNs - bucket.lastRefillNs).coerceAtLeast(0L)) / 1_000_000_000.0
+            bucket.tokens = (bucket.tokens + elapsedSec * refillPerSecond).coerceAtMost(capacity)
+            bucket.lastRefillNs = nowNs
+            return if (bucket.tokens >= 1.0) {
+                bucket.tokens -= 1.0
+                true
+            } else {
+                false
+            }
+        }
+    }
 
     fun parseNetFlowV5(data: ByteArray, length: Int = data.size): List<NetFlowV5Record> {
         if (length < 24 || data.size < length) return emptyList()
         val version = PacketCodec.readU16(data, 0)
         if (version != 5) return emptyList()
-        val count = PacketCodec.readU16(data, 2).coerceAtMost(30)
+        val rawCount = PacketCodec.readU16(data, 2)
+        // RFC / NetFlow v5 strictly allows 1..30 flow records per UDP packet
+        if (rawCount !in 1..30) return emptyList()
         val records = mutableListOf<NetFlowV5Record>()
         var offset = 24
-        for (i in 0 until count) {
+        for (i in 0 until rawCount) {
             if (offset + 48 > length) break
             val srcIp = PacketCodec.formatIpv4(data.copyOfRange(offset, offset + 4))
             val dstIp = PacketCodec.formatIpv4(data.copyOfRange(offset + 4, offset + 8))
@@ -71,9 +122,21 @@ object TelemetryParsers {
         val text = rawText.trim()
         var pri = 14 // user.info default
         var msg = text
-        val match = Regex("^<(\\d{1,3})>(.*)$", RegexOption.DOT_MATCHES_ALL).find(text)
+        val match = SYSLOG_PRI_REGEX.find(text)
         if (match != null) {
-            pri = match.groupValues[1].toIntOrNull() ?: 14
+            val parsedPri = match.groupValues[1].toIntOrNull()
+            // RFC 3164/5424 valid PRI range is 0..191 (facility 0..23 * 8 + severity 0..7)
+            if (parsedPri == null || parsedPri !in 0..191) {
+                return SyslogParsed(
+                    priority = -1,
+                    severity = 6,
+                    message = match.groupValues[2].trim(),
+                    isSecurityAlert = false,
+                    alertHint = "",
+                    isValidPri = false
+                )
+            }
+            pri = parsedPri
             msg = match.groupValues[2].trim()
         }
         val severity = pri and 0x07 // 0=Emerg..3=Err, 4=Warn, 5..7=Notice/Info/Debug
@@ -88,7 +151,7 @@ object TelemetryParsers {
             severity <= 3 -> "Lỗi nghiêm trọng hệ thống (Syslog Severity $severity)"
             else -> ""
         }
-        return SyslogParsed(pri, severity, msg, hint.isNotEmpty(), hint)
+        return SyslogParsed(pri, severity, msg, hint.isNotEmpty(), hint, isValidPri = true)
     }
 }
 
@@ -108,6 +171,10 @@ class TelemetryCollectorService : Service() {
     private var netflowSocket: DatagramSocket? = null
     private val syslogCount = AtomicLong(0)
     private val netflowCount = AtomicLong(0)
+    private val lastStatsEmitNs = AtomicLong(0L)
+    private val rateLimiter = TelemetryParsers.SourceTokenBucketLimiter(capacity = 30.0, refillPerSecond = 15.0)
+    @Volatile
+    private var allowedSourceIps: Set<String> = emptySet()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -117,6 +184,8 @@ class TelemetryCollectorService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val extraAllow = intent?.getStringArrayListExtra(EXTRA_ALLOWED_SOURCES)
+        allowedSourceIps = extraAllow?.map { it.trim() }?.filter { it.isNotBlank() }?.toSet().orEmpty()
         startCollector()
         return START_NOT_STICKY
     }
@@ -144,6 +213,7 @@ class TelemetryCollectorService : Service() {
         if (running.getAndSet(true)) return
         syslogFailed.set(false)
         netflowFailed.set(false)
+        lastStatsEmitNs.set(0L)
         pool = Executors.newFixedThreadPool(2)
         repo.setCollectorRunning(true, "Đang lắng nghe Syslog UDP:$SYSLOG_PORT • NetFlow v5 UDP:$NETFLOW_PORT")
 
@@ -151,23 +221,31 @@ class TelemetryCollectorService : Service() {
         pool?.execute { netflowLoop() }
     }
 
+    private fun maybeEmitCollectorStats(repo: com.lanwan.sentinel.data.SentinelRepository) {
+        val nowNs = System.nanoTime()
+        val prevNs = lastStatsEmitNs.get()
+        if (nowNs - prevNs >= STATS_EMIT_INTERVAL_NS && lastStatsEmitNs.compareAndSet(prevNs, nowNs)) {
+            repo.setCollectorRunning(
+                true,
+                "Syslog:$SYSLOG_PORT (${syslogCount.get()}) • NetFlow:$NETFLOW_PORT (${netflowCount.get()})"
+            )
+        }
+    }
+
     private fun handleBothFailedIfNeeded(reason: String) {
         if (running.get() && syslogFailed.get() && netflowFailed.get()) {
-            SentinelApplication.instance.repository.setCollectorRunning(
-                false,
-                "Lỗi mở cổng UDP ($SYSLOG_PORT/$NETFLOW_PORT): $reason"
-            )
-            stopCollector()
+            stopCollector("Lỗi mở cổng UDP ($SYSLOG_PORT/$NETFLOW_PORT): $reason")
             stopSelf()
         }
     }
 
     private fun syslogLoop() {
         val repo = SentinelApplication.instance.repository
+        var localSock: DatagramSocket? = null
         try {
             val sock = DatagramSocket(SYSLOG_PORT)
+            localSock = sock
             if (!running.get()) {
-                runCatching { sock.close() }
                 return
             }
             syslogSocket = sock
@@ -175,11 +253,15 @@ class TelemetryCollectorService : Service() {
             while (running.get() && !sock.isClosed) {
                 val dp = DatagramPacket(buf, buf.size)
                 sock.receive(dp)
+                val senderIp = dp.address?.hostAddress.orEmpty()
+                if (!TelemetryParsers.isAllowedTelemetrySource(senderIp, allowedSourceIps)) continue
+                if (!rateLimiter.tryAcquire("syslog:$senderIp")) continue
+
                 val epoch = repo.currentProfileEpoch()
-                val senderIp = dp.address.hostAddress.orEmpty()
                 val text = String(dp.data, 0, dp.length, Charsets.UTF_8)
                 val parsed = TelemetryParsers.parseSyslog(text)
-                val count = syslogCount.incrementAndGet()
+                if (!parsed.isValidPri) continue
+                syslogCount.incrementAndGet()
 
                 repo.recordPacket(
                     PacketRecord(
@@ -214,7 +296,7 @@ class TelemetryCollectorService : Service() {
                         expectedEpoch = epoch
                     )
                 }
-                repo.setCollectorRunning(true, "Syslog:$SYSLOG_PORT ($count) • NetFlow:$NETFLOW_PORT (${netflowCount.get()})")
+                maybeEmitCollectorStats(repo)
             }
         } catch (e: Exception) {
             if (running.get()) {
@@ -222,17 +304,20 @@ class TelemetryCollectorService : Service() {
                 handleBothFailedIfNeeded(e.message ?: "Port bận")
             }
         } finally {
-            runCatching { syslogSocket?.close() }
-            syslogSocket = null
+            runCatching { localSock?.close() }
+            if (syslogSocket === localSock) {
+                syslogSocket = null
+            }
         }
     }
 
     private fun netflowLoop() {
         val repo = SentinelApplication.instance.repository
+        var localSock: DatagramSocket? = null
         try {
             val sock = DatagramSocket(NETFLOW_PORT)
+            localSock = sock
             if (!running.get()) {
-                runCatching { sock.close() }
                 return
             }
             netflowSocket = sock
@@ -240,10 +325,14 @@ class TelemetryCollectorService : Service() {
             while (running.get() && !sock.isClosed) {
                 val dp = DatagramPacket(buf, buf.size)
                 sock.receive(dp)
+                val senderIp = dp.address?.hostAddress.orEmpty()
+                if (!TelemetryParsers.isAllowedTelemetrySource(senderIp, allowedSourceIps)) continue
+                if (!rateLimiter.tryAcquire("netflow:$senderIp")) continue
+
                 val epoch = repo.currentProfileEpoch()
                 val records = TelemetryParsers.parseNetFlowV5(dp.data, dp.length)
                 for (flow in records) {
-                    val count = netflowCount.incrementAndGet()
+                    netflowCount.incrementAndGet()
                     val isLan = PacketCodec.isPrivateOrLanIp(flow.dstIp)
                     val highExfil = !isLan && flow.bytes >= 10L * 1024L * 1024L
                     val protoEnum = when (flow.protocol) {
@@ -281,9 +370,9 @@ class TelemetryCollectorService : Service() {
                             expectedEpoch = epoch
                         )
                     }
-                    if (count % 5L == 0L) {
-                        repo.setCollectorRunning(true, "Syslog:$SYSLOG_PORT (${syslogCount.get()}) • NetFlow:$NETFLOW_PORT ($count)")
-                    }
+                }
+                if (records.isNotEmpty()) {
+                    maybeEmitCollectorStats(repo)
                 }
             }
         } catch (e: Exception) {
@@ -292,28 +381,37 @@ class TelemetryCollectorService : Service() {
                 handleBothFailedIfNeeded(e.message ?: "Port bận")
             }
         } finally {
-            runCatching { netflowSocket?.close() }
-            netflowSocket = null
+            runCatching { localSock?.close() }
+            if (netflowSocket === localSock) {
+                netflowSocket = null
+            }
         }
     }
 
-    private fun stopCollector() {
+    private fun stopCollector(reason: String? = null) {
         running.set(false)
-        runCatching { syslogSocket?.close() }
-        runCatching { netflowSocket?.close() }
+        val sSock = syslogSocket
+        val nSock = netflowSocket
         syslogSocket = null
         netflowSocket = null
+        runCatching { sSock?.close() }
+        runCatching { nSock?.close() }
         pool?.shutdownNow()
         pool = null
-        SentinelApplication.instance.repository.setCollectorRunning(false, "Syslog UDP:$SYSLOG_PORT • NetFlow UDP:$NETFLOW_PORT (Tắt)")
+        val statusText = reason?.takeIf { it.isNotBlank() }
+            ?: "Syslog UDP:$SYSLOG_PORT • NetFlow UDP:$NETFLOW_PORT (Tắt)"
+        SentinelApplication.instance.repository.setCollectorRunning(false, statusText)
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     private fun buildNotification(): Notification {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val openIntent = PendingIntent.getActivity(
             this,
             1,
-            Intent(this, MainActivity::class.java),
+            launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, SentinelApplication.CHANNEL_SHIELD)
@@ -333,8 +431,10 @@ class TelemetryCollectorService : Service() {
     companion object {
         const val ACTION_START = "com.lanwan.sentinel.COLLECTOR_START"
         const val ACTION_STOP = "com.lanwan.sentinel.COLLECTOR_STOP"
+        const val EXTRA_ALLOWED_SOURCES = "allowed_sources"
         const val SYSLOG_PORT = 5140
         const val NETFLOW_PORT = 2055
         private const val NOTIFICATION_ID = 4102
+        private const val STATS_EMIT_INTERVAL_NS = 1_000_000_000L
     }
 }

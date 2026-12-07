@@ -1,13 +1,18 @@
 package com.lanwan.sentinel.engine.mgmt
 
+import com.lanwan.sentinel.engine.ai.AiUserReportParser
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.*
+import java.net.URI
 import java.util.UUID
 
 /**
- * AI-to-Router Autonomous Configuration & Safe Remediation Engine (v1.6).
+ * AI-to-Router Autonomous Configuration & Safe Remediation Engine (v2.6.1 hardened).
  *
- * Parses structured [ROUTER_CMD:TARGET|ACTION|PAYLOAD|DESCRIPTION|ROLLBACK] directives emitted by AI,
- * evaluates strict destructive-command guardrails, and executes approved actions cleanly across:
+ * Parses structured [ROUTER_CMD:TARGET|ACTION|PAYLOAD|DESCRIPTION|ROLLBACK] directives emitted by AI
+ * using a strict O(n) balanced bracket scanner, evaluates strict destructive-command guardrails
+ * (blocking RouterOS `[...]` command substitution, Wi-Fi security REST bypasses, and overly broad
+ * CIDR blocks), and executes approved actions cleanly across:
  *  - MikroTik RouterOS v7+ REST HTTPS
  *  - MikroTik RouterOS v6/v7 Binary API (8728/8729)
  *  - OpenWrt / Cisco / Linux SSHv2 CLI
@@ -39,7 +44,8 @@ object RouterAutomationEngine {
     )
     private val READ_ONLY_ALLOWLIST_PATTERNS = listOf(
         Regex("""^cat\s+/(?:etc/openwrt_release|tmp/dhcp\.leases|proc/net/[a-zA-Z0-9_.-]+|proc/uptime|proc/meminfo)$""", RegexOption.IGNORE_CASE),
-        Regex("""^/(?:ip\s+(?:arp|route|address|dns|dhcp-server\s+lease|firewall\s+(?:filter|nat|address-list)|service|neighbor)|interface(?:\s+(?:wireless|wifi))?(?:\s+registration-table)?|system\s+resource|log)\s+print(?:\s+(?:where|detail|count-only)\b[^;|&`$<>\r\n]*)?$""", RegexOption.IGNORE_CASE),
+        // D2: Forbid '[', ']', ':', '{', '}', '$' in RouterOS print arguments to block inline command substitution
+        Regex("""^/(?:ip\s+(?:arp|route|address|dns|dhcp-server\s+lease|firewall\s+(?:filter|nat|address-list)|service|neighbor)|interface(?:\s+(?:wireless|wifi))?(?:\s+registration-table)?|system\s+resource|log)\s+print(?:\s+(?:where|detail|count-only)\b[^;|&`$<>:\[\]{}\r\n]*)?$""", RegexOption.IGNORE_CASE),
         Regex("""^/export\s+hide-sensitive$""", RegexOption.IGNORE_CASE),
         Regex("""^show\s+(?:ip\s+(?:route|arp|interface\s+brief)|interfaces|version|arp|mac\s+address-table|lldp\s+neighbors)$""", RegexOption.IGNORE_CASE),
         Regex("""^uci\s+show(?:\s+(?:network|wireless|firewall|dhcp|system))?$""", RegexOption.IGNORE_CASE),
@@ -53,10 +59,24 @@ object RouterAutomationEngine {
         Regex("""^(?:logread(?:\s+-l\s+\d+)?|dmesg(?:\s+-T)?)$""", RegexOption.IGNORE_CASE)
     )
     private val OPENWRT_UCI_ALLOWLIST_REGEX = Regex(
-        """^uci set (firewall|wireless|network|dhcp)\.[A-Za-z0-9_.@\[\]-]+=[^;&|`$><\r\n]+(?:\s*&&\s*uci commit(?:\s+(firewall|wireless|network|dhcp))?(?:\s*&&\s*(?:wifi reload|/etc/init\.d/firewall reload))?)?$"""
+        """^uci set (firewall|wireless|network|dhcp)\.[A-Za-z0-9_.@\[\]-]+=[^;&|`$><{}\r\n]+(?:\s*&&\s*uci commit(?:\s+(firewall|wireless|network|dhcp))?(?:\s*&&\s*(?:wifi reload|/etc/init\.d/firewall reload))?)?$"""
     )
-    private val MIKROTIK_CLI_ALLOWLIST_REGEX = Regex(
-        """^/(?:ip\s+(?:firewall\s+(?:address-list|filter|nat)|service|dns|dhcp-server\s+lease)|queue\s+simple|interface\s+(?:wireless|wifi))\s+(?:add|remove|set|enable|disable|print)(?:\s+[^;|&`$<>\r\n]+)?$"""
+
+    // D2: Strict RouterOS CLI parser — forbids arbitrary '[', ']', ':', '{', '}', '$';
+    // permits ONLY a single non-nested [find ...] predicate on `remove` commands with zero '/' inside brackets.
+    private val MIKROTIK_CLI_HEADER_REGEX = Regex(
+        """^/(ip\s+(?:firewall\s+(?:address-list|filter|nat)|service|dns|dhcp-server\s+lease)|queue\s+simple|interface\s+(?:wireless|wifi))\s+(add|remove|set|enable|disable|print)(?:\s+(.+))?$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val MIKROTIK_FORBIDDEN_SCRIPT_CHARS = Regex("""[:{}$;|&`><\r\n\u0000]""")
+    private val STRICT_MIKROTIK_FIND_KV_REGEX = Regex(
+        """^\[find(?:\s+[a-z0-9-]+=[A-Za-z0-9_.-]+)+\]$"""
+    )
+    private val STRICT_MIKROTIK_FIND_COMMENT_REGEX = Regex(
+        """^\[find\s+comment~"NetSentinel[A-Za-z0-9 _-]{0,40}"\]$"""
+    )
+    private val SPECIFIC_FIREWALL_TARGET_REGEX = Regex(
+        """\b(?:src-address|dst-address|dst-port|address)=[A-Za-z0-9_.-]+"""
     )
 
     private val SAFE_REST_PATH_REGEX = Regex("^/rest/[a-zA-Z0-9/_.*-]+$")
@@ -71,6 +91,10 @@ object RouterAutomationEngine {
         "/rest/interface/wireless",
         "/rest/interface/wifi"
     )
+    private val BLOCKED_MIKROTIK_REST_WRITE_PREFIXES = listOf(
+        "/rest/interface/wifi/security",
+        "/rest/interface/wireless/security-profiles"
+    )
 
     fun isSafeReadOnlyDiagnosticCommand(rawCmd: String): Boolean {
         val cmd = rawCmd.trim()
@@ -78,6 +102,53 @@ object RouterAutomationEngine {
         if (READ_ONLY_FORBIDDEN_REGEX.containsMatchIn(cmd)) return false
         if (READ_ONLY_MUTATING_VERB_REGEX.containsMatchIn(cmd)) return false
         return READ_ONLY_ALLOWLIST_PATTERNS.any { it.matches(cmd) }
+    }
+
+    private fun isAllowlistedMikroTikCli(cmd: String): Boolean {
+        val match = MIKROTIK_CLI_HEADER_REGEX.matchEntire(cmd) ?: return false
+        val section = match.groupValues[1].trim().lowercase().replace(Regex("\\s+"), " ")
+        val verb = match.groupValues[2].trim().lowercase()
+        val args = match.groupValues[3].trim()
+
+        if (args.isNotEmpty() && MIKROTIK_FORBIDDEN_SCRIPT_CHARS.containsMatchIn(args)) {
+            return false
+        }
+        // Prevent Wi-Fi security profile edits via raw interface wireless/wifi CLI
+        if (section.startsWith("interface ") &&
+            (args.contains("security", ignoreCase = true) || args.contains("passphrase", ignoreCase = true) || args.contains("pre-shared-key", ignoreCase = true))
+        ) {
+            return false
+        }
+
+        if (verb != "remove") {
+            // Non-remove MikroTik CLI commands MUST NOT contain any '[' or ']' command substitution
+            if (args.contains('[') || args.contains(']')) return false
+            return true
+        }
+
+        // For `remove` commands: require non-empty scoped argument
+        if (args.isEmpty()) return false
+        val hasBracket = args.contains('[') || args.contains(']')
+        if (hasBracket) {
+            // Zero '/' inside [...], zero nested brackets, zero /user /tool /system
+            val openCount = args.count { it == '[' }
+            val closeCount = args.count { it == ']' }
+            if (openCount != 1 || closeCount != 1 || args.contains('/')) return false
+            val validFind = STRICT_MIKROTIK_FIND_KV_REGEX.matches(args) ||
+                STRICT_MIKROTIK_FIND_COMMENT_REGEX.matches(args)
+            if (!validFind) return false
+        } else {
+            // Non-bracket remove must not use wildcard numbers=*
+            if (args.contains('*')) return false
+        }
+
+        // `/ip firewall filter remove` requires explicit NetSentinel comment tag or specific target scoping
+        if (section == "ip firewall filter") {
+            val scopedToNetSentinel = args.contains("comment~\"NetSentinel")
+            val scopedToTarget = SPECIFIC_FIREWALL_TARGET_REGEX.containsMatchIn(args)
+            if (!scopedToNetSentinel && !scopedToTarget) return false
+        }
+        return true
     }
 
     fun isAllowlistedSshAdminCommand(rawCmd: String): Boolean {
@@ -88,7 +159,7 @@ object RouterAutomationEngine {
         if (FORBIDDEN_SSH_BINARIES_REGEX.containsMatchIn(cmd)) return false
         return isSafeReadOnlyDiagnosticCommand(cmd) ||
             OPENWRT_UCI_ALLOWLIST_REGEX.matches(cmd) ||
-            MIKROTIK_CLI_ALLOWLIST_REGEX.matches(cmd)
+            isAllowlistedMikroTikCli(cmd)
     }
 
     fun isAllowlistedMikroTikRestWrite(restPath: String): Boolean {
@@ -98,6 +169,12 @@ object RouterAutomationEngine {
         val cleanPath = rawPath.replace(Regex("/+"), "/")
         if (!SAFE_REST_PATH_REGEX.matches(cleanPath)) return false
         val lowerPath = cleanPath.lowercase()
+        if (BLOCKED_MIKROTIK_REST_WRITE_PREFIXES.any { blocked ->
+                lowerPath == blocked || lowerPath.startsWith("$blocked/")
+            }
+        ) {
+            return false
+        }
         return ALLOWED_MIKROTIK_REST_WRITE_PREFIXES.any { prefix ->
             lowerPath == prefix || lowerPath.startsWith("$prefix/")
         }
@@ -111,16 +188,18 @@ object RouterAutomationEngine {
      *   [ROUTER_CMD:MIKROTIK_FIREWALL_DROP_PORT|ADD|tcp:23:input|Chặn cổng 23 từ ngoài|/ip firewall filter remove [find comment~"NetSentinel"]]
      *   [ROUTER_CMD:MIKROTIK_REST|PATCH|/rest/ip/service/telnet::{"disabled":"true"}|Tắt Telnet qua REST|/ip service set telnet disabled=no]
      *   [ROUTER_CMD:SSH_CLI|EXEC|uci set firewall.@defaults[0].input='REJECT' && uci commit|Siết WAN Input OpenWrt|uci set firewall.@defaults[0].input='ACCEPT']
+     *
+     * Uses strict O(n) single-pass balanced scanner (immune to ReDoS).
      */
     fun extractRouterActions(aiText: String): List<AiRouterAction> {
-        // Supports nested [...] inside payload, description, and rollback (e.g. OpenWrt firewall.@defaults[0] & MikroTik [find ...])
-        val regex = Regex(
-            """\[ROUTER_CMD:([A-Z_]+)\|([^|\]]+)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^|\]])+)(?:\|((?:\[[^\]]*\]|[^\]])*))?\]""",
-            RegexOption.IGNORE_CASE
-        )
+        val tags = AiUserReportParser.scanControlTags(aiText, allowedTags = setOf("ROUTER_CMD"))
+        if (tags.isEmpty()) return emptyList()
+
         val out = mutableListOf<AiRouterAction>()
-        for (m in regex.findAll(aiText)) {
-            val targetStr = m.groupValues[1].trim().uppercase()
+        for (tag in tags) {
+            val parts = AiUserReportParser.splitTopLevelPipe(tag.payload)
+            if (parts.size < 4) continue
+            val targetStr = parts[0].trim().uppercase()
             val target = when (targetStr) {
                 "MIKROTIK_BLOCK_IP" -> RouterCommandTarget.MIKROTIK_BLOCK_IP
                 "MIKROTIK_DISABLE_SERVICE" -> RouterCommandTarget.MIKROTIK_DISABLE_SERVICE
@@ -136,25 +215,58 @@ object RouterAutomationEngine {
                 "LOCAL_DPI_RULE" -> RouterCommandTarget.LOCAL_DPI_RULE
                 else -> continue
             }
-            val action = m.groupValues[2].trim()
-            val payload = m.groupValues[3].trim()
-            val desc = m.groupValues[4].trim()
-            val rollback = m.groupValues.getOrNull(5)?.trim().orEmpty()
-            if (payload.isBlank() || desc.isBlank()) continue
+            val action = parts[1].trim()
+            val payload = parts[2].trim()
+            val desc = parts[3].trim()
+            val rollback = if (parts.size >= 5) {
+                parts.subList(4, parts.size).joinToString("|").trim()
+            } else ""
+            if (action.isBlank() || payload.isBlank() || desc.isBlank()) continue
 
+            val actionId = "act-${UUID.randomUUID().toString().take(8)}"
             val (risk, reason) = classifySafety(target, action, payload)
             out += AiRouterAction(
-                id = "act-${UUID.randomUUID().toString().take(8)}",
+                id = actionId,
                 target = target,
                 action = action,
                 payload = payload,
                 description = desc,
-                rollbackHint = rollback.ifBlank { defaultRollbackHint(target, payload) },
+                rollbackHint = rollback.ifBlank { defaultRollbackHint(target, payload, actionId) },
                 riskLevel = risk,
                 safetyReason = reason
             )
         }
         return out.distinctBy { "${it.target}:${it.action}:${it.payload.lowercase()}" }.take(8)
+    }
+
+    private fun evaluateIpTargetScope(rawTarget: String): Pair<CommandRiskLevel, String>? {
+        val spec = rawTarget.trim()
+        if (spec.isEmpty()) {
+            return CommandRiskLevel.BLOCKED to "Chặn tự động: địa chỉ IP/CIDR mục tiêu bị rỗng!"
+        }
+        if (spec == "0.0.0.0" || spec == "0.0.0.0/0" || spec == "::/0" || spec == "::") {
+            return CommandRiskLevel.BLOCKED to "Chặn tự động: không cho phép chặn/cô lập toàn bộ không gian địa chỉ '$spec'!"
+        }
+        if (spec.contains('/')) {
+            val parts = spec.split('/')
+            if (parts.size != 2) {
+                return CommandRiskLevel.BLOCKED to "Chặn tự động: cú pháp CIDR '$spec' không hợp lệ!"
+            }
+            val ipBytes = PacketCodec.parseIpv4Bytes(parts[0])
+                ?: return CommandRiskLevel.BLOCKED to "Chặn tự động: địa chỉ IPv4 trong CIDR '$spec' không hợp lệ!"
+            val prefix = parts[1].toIntOrNull()
+                ?: return CommandRiskLevel.BLOCKED to "Chặn tự động: prefix CIDR '$spec' không hợp lệ!"
+            if (prefix !in 1..32) {
+                return CommandRiskLevel.BLOCKED to "Chặn tự động: prefix /$prefix nằm ngoài phạm vi 1..32!"
+            }
+            if ((ipBytes[0].toInt() and 0xFF) == 0) {
+                return CommandRiskLevel.BLOCKED to "Chặn tự động: không cho phép chặn dải 0.0.0.0/$prefix!"
+            }
+            if (prefix < 16) {
+                return CommandRiskLevel.HIGH_IMPACT to "Dải mạng /$prefix quá rộng (< /16) — có thể ngắt kết nối toàn bộ LAN/WAN, yêu cầu xác nhận thủ công."
+            }
+        }
+        return null
     }
 
     fun classifySafety(
@@ -171,8 +283,10 @@ object RouterAutomationEngine {
         return when (target) {
             RouterCommandTarget.LOCAL_DPI_RULE ->
                 CommandRiskLevel.SAFE to "Chỉ áp dụng trên tường lửa DPI cục bộ, bật/tắt lại bất cứ lúc nào."
-            RouterCommandTarget.MIKROTIK_BLOCK_IP ->
-                CommandRiskLevel.SAFE to "Thêm IP vào danh sách NetSentinel_Block (có thể gỡ trong 1 giây)."
+            RouterCommandTarget.MIKROTIK_BLOCK_IP -> {
+                evaluateIpTargetScope(payload)
+                    ?: (CommandRiskLevel.SAFE to "Thêm IP vào danh sách NetSentinel_Block (có thể gỡ trong 1 giây).")
+            }
             RouterCommandTarget.MIKROTIK_DISABLE_SERVICE -> {
                 val svc = payload.lowercase().trim()
                 if (svc in setOf("telnet", "ftp", "www")) {
@@ -185,8 +299,10 @@ object RouterAutomationEngine {
                 CommandRiskLevel.MODERATE to "Đổi Upstream DNS trên Router (tác động phân giải tên miền LAN)."
             RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT ->
                 CommandRiskLevel.MODERATE to "Thêm rule tường lửa DROP cổng đích có gắn nhãn NetSentinel-AI."
-            RouterCommandTarget.MIKROTIK_ISOLATE_WAN ->
-                CommandRiskLevel.SAFE to "Cô lập chiều ra Internet cho Camera/IoT, vẫn xem nội bộ bình thường."
+            RouterCommandTarget.MIKROTIK_ISOLATE_WAN -> {
+                evaluateIpTargetScope(payload)
+                    ?: (CommandRiskLevel.SAFE to "Cô lập chiều ra Internet cho Camera/IoT, vẫn xem nội bộ bình thường.")
+            }
             RouterCommandTarget.MIKROTIK_QOS_LIMIT ->
                 CommandRiskLevel.SAFE to "Thêm Simple Queue giới hạn băng thông có gắn nhãn NetSentinel_QoS."
             RouterCommandTarget.MIKROTIK_DHCP_STATIC ->
@@ -213,25 +329,48 @@ object RouterAutomationEngine {
         }
     }
 
-    private fun defaultRollbackHint(target: RouterCommandTarget, payload: String): String = when (target) {
-        RouterCommandTarget.MIKROTIK_BLOCK_IP -> "/ip firewall address-list remove [find list=NetSentinel_Block address=$payload]"
-        RouterCommandTarget.MIKROTIK_DISABLE_SERVICE -> "/ip service set ${payload.trim()} disabled=no"
-        RouterCommandTarget.MIKROTIK_DNS_HARDEN -> "/ip dns set servers=<DNS_cu_cua_ISP>"
-        RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT -> "/ip firewall filter remove [find comment~\"NetSentinel-AI\"]"
-        RouterCommandTarget.MIKROTIK_ISOLATE_WAN -> "/ip firewall filter remove [find comment~\"NetSentinel-AI Isolate\"]"
-        RouterCommandTarget.MIKROTIK_QOS_LIMIT -> "/queue simple remove [find comment~\"NetSentinel-AI\"]"
-        RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD -> "/ip firewall nat remove [find comment~\"NetSentinel-AI\"]"
-        RouterCommandTarget.MIKROTIK_DHCP_STATIC -> "/ip dhcp-server lease remove [find comment~\"NetSentinel-AI\"]"
-        RouterCommandTarget.MIKROTIK_WIFI_CONFIG -> "Đổi lại kênh/SSID cũ trên giao diện Wi-Fi Router"
-        RouterCommandTarget.LOCAL_DPI_RULE -> "Tắt hoặc xóa luật trong tab Giám sát -> Firewall & DLP"
-        else -> "Khôi phục từ bản Backup gần nhất trong tab Thiết bị -> Backup/Diff"
+    internal fun buildRuleTag(actionId: String): String {
+        val safeSuffix = actionId.take(8).replace(Regex("[^A-Za-z0-9_-]"), "").ifBlank { "auto" }
+        return "NetSentinel-AI-$safeSuffix"
+    }
+
+    private fun defaultRollbackHint(target: RouterCommandTarget, payload: String, actionId: String = ""): String {
+        val tag = buildRuleTag(actionId)
+        return when (target) {
+            RouterCommandTarget.MIKROTIK_BLOCK_IP -> "/ip firewall address-list remove [find list=NetSentinel_Block address=${payload.trim()}]"
+            RouterCommandTarget.MIKROTIK_DISABLE_SERVICE -> "/ip service set ${payload.trim()} disabled=no"
+            RouterCommandTarget.MIKROTIK_DNS_HARDEN -> "/ip dns set servers=<DNS_cu_cua_ISP>"
+            RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT -> "/ip firewall filter remove [find comment~\"$tag\"]"
+            RouterCommandTarget.MIKROTIK_ISOLATE_WAN -> "/ip firewall filter remove [find comment~\"$tag\"]"
+            RouterCommandTarget.MIKROTIK_QOS_LIMIT -> "/queue simple remove [find comment~\"$tag\"]"
+            RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD -> "/ip firewall nat remove [find comment~\"$tag\"]"
+            RouterCommandTarget.MIKROTIK_DHCP_STATIC -> "/ip dhcp-server lease remove [find comment~\"$tag\"]"
+            RouterCommandTarget.MIKROTIK_WIFI_CONFIG -> "Đổi lại kênh/SSID cũ trên giao diện Wi-Fi Router"
+            RouterCommandTarget.LOCAL_DPI_RULE -> "Tắt hoặc xóa luật trong tab Giám sát -> Firewall & DLP"
+            else -> "Khôi phục từ bản Backup gần nhất trong tab Thiết bị -> Backup/Diff"
+        }
+    }
+
+    internal fun extractHostFromUrlOrHost(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+        val parsedHost = runCatching { URI(candidate).host }.getOrNull()
+        if (!parsedHost.isNullOrBlank()) {
+            return parsedHost.trim().trim('[', ']')
+        }
+        // Bare IPv6 literal without brackets (e.g. "fe80::1" or "2001:db8::1")
+        if (trimmed.count { it == ':' } >= 2 && !trimmed.contains('/')) {
+            return trimmed.trim('[', ']')
+        }
+        return trimmed.substringBefore("/").substringBefore(":")
     }
 
     internal fun sanitizeCliToken(raw: String, fieldName: String): String {
         val clean = raw.trim()
         require(
             clean.isNotEmpty() &&
-                !clean.any { it.isWhitespace() || it in ";|\r\n`$&><\"'\\[]()" }
+                !clean.any { it.isWhitespace() || it in ";|\r\n`$&><\"'\\[](){}" }
         ) {
             "Tham số '$fieldName' chứa ký tự điều khiển hoặc khoảng trắng không hợp lệ"
         }
@@ -242,7 +381,7 @@ object RouterAutomationEngine {
         val clean = raw.trim()
         require(
             clean.isNotEmpty() &&
-                !clean.any { it in "\"\\\r\n`$[];|&><" }
+                !clean.any { it in "\"\\\r\n`$[];|&><{}" }
         ) {
             "Giá trị '$fieldName' chứa ký tự điều khiển không hợp lệ"
         }
@@ -255,7 +394,8 @@ object RouterAutomationEngine {
     suspend fun executeAction(
         cmd: AiRouterAction,
         router: RouterProfile?,
-        onApplyLocalDpiRule: (RuleType, String, String) -> Unit
+        onApplyLocalDpiRuleChecked: ((RuleType, String, String) -> Boolean)? = null,
+        onApplyLocalDpiRule: (RuleType, String, String) -> Unit = { _, _, _ -> }
     ): Result<String> {
         if (cmd.riskLevel == CommandRiskLevel.BLOCKED || classifySafety(cmd.target, cmd.action, cmd.payload).first == CommandRiskLevel.BLOCKED) {
             return Result.failure(SecurityException(cmd.safetyReason.ifBlank { "Lệnh bị chặn bởi lớp bảo vệ an toàn!" }))
@@ -267,7 +407,17 @@ object RouterAutomationEngine {
                 "BLOCK_PORT" -> RuleType.BLOCK_PORT
                 else -> RuleType.BLOCK_IP
             }
-            onApplyLocalDpiRule(type, cmd.payload, "[AI Autopilot] ${cmd.description}")
+            val descText = "[AI Autopilot] ${cmd.description}"
+            if (onApplyLocalDpiRuleChecked != null) {
+                val applied = onApplyLocalDpiRuleChecked(type, cmd.payload, descText)
+                if (!applied) {
+                    return Result.failure(
+                        IllegalArgumentException("Không thể áp dụng luật DPI cục bộ (giá trị không hợp lệ hoặc trùng lặp): ${cmd.payload}")
+                    )
+                }
+            } else {
+                onApplyLocalDpiRule(type, cmd.payload, descText)
+            }
             return Result.success("Đã áp dụng luật DPI cục bộ: ${type.labelVi} = ${cmd.payload}")
         }
 
@@ -277,11 +427,8 @@ object RouterAutomationEngine {
             )
         }
 
-        val hostOnly = router.urlOrHost
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .substringBefore("/")
-            .substringBefore(":")
+        val hostOnly = extractHostFromUrlOrHost(router.urlOrHost)
+        val ruleTag = buildRuleTag(cmd.id)
 
         return when (cmd.target) {
             RouterCommandTarget.MIKROTIK_BLOCK_IP -> {
@@ -292,7 +439,7 @@ object RouterAutomationEngine {
                             username = router.username,
                             password = router.password,
                             targetIp = cmd.payload,
-                            comment = "AI-SOC: ${cmd.description.take(48)}",
+                            comment = "$ruleTag: ${cmd.description.take(40)}",
                             allowSelfSignedLan = router.allowSelfSignedLan
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
@@ -303,7 +450,7 @@ object RouterAutomationEngine {
                             password = router.password,
                             useTls = router.port == 8729,
                             targetIp = cmd.payload,
-                            comment = "AI-SOC: ${cmd.description.take(48)}",
+                            comment = "$ruleTag: ${cmd.description.take(40)}",
                             allowSelfSignedLan = router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
@@ -314,7 +461,7 @@ object RouterAutomationEngine {
                                     port = router.port,
                                     username = router.username,
                                     password = router.password,
-                                    command = "/ip firewall address-list add list=NetSentinel_Block address=$safeTarget comment=\"NetSentinel-AI\""
+                                    command = "/ip firewall address-list add list=NetSentinel_Block address=$safeTarget comment=\"$ruleTag\""
                                 ).map { "Đã chạy lệnh chặn $safeTarget qua SSH trên ${router.name}:\n$it" }
                             },
                             onFailure = { Result.failure(it) }
@@ -383,12 +530,13 @@ object RouterAutomationEngine {
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload, "dnsServers") }.fold(
                             onSuccess = { safeDns ->
+                                // Important #6: NEVER enable allow-remote-requests=yes unconditionally (Open DNS Resolver risk)
                                 SshClientManager.executeCommand(
                                     host = hostOnly,
                                     port = router.port,
                                     username = router.username,
                                     password = router.password,
-                                    command = "/ip dns set servers=$safeDns allow-remote-requests=yes"
+                                    command = "/ip dns set servers=$safeDns"
                                 ).map { "Đã cập nhật DNS ($safeDns) qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -411,7 +559,7 @@ object RouterAutomationEngine {
                             chain = chain,
                             protocol = proto,
                             dstPort = portSpec,
-                            comment = "NetSentinel-AI: ${cmd.description.take(40)}",
+                            comment = "$ruleTag: ${cmd.description.take(36)}",
                             allowSelfSignedLan = router.allowSelfSignedLan
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
@@ -424,7 +572,7 @@ object RouterAutomationEngine {
                             chain = chain,
                             protocol = proto,
                             dstPort = portSpec,
-                            comment = "NetSentinel-AI: ${cmd.description.take(40)}",
+                            comment = "$ruleTag: ${cmd.description.take(36)}",
                             allowSelfSignedLan = router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
@@ -441,7 +589,7 @@ object RouterAutomationEngine {
                                     port = router.port,
                                     username = router.username,
                                     password = router.password,
-                                    command = "/ip firewall filter add chain=$safeChain protocol=$safeProto dst-port=$safePort action=drop comment=\"NetSentinel-AI\""
+                                    command = "/ip firewall filter add chain=$safeChain protocol=$safeProto dst-port=$safePort action=drop comment=\"$ruleTag\""
                                 ).map { "Đã thêm rule DROP $safeProto/$safePort ($safeChain) qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -456,19 +604,19 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.isolateHostFromWan(
                             router.urlOrHost, router.username, router.password, srcAddr,
-                            "NetSentinel-AI: ${cmd.description.take(40)}", router.allowSelfSignedLan
+                            "$ruleTag: ${cmd.description.take(36)}", router.allowSelfSignedLan
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.isolateHostFromWan(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            srcAddr, "NetSentinel-AI: ${cmd.description.take(40)}", router.allowSelfSignedLan
+                            srcAddr, "$ruleTag: ${cmd.description.take(36)}", router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(srcAddr, "srcAddr") }.fold(
                             onSuccess = { safeSrc ->
                                 SshClientManager.executeCommand(
                                     hostOnly, router.port, router.username, router.password,
-                                    "/ip firewall filter add chain=forward src-address=$safeSrc dst-address-type=!local action=drop comment=\"NetSentinel-AI Isolate\""
+                                    "/ip firewall filter add chain=forward src-address=$safeSrc dst-address-type=!local action=drop comment=\"$ruleTag Isolate\""
                                 ).map { "Đã cô lập Internet cho $safeSrc qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -484,12 +632,12 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.setSimpleQueueLimit(
                             router.urlOrHost, router.username, router.password, targetIp, limit,
-                            "NetSentinel-AI QoS", router.allowSelfSignedLan
+                            "$ruleTag QoS", router.allowSelfSignedLan
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.setSimpleQueueLimit(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            targetIp, limit, "NetSentinel-AI QoS", router.allowSelfSignedLan
+                            targetIp, limit, "$ruleTag QoS", router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -499,7 +647,7 @@ object RouterAutomationEngine {
                                 val qSuffix = safeIp.replace(".", "_").replace("/", "_")
                                 SshClientManager.executeCommand(
                                     hostOnly, router.port, router.username, router.password,
-                                    "/queue simple add name=NetSentinel_QoS_$qSuffix target=$safeIp max-limit=$safeLimit comment=\"NetSentinel-AI QoS\""
+                                    "/queue simple add name=NetSentinel_QoS_$qSuffix target=$safeIp max-limit=$safeLimit comment=\"$ruleTag QoS\""
                                 ).map { "Đã giới hạn băng thông $safeIp = $safeLimit qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -521,12 +669,12 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.addNatPortForward(
                             router.urlOrHost, router.username, router.password, proto, wanPort, lanIp, lanPort,
-                            "NetSentinel-AI NAT", router.allowSelfSignedLan
+                            "$ruleTag NAT", router.allowSelfSignedLan
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addNatPortForward(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            proto, wanPort, lanIp, lanPort, "NetSentinel-AI NAT", router.allowSelfSignedLan
+                            proto, wanPort, lanIp, lanPort, "$ruleTag NAT", router.allowSelfSignedLan
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -540,7 +688,7 @@ object RouterAutomationEngine {
                             onSuccess = { (safeProto, safeWanPort, safeLanIp, safeLanPort) ->
                                 SshClientManager.executeCommand(
                                     hostOnly, router.port, router.username, router.password,
-                                    "/ip firewall nat add chain=dstnat protocol=$safeProto dst-port=$safeWanPort action=dst-nat to-addresses=$safeLanIp to-ports=$safeLanPort comment=\"NetSentinel-AI NAT\""
+                                    "/ip firewall nat add chain=dstnat protocol=$safeProto dst-port=$safeWanPort action=dst-nat to-addresses=$safeLanIp to-ports=$safeLanPort comment=\"$ruleTag NAT\""
                                 ).map { "Đã mở NAT $safeProto:$safeWanPort -> $safeLanIp:$safeLanPort qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -585,7 +733,7 @@ object RouterAutomationEngine {
                 val parts = cmd.payload.split("::")
                 val ip = parts.getOrNull(0)?.trim().orEmpty()
                 val mac = parts.getOrNull(1)?.trim().orEmpty()
-                val note = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "NetSentinel-AI Static" }
+                val note = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "$ruleTag Static" }
                 if (ip.isBlank() || mac.isBlank()) {
                     return Result.failure(IllegalArgumentException("Sai cú pháp cố định DHCP (cần ip::mac::ghi_chu)"))
                 }

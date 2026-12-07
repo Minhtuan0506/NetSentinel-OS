@@ -46,6 +46,7 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.auth = {"Authorization": f"Bearer {self.token}"}
 
     def tearDown(self):
+        self.client.close()
         self._tmp.cleanup()
 
     def test_01_health_and_update_manifest_defaults(self):
@@ -55,13 +56,16 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertEqual(body["serverVersion"], "2.6.0")
         self.assertEqual(body["latestVersion"], "2.6.0-ai-command-os")
-        self.assertEqual(body["latestVersionCode"], 21)
+        # Hardened v2.6.1: when APK is missing, never advertise an uninstallable update (versionCode=0, sha256="")
+        self.assertEqual(body["latestVersionCode"], 0)
         self.assertFalse(body["apkAvailable"])
 
         m = self.client.get("/api/v1/sentinel/update.json")
         self.assertEqual(m.status_code, 200)
         mj = m.json()
-        self.assertEqual(mj["versionCode"], 21)
+        self.assertEqual(mj["versionCode"], 0)
+        self.assertEqual(mj["sha256"], "")
+        self.assertFalse(mj["apkAvailable"])
         self.assertEqual(mj["versionName"], "2.6.0-ai-command-os")
         self.assertEqual(mj["apkUrl"], "https://soc.example.test/downloads/NetSentinelOS.apk")
         self.assertTrue(isinstance(mj.get("releaseNotes"), str) and mj["releaseNotes"].strip())
@@ -79,8 +83,8 @@ class VpsSocServerTestSuite(unittest.TestCase):
         sha_a = self.srv.compute_apk_sha256()
         self.assertEqual(sha_a, expected1)
 
-        # Second call MUST hit cache (file not re-opened)
-        with mock.patch.object(Path, "open", side_effect=AssertionError("Should have used SHA-256 cache!")):
+        # Second call MUST hit cache via os.fstat(f.fileno()) without re-hashing
+        with mock.patch.object(self.srv.hashlib, "sha256", side_effect=AssertionError("Should have used SHA-256 cache!")):
             sha_b = self.srv.compute_apk_sha256()
         self.assertEqual(sha_b, expected1)
 
@@ -91,14 +95,15 @@ class VpsSocServerTestSuite(unittest.TestCase):
         sha_c = self.srv.compute_apk_sha256()
         self.assertEqual(sha_c, expected2)
 
-        # When release.json already provides sha256, load_release_meta skips hashing
+        # When release.json provides matching sha256, load_release_meta cross-checks via cached compute_apk_sha256
         (self.data_dir / "release.json").write_text(
             json.dumps({"versionCode": 16, "versionName": "2.3.0-test", "sha256": expected2}),
             encoding="utf-8",
         )
-        with mock.patch.object(self.srv, "compute_apk_sha256", side_effect=AssertionError("Should skip hashing when release.json has sha256")):
+        with mock.patch.object(self.srv.hashlib, "sha256", side_effect=AssertionError("Cross-check should use cached SHA-256 without re-hashing")):
             meta = self.srv.load_release_meta()
         self.assertEqual(meta["sha256"], expected2)
+        self.assertTrue(meta["apkAvailable"])
 
     def test_03_auth_enforcement_on_protected_routes(self):
         protected = [
@@ -265,6 +270,186 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertIn("Copy SHA-256", html_text)
         self.assertIn("viewSnap(", html_text)
         self.assertIn("table-wrap", html_text)
+
+    def test_07_policy_unique_per_rule_type_migration_and_max_500_cap(self):
+        import sqlite3
+
+        # 1. Verify safe migration when an existing DB has legacy `value TEXT NOT NULL UNIQUE`
+        legacy_dir = Path(self._tmp.name) / "legacy_db"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        legacy_db = legacy_dir / "sentinel_soc.db"
+        conn = sqlite3.connect(legacy_db)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE policy_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rule_type TEXT NOT NULL,
+                    value TEXT NOT NULL UNIQUE,
+                    reason TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO policy_rules (rule_type, value, reason, created_at) VALUES (?, ?, ?, ?)",
+                ("BLOCK_PORT", "443", "Legacy port rule", 1700000000000),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        migrated_srv = load_isolated_server(legacy_dir, self.token)
+        with TestClient(migrated_srv.app) as mclient:
+            # Must preserve legacy row AND allow distinct (rule_type, value) uniqueness
+            r_list = mclient.get("/api/v1/sentinel/policy", headers=self.auth)
+            self.assertEqual(r_list.status_code, 200)
+            self.assertEqual(len(r_list.json()["rules"]), 1)
+
+        # Verify schema uses UNIQUE(rule_type, value)
+        with self.srv.open_db() as c:
+            row = c.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='policy_rules'"
+            ).fetchone()
+            schema_sql = " ".join((row[0] or "").upper().split())
+            self.assertIn("UNIQUE(RULE_TYPE, VALUE)", schema_sql)
+
+        # 2. Enforce MAX_POLICY_RULES = 500 cap (inserting 501st distinct rule rejected with 400; updating existing succeeds)
+        self.assertEqual(getattr(self.srv, "MAX_POLICY_RULES", None), 500)
+        with self.srv.open_db() as c:
+            for i in range(1, 501):
+                c.execute(
+                    "INSERT INTO policy_rules (rule_type, value, reason, created_at) VALUES (?, ?, ?, ?)",
+                    ("BLOCK_PORT", str(1000 + i), f"Rule {i}", 1700000000000 + i),
+                )
+            c.commit()
+
+        # 501st distinct rule MUST be rejected
+        r_over = self.client.post(
+            "/api/v1/sentinel/policy",
+            json={"type": "BLOCK_PORT", "value": "9999", "reason": "Overflow"},
+            headers=self.auth,
+        )
+        self.assertEqual(r_over.status_code, 400)
+
+        # Updating an existing rule at capacity MUST succeed
+        r_upd = self.client.post(
+            "/api/v1/sentinel/policy",
+            json={"type": "BLOCK_PORT", "value": "1001", "reason": "Updated reason"},
+            headers=self.auth,
+        )
+        self.assertEqual(r_upd.status_code, 200)
+
+        # GET /policy enforces LIMIT 500
+        r_all = self.client.get("/api/v1/sentinel/policy", headers=self.auth)
+        self.assertEqual(r_all.status_code, 200)
+        self.assertEqual(len(r_all.json()["rules"]), 500)
+
+    def test_08_missing_apk_manifest_and_sha256_crosscheck(self):
+        # 1. Missing APK -> apkAvailable=False, versionCode=0, sha256="" (never advertise uninstallable update)
+        m_missing = self.client.get("/api/v1/sentinel/update.json").json()
+        self.assertFalse(m_missing.get("apkAvailable"))
+        self.assertEqual(m_missing.get("versionCode"), 0)
+        self.assertEqual(m_missing.get("sha256"), "")
+
+        # 2. Present APK + mismatched release.json sha256 -> fail-closed (never serve mismatched hash)
+        apk_bytes = b"PK\x03\x04RealSignedApkContent" * 256
+        (self.data_dir / "NetSentinelOS.apk").write_bytes(apk_bytes)
+        wrong_sha = "0" * 64
+        (self.data_dir / "release.json").write_text(
+            json.dumps({"versionCode": 25, "versionName": "2.6.1", "sha256": wrong_sha}),
+            encoding="utf-8",
+        )
+        m_bad = self.client.get("/api/v1/sentinel/update.json").json()
+        self.assertFalse(m_bad.get("apkAvailable"))
+        self.assertEqual(m_bad.get("versionCode"), 0)
+        self.assertEqual(m_bad.get("sha256"), "")
+
+        # 3. Matching release.json sha256 -> advertised cleanly
+        real_sha = hashlib.sha256(apk_bytes).hexdigest()
+        (self.data_dir / "release.json").write_text(
+            json.dumps({"versionCode": 25, "versionName": "2.6.1", "sha256": real_sha}),
+            encoding="utf-8",
+        )
+        m_ok = self.client.get("/api/v1/sentinel/update.json").json()
+        self.assertTrue(m_ok.get("apkAvailable"))
+        self.assertEqual(m_ok.get("versionCode"), 25)
+        self.assertEqual(m_ok.get("sha256"), real_sha)
+
+    def test_09_header_crlf_sanitization_get_sha256_and_invalid_versioncode(self):
+        apk_bytes = b"PK\x03\x04HeaderSanitizeTest" * 256
+        real_sha = hashlib.sha256(apk_bytes).hexdigest()
+        (self.data_dir / "NetSentinelOS.apk").write_bytes(apk_bytes)
+        (self.data_dir / "release.json").write_text(
+            json.dumps(
+                {
+                    "versionCode": "not-an-integer",
+                    "versionName": '2.6.1"\r\nX-Injected: pwned',
+                    "releaseNotes": "ok",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Dashboard must NOT crash with HTTP 500 on non-int versionCode
+        r_dash = self.client.get("/")
+        self.assertEqual(r_dash.status_code, 200)
+
+        # HEAD & GET must sanitize Content-Disposition and both must return valid X-APK-SHA256
+        r_head = self.client.head("/downloads/NetSentinelOS.apk")
+        self.assertEqual(r_head.status_code, 200)
+        self.assertNotIn("\r", r_head.headers.get("content-disposition", ""))
+        self.assertNotIn("\n", r_head.headers.get("content-disposition", ""))
+        self.assertNotIn("x-injected", {k.lower() for k in r_head.headers.keys()})
+        self.assertEqual(r_head.headers.get("x-apk-sha256"), real_sha)
+
+        r_get = self.client.get("/downloads/NetSentinelOS.apk")
+        self.assertEqual(r_get.status_code, 200)
+        self.assertEqual(r_get.headers.get("x-apk-sha256"), real_sha)
+        self.assertNotIn("\r", r_get.headers.get("content-disposition", ""))
+        self.assertNotIn("\n", r_get.headers.get("content-disposition", ""))
+
+    def test_10_dashboard_security_headers_and_auth_rate_limiting(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("default-src", r.headers.get("content-security-policy", ""))
+        self.assertEqual(r.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(r.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(r.headers.get("referrer-policy"), "no-referrer")
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
+
+        # Repeated auth failures must trigger 429 rate limiting
+        statuses = []
+        for _ in range(30):
+            resp = self.client.get("/api/v1/sentinel/policy", headers={"Authorization": "Bearer bad-tok"})
+            statuses.append(resp.status_code)
+            if resp.status_code == 429:
+                break
+        self.assertIn(429, statuses, f"Expected 429 rate limiting after repeated auth failures, got {statuses}")
+
+    def test_11_android_aligned_policy_validation(self):
+        # Valid Android-aligned port lists (semicolon + comma + ranges) and RFC domains
+        for ok_case in [
+            {"type": "BLOCK_PORT", "value": "22; 8080-8090", "reason": "Semicolon ports"},
+            {"type": "BLOCK_DOMAIN", "value": "*.sub-1.evil-domain.org", "reason": "Valid wildcard"},
+            {"type": "BLOCK_DOMAIN", "value": "xn--example-9db.com", "reason": "Punycode domain"},
+        ]:
+            r = self.client.post("/api/v1/sentinel/policy", json=ok_case, headers=self.auth)
+            self.assertEqual(r.status_code, 200, f"Expected 200 for {ok_case}, got {r.text}")
+
+        # Strict invalid cases matching Android SentinelRepository.isValidFirewallRuleValue
+        for bad_case in [
+            {"type": "BLOCK_DOMAIN", "value": "*."},
+            {"type": "BLOCK_DOMAIN", "value": "-leading-hyphen.com"},
+            {"type": "BLOCK_DOMAIN", "value": "double..dot.com"},
+            {"type": "BLOCK_DOMAIN", "value": "localhost"},
+            {"type": "BLOCK_IP", "value": "0.0.0.0"},
+            {"type": "BLOCK_IP", "value": "0.1.2.3/8"},
+            {"type": "BLOCK_PORT", "value": "80,"},
+            {"type": "BLOCK_PORT", "value": ";80"},
+        ]:
+            r = self.client.post("/api/v1/sentinel/policy", json=bad_case, headers=self.auth)
+            self.assertEqual(r.status_code, 400, f"Expected 400 for {bad_case}, got {r.status_code}")
 
 
 if __name__ == "__main__":

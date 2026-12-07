@@ -5,21 +5,31 @@ import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.model.OtaUpdateInfo
 import com.lanwan.sentinel.model.VpsSyncConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /**
  * In-App Online OTA Updater over HTTPS (default: https://soc.tuannguyenminh.com).
- * Fetches update.json, compares BuildConfig.VERSION_CODE, downloads signed APK with progress,
- * and verifies SHA-256 checksum before launching the Android package installer.
+ * Fetches update.json, verifies same-host apkUrl & 64-hex SHA-256, compares versionCode
+ * (preventing downgrades), downloads signed APK into a unique temp file with early Content-Length
+ * cap and fsync, verifies SHA-256 checksum, and prunes older APK files cleanly.
  */
 object OtaUpdater {
+
+    private const val MAX_APK_BYTES = 120L * 1024L * 1024L
+    private const val MAX_MANIFEST_BYTES = 64 * 1024
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private val VERSIONED_APK_REGEX = Regex("^NetSentinelOS_v\\d+\\.apk$")
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -36,7 +46,9 @@ object OtaUpdater {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL Cập nhật OTA")
         if (!check.ok) return@withContext UpdateCheckResult(false, null, check.error)
 
-        val endpoint = "${SecurityConfigValidator.normalizeBaseUrl(baseUrl)}/api/v1/sentinel/update.json"
+        val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
+        val baseHost = runCatching { URL(cleanBase).host }.getOrDefault("")
+        val endpoint = "$cleanBase/api/v1/sentinel/update.json"
         try {
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -51,13 +63,13 @@ object OtaUpdater {
                 val s = if (c in 200..299) conn.inputStream else conn.errorStream
                 val b = if (s != null) {
                     s.use { inp ->
-                        val out = java.io.ByteArrayOutputStream()
+                        val out = ByteArrayOutputStream()
                         val buf = ByteArray(4096)
                         var total = 0
-                        while (total < 64 * 1024) {
+                        while (total < MAX_MANIFEST_BYTES) {
                             val r = inp.read(buf)
                             if (r <= 0) break
-                            out.write(buf, 0, minOf(r, 64 * 1024 - total))
+                            out.write(buf, 0, minOf(r, MAX_MANIFEST_BYTES - total))
                             total += r
                         }
                         out.toString("UTF-8")
@@ -76,7 +88,23 @@ object OtaUpdater {
             if (!urlCheck.ok) {
                 return@withContext UpdateCheckResult(false, null, urlCheck.error)
             }
+            val apkHost = runCatching { URL(info.apkUrl).host }.getOrDefault("")
+            if (apkHost.isBlank() || !apkHost.equals(baseHost, ignoreCase = true)) {
+                return@withContext UpdateCheckResult(
+                    hasUpdate = false,
+                    info = null,
+                    statusMessage = "Chặn OTA: URL tải APK trỏ sang máy chủ khác ($apkHost != $baseHost)"
+                )
+            }
             if (info.versionCode > currentVersionCode) {
+                val expectedSha = info.sha256.trim()
+                if (!SHA256_HEX_REGEX.matches(expectedSha)) {
+                    return@withContext UpdateCheckResult(
+                        hasUpdate = false,
+                        info = null,
+                        statusMessage = "Manifest OTA thiếu mã kiểm tra SHA-256 hợp lệ (64 hex)!"
+                    )
+                }
                 UpdateCheckResult(
                     hasUpdate = true,
                     info = info,
@@ -89,6 +117,8 @@ object OtaUpdater {
                     statusMessage = "Đang dùng phiên bản mới nhất (v${BuildConfig.VERSION_NAME} • build $currentVersionCode)"
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             UpdateCheckResult(false, null, "Không kiểm tra được cập nhật: ${e.message}")
         }
@@ -100,30 +130,49 @@ object OtaUpdater {
         context: Context,
         info: OtaUpdateInfo,
         onProgress: (Float) -> Unit
+    ): Result<File> = downloadAndVerifyApkToDir(
+        outDir = File(context.filesDir, "exports"),
+        info = info,
+        currentVersionCode = BuildConfig.VERSION_CODE,
+        onProgress = onProgress
+    )
+
+    internal suspend fun downloadAndVerifyApkToDir(
+        outDir: File,
+        info: OtaUpdateInfo,
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+        onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching<File> {
+        try {
             val urlCheck = SecurityConfigValidator.validateHttpsUrl(info.apkUrl, "URL tải APK")
             require(urlCheck.ok) { urlCheck.error }
 
+            if (info.versionCode <= currentVersionCode) {
+                throw SecurityException(
+                    "Từ chối hạ cấp hoặc cài lại cùng phiên bản OTA (build ${info.versionCode} <= $currentVersionCode)"
+                )
+            }
+
             val expectedSha = info.sha256.trim()
-            if (!expectedSha.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+            if (!SHA256_HEX_REGEX.matches(expectedSha)) {
                 throw SecurityException("Manifest OTA thiếu mã SHA-256 hợp lệ (64 hex) — đã hủy tải để đảm bảo toàn vẹn!")
             }
 
-            val outDir = File(context.filesDir, "exports").apply { mkdirs() }
-            val tmpFile = File(outDir, "NetSentinelOS_ota.apk.tmp")
+            outDir.mkdirs()
             val finalFile = File(outDir, "NetSentinelOS_v${info.versionCode}.apk")
 
-            // Reuse already-downloaded verified APK if SHA-256 matches (avoids forced re-download after granting Unknown Sources!)
+            // Reuse already-downloaded verified APK if SHA-256 matches (avoids forced re-download after granting Unknown Sources)
             if (finalFile.exists() && finalFile.length() > 1024L && sha256OfFile(finalFile).equals(expectedSha, ignoreCase = true)) {
+                pruneOlderApks(outDir, keepFileName = finalFile.name)
                 onProgress(1f)
-                return@runCatching finalFile
+                return@withContext Result.success(finalFile)
             }
 
-            // Validate same-host or HTTPS-only redirects manually (max 3 hops) instead of blind instanceFollowRedirects
+            val tmpFile = File.createTempFile("NetSentinelOS_ota_", ".tmp", outDir)
             var currentUrl = info.apkUrl
             val originHost = URL(info.apkUrl).host
             var conn: HttpURLConnection? = null
+            var movedToFinal = false
             try {
                 var hops = 0
                 while (hops <= 3) {
@@ -150,54 +199,88 @@ object OtaUpdater {
                         continue
                     }
                     if (code !in 200..299) throw IllegalStateException("Tải APK thất bại (HTTP $code)")
+
                     val rawLength = c.contentLengthLong
+                    if (rawLength > MAX_APK_BYTES) {
+                        throw IllegalStateException("File APK vượt giới hạn an toàn 120 MB (Content-Length=$rawLength)")
+                    }
+
                     val digest = MessageDigest.getInstance("SHA-256")
                     var downloaded = 0L
 
-                    try {
-                        c.inputStream.use { inp ->
-                            FileOutputStream(tmpFile).use { out ->
-                                val buf = ByteArray(16384)
-                                while (true) {
-                                    val r = inp.read(buf)
-                                    if (r <= 0) break
-                                    out.write(buf, 0, r)
-                                    digest.update(buf, 0, r)
-                                    downloaded += r
-                                    if (downloaded > 120L * 1024L * 1024L) {
-                                        throw IllegalStateException("File APK vượt giới hạn an toàn 120 MB")
-                                    }
-                                    if (rawLength > 0L) {
-                                        onProgress((downloaded.toFloat() / rawLength.toFloat()).coerceIn(0f, 0.99f))
-                                    } else {
-                                        onProgress(-1f)
-                                    }
+                    c.inputStream.use { inp ->
+                        FileOutputStream(tmpFile).use { out ->
+                            val buf = ByteArray(16384)
+                            while (true) {
+                                val r = inp.read(buf)
+                                if (r <= 0) break
+                                downloaded += r
+                                if (downloaded > MAX_APK_BYTES) {
+                                    throw IllegalStateException("File APK vượt giới hạn an toàn 120 MB")
                                 }
-                                out.fd.sync()
+                                out.write(buf, 0, r)
+                                digest.update(buf, 0, r)
+                                if (rawLength > 0L) {
+                                    onProgress((downloaded.toFloat() / rawLength.toFloat()).coerceIn(0f, 0.99f))
+                                } else {
+                                    onProgress(-1f)
+                                }
                             }
+                            out.flush()
+                            out.fd.sync()
                         }
-                    } catch (ex: Exception) {
-                        runCatching { tmpFile.delete() }
-                        throw ex
                     }
 
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                     if (!expectedSha.equals(actualSha, ignoreCase = true)) {
-                        runCatching { tmpFile.delete() }
                         throw SecurityException("Sai mã kiểm tra SHA-256 của file APK! Đã hủy cài đặt để bảo vệ thiết bị.")
                     }
-                    if (finalFile.exists()) finalFile.delete()
+
                     if (!tmpFile.renameTo(finalFile)) {
-                        tmpFile.copyTo(finalFile, overwrite = true)
-                        tmpFile.delete()
+                        try {
+                            Files.move(
+                                tmpFile.toPath(),
+                                finalFile.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING,
+                                StandardCopyOption.ATOMIC_MOVE
+                            )
+                        } catch (_: Exception) {
+                            Files.move(
+                                tmpFile.toPath(),
+                                finalFile.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING
+                            )
+                        }
                     }
+                    movedToFinal = true
                     if (!finalFile.exists()) throw IllegalStateException("Không thể lưu tệp APK đã tải về")
+                    pruneOlderApks(outDir, keepFileName = finalFile.name)
                     onProgress(1f)
-                    return@runCatching finalFile
+                    return@withContext Result.success(finalFile)
                 }
                 throw IllegalStateException("Quá số lần chuyển hướng OTA cho phép")
             } finally {
                 conn?.disconnect()
+                if (!movedToFinal) {
+                    runCatching { if (tmpFile.exists()) tmpFile.delete() }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun pruneOlderApks(outDir: File, keepFileName: String) {
+        runCatching {
+            outDir.listFiles()?.forEach { child ->
+                if (child.isFile &&
+                    child.name != keepFileName &&
+                    VERSIONED_APK_REGEX.matches(child.name)
+                ) {
+                    runCatching { child.delete() }
+                }
             }
         }
     }

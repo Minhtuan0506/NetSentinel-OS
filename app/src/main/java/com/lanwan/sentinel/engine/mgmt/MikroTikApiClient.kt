@@ -1,28 +1,31 @@
 package com.lanwan.sentinel.engine.mgmt
 
-import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.MikroTikResourceInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 /**
  * Pure-Kotlin MikroTik RouterOS Binary API client (ports 8728 / TLS 8729).
  * Supports RouterOS >= 6.43 plain auth and legacy MD5 challenge auth,
- * live system telemetry, interface/DHCP/connection inspection, and active firewall IP blocking.
+ * live system telemetry, interface/DHCP/connection inspection, active firewall IP blocking,
+ * strict Long-safe length decoding, mandatory !done framing verification, and optional LAN TLS TOFU pinning.
  */
 object MikroTikApiClient {
+
+    private class MikroTikApiTrapException(message: String) : IllegalStateException(message)
+
+    fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
 
     suspend fun fetchDashboard(
         host: String,
@@ -30,22 +33,23 @@ object MikroTikApiClient {
         username: String,
         password: String,
         useTls: Boolean = false,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): MikroTikResourceInfo = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
 
-            val identity = runCommand(input, out, listOf("/system/identity/print"))
+            val identity = runSectionBestEffort(input, out, listOf("/system/identity/print"))
                 .firstOrNull()?.get("name").orEmpty()
             val res = runCommand(input, out, listOf("/system/resource/print")).firstOrNull().orEmpty()
-            val ifaces = runCommand(input, out, listOf("/interface/print")).take(40)
-            val leases = runCommand(input, out, listOf("/ip/dhcp-server/lease/print")).take(80)
-            val conns = runCommand(input, out, listOf("/ip/firewall/connection/print")).take(80)
-            val fwRules = runCommand(input, out, listOf("/ip/firewall/filter/print")).take(60)
+            val ifaces = runSectionBestEffort(input, out, listOf("/interface/print")).take(40)
+            val leases = runSectionBestEffort(input, out, listOf("/ip/dhcp-server/lease/print")).take(80)
+            val conns = runSectionBestEffort(input, out, listOf("/ip/firewall/connection/print")).take(80)
+            val fwRules = runSectionBestEffort(input, out, listOf("/ip/firewall/filter/print")).take(60)
 
             MikroTikResourceInfo(
                 identity = identity,
@@ -60,11 +64,28 @@ object MikroTikApiClient {
                 activeConnections = conns,
                 firewallRules = fwRules
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             MikroTikResourceInfo(error = e.message ?: "Lỗi kết nối MikroTik RouterOS API")
         } finally {
             runCatching { sock?.close() }
         }
+    }
+
+    /**
+     * Runs an optional dashboard section: catches per-section RouterOS `!trap` cleanly
+     * (after `!done` has already been drained by `runCommand`) without aborting unrelated sections,
+     * while propagating fatal/IO/EOF errors so broken sockets are closed cleanly.
+     */
+    private fun runSectionBestEffort(
+        input: InputStream,
+        out: OutputStream,
+        words: List<String>
+    ): List<Map<String, String>> = try {
+        runCommand(input, out, words)
+    } catch (_: MikroTikApiTrapException) {
+        emptyList()
     }
 
     suspend fun blockIpOnRouter(
@@ -76,11 +97,12 @@ object MikroTikApiClient {
         targetIp: String,
         listName: String = "NetSentinel_Block",
         comment: String = "Blocked by NetSentinel OS",
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -96,6 +118,8 @@ object MikroTikApiClient {
                 )
             )
             Result.success("Đã thêm $targetIp vào danh sách chặn '$listName' trên MikroTik $host")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -110,7 +134,8 @@ object MikroTikApiClient {
         password: String,
         useTls: Boolean = false,
         serviceName: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val cleanSvc = serviceName.trim().lowercase()
         if (cleanSvc !in setOf("telnet", "ftp", "www", "api", "winbox", "ssh", "www-ssl", "api-ssl")) {
@@ -118,7 +143,7 @@ object MikroTikApiClient {
         }
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -127,6 +152,8 @@ object MikroTikApiClient {
                 ?: return@withContext Result.failure(IllegalStateException("Không tìm thấy dịch vụ '$cleanSvc' trên $host"))
             runCommand(input, out, listOf("/ip/service/set", "=.id=$svcId", "=disabled=yes"))
             Result.success("Đã tắt dịch vụ '$cleanSvc' trên MikroTik $host qua RouterOS API")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -141,20 +168,27 @@ object MikroTikApiClient {
         password: String,
         useTls: Boolean = false,
         serversCsv: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        allowRemoteRequests: Boolean? = null,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
-            runCommand(
-                input,
-                out,
-                listOf("/ip/dns/set", "=servers=${serversCsv.trim()}", "=allow-remote-requests=yes")
-            )
+            val words = buildList {
+                add("/ip/dns/set")
+                add("=servers=${serversCsv.trim()}")
+                if (allowRemoteRequests != null) {
+                    add("=allow-remote-requests=${if (allowRemoteRequests) "yes" else "no"}")
+                }
+            }
+            runCommand(input, out, words)
             Result.success("Đã thiết lập DNS an toàn ($serversCsv) trên MikroTik $host")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -172,13 +206,14 @@ object MikroTikApiClient {
         protocol: String,
         dstPort: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeChain = chain.lowercase().takeIf { it in setOf("input", "forward", "output") } ?: "input"
         val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -195,6 +230,8 @@ object MikroTikApiClient {
                 )
             )
             Result.success("Đã thêm rule DROP $safeProto/$dstPort (chain=$safeChain) trên MikroTik $host")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -210,7 +247,8 @@ object MikroTikApiClient {
         useTls: Boolean = false,
         srcAddress: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -221,7 +259,8 @@ object MikroTikApiClient {
             "=action=drop",
             "=comment=${comment.ifBlank { "NetSentinel-AI Isolate WAN" }}"
         ),
-        allowSelfSignedLan = allowSelfSignedLan
+        allowSelfSignedLan = allowSelfSignedLan,
+        pinnedCertSha256 = pinnedCertSha256
     ).map { "Đã cô lập chiều ra WAN cho $srcAddress trên MikroTik $host" }
 
     suspend fun setSimpleQueueLimit(
@@ -233,7 +272,8 @@ object MikroTikApiClient {
         targetIp: String,
         maxLimit: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -243,7 +283,8 @@ object MikroTikApiClient {
             "=max-limit=${maxLimit.trim()}",
             "=comment=${comment.ifBlank { "NetSentinel-AI QoS" }}"
         ),
-        allowSelfSignedLan = allowSelfSignedLan
+        allowSelfSignedLan = allowSelfSignedLan,
+        pinnedCertSha256 = pinnedCertSha256
     ).map { "Đã giới hạn băng thông $targetIp = $maxLimit trên MikroTik $host" }
 
     suspend fun addNatPortForward(
@@ -257,21 +298,29 @@ object MikroTikApiClient {
         lanIp: String,
         lanPort: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
-    ): Result<String> = executeRawApiCommand(
-        host, port, username, password, useTls,
-        listOf(
-            "/ip/firewall/nat/add",
-            "=chain=dstnat",
-            "=protocol=${protocol.lowercase()}",
-            "=dst-port=${wanPort.trim()}",
-            "=action=dst-nat",
-            "=to-addresses=${lanIp.trim()}",
-            "=to-ports=${lanPort.trim()}",
-            "=comment=${comment.ifBlank { "NetSentinel-AI NAT" }}"
-        ),
-        allowSelfSignedLan = allowSelfSignedLan
-    ).map { "Đã mở Port Forward $protocol:$wanPort -> $lanIp:$lanPort trên MikroTik $host" }
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
+    ): Result<String> {
+        val normProto = protocol.trim().lowercase()
+        if (normProto !in setOf("tcp", "udp")) {
+            return Result.failure(IllegalArgumentException("Giao thức NAT không hợp lệ (chỉ hỗ trợ tcp/udp): $protocol"))
+        }
+        return executeRawApiCommand(
+            host, port, username, password, useTls,
+            listOf(
+                "/ip/firewall/nat/add",
+                "=chain=dstnat",
+                "=protocol=$normProto",
+                "=dst-port=${wanPort.trim()}",
+                "=action=dst-nat",
+                "=to-addresses=${lanIp.trim()}",
+                "=to-ports=${lanPort.trim()}",
+                "=comment=${comment.ifBlank { "NetSentinel-AI NAT" }}"
+            ),
+            allowSelfSignedLan = allowSelfSignedLan,
+            pinnedCertSha256 = pinnedCertSha256
+        ).map { "Đã mở Port Forward $normProto:$wanPort -> $lanIp:$lanPort trên MikroTik $host" }
+    }
 
     suspend fun addStaticDhcpLease(
         host: String,
@@ -282,7 +331,8 @@ object MikroTikApiClient {
         ip: String,
         mac: String,
         comment: String,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -291,7 +341,8 @@ object MikroTikApiClient {
             "=mac-address=${mac.trim().uppercase()}",
             "=comment=${comment.ifBlank { "NetSentinel-AI Static Lease" }}"
         ),
-        allowSelfSignedLan = allowSelfSignedLan
+        allowSelfSignedLan = allowSelfSignedLan,
+        pinnedCertSha256 = pinnedCertSha256
     ).map { "Đã cố định IP $ip cho MAC $mac trên MikroTik $host" }
 
     suspend fun executeRawApiCommand(
@@ -301,16 +352,19 @@ object MikroTikApiClient {
         password: String,
         useTls: Boolean = false,
         words: List<String>,
-        allowSelfSignedLan: Boolean = false
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
     ): Result<List<Map<String, String>>> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
             val rows = runCommand(input, out, words)
             Result.success(rows)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -318,17 +372,23 @@ object MikroTikApiClient {
         }
     }
 
-    private fun openSocket(host: String, port: Int, useTls: Boolean, allowSelfSignedLan: Boolean = false): Socket {
+    private fun openSocket(
+        host: String,
+        port: Int,
+        useTls: Boolean,
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = ""
+    ): Socket {
         return if (useTls) {
-            val s = if (allowSelfSignedLan && PacketCodec.isPrivateOrLanIp(host)) {
-                val tm = arrayOf<TrustManager>(object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                })
-                val ctx = SSLContext.getInstance("TLS")
-                ctx.init(null, tm, SecureRandom())
-                ctx.socketFactory.createSocket()
+            val sslInfo = LanTlsPinning.createSslContextIfNeeded(host, allowSelfSignedLan, pinnedCertSha256)
+            val s = if (sslInfo != null) {
+                sslInfo.first.socketFactory.createSocket().also { sock ->
+                    if (!sslInfo.second && sock is SSLSocket) {
+                        sock.sslParameters = sock.sslParameters.apply {
+                            endpointIdentificationAlgorithm = "HTTPS"
+                        }
+                    }
+                }
             } else {
                 SSLContext.getDefault().socketFactory.createSocket().also { sock ->
                     if (sock is SSLSocket) {
@@ -396,10 +456,13 @@ object MikroTikApiClient {
         writeSentence(out, words)
         val rows = mutableListOf<Map<String, String>>()
         var seenSentences = 0
+        var sawDone = false
+        var trapError: String? = null
+
         while (seenSentences < MAX_TOTAL_SENTENCES) {
-            val sentence = readSentence(input)
-            if (sentence.isEmpty()) break
+            val sentence = readSentence(input) // Throws EOFException on premature EOF
             seenSentences++
+            if (sentence.isEmpty()) continue
             when (sentence[0]) {
                 "!re" -> {
                     if (rows.size < MAX_ROWS_PER_COMMAND) {
@@ -415,13 +478,31 @@ object MikroTikApiClient {
                         rows += map
                     }
                 }
-                "!done" -> break
-                "!trap", "!fatal" -> {
+                "!done" -> {
+                    sawDone = true
+                    break
+                }
+                "!trap" -> {
+                    // Drain the trailing !done sentence before raising so socket stays synchronized for subsequent commands
                     val err = sentence.firstOrNull { it.startsWith("=message=") }?.removePrefix("=message=")
                         ?: sentence.joinToString(" ")
-                    throw IllegalStateException("MikroTik API: $err")
+                    if (trapError == null) trapError = err
+                }
+                "!fatal" -> {
+                    val err = sentence.firstOrNull { it.startsWith("=message=") }?.removePrefix("=message=")
+                        ?: sentence.joinToString(" ")
+                    throw IOException("MikroTik API fatal: $err")
                 }
             }
+        }
+        if (!sawDone) {
+            if (seenSentences >= MAX_TOTAL_SENTENCES) {
+                throw IOException("RouterOS API vượt giới hạn $MAX_TOTAL_SENTENCES sentence trước khi nhận !done")
+            }
+            throw EOFException("RouterOS API ngắt kết nối trước khi nhận !done")
+        }
+        if (trapError != null) {
+            throw MikroTikApiTrapException("MikroTik API: $trapError")
         }
         return rows
     }
@@ -442,18 +523,21 @@ object MikroTikApiClient {
         val words = mutableListOf<String>()
         while (true) {
             val len = decodeLength(input)
-            if (len <= 0) break
+            if (len < 0) {
+                throw EOFException("Ngắt kết nối RouterOS API trước khi kết thúc sentence")
+            }
+            if (len == 0) break
             if (words.size >= MAX_WORDS_PER_SENTENCE) {
                 throw IllegalStateException("RouterOS API sentence vượt quá giới hạn $MAX_WORDS_PER_SENTENCE từ")
             }
             if (len > MAX_API_WORD_BYTES) {
-                throw IllegalStateException("RouterOS API word length vượt giới hạn an toàn ($len bytes)")
+                throw IOException("RouterOS API word length vượt giới hạn an toàn ($len bytes)")
             }
             val buf = ByteArray(len)
             var off = 0
             while (off < len) {
                 val r = input.read(buf, off, len - off)
-                if (r < 0) throw java.io.EOFException("Ngắt kết nối RouterOS API")
+                if (r < 0) throw EOFException("Ngắt kết nối RouterOS API")
                 off += r
             }
             words += String(buf, Charsets.UTF_8)
@@ -492,18 +576,36 @@ object MikroTikApiClient {
     fun decodeLength(input: InputStream): Int {
         val b0 = input.read()
         if (b0 < 0) return -1
-        return when {
-            (b0 and 0x80) == 0 -> b0
-            (b0 and 0xC0) == 0x80 -> ((b0 and 0x3F) shl 8) or readByteOrThrow(input)
-            (b0 and 0xE0) == 0xC0 -> ((b0 and 0x1F) shl 16) or (readByteOrThrow(input) shl 8) or readByteOrThrow(input)
-            (b0 and 0xF0) == 0xE0 -> ((b0 and 0x0F) shl 24) or (readByteOrThrow(input) shl 16) or (readByteOrThrow(input) shl 8) or readByteOrThrow(input)
-            else -> (readByteOrThrow(input) shl 24) or (readByteOrThrow(input) shl 16) or (readByteOrThrow(input) shl 8) or readByteOrThrow(input)
+        val len: Long = when {
+            (b0 and 0x80) == 0 -> b0.toLong()
+            (b0 and 0xC0) == 0x80 ->
+                (((b0 and 0x3F).toLong()) shl 8) or readByteOrThrow(input).toLong()
+            (b0 and 0xE0) == 0xC0 ->
+                (((b0 and 0x1F).toLong()) shl 16) or
+                    (readByteOrThrow(input).toLong() shl 8) or
+                    readByteOrThrow(input).toLong()
+            (b0 and 0xF0) == 0xE0 ->
+                (((b0 and 0x0F).toLong()) shl 24) or
+                    (readByteOrThrow(input).toLong() shl 16) or
+                    (readByteOrThrow(input).toLong() shl 8) or
+                    readByteOrThrow(input).toLong()
+            b0 == 0xF0 ->
+                (readByteOrThrow(input).toLong() shl 24) or
+                    (readByteOrThrow(input).toLong() shl 16) or
+                    (readByteOrThrow(input).toLong() shl 8) or
+                    readByteOrThrow(input).toLong()
+            else ->
+                throw IOException("RouterOS API length prefix byte không hợp lệ: 0x${b0.toString(16)}")
         }
+        if (len < 0L || len > MAX_API_WORD_BYTES.toLong()) {
+            throw IOException("RouterOS API word length vượt giới hạn an toàn ($len bytes)")
+        }
+        return len.toInt()
     }
 
     private fun readByteOrThrow(input: InputStream): Int {
         val b = input.read()
-        if (b < 0) throw java.io.EOFException("Unexpected EOF in RouterOS API")
+        if (b < 0) throw EOFException("Unexpected EOF in RouterOS API")
         return b and 0xFF
     }
 
