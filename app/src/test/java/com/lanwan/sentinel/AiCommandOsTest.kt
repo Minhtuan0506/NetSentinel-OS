@@ -130,9 +130,9 @@ class AiCommandOsTest {
             assertFalse("Expected requiresExplicitConfirm=false for $target", cls.requiresExplicitConfirm)
         }
 
-        // Moderate commands (non-destructive config mutations)
+        // Moderate commands (non-destructive config mutations without baseUrl/apiKey changes)
         val moderateTargets = listOf(
-            Triple(AiAppCommandTarget.AI_MODEL_CONFIGURE, "SET", "temperature=0.2,maxTokens=4096,apiKey=sk-valid-12345"),
+            Triple(AiAppCommandTarget.AI_MODEL_CONFIGURE, "SET", "temperature=0.2,maxTokens=4096"),
             Triple(AiAppCommandTarget.APP_VPN_CONTROL, "START", "FULL_DPI"),
             Triple(AiAppCommandTarget.APP_DLP_THRESHOLD, "SET", "50")
         )
@@ -152,6 +152,7 @@ class AiCommandOsTest {
             Triple(AiAppCommandTarget.WIPE_CREDENTIALS, "WIPE", "all"),
             Triple(AiAppCommandTarget.DISABLE_SECURITY_SHIELD, "DISABLE", "FLAG_SECURE"),
             Triple(AiAppCommandTarget.AI_MODEL_CONFIGURE, "SET", "apiKey="),
+            Triple(AiAppCommandTarget.AI_MODEL_CONFIGURE, "SET", "temperature=0.2,maxTokens=4096,apiKey=sk-valid-12345"),
             Triple(AiAppCommandTarget.AI_MODEL_CONFIGURE, "SET", "baseUrl=https://9r.nobihome.vn/v1,api_key=null"),
             Triple(AiAppCommandTarget.AI_MODEL_CONFIGURE, "CLEAR_API_KEY", "all")
         )
@@ -258,10 +259,12 @@ class AiCommandOsTest {
         assertEquals("Chờ [1-3 phút] kết nối lại", appCmds[3].rollbackHint)
         assertTrue(appCmds[3].requiresExplicitConfirm)
 
-        // Preserve v2.5.2 RouterAutomationEngine + AiUserReportParser.splitActionsByAuthority contract
+        // Hardened v2.6.1: MIKROTIK_NAT_PORT_FORWARD requires confirmation even under FULL_AUTOPILOT
         val (fullAutoRtr, fullConfirmRtr) = AiUserReportParser.splitActionsByAuthority(aiText, AiAuthorityLevel.FULL_AUTOPILOT)
-        assertEquals(2, fullAutoRtr.size)
-        assertTrue(fullConfirmRtr.isEmpty())
+        assertEquals(1, fullAutoRtr.size)
+        assertEquals(RouterCommandTarget.MIKROTIK_DISABLE_SERVICE, fullAutoRtr[0].target)
+        assertEquals(1, fullConfirmRtr.size)
+        assertEquals(RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD, fullConfirmRtr[0].target)
 
         val (safeAutoRtr, safeConfirmRtr) = AiUserReportParser.splitActionsByAuthority(aiText, AiAuthorityLevel.SAFE_AUTO)
         assertEquals(1, safeAutoRtr.size)

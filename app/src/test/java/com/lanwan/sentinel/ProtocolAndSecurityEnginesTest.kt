@@ -799,9 +799,10 @@ class ProtocolAndSecurityEnginesTest {
         val blockedCmds = actions.filter { it.riskLevel == CommandRiskLevel.BLOCKED }
         assertEquals(2, blockedCmds.size)
 
-        // Executive verdict strips [ROUTER_CMD:...] from prose and attaches parsed actions
+        // Executive verdict strips [ROUTER_CMD:...] from prose and attaches only non-BLOCKED parsed actions
         val verdict = AiAutoSentinelEngine.parseExecutiveVerdict(aiOutput, "gpt-4o")
-        assertEquals(5, verdict.suggestedRouterActions.size)
+        assertEquals(3, verdict.suggestedRouterActions.size)
+        assertTrue(verdict.suggestedRouterActions.none { it.riskLevel == CommandRiskLevel.BLOCKED })
         assertFalse(verdict.summary.contains("[ROUTER_CMD:"))
     }
 
@@ -921,10 +922,12 @@ class ProtocolAndSecurityEnginesTest {
         assertEquals(3, safeAuto.size)
         assertEquals(2, safeConfirm.size)
 
-        // FULL_AUTOPILOT: all 5 non-blocked auto; destructive reset STILL strictly blocked!
+        // FULL_AUTOPILOT: 3 SAFE actions auto-execute; NAT Port Forward & Wi-Fi config require explicit confirmation; reset STILL strictly blocked!
         val (fullAuto, fullConfirm) = AiUserReportParser.splitActionsByAuthority(aiCmds, AiAuthorityLevel.FULL_AUTOPILOT)
-        assertEquals(5, fullAuto.size)
-        assertEquals(0, fullConfirm.size)
+        assertEquals(3, fullAuto.size)
+        assertEquals(2, fullConfirm.size)
+        assertTrue(fullConfirm.any { it.target == RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD })
+        assertTrue(fullConfirm.any { it.target == RouterCommandTarget.MIKROTIK_WIFI_CONFIG })
         assertTrue(fullAuto.none { it.riskLevel == CommandRiskLevel.BLOCKED })
     }
 
@@ -1020,7 +1023,7 @@ class ProtocolAndSecurityEnginesTest {
         )
         assertTrue(snapText.contains("Wi-Fi Home_FPT (192.168.1.0/24)"))
         assertTrue(snapText.contains("[KHỚP MẠNG HIỆN TẠI] Router='FPT Home'"))
-        assertTrue(snapText.contains("[MẠNG KHÁC - KHÔNG CHẠY TỰ ĐỘNG] Router='MikroTik Office'"))
+        assertFalse("Other-network router must be omitted to avoid cross-profile leakage", snapText.contains("MikroTik Office"))
     }
 
     @Test
@@ -1377,7 +1380,7 @@ class ProtocolAndSecurityEnginesTest {
         )
         assertTrue(aiSnap.contains("Profile='Văn phòng Q1'"))
         assertTrue(aiSnap.contains("[KHỚP MẠNG HIỆN TẠI] Router='Router Văn phòng'"))
-        assertTrue(aiSnap.contains("[MẠNG KHÁC - KHÔNG CHẠY TỰ ĐỘNG] Router='Router Nhà'"))
+        assertFalse("Other-network router must be omitted to avoid cross-profile leakage", aiSnap.contains("Router Nhà"))
     }
 
     @Test

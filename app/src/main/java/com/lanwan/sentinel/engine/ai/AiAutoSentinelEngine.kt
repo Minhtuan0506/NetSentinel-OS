@@ -82,7 +82,12 @@ object AiAutoSentinelEngine {
             key = "WAN",
             label = "WAN/DNS",
             active = wan.lastUpdatedMs > 0L && localNet.isConnected,
-            detail = if (wan.dnsIntegrityOk) "Ổn định" else "DNS Lỗi!"
+            detail = when {
+                !localNet.isConnected -> "Mất kết nối"
+                wan.lastUpdatedMs == 0L -> "Chưa đo"
+                wan.dnsIntegrityOk -> "Ổn định"
+                else -> "DNS Lỗi!"
+            }
         ),
         SensorCoverageItem(
             key = "SOC",
@@ -110,14 +115,25 @@ object AiAutoSentinelEngine {
         correlation: CorrelationReport,
         dlpStats: List<DlpDestinationStat>,
         wan: WanTelemetry,
-        forensics: DeepForensicsReport? = null
+        forensics: DeepForensicsReport? = null,
+        meshReport: MeshTopologyReport? = null,
+        deepAudit: DeepSystemAuditReport? = null
     ): String {
         val raw = buildString {
             append(localNet.transportType).append('|')
             append(localNet.wifiSsid).append('|')
+            append(localNet.wifiBssid.trim().uppercase()).append('|')
             append(localNet.subnetCidr).append('|')
             append(localNet.gatewayIp).append('|')
-            append(localNet.gatewayMac).append('|')
+            append(localNet.gatewayMac.trim().uppercase()).append('|')
+            append(
+                localNet.dnsServers
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .sorted()
+                    .joinToString(",")
+            ).append('|')
             append(wan.publicIp).append('|').append(wan.dnsIntegrityOk).append('|')
             append(correlation.healthScore).append('|')
             append(correlation.evilTwinCount).append('|')
@@ -134,8 +150,40 @@ object AiAutoSentinelEngine {
                 append(forensics.gatewaySig.tlsCertThumbprint).append('|')
                 append(forensics.hiddenFaults.size).append('|')
             }
-            alerts.take(8).forEach { append(it.category.name).append(':').append(it.sourceIp).append(';') }
-            dlpStats.filter { it.flaggedExfil }.take(5).forEach { append(it.ip).append(';') }
+            if (meshReport != null && meshReport.analyzedAtMs > 0L) {
+                append("M:")
+                append(meshReport.isMeshDetected).append(':')
+                append(meshReport.nodeCount).append(':')
+                append(meshReport.rogueMeshCount).append(':')
+                append(meshReport.stickyClientDetected).append(':')
+                append(meshReport.backhaulOverlapCount).append(':')
+                append(meshReport.meshHealthScore).append('|')
+            }
+            if (deepAudit != null && deepAudit.auditedAtMs > 0L) {
+                append("D:")
+                append(deepAudit.criticalCount).append(':')
+                append(deepAudit.highCount).append(':')
+                append(deepAudit.exploitFindings.size).append(':')
+                append(deepAudit.upnpIgdReport?.riskyMappingsCount ?: 0).append(':')
+                append(deepAudit.upstreamModems.size).append('|')
+            }
+            alerts
+                .asSequence()
+                .filterNot { it.title.startsWith("AI Guardian", ignoreCase = true) }
+                .map { "${it.category.name}:${it.severity.name}:${it.sourceIp.trim()}:${it.targetIp.trim()}" }
+                .distinct()
+                .sorted()
+                .take(12)
+                .forEach { append(it).append(';') }
+            dlpStats
+                .asSequence()
+                .filter { it.flaggedExfil }
+                .map { it.ip.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .sorted()
+                .take(10)
+                .forEach { append(it).append(';') }
         }
         val md = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return md.take(12).joinToString("") { "%02x".format(it) }
@@ -144,8 +192,8 @@ object AiAutoSentinelEngine {
     /**
      * Smart Trigger Gate: decides whether Autonomous AI Observer should run right now.
      * Triggers when:
-     *  - Enabled + AI configured
-     *  - Cooldown elapsed (or CRITICAL incident bypasses cooldown after 90s!)
+     *  - Enabled + AI configured + network connected
+     *  - Failure backoff & cooldown elapsed (or CRITICAL incident bypasses cooldown after 90s)
      *  - Security posture fingerprint actually changed OR never ran before.
      */
     fun shouldTriggerAutoAnalysis(
@@ -153,19 +201,35 @@ object AiAutoSentinelEngine {
         aiCfg: AiProviderConfig,
         currentFingerprint: String,
         correlation: CorrelationReport,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        isConnected: Boolean = true
     ): Boolean {
-        if (!observerCfg.enabled || !aiCfg.isConfigured) return false
-        val hasCritical = correlation.findings.any { it.severity == AlertSeverity.CRITICAL } ||
-            correlation.evilTwinCount > 0 || correlation.exposedOutboundCount > 0
-        val elapsedMs = nowMs - observerCfg.lastRunEpochMs
+        if (!isConnected || !observerCfg.enabled || !aiCfg.isConfigured) return false
         val normalCooldownMs = observerCfg.cooldownMinutes.coerceIn(2, 120) * 60_000L
         val criticalCooldownMs = 90_000L
 
+        if (observerCfg.consecutiveFailures > 0 && observerCfg.lastAttemptEpochMs > 0L) {
+            val attemptElapsedMs = nowMs - observerCfg.lastAttemptEpochMs
+            if (attemptElapsedMs >= 0L) {
+                val backoffMs = minOf(
+                    normalCooldownMs * (1L shl observerCfg.consecutiveFailures.coerceAtMost(4)),
+                    60 * 60_000L
+                )
+                if (attemptElapsedMs < backoffMs) return false
+            }
+        }
+
         if (observerCfg.lastRunEpochMs == 0L) return true
         val changed = currentFingerprint != observerCfg.lastObservedFingerprint
-        if (hasCritical && changed && elapsedMs >= criticalCooldownMs) return true
-        return changed && elapsedMs >= normalCooldownMs
+        if (!changed) return false
+
+        val elapsedMs = nowMs - observerCfg.lastRunEpochMs
+        if (elapsedMs < 0L) return true
+
+        val hasCritical = correlation.findings.any { it.severity == AlertSeverity.CRITICAL } ||
+            correlation.evilTwinCount > 0 || correlation.exposedOutboundCount > 0
+        if (hasCritical && elapsedMs >= criticalCooldownMs) return true
+        return elapsedMs >= normalCooldownMs
     }
 
     fun buildAutonomousObserverPrompt(triggerReason: String): String = """
@@ -185,29 +249,33 @@ object AiAutoSentinelEngine {
         modelUsed: String,
         fallbackSeverity: AlertSeverity = AlertSeverity.INFO
     ): AiExecutiveVerdict {
-        val sevMatch = Regex("""\[SEVERITY:(INFO|WARNING|HIGH|CRITICAL)\]""", RegexOption.IGNORE_CASE).find(aiText)
-        val severity = when (sevMatch?.groupValues?.get(1)?.uppercase()) {
+        val tags = AiUserReportParser.scanControlTags(
+            aiText,
+            allowedTags = setOf("SEVERITY", "HEADLINE", "ACTION")
+        )
+        val severity = when (tags.firstOrNull { it.tag == "SEVERITY" }?.payload?.trim()?.uppercase()) {
             "CRITICAL" -> AlertSeverity.CRITICAL
             "HIGH" -> AlertSeverity.HIGH
-            "WARNING" -> AlertSeverity.WARNING
-            "INFO" -> AlertSeverity.INFO
+            "WARNING", "WARN", "MEDIUM", "MED" -> AlertSeverity.WARNING
+            "INFO", "LOW" -> AlertSeverity.INFO
             else -> fallbackSeverity
         }
-        val headline = Regex("""\[HEADLINE:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
-            .find(aiText)?.groupValues?.get(1)?.trim()
-            ?: aiText.lines().firstOrNull { it.isNotBlank() && !it.startsWith("[") }?.trimStart('#', ' ', '*', '-')?.take(90)
+        val cleanSummary = AiUserReportParser.stripAllControlTags(aiText)
+        val headline = tags
+            .firstOrNull { it.tag == "HEADLINE" && it.payload.isNotBlank() }
+            ?.payload?.trim()
+            ?: cleanSummary.lines().firstOrNull { it.isNotBlank() && !it.startsWith("[") }?.trimStart('#', ' ', '*', '-')?.take(90)
             ?: "Hoàn tất quan sát toàn mạng"
-        val action = Regex("""\[ACTION:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
-            .find(aiText)?.groupValues?.get(1)?.trim()
+        val action = tags
+            .firstOrNull { it.tag == "ACTION" && it.payload.isNotBlank() }
+            ?.payload?.trim()
             ?: "Kiểm tra chi tiết phân tích trong tab AI SOC."
 
-        val cleanSummary = aiText
-            .replace(Regex("""\[(?:SEVERITY|HEADLINE|ACTION|RULE|ROUTER_CMD|APP_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\[READY_FOR_SYNTHESIS\]""", RegexOption.IGNORE_CASE), "")
-            .trim()
         val rules = AiNetworkAnalyzer.extractSuggestedRules(aiText)
         val routerActions = RouterAutomationEngine.extractRouterActions(aiText)
+            .filter { it.riskLevel != CommandRiskLevel.BLOCKED }
         val appCommands = AiCommandOsEngine.extractAppCommands(aiText)
+            .filter { it.riskLevel != CommandRiskLevel.BLOCKED }
 
         return AiExecutiveVerdict(
             generatedAtMs = System.currentTimeMillis(),

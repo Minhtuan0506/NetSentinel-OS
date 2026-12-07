@@ -404,8 +404,9 @@ class Matrix10RoundsExhaustiveTest {
             assertEquals(1, safeConfirm.size) // NAT port forward requires confirm in SAFE_AUTO
 
             val (fullAuto, fullConfirm) = AiUserReportParser.splitActionsByAuthority(aiActionsText, AiAuthorityLevel.FULL_AUTOPILOT)
-            assertEquals(2, fullAuto.size) // Both SAFE + CONFIRM auto-run, BLOCKED still refused!
-            assertTrue(fullConfirm.isEmpty())
+            assertEquals(1, fullAuto.size) // SAFE telnet disable auto-runs; NAT port forward requires confirmation; BLOCKED refused
+            assertEquals(1, fullConfirm.size)
+            assertEquals(RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD, fullConfirm[0].target)
 
             // 4. ConfigDiff forward & reverse diff symmetry
             val cfgOld = "interface ether1\n  ip address 192.168.1.1/24\n  service telnet enable\n"

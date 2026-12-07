@@ -54,7 +54,10 @@ data class DeviceCredentials(
     val onvifPassword: String = "",
     val webAdminUrl: String = "",
     val networkProfileId: String = ""
-)
+) {
+    override fun toString(): String =
+        "DeviceCredentials(ip=$ip, sshPort=$sshPort, sshUser=$sshUser, sshPassword=${if (sshPassword.isNotBlank()) "***REDACTED***" else ""}, mikrotikApiPort=$mikrotikApiPort, mikrotikUser=$mikrotikUser, mikrotikPassword=${if (mikrotikPassword.isNotBlank()) "***REDACTED***" else ""}, mikrotikUseTls=$mikrotikUseTls, snmpPort=$snmpPort, snmpCommunity=${if (snmpCommunity.isNotBlank()) "***REDACTED***" else ""}, onvifPort=$onvifPort, onvifUser=$onvifUser, onvifPassword=${if (onvifPassword.isNotBlank()) "***REDACTED***" else ""}, webAdminUrl=$webAdminUrl, networkProfileId=$networkProfileId)"
+}
 
 @Serializable
 data class NetworkDevice(
@@ -91,7 +94,15 @@ data class NetworkDevice(
         }
 
     val uniqueKey: String
-        get() = if (mac.isNotBlank() && mac != "00:00:00:00:00:00") mac.uppercase() else ip
+        get() {
+            val normalizedMac = mac.trim().uppercase().replace('-', ':')
+            return if (
+                normalizedMac.isNotBlank() &&
+                normalizedMac != "00:00:00:00:00:00" &&
+                normalizedMac != "02:00:00:00:00:00" &&
+                normalizedMac != "FF:FF:FF:FF:FF:FF"
+            ) normalizedMac else ip
+        }
 }
 
 @Serializable
@@ -113,8 +124,8 @@ enum class PacketAction {
 data class PacketRecord(
     val id: Long,
     val timestampMs: Long = System.currentTimeMillis(),
-    val protocol: PacketProtocol,
-    val direction: TrafficDirection,
+    val protocol: PacketProtocol = PacketProtocol.OTHER,
+    val direction: TrafficDirection = TrafficDirection.OUTBOUND,
     val srcIp: String,
     val srcPort: Int,
     val dstIp: String,
@@ -141,7 +152,7 @@ enum class RuleType(val labelVi: String) {
 @Serializable
 data class FirewallRule(
     val id: String,
-    val type: RuleType,
+    val type: RuleType = RuleType.BLOCK_IP,
     val value: String,
     val enabled: Boolean = true,
     val description: String = "",
@@ -175,8 +186,8 @@ enum class AlertCategory(val labelVi: String) {
 data class SecurityAlert(
     val id: String,
     val timestampMs: Long = System.currentTimeMillis(),
-    val severity: AlertSeverity,
-    val category: AlertCategory,
+    val severity: AlertSeverity = AlertSeverity.INFO,
+    val category: AlertCategory = AlertCategory.VULNERABILITY,
     val title: String,
     val detail: String,
     val sourceIp: String = "",
@@ -311,7 +322,44 @@ data class OnvifProbeResult(
     val snapshotBytes: ByteArray? = null,
     val securityFindings: List<String> = emptyList(),
     val error: String? = null
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is OnvifProbeResult) return false
+        if (ip != other.ip) return false
+        if (port != other.port) return false
+        if (manufacturer != other.manufacturer) return false
+        if (model != other.model) return false
+        if (firmware != other.firmware) return false
+        if (serialNumber != other.serialNumber) return false
+        if (xAddr != other.xAddr) return false
+        if (rtspCandidates != other.rtspCandidates) return false
+        if (rtspStatus != other.rtspStatus) return false
+        if (snapshotBytes != null) {
+            if (other.snapshotBytes == null) return false
+            if (!snapshotBytes.contentEquals(other.snapshotBytes)) return false
+        } else if (other.snapshotBytes != null) return false
+        if (securityFindings != other.securityFindings) return false
+        if (error != other.error) return false
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = ip.hashCode()
+        result = 31 * result + port
+        result = 31 * result + manufacturer.hashCode()
+        result = 31 * result + model.hashCode()
+        result = 31 * result + firmware.hashCode()
+        result = 31 * result + serialNumber.hashCode()
+        result = 31 * result + xAddr.hashCode()
+        result = 31 * result + rtspCandidates.hashCode()
+        result = 31 * result + rtspStatus.hashCode()
+        result = 31 * result + (snapshotBytes?.contentHashCode() ?: 0)
+        result = 31 * result + securityFindings.hashCode()
+        result = 31 * result + (error?.hashCode() ?: 0)
+        return result
+    }
+}
 
 // ==================== AI & KEYSTORE CREDENTIALS ====================
 
@@ -327,11 +375,15 @@ data class AiProviderConfig(
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && apiKey.isNotBlank()
 
+    override fun toString(): String =
+        "AiProviderConfig(baseUrl=$baseUrl, apiKey=${if (apiKey.isNotBlank()) "***REDACTED***" else ""}, selectedModel=$selectedModel, availableModelsCount=${availableModels.size}, lastTestedMs=$lastTestedMs, lastTestStatus=$lastTestStatus)"
+
     companion object {
         const val DEFAULT_AI_BASE_URL = "https://9r.nobihome.vn/v1"
     }
 }
 
+@Serializable
 enum class AiAnalysisMode(val labelVi: String, val subtitleVi: String) {
     USER_FRIENDLY_AUTOPILOT("AI Tự xử lý (Đơn giản)", "AI tự quét, tự tìm lỗi, tự sửa lỗi an toàn và trả kết quả dễ hiểu nhất"),
     DEEP_ROOT_CAUSE_FIX("Chẩn đoán & Fix sâu", "Xác định đúng tên thiết bị, đúng lỗi gốc, lời khuyên tối ưu & hướng dẫn fix từng bước"),
@@ -346,7 +398,7 @@ enum class AiAnalysisMode(val labelVi: String, val subtitleVi: String) {
 
 @Serializable
 data class AiSuggestedRule(
-    val type: RuleType,
+    val type: RuleType = RuleType.BLOCK_IP,
     val value: String,
     val reason: String
 )
@@ -430,7 +482,7 @@ data class AiToolExecutionRecord(
 
 @Serializable
 data class AiAdvancedSettings(
-    val authorityLevel: AiAuthorityLevel = AiAuthorityLevel.FULL_AUTOPILOT,
+    val authorityLevel: AiAuthorityLevel = AiAuthorityLevel.SAFE_AUTO,
     val reasoningDepth: AiReasoningDepth = AiReasoningDepth.ARCHITECT,
     val persona: AiPersona = AiPersona.AUTOPILOT_COMMANDER,
     val enableLiveToolCalling: Boolean = true,
@@ -442,7 +494,7 @@ data class AiAdvancedSettings(
     val historyTurns: Int = 8,
     val customSystemPrompt: String = "",
     val browserDesktopMode: Boolean = true,
-    val browserAllowSelfSignedLan: Boolean = true,
+    val browserAllowSelfSignedLan: Boolean = false,
     val browserAiAutoDrive: Boolean = false,
     val autoBackupBeforeRouterWrite: Boolean = true,
     val autoFallbackEnabled: Boolean = true
@@ -460,7 +512,7 @@ enum class WebDomActionType(val labelVi: String) {
 @Serializable
 data class WebDomAction(
     val id: String = "",
-    val type: WebDomActionType,
+    val type: WebDomActionType = WebDomActionType.CLICK,
     val selectorOrTarget: String,
     val value: String = "",
     val description: String = ""
@@ -488,7 +540,7 @@ enum class CommandRiskLevel(val labelVi: String) {
 @Serializable
 data class AiRouterAction(
     val id: String = "",
-    val target: RouterCommandTarget,
+    val target: RouterCommandTarget = RouterCommandTarget.LOCAL_DPI_RULE,
     val action: String,
     val payload: String,
     val description: String,
@@ -590,7 +642,10 @@ data class RouterProfile(
     val siteId: String = "",
     val networkProfileId: String = "",
     val notes: String = ""
-)
+) {
+    override fun toString(): String =
+        "RouterProfile(id=$id, name=$name, vendor=$vendor, connectorType=$connectorType, urlOrHost=$urlOrHost, port=$port, mac=$mac, username=$username, password=${if (password.isNotBlank()) "***REDACTED***" else ""}, allowSelfSignedLan=$allowSelfSignedLan, siteId=$siteId, networkProfileId=$networkProfileId)"
+}
 
 @Serializable
 data class CompanySiteProfile(
@@ -658,7 +713,7 @@ data class RoamingEvent(
 @Serializable
 data class CorrelatedFinding(
     val id: String,
-    val severity: AlertSeverity,
+    val severity: AlertSeverity = AlertSeverity.INFO,
     val title: String,
     val detail: String,
     val affectedIps: List<String> = emptyList(),
@@ -687,6 +742,9 @@ data class VpsSyncConfig(
 ) {
     val isConfigured: Boolean get() = baseUrl.isNotBlank() && apiToken.isNotBlank()
 
+    override fun toString(): String =
+        "VpsSyncConfig(baseUrl=$baseUrl, apiToken=${if (apiToken.isNotBlank()) "***REDACTED***" else ""}, agentName=$agentName, autoSyncOnWatchdog=$autoSyncOnWatchdog, lastSyncMs=$lastSyncMs, lastSyncStatus=$lastSyncStatus)"
+
     companion object {
         const val DEFAULT_VPS_URL = "https://soc.tuannguyenminh.com"
     }
@@ -711,7 +769,9 @@ data class AiAutoObserverConfig(
     val notifyOnHighRisk: Boolean = true,
     val aiAutoFixSafeEnabled: Boolean = true,
     val lastObservedFingerprint: String = "",
-    val lastRunEpochMs: Long = 0L
+    val lastRunEpochMs: Long = 0L,
+    val lastAttemptEpochMs: Long = 0L,
+    val consecutiveFailures: Int = 0
 )
 
 @Serializable
@@ -868,7 +928,7 @@ data class LayerLatencyMetric(
 
 @Serializable
 data class DeepForensicsReport(
-    val capturedAtMs: Long = System.currentTimeMillis(),
+    val capturedAtMs: Long = 0L,
     val gatewaySig: GatewayHardwareSignature = GatewayHardwareSignature(),
     val gatewayLatency: LayerLatencyMetric = LayerLatencyMetric("Cục phát Wi-Fi", ""),
     val ispDnsLatency: LayerLatencyMetric = LayerLatencyMetric("DNS Nhà mạng", ""),
@@ -1162,7 +1222,7 @@ enum class AiAppCommandTarget(val labelVi: String, val subsystem: AiCommandSubsy
 @Serializable
 data class AiAppCommand(
     val id: String = "",
-    val target: AiAppCommandTarget,
+    val target: AiAppCommandTarget = AiAppCommandTarget.APP_NAVIGATE,
     val action: String,
     val payload: String,
     val description: String,
@@ -1182,7 +1242,7 @@ data class AiCommandAuditEntry(
     val id: String,
     val timestampMs: Long = System.currentTimeMillis(),
     val profileId: String = "",
-    val subsystem: AiCommandSubsystem,
+    val subsystem: AiCommandSubsystem = AiCommandSubsystem.APP_CONTROL,
     val commandName: String,
     val targetLabel: String,
     val summary: String,

@@ -13,6 +13,141 @@ import com.lanwan.sentinel.model.*
  */
 object AiUserReportParser {
 
+    internal data class ParsedBracketTag(
+        val start: Int,
+        val endExclusive: Int,
+        val tag: String,
+        val payload: String
+    )
+
+    internal val SAFE_DNS_RESOLVERS: Set<String> = setOf(
+        "1.1.1.1", "1.0.0.1",
+        "8.8.8.8", "8.8.4.4",
+        "9.9.9.9", "149.112.112.112",
+        "94.140.14.14", "94.140.15.15",
+        "208.67.222.222", "208.67.220.220"
+    )
+
+    private val ALL_CONTROL_TAGS: Set<String> = setOf(
+        "STATUS", "CONFIDENCE", "HEADLINE", "SUMMARY", "ISSUE", "ADVICE",
+        "SEVERITY", "ACTION", "RULE", "ROUTER_CMD", "APP_CMD", "WEB_ACTION", "AI_TOOL"
+    )
+
+    private val MULTI_NEWLINE_REGEX = Regex("""\n{3,}""")
+
+    /**
+     * Strict O(n) single-pass stack scanner for balanced `[TAG:payload]` directives.
+     * Supports arbitrary nested `[...]` and resets at `\r`/`\n` so malformed/unclosed brackets
+     * can never backtrack exponentially (ReDoS-proof) or swallow tags on subsequent lines.
+     */
+    internal fun scanControlTags(
+        text: String,
+        allowedTags: Set<String>,
+        includeBareReadySynthesis: Boolean = false
+    ): List<ParsedBracketTag> {
+        if (text.isEmpty()) return emptyList()
+        var openStack = IntArray(64)
+        var top = 0
+        val matched = mutableListOf<ParsedBracketTag>()
+        val readyToken = "READY_FOR_SYNTHESIS"
+
+        for (i in text.indices) {
+            when (text[i]) {
+                '\r', '\n' -> top = 0
+                '[' -> {
+                    if (top == openStack.size) {
+                        openStack = openStack.copyOf(openStack.size * 2)
+                    }
+                    openStack[top++] = i
+                }
+                ']' -> {
+                    if (top > 0) {
+                        val openIdx = openStack[--top]
+                        val contentStart = openIdx + 1
+                        if (contentStart >= i) continue
+                        if (includeBareReadySynthesis &&
+                            i - contentStart == readyToken.length &&
+                            text.regionMatches(contentStart, readyToken, 0, readyToken.length, ignoreCase = true)
+                        ) {
+                            matched += ParsedBracketTag(openIdx, i + 1, readyToken, "")
+                            continue
+                        }
+                        var colonIdx = -1
+                        var p = contentStart
+                        val limit = minOf(i, contentStart + 24)
+                        while (p < limit) {
+                            val c = text[p]
+                            if (c == ':') {
+                                colonIdx = p
+                                break
+                            }
+                            if (!(c in 'A'..'Z' || c in 'a'..'z' || c == '_')) {
+                                break
+                            }
+                            p++
+                        }
+                        if (colonIdx > contentStart) {
+                            val tagName = text.substring(contentStart, colonIdx).uppercase()
+                            if (tagName in allowedTags) {
+                                val payload = text.substring(colonIdx + 1, i)
+                                if (payload.isNotEmpty()) {
+                                    matched += ParsedBracketTag(openIdx, i + 1, tagName, payload)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (matched.size <= 1) return matched
+        matched.sortWith(compareBy<ParsedBracketTag> { it.start }.thenByDescending { it.endExclusive })
+        val topLevel = ArrayList<ParsedBracketTag>(matched.size)
+        var maxEnd = -1
+        for (tag in matched) {
+            if (tag.start >= maxEnd) {
+                topLevel += tag
+                maxEnd = tag.endExclusive
+            }
+        }
+        return topLevel
+    }
+
+    internal fun splitTopLevelPipe(text: String): List<String> {
+        val parts = mutableListOf<String>()
+        val sb = StringBuilder()
+        var depth = 0
+        for (ch in text) {
+            when (ch) {
+                '[' -> {
+                    depth++
+                    sb.append(ch)
+                }
+                ']' -> {
+                    if (depth > 0) depth--
+                    sb.append(ch)
+                }
+                '|' -> {
+                    if (depth == 0) {
+                        parts += sb.toString()
+                        sb.setLength(0)
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+                else -> sb.append(ch)
+            }
+        }
+        parts += sb.toString()
+        return parts
+    }
+
+    internal fun isSafeWellKnownDnsPayload(payload: String): Boolean {
+        val tokens = payload.split(',', ';', ' ', '\t')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        return tokens.isNotEmpty() && tokens.all { it in SAFE_DNS_RESOLVERS }
+    }
+
     fun buildPlainAutopilotSystemPrompt(): String = """
         Bạn là Trợ lý AI Quản lý Mạng thông minh trong NetSentinel OS.
         Người dùng của bạn là người dùng phổ thông hoặc chủ doanh nghiệp KHÔNG rành thuật ngữ chuyên ngành mạng.
@@ -73,55 +208,73 @@ object AiUserReportParser {
         pendingAppCommands: List<AiAppCommand> = emptyList(),
         modelUsedStatus: String = ""
     ): AiFinalUserReport {
-        val statusTag = Regex("""\[STATUS:(AN_TOAN|CAN_CHU_Y|NGUY_HIEM)\]""", RegexOption.IGNORE_CASE)
-            .find(aiText)?.groupValues?.get(1)?.uppercase()
+        val parsedTags = scanControlTags(
+            aiText,
+            allowedTags = setOf("STATUS", "CONFIDENCE", "HEADLINE", "SUMMARY", "ISSUE", "ADVICE")
+        )
+        val statusTag = parsedTags
+            .firstOrNull { it.tag == "STATUS" }
+            ?.payload?.trim()?.uppercase()
         val status = when (statusTag) {
             "NGUY_HIEM" -> SimpleHealthStatus.NGUY_HIEM
             "CAN_CHU_Y" -> SimpleHealthStatus.CAN_CHU_Y
             "AN_TOAN" -> SimpleHealthStatus.AN_TOAN
             else -> fallbackStatus
         }
-        val confidence = Regex("""\[CONFIDENCE:(\d{1,3})\]""", RegexOption.IGNORE_CASE)
-            .find(aiText)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 100)
+        val confidence = parsedTags
+            .firstOrNull { it.tag == "CONFIDENCE" }
+            ?.payload?.trim()?.removeSuffix("%")?.trim()?.toIntOrNull()?.coerceIn(1, 100)
             ?: if (forensics != null && forensics.capturedAtMs > 0L) 92 else 82
 
-        val headline = Regex("""\[HEADLINE:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
-            .find(aiText)?.groupValues?.get(1)?.trim()
-            ?: stripAllControlTags(aiText).lines().firstOrNull { it.isNotBlank() }?.trimStart('#', '*', '-', ' ')?.take(90)
+        val cleanTech = stripAllControlTags(aiText)
+
+        val headline = parsedTags
+            .firstOrNull { it.tag == "HEADLINE" && it.payload.isNotBlank() }
+            ?.payload?.trim()
+            ?: cleanTech.lines().firstOrNull { it.isNotBlank() }?.trimStart('#', '*', '-', ' ')?.take(90)
             ?: status.labelVi
 
-        val summary = Regex("""\[SUMMARY:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
-            .find(aiText)?.groupValues?.get(1)?.trim()
-            ?: stripAllControlTags(aiText).lines().filter { it.isNotBlank() }.take(3).joinToString(" ").take(360)
+        val summary = parsedTags
+            .firstOrNull { it.tag == "SUMMARY" && it.payload.isNotBlank() }
+            ?.payload?.trim()
+            ?: cleanTech.lines().filter { it.isNotBlank() }.take(3).joinToString(" ").take(360)
 
-        val issueRegex = Regex(
-            """\[ISSUE:(CRITICAL|HIGH|WARNING|INFO)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^|\]])+)\|((?:\[[^\]]*\]|[^\]])+)\]""",
-            RegexOption.IGNORE_CASE
-        )
-        val issues = issueRegex.findAll(aiText).map { m ->
-            val sev = when (m.groupValues[1].uppercase()) {
-                "CRITICAL" -> AlertSeverity.CRITICAL
-                "HIGH" -> AlertSeverity.HIGH
-                "INFO" -> AlertSeverity.INFO
-                else -> AlertSeverity.WARNING
+        val issues = parsedTags
+            .asSequence()
+            .filter { it.tag == "ISSUE" }
+            .mapNotNull { tag ->
+                val parts = splitTopLevelPipe(tag.payload)
+                if (parts.size < 4) return@mapNotNull null
+                val sev = when (parts[0].trim().uppercase()) {
+                    "CRITICAL" -> AlertSeverity.CRITICAL
+                    "HIGH" -> AlertSeverity.HIGH
+                    "WARNING", "WARN", "MEDIUM", "MED" -> AlertSeverity.WARNING
+                    "INFO", "LOW" -> AlertSeverity.INFO
+                    else -> return@mapNotNull null
+                }
+                val title = parts[1].trim()
+                val explanation = parts[2].trim()
+                val howToFix = parts.subList(3, parts.size).joinToString("|").trim()
+                if (title.isBlank() || explanation.isBlank() || howToFix.isBlank()) return@mapNotNull null
+                SimpleIssueItem(
+                    title = title,
+                    severity = sev,
+                    explanation = explanation,
+                    howToFix = howToFix
+                )
             }
-            SimpleIssueItem(
-                title = m.groupValues[2].trim(),
-                severity = sev,
-                explanation = m.groupValues[3].trim(),
-                howToFix = m.groupValues[4].trim()
-            )
-        }.take(8).toList()
+            .take(8)
+            .toList()
 
-        val adviceRegex = Regex("""\[ADVICE:((?:\[[^\]]*\]|[^\]])+)\]""", RegexOption.IGNORE_CASE)
-        val adviceList = adviceRegex.findAll(aiText)
-            .map { it.groupValues[1].trim() }
+        val adviceList = parsedTags
+            .asSequence()
+            .filter { it.tag == "ADVICE" }
+            .map { it.payload.trim() }
             .filter { it.isNotBlank() }
             .distinct()
             .take(5)
             .toList()
 
-        val cleanTech = stripAllControlTags(aiText)
         val baseTech = cleanTech.ifBlank {
             buildString {
                 appendLine("### Chi tiết tổng hợp kỹ thuật ($modelUsed)")
@@ -141,10 +294,11 @@ object AiUserReportParser {
                 }
             }.trim()
         }
+        val cleanDossier = if (deepDossier.isNotBlank()) stripAllControlTags(deepDossier) else ""
         val finalTechnicalReport = buildString {
-            if (deepDossier.isNotBlank()) {
+            if (cleanDossier.isNotBlank()) {
                 appendLine("### Hồ sơ Điều tra Phần chìm (Vòng 1 — 10 tầng)")
-                appendLine(stripAllControlTags(deepDossier))
+                appendLine(cleanDossier)
             }
             if (forensics != null && forensics.forensicSummaryLines.isNotEmpty()) {
                 if (isNotEmpty()) appendLine()
@@ -154,7 +308,18 @@ object AiUserReportParser {
             if (verifiedAfterFixItems.isNotEmpty()) {
                 if (isNotEmpty()) appendLine()
                 appendLine("### Kiểm chứng khép kín sau xử lý (Vòng 3)")
-                verifiedAfterFixItems.forEach { appendLine("- ✓ $it") }
+                verifiedAfterFixItems.forEach { rawItem ->
+                    val item = rawItem.trim()
+                    val isFailed = item.startsWith("✗") ||
+                        item.startsWith("FAIL", ignoreCase = true) ||
+                        item.startsWith("LỖI", ignoreCase = true) ||
+                        item.startsWith("ROLLBACK", ignoreCase = true)
+                    if (isFailed) {
+                        appendLine(if (item.startsWith("✗")) "- $item" else "- ✗ $item")
+                    } else {
+                        appendLine(if (item.startsWith("✓")) "- $item" else "- ✓ $item")
+                    }
+                }
             }
             if (aiToolHistory.isNotEmpty()) {
                 if (isNotEmpty()) appendLine()
@@ -163,8 +328,11 @@ object AiUserReportParser {
                     appendLine("- #${t.step} `${t.toolName}` (${t.target.ifBlank { "toàn mạng" }}, ${t.durationMs}ms): ${t.summary}")
                 }
             }
-            if (baseTech.isNotBlank() && deepDossier.isBlank()) {
+            if (baseTech.isNotBlank() && baseTech != cleanDossier && !cleanDossier.contains(baseTech)) {
                 if (isNotEmpty()) appendLine()
+                if (cleanDossier.isNotBlank()) {
+                    appendLine("### Tổng hợp kỹ thuật (Vòng 2)")
+                }
                 append(baseTech)
             }
         }.trim()
@@ -478,11 +646,24 @@ object AiUserReportParser {
             action.description.ifBlank { "Áp dụng cấu hình tối ưu lên Router" }
     }
 
-    fun stripAllControlTags(text: String): String = text
-        .replace(Regex("""\[(?:STATUS|CONFIDENCE|HEADLINE|SUMMARY|ISSUE|ADVICE|SEVERITY|ACTION|RULE|ROUTER_CMD|APP_CMD|WEB_ACTION|AI_TOOL):(?:\[[^\]]*\]|[^\]])+\]""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\[READY_FOR_SYNTHESIS\]""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""\n{3,}"""), "\n\n")
-        .trim()
+    fun stripAllControlTags(text: String): String {
+        val tags = scanControlTags(text, allowedTags = ALL_CONTROL_TAGS, includeBareReadySynthesis = true)
+        if (tags.isEmpty()) {
+            return MULTI_NEWLINE_REGEX.replace(text, "\n\n").trim()
+        }
+        val sb = StringBuilder(text.length)
+        var cursor = 0
+        for (t in tags) {
+            if (t.start > cursor) {
+                sb.append(text, cursor, t.start)
+            }
+            cursor = maxOf(cursor, t.endExclusive)
+        }
+        if (cursor < text.length) {
+            sb.append(text, cursor, text.length)
+        }
+        return MULTI_NEWLINE_REGEX.replace(sb.toString(), "\n\n").trim()
+    }
 
     fun splitActionsByAuthority(
         aiText: String,
@@ -498,10 +679,13 @@ object AiUserReportParser {
                 auto to confirm
             }
             AiAuthorityLevel.FULL_AUTOPILOT -> {
-                val auto = nonBlocked.filter {
-                    it.riskLevel != CommandRiskLevel.HIGH_IMPACT &&
-                        it.target != RouterCommandTarget.SSH_CLI &&
-                        it.target != RouterCommandTarget.MIKROTIK_REST
+                val auto = nonBlocked.filter { act ->
+                    act.riskLevel != CommandRiskLevel.HIGH_IMPACT &&
+                        act.target != RouterCommandTarget.SSH_CLI &&
+                        act.target != RouterCommandTarget.MIKROTIK_REST &&
+                        act.target != RouterCommandTarget.MIKROTIK_NAT_PORT_FORWARD &&
+                        act.target != RouterCommandTarget.MIKROTIK_WIFI_CONFIG &&
+                        (act.target != RouterCommandTarget.MIKROTIK_DNS_HARDEN || isSafeWellKnownDnsPayload(act.payload))
                 }
                 val confirm = nonBlocked.filter { it !in auto }
                 auto to confirm

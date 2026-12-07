@@ -78,7 +78,7 @@ object AiCommandOsEngine {
             name = "AI_MODEL_CONFIGURE",
             subsystem = AiCommandSubsystem.AI_MODEL,
             signature = "[AI_TOOL:AI_MODEL_CONFIGURE|<key=value,key2=value2>]",
-            descriptionVi = "Cài đặt thông số AI (baseUrl, selectedModel, temperature, maxTokens, autoFallback, reasoningDepth, persona, authority)."
+            descriptionVi = "Cài đặt thông số AI (baseUrl, selectedModel, temperature, maxTokens, autoFallback, reasoningDepth, persona)."
         ),
 
         // 2. APP_CONTROL (7 tools)
@@ -296,6 +296,26 @@ object AiCommandOsEngine {
         Regex("""\$\(""")
     )
 
+    private val semicolonAllowedPayloadTargets = setOf(
+        AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE,
+        AiAppCommandTarget.AI_MODEL_CONFIGURE
+    )
+
+    private val semicolonAllowedPayloadInjectionPatterns = listOf(
+        Regex("""\brm\s+-[a-z]*r[a-z]*f""", RegexOption.IGNORE_CASE),
+        Regex("""\bmkfs\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bdd\s+if=""", RegexOption.IGNORE_CASE),
+        Regex("""&&"""),
+        Regex("""\|\|"""),
+        Regex("""\|"""),
+        Regex("""`"""),
+        Regex("""\$\("""),
+        Regex("""\bcat\s+/etc/""", RegexOption.IGNORE_CASE),
+        Regex("""/bin/(?:ba|a|da)?sh\b""", RegexOption.IGNORE_CASE),
+        Regex("""(?:^|[\s;])(?:nc|netcat|chmod|chown|curl|wget|sh|bash|ash)\s+""", RegexOption.IGNORE_CASE),
+        Regex(""";\s*(?:id|whoami|uname|reboot|poweroff|passwd)\b""", RegexOption.IGNORE_CASE)
+    )
+
     private val highRiskTargets = setOf(
         AiAppCommandTarget.ROUTER_REBOOT,
         AiAppCommandTarget.ROUTER_FACTORY_RESET,
@@ -312,14 +332,27 @@ object AiCommandOsEngine {
         AiAppCommandTarget.APP_DLP_THRESHOLD
     )
 
-    private val PIPE_INJECTION_INDICATOR_REGEX = Regex(
-        """(?i)(?:\b(?:nc|netcat|rm|mkfs|dd|curl|wget|sh|bash|ash|python[0-9.]*|perl|chmod|chown|reboot|poweroff)\b|;|&&|\|\||`|\$\(|/etc/|/tmp/|/dev/)"""
+    private val STRICT_SHELL_PIPE_STAGE_REGEX = Regex(
+        """(?i)(?:^\s*(?:nc|netcat|sh|bash|ash|dash|curl|wget|python[0-9.]*|perl|chmod|chown|mkfs(?:\.[a-z0-9_]+)?)\b(?:\s|$)|\brm\s+-[a-z]*r[a-z]*f|\bcat\s+/etc/|\bdd\s+if=|/bin/(?:ba|a|da)?sh\b|\b(?:curl|wget)\s+https?://|&&|\|\||`|\$\()"""
     )
 
     private val apiKeyClearRegex = Regex(
-        """(?:^|[,;\s])api[_-]?key\s*=\s*(?:$|[,;\s]|null|none|empty|clear)""",
+        """(?:^|[,;\s])api[_-]?key\s*=\s*(?:""|''|["']?(?:null|none|empty|clear)["']?|)(?=$|[,;\s\]])""",
         RegexOption.IGNORE_CASE
     )
+
+    private val sensitiveProviderMutationRegex = Regex(
+        """(?:^|[,;\s])(?:base[_-]?url|url|api[_-]?key|authority(?:_?level)?)\s*=""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val vpnDisableRegex = Regex(
+        """(?i)(?:^|[:,\s])(?:stop|off|disable|false|0|pcap[_:]?off)(?:$|[:,\s])"""
+    )
+
+    private val monitorDisableTokens = setOf("OFF", "FALSE", "0", "STOP", "DISABLE")
+    private val firewallDegradeVerbs = setOf("DISABLE", "TOGGLE", "DELETE", "REMOVE", "OFF")
+    private val dlpDisableTokens = setOf("OFF", "DISABLE", "FALSE", "NONE", "UNLIMITED")
 
     fun buildToolCatalogPrompt(): String = buildString {
         appendLine()
@@ -398,8 +431,7 @@ object AiCommandOsEngine {
                 }
                 5 -> {
                     val pipeInjectionInFiveSegments =
-                        (segments[2].endsWith(" ") && segments[3].startsWith(" ")) ||
-                            PIPE_INJECTION_INDICATOR_REGEX.containsMatchIn(segments[3])
+                        STRICT_SHELL_PIPE_STAGE_REGEX.containsMatchIn(segments[3])
                     if (pipeInjectionInFiveSegments) {
                         payload = "${segments[2]}|${segments[3]}".trim()
                         desc = segments[4].trim()
@@ -469,9 +501,23 @@ object AiCommandOsEngine {
         action: String,
         payload: String
     ): AppCommandClassification {
-        val combined = "$action $payload"
         for (pat in shellInjectionPatterns) {
-            if (pat.containsMatchIn(combined)) {
+            if (pat.containsMatchIn(action)) {
+                return AppCommandClassification(
+                    riskLevel = CommandRiskLevel.BLOCKED,
+                    requiresExplicitConfirm = false,
+                    safetyReason = "Chặn bảo vệ: phát hiện chuỗi có dấu hiệu shell injection ($pat)!",
+                    defaultRollbackHint = "Không có (lệnh đã bị chặn)"
+                )
+            }
+        }
+        val payloadPatterns = if (target in semicolonAllowedPayloadTargets) {
+            semicolonAllowedPayloadInjectionPatterns
+        } else {
+            shellInjectionPatterns
+        }
+        for (pat in payloadPatterns) {
+            if (pat.containsMatchIn(payload)) {
                 return AppCommandClassification(
                     riskLevel = CommandRiskLevel.BLOCKED,
                     requiresExplicitConfirm = false,
@@ -481,12 +527,32 @@ object AiCommandOsEngine {
             }
         }
 
-        if (target == AiAppCommandTarget.AI_MODEL_CONFIGURE && isApiKeyWipeAttempt(action, payload)) {
+        if (target == AiAppCommandTarget.AI_MODEL_CONFIGURE) {
+            if (isApiKeyWipeAttempt(action, payload)) {
+                return AppCommandClassification(
+                    riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                    requiresExplicitConfirm = true,
+                    safetyReason = "Xóa trắng API Key AI trong Kho Mã hóa — bắt buộc người dùng xác nhận.",
+                    defaultRollbackHint = "Nhập lại API Key AI trong Cài đặt -> Tùy chỉnh AI"
+                )
+            }
+            if (isSensitiveAiProviderMutation(action, payload)) {
+                return AppCommandClassification(
+                    riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                    requiresExplicitConfirm = true,
+                    safetyReason = "Thay đổi endpoint baseUrl, API Key hoặc quyền thực thi AI — bắt buộc người dùng xác nhận.",
+                    defaultRollbackHint = defaultRollbackForTarget(target, payload)
+                )
+            }
+        }
+
+        // Security-degrading transitions MUST ALWAYS be promoted to HIGH_IMPACT + explicit confirm
+        securityDegradingReason(target, action, payload)?.let { degradeReason ->
             return AppCommandClassification(
                 riskLevel = CommandRiskLevel.HIGH_IMPACT,
                 requiresExplicitConfirm = true,
-                safetyReason = "Xóa trắng API Key AI trong Kho Mã hóa — bắt buộc người dùng xác nhận.",
-                defaultRollbackHint = "Nhập lại API Key AI trong Cài đặt -> Tùy chỉnh AI"
+                safetyReason = degradeReason,
+                defaultRollbackHint = defaultRollbackForTarget(target, payload)
             )
         }
 
@@ -579,7 +645,11 @@ object AiCommandOsEngine {
         AiAppCommandTarget.APP_COLLECTOR_CONTROL -> "Thu thập Syslog/NetFlow: ${cmd.payload.ifBlank { cmd.action }}"
         AiAppCommandTarget.APP_AI_OBSERVER_CONTROL -> "AI tự động quan sát nền: ${cmd.payload.ifBlank { cmd.action }}"
         AiAppCommandTarget.APP_SLA_MONITOR_CONTROL -> "Đo SLA Ping liên tục: ${cmd.payload.ifBlank { cmd.action }}"
-        AiAppCommandTarget.APP_THEME_CONTROL -> "Đổi giao diện ${if (cmd.payload.contains("LIGHT", true)) "Sáng" else "Tối"}"
+        AiAppCommandTarget.APP_THEME_CONTROL -> {
+            val p = cmd.payload.trim().uppercase()
+            val isLight = p.contains("LIGHT") || p == "OFF" || p == "FALSE" || p == "0"
+            "Đổi giao diện ${if (isLight) "Sáng" else "Tối"}"
+        }
         AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH -> "Tự động chuyển Hồ sơ mạng: ${cmd.payload.ifBlank { cmd.action }}"
         AiAppCommandTarget.APP_DLP_THRESHOLD -> "Đặt ngưỡng cảnh báo rò rỉ dữ liệu: ${cmd.payload} MB"
         AiAppCommandTarget.APP_FIREWALL_RULE -> "Áp dụng luật tường lửa DPI (${cmd.payload})"
@@ -606,6 +676,51 @@ object AiCommandOsEngine {
         return apiKeyClearRegex.containsMatchIn(payload)
     }
 
+    private fun isSensitiveAiProviderMutation(action: String, payload: String): Boolean {
+        val actUp = action.trim().uppercase()
+        if (actUp in setOf("SET_BASE_URL", "SET_URL", "UPDATE_BASE_URL", "SET_API_KEY", "UPDATE_API_KEY", "SET_AUTHORITY")) {
+            return true
+        }
+        return sensitiveProviderMutationRegex.containsMatchIn(payload)
+    }
+
+    private fun securityDegradingReason(
+        target: AiAppCommandTarget,
+        action: String,
+        payload: String
+    ): String? {
+        val actUp = action.trim().uppercase()
+        val payUp = payload.trim().uppercase()
+        val firstPayToken = payUp.split("::", ":", " ", "\t").firstOrNull().orEmpty()
+        return when (target) {
+            AiAppCommandTarget.APP_VPN_CONTROL -> {
+                if (vpnDisableRegex.containsMatchIn("$actUp $payUp")) {
+                    "Tắt lá chắn DPI Firewall VPN hoặc ghi gói tin PCAP sẽ làm giảm khả năng giám sát — bắt buộc người dùng xác nhận."
+                } else null
+            }
+            AiAppCommandTarget.APP_WATCHDOG_CONTROL,
+            AiAppCommandTarget.APP_AI_OBSERVER_CONTROL -> {
+                if (actUp in monitorDisableTokens || payUp in monitorDisableTokens || firstPayToken in monitorDisableTokens) {
+                    "Tắt dịch vụ giám sát an ninh nền (${target.labelVi}) — bắt buộc người dùng xác nhận."
+                } else null
+            }
+            AiAppCommandTarget.APP_FIREWALL_RULE -> {
+                if (actUp in firewallDegradeVerbs || firstPayToken in firewallDegradeVerbs) {
+                    "Tắt, đảo trạng thái hoặc xóa luật chặn DPI Firewall — bắt buộc người dùng xác nhận."
+                } else null
+            }
+            AiAppCommandTarget.APP_DLP_THRESHOLD -> {
+                val numeric = payUp.removeSuffix("MB").trim().toDoubleOrNull()
+                if (actUp in dlpDisableTokens || payUp in dlpDisableTokens ||
+                    (numeric != null && (numeric > 256.0 || numeric <= 0.0))
+                ) {
+                    "Ngưỡng DLP '$payload' có nguy cơ làm mù cảnh báo rò rỉ dữ liệu (>256MB hoặc <=0/tắt) — bắt buộc người dùng xác nhận."
+                } else null
+            }
+            else -> null
+        }
+    }
+
     private fun inferUndoPayload(target: AiAppCommandTarget, action: String, payload: String): String {
         val upper = payload.trim().uppercase()
         return when (target) {
@@ -616,7 +731,7 @@ object AiCommandOsEngine {
             AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH ->
                 if (upper in setOf("ON", "START", "TRUE", "1")) "OFF" else "ON"
             AiAppCommandTarget.APP_THEME_CONTROL ->
-                if (upper == "LIGHT") "DARK" else "LIGHT"
+                if (upper == "LIGHT" || upper == "OFF" || upper == "FALSE" || upper == "0") "DARK" else "LIGHT"
             AiAppCommandTarget.APP_SET_EXPERIENCE_MODE ->
                 if (upper == "SIMPLE") "IT_PRO" else "SIMPLE"
             AiAppCommandTarget.APP_VPN_CONTROL ->
