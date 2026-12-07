@@ -35,7 +35,11 @@ class SentinelApplication : Application() {
                 val report = "Time: $stamp\nVersion: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\nThread: ${thread.name}\n\n${sw.toString().take(4000)}"
                 File(filesDir, CRASH_LOG_FILE).writeText(report)
             }
-            previous?.uncaughtException(thread, throwable)
+            if (previous != null) {
+                previous.uncaughtException(thread, throwable)
+            } else {
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
         }
     }
 

@@ -2,7 +2,9 @@ package com.lanwan.sentinel
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -27,6 +29,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -37,6 +41,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lanwan.sentinel.model.AppExperienceMode
 import com.lanwan.sentinel.model.VpnInspectionMode
@@ -49,28 +54,46 @@ import com.lanwan.sentinel.ui.components.NetworkProfileStrip
 import com.lanwan.sentinel.ui.screens.*
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import com.lanwan.sentinel.ui.theme.NetSentinelTheme
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import java.io.File
+
+private data class NotificationDeepLink(
+    val tabName: String,
+    val subTab: Int? = null
+)
+
+private fun <T : Enum<T>> enumNameSaver(
+    valueOfFn: (String) -> T,
+    fallback: T
+): Saver<T, String> = Saver(
+    save = { it.name },
+    restore = { saved -> runCatching { valueOfFn(saved) }.getOrDefault(fallback) }
+)
 
 class MainActivity : FragmentActivity() {
 
+    private val deepLinkChannel = Channel<NotificationDeepLink>(Channel.BUFFERED)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // I7: Apply FLAG_SECURE synchronously BEFORE setContent {} to eliminate unprotected startup frame
+        val initialFlagSecure = runCatching {
+            SentinelApplication.instance.repository.flagSecureEnabled.value
+        }.getOrDefault(true)
+        applyFlagSecure(initialFlagSecure)
+
         enableEdgeToEdge()
+        dispatchNavigationIntent(intent)
 
         setContent {
             val vm: MainViewModel = viewModel()
-            val darkTheme by vm.repo.darkTheme.collectAsState()
-            val flagSecure by vm.repo.flagSecureEnabled.collectAsState()
+            val darkTheme by vm.repo.darkTheme.collectAsStateWithLifecycle()
+            val flagSecure by vm.repo.flagSecureEnabled.collectAsStateWithLifecycle()
 
             LaunchedEffect(flagSecure) {
-                if (flagSecure) {
-                    window.setFlags(
-                        WindowManager.LayoutParams.FLAG_SECURE,
-                        WindowManager.LayoutParams.FLAG_SECURE
-                    )
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
+                applyFlagSecure(flagSecure)
             }
 
             LaunchedEffect(darkTheme) {
@@ -82,26 +105,64 @@ class MainActivity : FragmentActivity() {
             NetSentinelTheme(darkTheme = darkTheme) {
                 NetSentinelRoot(
                     vm = vm,
+                    deepLinkFlow = remember(deepLinkChannel) { deepLinkChannel.receiveAsFlow() },
                     onRequestBiometric = { reason, onSuccess ->
-                        authenticateWithBiometricOrPin(reason, onSuccess) { err ->
-                            vm.postToast(err)
-                        }
+                        authenticateWithBiometricOrPin(
+                            reason = reason,
+                            onSuccess = onSuccess,
+                            onDenied = {},
+                            onError = { err -> vm.postToast(err) }
+                        )
                     }
                 )
             }
         }
     }
 
-    private fun authenticateWithBiometricOrPin(
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchNavigationIntent(intent)
+    }
+
+    private fun dispatchNavigationIntent(incoming: Intent?) {
+        val tab = incoming?.getStringExtra(EXTRA_OPEN_TAB)?.trim().orEmpty()
+        if (tab.isNotBlank()) {
+            val sub = incoming?.getIntExtra(EXTRA_OPEN_SUB_TAB, -1)?.takeIf { it >= 0 }
+            deepLinkChannel.trySend(NotificationDeepLink(tabName = tab, subTab = sub))
+            incoming?.removeExtra(EXTRA_OPEN_TAB)
+            incoming?.removeExtra(EXTRA_OPEN_SUB_TAB)
+        }
+    }
+
+    private fun applyFlagSecure(enabled: Boolean) {
+        if (enabled) {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    fun authenticateWithBiometricOrPin(
         reason: String,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onDenied: () -> Unit = {},
+        onError: (String) -> Unit = {}
     ) {
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        }
         val bm = BiometricManager.from(this)
         if (bm.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
             onError("Thiết bị chưa cài khóa màn hình / vân tay — hãy thiết lập PIN/Vân tay trong Cài đặt Android để dùng Khóa bảo mật")
+            onDenied()
             return
         }
         val executor = ContextCompat.getMainExecutor(this)
@@ -115,6 +176,7 @@ class MainActivity : FragmentActivity() {
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     onError("Xác thực bị hủy: $errString")
+                    onDenied()
                 }
             }
         )
@@ -125,35 +187,71 @@ class MainActivity : FragmentActivity() {
             .build()
         prompt.authenticate(info)
     }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "com.lanwan.sentinel.EXTRA_OPEN_TAB"
+        const val EXTRA_OPEN_SUB_TAB = "com.lanwan.sentinel.EXTRA_OPEN_SUB_TAB"
+        private const val PREFS_OTA_INSTALL = "netsentinel_ota_install_prefs"
+        private const val KEY_PENDING_INSTALL_APK_PATH = "pending_install_apk_path"
+
+        internal fun savePendingInstallApkPath(ctx: Context, path: String) {
+            runCatching {
+                ctx.getSharedPreferences(PREFS_OTA_INSTALL, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_PENDING_INSTALL_APK_PATH, path)
+                    .apply()
+            }
+        }
+
+        internal fun peekPendingInstallApkPath(ctx: Context): String? = runCatching {
+            ctx.getSharedPreferences(PREFS_OTA_INSTALL, Context.MODE_PRIVATE)
+                .getString(KEY_PENDING_INSTALL_APK_PATH, null)
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+
+        internal fun consumePendingInstallApkPath(ctx: Context): String? = runCatching {
+            val prefs = ctx.getSharedPreferences(PREFS_OTA_INSTALL, Context.MODE_PRIVATE)
+            val path = prefs.getString(KEY_PENDING_INSTALL_APK_PATH, null)?.takeIf { it.isNotBlank() }
+            if (path != null) {
+                prefs.edit().remove(KEY_PENDING_INSTALL_APK_PATH).apply()
+            }
+            path
+        }.getOrNull()
+    }
 }
 
 @Composable
 private fun NetSentinelRoot(
     vm: MainViewModel,
+    deepLinkFlow: kotlinx.coroutines.flow.Flow<NotificationDeepLink>,
     onRequestBiometric: (reason: String, onAuthenticated: () -> Unit) -> Unit
 ) {
     val ctx = LocalContext.current
     val p = LocalHyperPalette.current
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val vpnRunning by vm.repo.vpnRunning.collectAsState()
-    val collectorRunning by vm.repo.collectorRunning.collectAsState()
-    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
-    val darkTheme by vm.repo.darkTheme.collectAsState()
-    val appMode by vm.repo.appMode.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val devices by vm.repo.devices.collectAsState()
-    val alerts by vm.repo.alerts.collectAsState()
-    val toastMsg by vm.toastMessage.collectAsState()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val collectorRunning by vm.repo.collectorRunning.collectAsStateWithLifecycle()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
+    val darkTheme by vm.repo.darkTheme.collectAsStateWithLifecycle()
+    val appMode by vm.repo.appMode.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
+    val alerts by vm.repo.alerts.collectAsStateWithLifecycle()
 
-    var currentTab by remember { mutableStateOf(MainNavTab.DASHBOARD) }
-    var consumerTab by remember { mutableStateOf(ConsumerNavTab.HOME) }
-    var showConsumerBrowser by remember { mutableStateOf(false) }
-    var aiModeTab by remember { mutableIntStateOf(0) }
-    var monitorSubTab by remember { mutableIntStateOf(0) }
-    var settingsSubTab by remember { mutableIntStateOf(0) }
-    var selectedDeviceIp by remember { mutableStateOf<String?>(null) }
-    var pendingInstallApk by remember { mutableStateOf<File?>(null) }
+    var currentTab by rememberSaveable(
+        stateSaver = enumNameSaver(MainNavTab::valueOf, MainNavTab.DASHBOARD)
+    ) { mutableStateOf(MainNavTab.DASHBOARD) }
+    var consumerTab by rememberSaveable(
+        stateSaver = enumNameSaver(ConsumerNavTab::valueOf, ConsumerNavTab.HOME)
+    ) { mutableStateOf(ConsumerNavTab.HOME) }
+    var showConsumerBrowser by rememberSaveable { mutableStateOf(false) }
+    var aiModeTab by rememberSaveable { mutableIntStateOf(0) }
+    var monitorSubTab by rememberSaveable { mutableIntStateOf(0) }
+    var packetSubTab by rememberSaveable { mutableIntStateOf(0) }
+    var settingsSubTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedDeviceIp by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingVpnConsentMode by remember { mutableStateOf<VpnInspectionMode?>(null) }
 
     LaunchedEffect(activeProfileId) {
@@ -177,13 +275,30 @@ private fun NetSentinelRoot(
     val unknownSourcesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
-        val pending = pendingInstallApk
-        pendingInstallApk = null
+        val persistedPath = MainActivity.consumePendingInstallApkPath(ctx) ?: pendingInstallApkPath
+        pendingInstallApkPath = null
+        val pending = persistedPath?.let { File(it) }
         if (pending != null && pending.exists() &&
             (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx.packageManager.canRequestPackageInstalls())
         ) {
             runCatching { launchApkInstallerIntent(pending) }
                 .onFailure { vm.postToast("Lỗi mở trình cài đặt APK: ${it.message}") }
+        }
+    }
+
+    // I7: Resume pending OTA APK install automatically if Android 11+ restarted the process after granting unknown-sources permission
+    LaunchedEffect(Unit) {
+        val savedApkPath = MainActivity.peekPendingInstallApkPath(ctx)
+        if (savedApkPath != null) {
+            val pendingFile = File(savedApkPath)
+            if (!pendingFile.exists()) {
+                MainActivity.consumePendingInstallApkPath(ctx)
+            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx.packageManager.canRequestPackageInstalls()) {
+                MainActivity.consumePendingInstallApkPath(ctx)
+                pendingInstallApkPath = null
+                runCatching { launchApkInstallerIntent(pendingFile) }
+                    .onFailure { vm.postToast("Lỗi mở trình cài đặt APK: ${it.message}") }
+            }
         }
     }
 
@@ -205,11 +320,27 @@ private fun NetSentinelRoot(
 
     val runtimePermsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        vm.refreshNetworkAndWan()
-        vm.scanWifiSpectrum()
+    ) { grants ->
+        val locationOrWifiGranted =
+            grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    grants[Manifest.permission.NEARBY_WIFI_DEVICES] == true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            grants[Manifest.permission.POST_NOTIFICATIONS] == false
+        ) {
+            vm.postToast("Chưa cấp quyền Thông báo — cảnh báo an ninh nền có thể không hiển thị trên thanh trạng thái")
+        }
+        if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == false) {
+            vm.postToast("Chưa cấp quyền Vị trí chính xác — Android sẽ ẩn tên Wi-Fi (SSID/BSSID) khi quét sóng")
+        }
+        if (locationOrWifiGranted) {
+            vm.refreshNetworkAndWan()
+            vm.scanWifiSpectrum()
+        }
     }
 
+    // I7: Only request permissions that are NOT already granted (avoid re-prompting on Activity recreation / duplicating init refresh)
     LaunchedEffect(Unit) {
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
@@ -219,14 +350,81 @@ private fun NetSentinelRoot(
             perms += Manifest.permission.POST_NOTIFICATIONS
             perms += Manifest.permission.NEARBY_WIFI_DEVICES
         }
-        runCatching { runtimePermsLauncher.launch(perms.toTypedArray()) }
+        val missing = perms.filter { perm ->
+            ContextCompat.checkSelfPermission(ctx, perm) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            runCatching { runtimePermsLauncher.launch(missing.toTypedArray()) }
+        }
     }
 
-    LaunchedEffect(toastMsg) {
-        val currentMsg = toastMsg
-        if (currentMsg != null) {
+    // I6: Collect Channel-backed toastEvents so rapid or identical consecutive toasts are NEVER dropped
+    LaunchedEffect(vm) {
+        vm.toastEvents.collect { currentMsg ->
             snackbarHostState.showSnackbar(currentMsg)
             vm.consumeToast()
+        }
+    }
+
+    fun applyTabNavigation(tabName: String, subTab: Int?, effectiveMode: AppExperienceMode) {
+        selectedDeviceIp = null
+        val up = tabName.trim().uppercase()
+        if (effectiveMode == AppExperienceMode.SIMPLE) {
+            when (up) {
+                "HOME" -> {
+                    showConsumerBrowser = false
+                    consumerTab = ConsumerNavTab.HOME
+                }
+                "DEVICES" -> {
+                    showConsumerBrowser = false
+                    consumerTab = ConsumerNavTab.DEVICES
+                }
+                "SETTINGS" -> {
+                    showConsumerBrowser = false
+                    consumerTab = ConsumerNavTab.SETTINGS
+                }
+                "MODEM_BROWSER", "BROWSER" -> {
+                    showConsumerBrowser = true
+                }
+            }
+        } else {
+            when (up) {
+                "AI_SOC", "HOME" -> {
+                    currentTab = MainNavTab.AI_SOC
+                    subTab?.let { aiModeTab = it.coerceIn(0, 1) }
+                }
+                "BROWSER", "MODEM_BROWSER" -> {
+                    currentTab = MainNavTab.BROWSER
+                }
+                "DEVICES" -> {
+                    currentTab = MainNavTab.DEVICES
+                }
+                "DASHBOARD" -> {
+                    currentTab = MainNavTab.DASHBOARD
+                    subTab?.let { monitorSubTab = it.coerceIn(0, 1) }
+                }
+                "PACKETS", "FIREWALL", "DPI" -> {
+                    currentTab = MainNavTab.DASHBOARD
+                    monitorSubTab = 1
+                    subTab?.let { packetSubTab = it.coerceIn(0, 2) }
+                }
+                "IDS", "ALERTS" -> {
+                    currentTab = MainNavTab.DASHBOARD
+                    monitorSubTab = 1
+                    packetSubTab = 2
+                }
+                "WAN_TOOLS", "SETTINGS" -> {
+                    currentTab = MainNavTab.WAN_TOOLS
+                    subTab?.let { settingsSubTab = it.coerceIn(0, 2) }
+                }
+            }
+        }
+    }
+
+    // E4: Handle singleTop notification deep-links from onCreate / onNewIntent
+    LaunchedEffect(deepLinkFlow) {
+        deepLinkFlow.collect { link ->
+            applyTabNavigation(link.tabName, link.subTab, vm.repo.appMode.value)
         }
     }
 
@@ -244,7 +442,10 @@ private fun NetSentinelRoot(
             }
 
             if (ev.experienceMode != null) {
-                vm.setAppExperienceMode(ev.experienceMode)
+                // M3: Avoid duplicate mode set & duplicate toast when already in target experience mode
+                if (vm.repo.appMode.value != ev.experienceMode) {
+                    vm.setAppExperienceMode(ev.experienceMode)
+                }
                 if (ev.experienceMode == AppExperienceMode.SIMPLE && ev.tabName.isBlank() && ev.browserUrl.isNullOrBlank()) {
                     showConsumerBrowser = false
                 }
@@ -263,47 +464,7 @@ private fun NetSentinelRoot(
             }
 
             if (ev.tabName.isNotBlank()) {
-                selectedDeviceIp = null
-                if (effectiveMode == AppExperienceMode.SIMPLE) {
-                    when (ev.tabName.uppercase()) {
-                        "HOME" -> {
-                            showConsumerBrowser = false
-                            consumerTab = ConsumerNavTab.HOME
-                        }
-                        "DEVICES" -> {
-                            showConsumerBrowser = false
-                            consumerTab = ConsumerNavTab.DEVICES
-                        }
-                        "SETTINGS" -> {
-                            showConsumerBrowser = false
-                            consumerTab = ConsumerNavTab.SETTINGS
-                        }
-                        "MODEM_BROWSER", "BROWSER" -> {
-                            showConsumerBrowser = true
-                        }
-                    }
-                } else {
-                    when (ev.tabName.uppercase()) {
-                        "AI_SOC", "HOME" -> {
-                            currentTab = MainNavTab.AI_SOC
-                            ev.subTab?.let { aiModeTab = it.coerceIn(0, 1) }
-                        }
-                        "BROWSER", "MODEM_BROWSER" -> {
-                            currentTab = MainNavTab.BROWSER
-                        }
-                        "DEVICES" -> {
-                            currentTab = MainNavTab.DEVICES
-                        }
-                        "DASHBOARD" -> {
-                            currentTab = MainNavTab.DASHBOARD
-                            ev.subTab?.let { monitorSubTab = it.coerceIn(0, 1) }
-                        }
-                        "WAN_TOOLS", "SETTINGS" -> {
-                            currentTab = MainNavTab.WAN_TOOLS
-                            ev.subTab?.let { settingsSubTab = it.coerceIn(0, 2) }
-                        }
-                    }
-                }
+                applyTabNavigation(ev.tabName, ev.subTab, effectiveMode)
             }
         }
     }
@@ -346,7 +507,8 @@ private fun NetSentinelRoot(
     fun installDownloadedApk(apkFile: File) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.packageManager.canRequestPackageInstalls()) {
-                pendingInstallApk = apkFile
+                pendingInstallApkPath = apkFile.absolutePath
+                MainActivity.savePendingInstallApkPath(ctx, apkFile.absolutePath)
                 vm.postToast("Hãy bật 'Cho phép cài từ nguồn này' rồi quay lại — trình cài đặt sẽ tự mở!")
                 val permIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -355,6 +517,8 @@ private fun NetSentinelRoot(
                 unknownSourcesLauncher.launch(permIntent)
                 return
             }
+            MainActivity.consumePendingInstallApkPath(ctx)
+            pendingInstallApkPath = null
             launchApkInstallerIntent(apkFile)
         } catch (e: Exception) {
             vm.postToast("Lỗi mở trình cài đặt APK: ${e.message}")
@@ -543,6 +707,8 @@ private fun NetSentinelRoot(
                                 vm = vm,
                                 subTab = monitorSubTab,
                                 onSelectSubTab = { monitorSubTab = it },
+                                packetSubTab = packetSubTab,
+                                onSelectPacketSubTab = { packetSubTab = it },
                                 onToggleVpnRequest = { toggleVpnWithConsent() },
                                 onShareFile = { shareExportFile(it) },
                                 onNavigateTab = { tab ->
@@ -596,7 +762,7 @@ private fun LiveIslandHeaderBar(
     darkTheme: Boolean,
     onToggleTheme: () -> Unit
 ) {
-    val trafficHistory by vm.repo.trafficHistory.collectAsState()
+    val trafficHistory by vm.repo.trafficHistory.collectAsStateWithLifecycle()
     val latest = trafficHistory.lastOrNull()
     HyperIslandHeader(
         title = when (currentTab) {
@@ -628,6 +794,8 @@ private fun MonitorCenterContainer(
     vm: MainViewModel,
     subTab: Int,
     onSelectSubTab: (Int) -> Unit,
+    @Suppress("UNUSED_PARAMETER") packetSubTab: Int,
+    onSelectPacketSubTab: (Int) -> Unit,
     onToggleVpnRequest: () -> Unit,
     onShareFile: (String) -> Unit,
     onNavigateTab: (MainNavTab) -> Unit,
@@ -657,7 +825,10 @@ private fun MonitorCenterContainer(
                     onInstallApk = onInstallApk,
                     onRequestBiometricGate = onRequestBiometricGate,
                     onAnalyzeAlertWithAi = onAnalyzeAlertWithAi,
-                    onOpenPacketsSubTab = { onSelectSubTab(1) }
+                    onOpenPacketsSubTab = {
+                        onSelectPacketSubTab(2)
+                        onSelectSubTab(1)
+                    }
                 )
             } else {
                 PacketDpiScreen(

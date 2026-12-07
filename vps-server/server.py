@@ -33,7 +33,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
-SERVER_VERSION = "2.6.0"
+SERVER_VERSION = "2.6.1"
 DATA_DIR = Path(os.getenv("SENTINEL_DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "sentinel_soc.db"
@@ -278,14 +278,13 @@ def compute_apk_sha256() -> str:
 
 def load_release_meta() -> Dict[str, Any]:
     notes = (
-        "v2.6.0 AI Command OS: Nâng cấp AI thành Bộ điều khiển Trung tâm toàn app — "
-        "tự chủ kiểm tra, cài đặt/chuyển đổi/auto-fallback Model AI, điều khiển toàn bộ "
-        "module/VPN/Watchdog/Profile/Site/App Settings, quản trị Modem Web DOM + Router CLI/API "
-        "với quy trình khép kín Kiểm tra -> Sửa -> Kiểm chứng và cổng xác nhận an toàn cho thao tác rủi ro cao."
+        "v2.6.1-superpowers-hardened: Tăng cường toàn diện AI Command OS, bảo vệ phân quyền ReAct 3 tầng, "
+        "cách ly atomic profileScope & chống rò rỉ dữ liệu liên Profile, kiểm chứng khép kín trung thực sau xử lý, "
+        "siết TLS/Manifest/R8 và đồng bộ an toàn OTA."
     )
     default_meta: Dict[str, Any] = {
-        "versionCode": 21,
-        "versionName": "2.6.0-ai-command-os",
+        "versionCode": 22,
+        "versionName": "2.6.1-superpowers-hardened",
         "apkUrl": f"{PUBLIC_BASE_URL}/downloads/NetSentinelOS.apk",
         "sha256": "",
         "releaseNotes": notes,
@@ -316,7 +315,7 @@ def load_release_meta() -> Dict[str, Any]:
         if not str(default_meta.get("changelog") or "").strip():
             default_meta["changelog"] = str(default_meta.get("releaseNotes") or "").strip() or notes
 
-    default_meta["versionCode"] = _safe_version_code(default_meta.get("versionCode"), default=21)
+    default_meta["versionCode"] = _safe_version_code(default_meta.get("versionCode"), default=22)
     raw_declared = str(default_meta.get("sha256") or "").strip()
     declared_sha = _sanitize_sha256(raw_declared)
     actual_sha = compute_apk_sha256()

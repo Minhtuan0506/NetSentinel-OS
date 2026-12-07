@@ -54,8 +54,8 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["serverVersion"], "2.6.0")
-        self.assertEqual(body["latestVersion"], "2.6.0-ai-command-os")
+        self.assertEqual(body["serverVersion"], "2.6.1")
+        self.assertEqual(body["latestVersion"], "2.6.1-superpowers-hardened")
         # Hardened v2.6.1: when APK is missing, never advertise an uninstallable update (versionCode=0, sha256="")
         self.assertEqual(body["latestVersionCode"], 0)
         self.assertFalse(body["apkAvailable"])
@@ -66,12 +66,12 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(mj["versionCode"], 0)
         self.assertEqual(mj["sha256"], "")
         self.assertFalse(mj["apkAvailable"])
-        self.assertEqual(mj["versionName"], "2.6.0-ai-command-os")
+        self.assertEqual(mj["versionName"], "2.6.1-superpowers-hardened")
         self.assertEqual(mj["apkUrl"], "https://soc.example.test/downloads/NetSentinelOS.apk")
         self.assertTrue(isinstance(mj.get("releaseNotes"), str) and mj["releaseNotes"].strip())
         self.assertTrue(isinstance(mj.get("changelog"), str) and mj["changelog"].strip())
         self.assertEqual(mj["releaseNotes"], mj["changelog"])
-        self.assertIn("v2.6.0 AI Command OS", mj["releaseNotes"])
+        self.assertIn("v2.6.1-superpowers-hardened", mj["releaseNotes"])
 
     def test_02_apk_sha256_cache_and_invalidation(self):
         apk_path = self.data_dir / "NetSentinelOS.apk"

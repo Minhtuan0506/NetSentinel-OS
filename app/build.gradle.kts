@@ -5,6 +5,19 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+fun Project.sentinelProp(name: String): String =
+    (findProperty(name)?.toString() ?: System.getenv(name) ?: "").trim()
+
+val releaseStorePath = project.sentinelProp("SENTINEL_KEYSTORE_PATH")
+val releaseStorePassword = project.sentinelProp("SENTINEL_KEYSTORE_PASSWORD")
+val releaseKeyAlias = project.sentinelProp("SENTINEL_KEY_ALIAS")
+val releaseKeyPassword = project.sentinelProp("SENTINEL_KEY_PASSWORD")
+val allowLegacyOtaSigning = project.sentinelProp("SENTINEL_ALLOW_LEGACY_OTA_SIGNING").equals("true", ignoreCase = true)
+val hasReleaseSigning = releaseStorePath.isNotEmpty() &&
+    releaseStorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty()
+
 android {
     namespace = "com.lanwan.sentinel"
     compileSdk = 35
@@ -13,8 +26,8 @@ android {
         applicationId = "com.lanwan.sentinel"
         minSdk = 26
         targetSdk = 35
-        versionCode = 21
-        versionName = "2.6.0-ai-command-os"
+        versionCode = 22
+        versionName = "2.6.1-superpowers-hardened"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -22,10 +35,26 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = when {
+                hasReleaseSigning -> signingConfigs.getByName("release")
+                allowLegacyOtaSigning -> signingConfigs.getByName("debug")
+                else -> null
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -90,4 +119,19 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+tasks.configureEach {
+    if (name == "preReleaseBuild" || name == "assembleRelease" || name == "bundleRelease" || name == "packageRelease") {
+        doFirst {
+            if (!hasReleaseSigning && !allowLegacyOtaSigning) {
+                throw GradleException(
+                    "Release signing credentials are not configured. Set SENTINEL_KEYSTORE_PATH, " +
+                        "SENTINEL_KEYSTORE_PASSWORD, SENTINEL_KEY_ALIAS, and SENTINEL_KEY_PASSWORD " +
+                        "(via Gradle properties or environment variables), or explicitly pass " +
+                        "-PSENTINEL_ALLOW_LEGACY_OTA_SIGNING=true for legacy OTA-compatible debug keystore signing."
+                )
+            }
+        }
+    }
 }

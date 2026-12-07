@@ -1,8 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
+    <!--
+        LAN routers, ISP ONTs, cameras, and Smart TVs expose local admin pages over arbitrary
+        RFC1918 IPv4 addresses which Android network-security-config cannot wildcard by CIDR.
+        All Kotlin cloud/API clients enforce HTTPS-only via SecurityConfigValidator, and all known
+        public cloud/AI/SOC/DNS endpoints below explicitly forbid cleartext HTTP downgrade.
+    -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">soc.tuannguyenminh.com</domain>
+        <domain includeSubdomains="true">tuannguyenminh.com</domain>
+        <domain includeSubdomains="true">9r.nobihome.vn</domain>
+        <domain includeSubdomains="true">api.openai.com</domain>
+        <domain includeSubdomains="true">generativelanguage.googleapis.com</domain>
+        <domain includeSubdomains="true">openrouter.ai</domain>
+        <domain includeSubdomains="true">api.groq.com</domain>
+        <domain includeSubdomains="true">ipinfo.io</domain>
+        <domain includeSubdomains="true">api.ipify.org</domain>
+        <domain includeSubdomains="true">cloudflare.com</domain>
+        <domain includeSubdomains="false">1.1.1.1</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
 </network-security-config>
