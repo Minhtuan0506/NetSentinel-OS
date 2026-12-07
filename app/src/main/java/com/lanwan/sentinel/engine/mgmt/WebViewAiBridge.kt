@@ -296,7 +296,9 @@ object WebViewAiBridge {
                 val tokens = expanded.split(NON_ALNUM_SPLIT_REGEX).filter { it.isNotEmpty() }
                 tokens.any { tok ->
                     SECURITY_SELECT_TOGGLE_KEYWORDS.any { kw ->
-                        tok == kw || (kw.length >= 4 && tok.startsWith(kw))
+                        tok == kw ||
+                            (kw.length >= 4 && tok.startsWith(kw)) ||
+                            (tok.startsWith(kw) && tok.length > kw.length && tok.drop(kw.length).all { it.isDigit() })
                     }
                 }
             }

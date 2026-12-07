@@ -1465,4 +1465,72 @@ class SuperpowersTask3ProtocolsRepoTest {
             outDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun test_22_review_round1_tls_pin_no_clobber_and_webview_digit_suffixed_keywords() = runTest {
+        // Finding 2: Failed TLS pin mismatch MUST NOT clobber observedCertSha256[host]
+        LanTlsPinning.clearObservedPins()
+        withLocalHttpsServer(
+            handler = { LocalHttpResponse(200, """{"servers":"1.1.1.1"}""") }
+        ) { baseUrl ->
+            // On a cold host, connecting with a mismatched pin fails AND leaves lastObservedCertSha256 null
+            val wrongPin = "f".repeat(64)
+            val coldMismatch = MikroTikRestClient.fetchDnsServers(
+                baseUrl, "admin", "pw", allowSelfSignedLan = true, pinnedCertSha256 = wrongPin
+            )
+            assertTrue("Mismatched pin must fail closed", coldMismatch.isFailure)
+            assertNull(
+                "Failed TLS pin mismatch MUST NOT record unverified cert into observedCertSha256!",
+                MikroTikRestClient.lastObservedCertSha256("127.0.0.1")
+            )
+
+            // First valid TOFU connect records the real cert SHA-256
+            val tofuOk = MikroTikRestClient.fetchDnsServers(
+                baseUrl, "admin", "pw", allowSelfSignedLan = true
+            )
+            assertTrue("TOFU connect should succeed: $tofuOk", tofuOk.isSuccess)
+            val trustedSha = MikroTikRestClient.lastObservedCertSha256("127.0.0.1")
+            assertNotNull(trustedSha)
+            assertEquals(64, trustedSha!!.length)
+
+            // Subsequent mismatch with a different expected pin must NOT overwrite trustedSha
+            val mismatchAfterTofu = MikroTikRestClient.fetchDnsServers(
+                baseUrl, "admin", "pw", allowSelfSignedLan = true, pinnedCertSha256 = "0".repeat(64)
+            )
+            assertTrue(mismatchAfterTofu.isFailure)
+            assertEquals(
+                "Previously verified observedCertSha256 must remain intact after failed pin mismatch",
+                trustedSha,
+                MikroTikRestClient.lastObservedCertSha256("127.0.0.1")
+            )
+        }
+
+        // Finding 3: WebViewAiBridge digit-suffixed 3-letter security keywords (#wpa2_mode, #wpa3, #dns1, #wan1, #ssh2, #dmz0)
+        // must be flagged high-risk for SELECT/TOGGLE while keeping "want" safe!
+        val highRiskDigitTargets = listOf(
+            WebDomAction(type = WebDomActionType.SELECT, selectorOrTarget = "#wpa2_mode", value = "none", description = "Set mode"),
+            WebDomAction(type = WebDomActionType.SELECT, selectorOrTarget = "#wpa3", value = "off", description = "Mode"),
+            WebDomAction(type = WebDomActionType.TOGGLE, selectorOrTarget = "#dns1", value = "false", description = "Toggle"),
+            WebDomAction(type = WebDomActionType.TOGGLE, selectorOrTarget = "#wan1", value = "true", description = "Toggle"),
+            WebDomAction(type = WebDomActionType.TOGGLE, selectorOrTarget = "#ssh2", value = "true", description = "Toggle"),
+            WebDomAction(type = WebDomActionType.TOGGLE, selectorOrTarget = "#dmz0", value = "true", description = "Toggle")
+        )
+        highRiskDigitTargets.forEach { act ->
+            assertTrue(
+                "Digit-suffixed security target '${act.selectorOrTarget}' MUST be high-risk",
+                WebViewAiBridge.isHighRiskWebAction(act)
+            )
+        }
+
+        val safeWantActions = listOf(
+            WebDomAction(type = WebDomActionType.TOGGLE, selectorOrTarget = "#want_notifications", value = "true", description = "User preference"),
+            WebDomAction(type = WebDomActionType.SELECT, selectorOrTarget = "#theme", value = "dark", description = "I want dark theme")
+        )
+        safeWantActions.forEach { act ->
+            assertFalse(
+                "Benign 'want' token MUST NOT false-positive as high-risk: ${act.selectorOrTarget} / ${act.description}",
+                WebViewAiBridge.isHighRiskWebAction(act)
+            )
+        }
+    }
 }

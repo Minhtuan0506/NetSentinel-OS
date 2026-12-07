@@ -317,7 +317,8 @@ def load_release_meta() -> Dict[str, Any]:
             default_meta["changelog"] = str(default_meta.get("releaseNotes") or "").strip() or notes
 
     default_meta["versionCode"] = _safe_version_code(default_meta.get("versionCode"), default=21)
-    declared_sha = _sanitize_sha256(default_meta.get("sha256"))
+    raw_declared = str(default_meta.get("sha256") or "").strip()
+    declared_sha = _sanitize_sha256(raw_declared)
     actual_sha = compute_apk_sha256()
 
     if not actual_sha:
@@ -325,8 +326,8 @@ def load_release_meta() -> Dict[str, Any]:
         default_meta["apkAvailable"] = False
         default_meta["versionCode"] = 0
         default_meta["sha256"] = ""
-    elif declared_sha and declared_sha != actual_sha:
-        # Fail closed when release.json sha256 disagrees with the actual APK on disk
+    elif raw_declared and declared_sha != actual_sha:
+        # Fail closed when release.json sha256 is malformed OR disagrees with the actual APK on disk
         default_meta["apkAvailable"] = False
         default_meta["versionCode"] = 0
         default_meta["sha256"] = ""
@@ -609,6 +610,11 @@ def download_apk(request: Request):
     if not APK_PATH.exists():
         raise HTTPException(status_code=404, detail="APK chưa được tải lên /data/NetSentinelOS.apk")
     meta = load_release_meta()
+    if not meta.get("apkAvailable"):
+        raise HTTPException(
+            status_code=503,
+            detail="APK hiện không khả dụng do lỗi xác thực toàn vẹn SHA-256 trong release.json",
+        )
     safe_ver = _sanitize_header_version(meta.get("versionName"))
     safe_sha = _sanitize_sha256(meta.get("sha256"))
     filename = f"NetSentinelOS-v{safe_ver}.apk"

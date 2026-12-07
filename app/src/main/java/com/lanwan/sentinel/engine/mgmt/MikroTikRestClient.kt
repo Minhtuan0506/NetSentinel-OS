@@ -72,7 +72,6 @@ object LanTlsPinning {
                         throw CertificateException("Máy chủ LAN không cung cấp chứng chỉ TLS")
                     }
                     val actualSha = computeLeafSha256(chain[0])
-                    observedCertSha256[cleanHost] = actualSha
                     if (cleanPin.isNotEmpty() &&
                         !MessageDigest.isEqual(
                             actualSha.toByteArray(Charsets.US_ASCII),
@@ -83,6 +82,7 @@ object LanTlsPinning {
                             "CẢNH BÁO MITM TLS: Chứng chỉ của $cleanHost không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
                         )
                     }
+                    observedCertSha256[cleanHost] = actualSha
                 }
                 override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             }
@@ -105,7 +105,6 @@ object LanTlsPinning {
                     defaultTm.checkServerTrusted(chain, authType)
                     if (chain.isEmpty()) throw CertificateException("Chuỗi chứng chỉ TLS rỗng")
                     val actualSha = computeLeafSha256(chain[0])
-                    observedCertSha256[cleanHost] = actualSha
                     if (!MessageDigest.isEqual(
                             actualSha.toByteArray(Charsets.US_ASCII),
                             cleanPin.toByteArray(Charsets.US_ASCII)
@@ -115,6 +114,7 @@ object LanTlsPinning {
                             "CẢNH BÁO MITM TLS: Chứng chỉ của $cleanHost không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
                         )
                     }
+                    observedCertSha256[cleanHost] = actualSha
                 }
                 override fun getAcceptedIssuers(): Array<X509Certificate> = defaultTm.acceptedIssuers
             }

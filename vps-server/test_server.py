@@ -352,7 +352,7 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(m_missing.get("versionCode"), 0)
         self.assertEqual(m_missing.get("sha256"), "")
 
-        # 2. Present APK + mismatched release.json sha256 -> fail-closed (never serve mismatched hash)
+        # 2. Present APK + mismatched release.json sha256 -> fail-closed (never serve mismatched hash or 200 APK)
         apk_bytes = b"PK\x03\x04RealSignedApkContent" * 256
         (self.data_dir / "NetSentinelOS.apk").write_bytes(apk_bytes)
         wrong_sha = "0" * 64
@@ -364,6 +364,20 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertFalse(m_bad.get("apkAvailable"))
         self.assertEqual(m_bad.get("versionCode"), 0)
         self.assertEqual(m_bad.get("sha256"), "")
+        self.assertIn(self.client.get("/downloads/NetSentinelOS.apk").status_code, (404, 503))
+        self.assertIn(self.client.head("/downloads/NetSentinelOS.apk").status_code, (404, 503))
+
+        # 2b. Present APK + malformed non-empty release.json sha256 (e.g. "corrupted") -> MUST fail closed (never fail open!)
+        (self.data_dir / "release.json").write_text(
+            json.dumps({"versionCode": 25, "versionName": "2.6.1", "sha256": "corrupted"}),
+            encoding="utf-8",
+        )
+        m_corrupt = self.client.get("/api/v1/sentinel/update.json").json()
+        self.assertFalse(m_corrupt.get("apkAvailable"))
+        self.assertEqual(m_corrupt.get("versionCode"), 0)
+        self.assertEqual(m_corrupt.get("sha256"), "")
+        self.assertIn(self.client.get("/downloads/NetSentinelOS.apk").status_code, (404, 503))
+        self.assertIn(self.client.head("/downloads/NetSentinelOS.apk").status_code, (404, 503))
 
         # 3. Matching release.json sha256 -> advertised cleanly
         real_sha = hashlib.sha256(apk_bytes).hexdigest()
