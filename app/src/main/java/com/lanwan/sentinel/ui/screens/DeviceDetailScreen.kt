@@ -1,11 +1,15 @@
 package com.lanwan.sentinel.ui.screens
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.http.SslError
+import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -24,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -35,17 +40,71 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
 import com.lanwan.sentinel.engine.mgmt.SshClientManager
+import com.lanwan.sentinel.model.ConfigBackupRecord
 import com.lanwan.sentinel.model.DeviceCategory
+import com.lanwan.sentinel.model.DeviceCredentials
 import com.lanwan.sentinel.model.NetworkDevice
+import com.lanwan.sentinel.model.RouterConnectorType
+import com.lanwan.sentinel.model.RouterProfile
 import com.lanwan.sentinel.model.RuleType
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
-import java.net.URL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+object DeviceCredentialsResolver {
+    fun resolveEffectiveCredentials(
+        ip: String,
+        storedCreds: DeviceCredentials,
+        profileRouters: List<RouterProfile>
+    ): DeviceCredentials {
+        val cleanIp = ip.trim()
+        if (cleanIp.isEmpty()) return storedCreds
+        val matched = profileRouters.firstOrNull { r ->
+            NetworkContextManager.extractHost(r.urlOrHost).equals(cleanIp, ignoreCase = true)
+        } ?: return storedCreds
+
+        var effective = storedCreds
+        if (effective.mikrotikPassword.isBlank() && matched.password.isNotBlank()) {
+            val useRouterPort = matched.connectorType == RouterConnectorType.MIKROTIK_BINARY_API && matched.port in 1..65535
+            effective = effective.copy(
+                mikrotikUser = matched.username.ifBlank { effective.mikrotikUser },
+                mikrotikPassword = matched.password,
+                mikrotikApiPort = if (useRouterPort) matched.port else effective.mikrotikApiPort,
+                mikrotikUseTls = if (useRouterPort) matched.port == 8729 else effective.mikrotikUseTls
+            )
+        }
+        if (effective.sshPassword.isBlank() && matched.password.isNotBlank()) {
+            val useSshPort = (matched.connectorType == RouterConnectorType.SSH_CLI ||
+                matched.connectorType == RouterConnectorType.OPENWRT_SSH) && matched.port in 1..65535
+            effective = effective.copy(
+                sshUser = matched.username.ifBlank { effective.sshUser },
+                sshPassword = matched.password,
+                sshPort = if (useSshPort) matched.port else effective.sshPort
+            )
+        }
+        return effective
+    }
+
+    fun calculateInSampleSize(rawWidth: Int, rawHeight: Int, maxDimPx: Int = 1280): Int {
+        if (rawWidth <= 0 || rawHeight <= 0 || maxDimPx <= 0) return 1
+        var sample = 1
+        var w = rawWidth
+        var h = rawHeight
+        while (w > maxDimPx || h > maxDimPx) {
+            sample *= 2
+            w /= 2
+            h /= 2
+        }
+        return sample
+    }
+}
 
 @Composable
 fun DeviceDetailScreen(
@@ -58,9 +117,21 @@ fun DeviceDetailScreen(
     val p = LocalHyperPalette.current
     val devices by vm.repo.devices.collectAsState()
     val credentialsMap by vm.repo.credentials.collectAsState()
+    val routers by vm.repo.routers.collectAsState()
     val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val device = devices.firstOrNull { it.ip == deviceIp }
-    val creds = remember(deviceIp, credentialsMap, activeProfileId) { vm.repo.getDeviceCredentials(deviceIp) }
+    val profileRouters = remember(routers, activeProfileId) {
+        routers
+            .filter { activeProfileId.isBlank() || it.networkProfileId.isBlank() || it.networkProfileId == activeProfileId }
+            .sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
+    }
+    val creds = remember(deviceIp, credentialsMap, profileRouters, activeProfileId) {
+        DeviceCredentialsResolver.resolveEffectiveCredentials(
+            ip = deviceIp,
+            storedCreds = vm.repo.getDeviceCredentials(deviceIp),
+            profileRouters = profileRouters
+        )
+    }
 
     var activeTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("Cổng/Audit", "Web Admin", "MikroTik", "SSH", "Backup/Diff", "SNMP", "Camera")
@@ -145,8 +216,11 @@ fun DeviceDetailScreen(
             )
             AssistChip(
                 onClick = {
-                    vm.repo.addFirewallRule(RuleType.BLOCK_IP, device.ip, "Chặn thiết bị ${device.displayName}")
-                    vm.postToast("Đã thêm luật chặn IP ${device.ip} vào tường lửa DPI")
+                    val added = vm.repo.addFirewallRule(RuleType.BLOCK_IP, device.ip, "Chặn thiết bị ${device.displayName}")
+                    vm.postToast(
+                        if (added) "Đã thêm luật chặn IP ${device.ip} vào tường lửa DPI"
+                        else "Không thể thêm luật chặn IP ${device.ip} (không hợp lệ hoặc đã tồn tại)"
+                    )
                 },
                 label = { Text("Chặn IP (Firewall)", fontSize = 12.sp, color = HyperColors.HyperCrimson) },
                 leadingIcon = { Icon(Icons.Rounded.Block, null, tint = HyperColors.HyperCrimson, modifier = Modifier.size(16.dp)) }
@@ -185,11 +259,11 @@ fun DeviceDetailScreen(
             when (activeTab) {
                 0 -> DeviceAuditPortsTab(device.ip, vm, onDiagnoseWithAi)
                 1 -> DeviceWebAdminTab(device.ip, device.webAdminPort ?: 80, onToast = { vm.postToast(it) })
-                2 -> DeviceMikroTikTab(device.ip, creds, vm)
-                3 -> DeviceSshTab(device.ip, creds, vm)
-                4 -> DeviceBackupDiffTab(device.ip, device.displayName, vm)
-                5 -> DeviceSnmpTab(device.ip, creds, vm)
-                6 -> DeviceOnvifCameraTab(device.ip, creds, vm)
+                2 -> DeviceMikroTikTab(device.ip, creds, activeProfileId, vm)
+                3 -> DeviceSshTab(device.ip, creds, activeProfileId, vm)
+                4 -> DeviceBackupDiffTab(device.ip, device.displayName, creds, vm)
+                5 -> DeviceSnmpTab(device.ip, creds, activeProfileId, vm)
+                6 -> DeviceOnvifCameraTab(device.ip, creds, activeProfileId, vm)
             }
         }
     }
@@ -431,27 +505,48 @@ private fun DeviceWebAdminTab(
 ) {
     val p = LocalHyperPalette.current
     val initialScheme = if (defaultPort == 443 || defaultPort == 8443 || defaultPort == 8006 || defaultPort == 5001) "https" else "http"
-    var urlInput by remember(ip) {
+    val initialTargetUrl = remember(ip, defaultPort) {
         val portSuffix = if (defaultPort == 80 || defaultPort == 443) "" else ":$defaultPort"
-        mutableStateOf("$initialScheme://$ip$portSuffix")
+        "$initialScheme://$ip$portSuffix"
     }
-    var loadedUrl by remember(ip) { mutableStateOf(urlInput) }
-    var allowSelfSignedLan by remember { mutableStateOf(true) }
+    var urlInput by remember(ip, defaultPort) { mutableStateOf(initialTargetUrl) }
+    var committedLoadedUrl by remember(ip, defaultPort) { mutableStateOf("") }
+    var allowSelfSignedLan by remember(ip, defaultPort) { mutableStateOf(false) }
+    var canGoBack by remember(ip, defaultPort) { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var pendingSslTofu by remember(ip, defaultPort) { mutableStateOf<PendingSslTofuRequest?>(null) }
+    val approvedSslFingerprints = remember(ip, defaultPort) { mutableStateMapOf<String, String>() }
 
     val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
-    val latestLoadedUrl by rememberUpdatedState(loadedUrl)
+    val latestCommittedUrl by rememberUpdatedState(committedLoadedUrl)
 
-    DisposableEffect(Unit) {
+    BackHandler(enabled = canGoBack) {
+        webViewRef?.goBack()
+    }
+
+    DisposableEffect(ip, defaultPort) {
         onDispose {
-            webViewRef?.apply {
-                loadUrl("about:blank")
-                stopLoading()
-                (parent as? android.view.ViewGroup)?.removeView(this)
-                destroy()
-            }
-            webViewRef = null
+            pendingSslTofu?.handlers?.forEach { it.cancel() }
+            pendingSslTofu = null
         }
+    }
+
+    fun openUrlSafe(raw: String) {
+        val clean = raw.trim()
+        if (clean.isBlank()) return
+        val hasExplicitScheme = clean.contains("://") ||
+            clean.startsWith("javascript:", true) ||
+            clean.startsWith("data:", true) ||
+            clean.startsWith("file:", true) ||
+            clean.startsWith("content:", true) ||
+            clean.startsWith("intent:", true)
+        val fixed = if (hasExplicitScheme) clean else "http://$clean"
+        if (!WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(fixed)) {
+            onToast("Chỉ cho phép mở địa chỉ http:// hoặc https://")
+            return
+        }
+        urlInput = fixed
+        webViewRef?.loadUrl(fixed)
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp)) {
@@ -471,14 +566,7 @@ private fun DeviceWebAdminTab(
             HyperPrimaryButton(
                 text = "Mở",
                 modifier = Modifier.height(52.dp),
-                onClick = {
-                    val clean = urlInput.trim()
-                    if (clean.isBlank()) return@HyperPrimaryButton
-                    val fixed = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) clean else "http://$clean"
-                    urlInput = fixed
-                    loadedUrl = fixed
-                    webViewRef?.loadUrl(fixed)
-                }
+                onClick = { openUrlSafe(urlInput) }
             )
         }
         Row(
@@ -489,16 +577,20 @@ private fun DeviceWebAdminTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AssistChip(onClick = { urlInput = "http://$ip"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":80", fontSize = 11.sp) })
-            AssistChip(onClick = { urlInput = "https://$ip"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":443", fontSize = 11.sp) })
-            AssistChip(onClick = { urlInput = "http://$ip:8080"; loadedUrl = urlInput; webViewRef?.loadUrl(urlInput) }, label = { Text(":8080", fontSize = 11.sp) })
+            AssistChip(onClick = { openUrlSafe("http://$ip") }, label = { Text(":80", fontSize = 11.sp) })
+            AssistChip(onClick = { openUrlSafe("https://$ip") }, label = { Text(":443", fontSize = 11.sp) })
+            AssistChip(onClick = { openUrlSafe("http://$ip:8080") }, label = { Text(":8080", fontSize = 11.sp) })
             AssistChip(onClick = { webViewRef?.reload() }, label = { Text("Tải lại", fontSize = 11.sp) })
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("HTTPS nội bộ", fontSize = 11.sp, color = p.textSecondary)
                 Spacer(Modifier.width(4.dp))
                 Switch(checked = allowSelfSignedLan, onCheckedChange = {
                     allowSelfSignedLan = it
-                    if (it) webViewRef?.reload()
+                    if (!it) {
+                        approvedSslFingerprints.clear()
+                    } else {
+                        webViewRef?.reload()
+                    }
                 })
             }
         }
@@ -516,48 +608,151 @@ private fun DeviceWebAdminTab(
                     WebView(ctx).apply {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
                         settings.builtInZoomControls = true
                         settings.displayZoomControls = false
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
+                        val wvInstance = this
+                        CookieManager.getInstance().apply {
+                            setAcceptCookie(true)
+                            setAcceptThirdPartyCookies(wvInstance, false)
+                        }
                         webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val target = request?.url?.toString().orEmpty()
+                                val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
+                                if (!WebViewSecurityPolicy.shouldAllowNavigationUrl(target, committed, enforceAllowlist = false)) {
+                                    onToast("Đã chặn liên kết không hỗ trợ (chỉ cho phép http/https)")
+                                    return true
+                                }
+                                return false
+                            }
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                if (!url.isNullOrBlank()) {
+                                    committedLoadedUrl = url
+                                    urlInput = url
+                                }
+                                canGoBack = view?.canGoBack() == true
+                            }
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                if (!url.isNullOrBlank()) {
+                                    committedLoadedUrl = url
+                                    urlInput = url
+                                }
+                                canGoBack = view?.canGoBack() == true
+                            }
                             @SuppressLint("WebViewClientOnReceivedSslError")
                             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                val host = runCatching { URL(error?.url ?: latestLoadedUrl).host }.getOrDefault("")
-                                val isLan = PacketCodec.isPrivateOrLanIp(host)
-                                if (latestAllowSelfSigned && isLan) {
-                                    handler?.proceed()
-                                } else {
-                                    handler?.cancel()
-                                    val msg = if (isLan) {
-                                        "Đã tắt cho phép chứng chỉ tự ký LAN ($host) — bật 'HTTPS nội bộ' để mở"
-                                    } else {
-                                        "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
+                                val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
+                                val host = WebViewSecurityPolicy.extractHost(error?.url?.takeIf { it.isNotBlank() } ?: committed)
+                                val isUntrusted = error?.primaryError == SslError.SSL_UNTRUSTED
+                                val (sha256, certDetail) = WebViewSecurityPolicy.extractSslCertFingerprint(error)
+                                when (
+                                    WebViewSecurityPolicy.evaluateSslError(
+                                        errorUrl = error?.url,
+                                        committedUrl = committed,
+                                        isUntrustedError = isUntrusted,
+                                        allowSelfSignedLan = latestAllowSelfSigned,
+                                        approvedFingerprints = approvedSslFingerprints,
+                                        certFingerprint = sha256
+                                    )
+                                ) {
+                                    WebViewSecurityPolicy.SslDecision.PROCEED -> {
+                                        if (host.isNotBlank() && sha256.isNotBlank()) {
+                                            approvedSslFingerprints[host] = sha256
+                                        }
+                                        handler?.proceed()
                                     }
-                                    onToast(msg)
+                                    WebViewSecurityPolicy.SslDecision.PROMPT_TOFU -> {
+                                        val existing = pendingSslTofu
+                                        if (existing != null &&
+                                            existing.host.equals(host, ignoreCase = true) &&
+                                            existing.sha256Fingerprint.equals(sha256, ignoreCase = true)
+                                        ) {
+                                            if (handler != null) {
+                                                pendingSslTofu = existing.copy(handlers = existing.handlers + handler)
+                                            }
+                                        } else if (existing != null) {
+                                            handler?.cancel()
+                                        } else {
+                                            pendingSslTofu = PendingSslTofuRequest(
+                                                host = host,
+                                                url = error?.url ?: committed,
+                                                sha256Fingerprint = sha256,
+                                                certDetail = certDetail,
+                                                fingerprintChanged = approvedSslFingerprints.containsKey(host),
+                                                handlers = listOfNotNull(handler)
+                                            )
+                                        }
+                                    }
+                                    WebViewSecurityPolicy.SslDecision.CANCEL -> {
+                                        handler?.cancel()
+                                        val isLan = PacketCodec.isLanNonLoopbackIp(host)
+                                        val msg = if (!isLan) {
+                                            "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
+                                        } else {
+                                            "Chặn chứng chỉ SSL lỗi nghiêm trọng trên LAN ($host — hết hạn/sai tên miền/không hợp lệ)"
+                                        }
+                                        onToast(msg)
+                                    }
                                 }
                             }
                         }
                         webViewRef = this
-                        loadUrl(loadedUrl)
+                        if (WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialTargetUrl)) {
+                            loadUrl(initialTargetUrl)
+                        }
                     }
+                },
+                onRelease = { wv ->
+                    wv.stopLoading()
+                    wv.onPause()
+                    wv.webViewClient = WebViewClient()
+                    wv.webChromeClient = null
+                    wv.removeAllViews()
+                    wv.destroy()
+                    if (webViewRef === wv) webViewRef = null
                 }
             )
         }
     }
+
+    pendingSslTofu?.let { req ->
+        WebViewSslTofuDialog(
+            req = req,
+            onTrust = {
+                if (req.host.isNotBlank() && req.sha256Fingerprint.isNotBlank()) {
+                    approvedSslFingerprints[req.host] = req.sha256Fingerprint
+                }
+                req.handlers.forEach { it.proceed() }
+                pendingSslTofu = null
+                onToast("Đã tin cậy chứng chỉ tự ký LAN '${req.host}' cho phiên hiện tại")
+            },
+            onCancel = {
+                req.handlers.forEach { it.cancel() }
+                pendingSslTofu = null
+                onToast("Đã chặn chứng chỉ tự ký trên ${req.host}")
+            }
+        )
+    }
 }
 
 @Composable
-private fun DeviceMikroTikTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCredentials, vm: MainViewModel) {
+private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfileId: String, vm: MainViewModel) {
     val p = LocalHyperPalette.current
     val mt by vm.mikrotikState.collectAsState()
     val busy by vm.mikrotikBusy.collectAsState()
 
-    var portText by remember(ip) { mutableStateOf(creds.mikrotikApiPort.toString()) }
-    var user by remember(ip) { mutableStateOf(creds.mikrotikUser) }
-    var pass by remember(ip) { mutableStateOf(creds.mikrotikPassword) }
-    var useTls by remember(ip) { mutableStateOf(creds.mikrotikUseTls) }
-    var blockTargetIp by remember { mutableStateOf("") }
+    var portText by remember(ip, creds, activeProfileId) { mutableStateOf(creds.mikrotikApiPort.toString()) }
+    var user by remember(ip, creds, activeProfileId) { mutableStateOf(creds.mikrotikUser) }
+    var pass by remember(ip, creds, activeProfileId) { mutableStateOf(creds.mikrotikPassword) }
+    var useTls by remember(ip, creds, activeProfileId) { mutableStateOf(creds.mikrotikUseTls) }
+    var blockTargetIp by remember(ip) { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -689,15 +884,15 @@ private fun DeviceMikroTikTab(ip: String, creds: com.lanwan.sentinel.model.Devic
 }
 
 @Composable
-private fun DeviceSshTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCredentials, vm: MainViewModel) {
+private fun DeviceSshTab(ip: String, creds: DeviceCredentials, activeProfileId: String, vm: MainViewModel) {
     val p = LocalHyperPalette.current
     val output by vm.sshOutput.collectAsState()
     val busy by vm.sshBusy.collectAsState()
 
-    var portText by remember(ip) { mutableStateOf(creds.sshPort.toString()) }
-    var user by remember(ip) { mutableStateOf(creds.sshUser) }
-    var pass by remember(ip) { mutableStateOf(creds.sshPassword) }
-    var cmd by remember { mutableStateOf("uname -a; ip -br addr") }
+    var portText by remember(ip, creds, activeProfileId) { mutableStateOf(creds.sshPort.toString()) }
+    var user by remember(ip, creds, activeProfileId) { mutableStateOf(creds.sshUser) }
+    var pass by remember(ip, creds, activeProfileId) { mutableStateOf(creds.sshPassword) }
+    var cmd by remember(ip) { mutableStateOf("uname -a; ip -br addr") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -805,6 +1000,7 @@ private fun DeviceSshTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCred
 private fun DeviceBackupDiffTab(
     ip: String,
     deviceName: String,
+    effectiveCreds: DeviceCredentials,
     vm: MainViewModel
 ) {
     val p = LocalHyperPalette.current
@@ -813,7 +1009,8 @@ private fun DeviceBackupDiffTab(
     val diffText by vm.lastConfigDiff.collectAsState()
     val sshBusy by vm.sshBusy.collectAsState()
 
-    var exportCmd by remember { mutableStateOf("/export terse") }
+    var exportCmd by remember(ip) { mutableStateOf("/export terse") }
+    var backupPendingDelete by remember(ip) { mutableStateOf<ConfigBackupRecord?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -853,8 +1050,7 @@ private fun DeviceBackupDiffTab(
                         enabled = !sshBusy,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            val liveCreds = vm.repo.getDeviceCredentials(ip)
-                            vm.backupDeviceConfigViaSsh(ip, deviceName, liveCreds.sshPort, liveCreds.sshUser, liveCreds.sshPassword, exportCmd)
+                            vm.backupDeviceConfigViaSsh(ip, deviceName, effectiveCreds.sshPort, effectiveCreds.sshUser, effectiveCreds.sshPassword, exportCmd)
                         }
                     )
                     if (deviceBackups.size >= 2) {
@@ -890,7 +1086,7 @@ private fun DeviceBackupDiffTab(
                         Text("${bk.source} • ${bk.content.lines().size} dòng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                         Text(formatTimestamp(bk.createdAtMs), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                     }
-                    IconButton(onClick = { vm.repo.deleteConfigBackup(bk.id) }) {
+                    IconButton(onClick = { backupPendingDelete = bk }) {
                         Icon(Icons.Rounded.DeleteOutline, "Xóa backup", tint = p.textMuted)
                     }
                 }
@@ -898,18 +1094,43 @@ private fun DeviceBackupDiffTab(
             }
         }
     }
+
+    backupPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { backupPendingDelete = null },
+            title = { Text("Xóa bản sao lưu cấu hình?") },
+            text = {
+                Text("Xóa bản sao lưu '${target.source}' (${formatTimestamp(target.createdAtMs)}) của thiết bị $deviceName? Thao tác này không thể hoàn tác.")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa backup",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        vm.repo.deleteConfigBackup(target.id)
+                        vm.postToast("Đã xóa bản sao lưu cấu hình")
+                        backupPendingDelete = null
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { backupPendingDelete = null }) { Text("Hủy") }
+            }
+        )
+    }
 }
 
 @Composable
-private fun DeviceSnmpTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCredentials, vm: MainViewModel) {
+private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId: String, vm: MainViewModel) {
     val p = LocalHyperPalette.current
     val results by vm.snmpResults.collectAsState()
     val status by vm.snmpStatus.collectAsState()
     val busy by vm.snmpBusy.collectAsState()
 
-    var community by remember(ip) { mutableStateOf(creds.snmpCommunity) }
-    var portText by remember(ip) { mutableStateOf(creds.snmpPort.toString()) }
-    var oid by remember { mutableStateOf(SnmpClient.MibPreset.SYSTEM.rootOid) }
+    var community by remember(ip, creds, activeProfileId) { mutableStateOf(creds.snmpCommunity) }
+    var portText by remember(ip, creds, activeProfileId) { mutableStateOf(creds.snmpPort.toString()) }
+    var oid by remember(ip) { mutableStateOf(SnmpClient.MibPreset.SYSTEM.rootOid) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -985,14 +1206,14 @@ private fun DeviceSnmpTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCre
 }
 
 @Composable
-private fun DeviceOnvifCameraTab(ip: String, creds: com.lanwan.sentinel.model.DeviceCredentials, vm: MainViewModel) {
+private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activeProfileId: String, vm: MainViewModel) {
     val p = LocalHyperPalette.current
     val result by vm.onvifResult.collectAsState()
     val busy by vm.onvifBusy.collectAsState()
 
-    var portText by remember(ip) { mutableStateOf(creds.onvifPort.toString()) }
-    var user by remember(ip) { mutableStateOf(creds.onvifUser) }
-    var pass by remember(ip) { mutableStateOf(creds.onvifPassword) }
+    var portText by remember(ip, creds, activeProfileId) { mutableStateOf(creds.onvifPort.toString()) }
+    var user by remember(ip, creds, activeProfileId) { mutableStateOf(creds.onvifUser) }
+    var pass by remember(ip, creds, activeProfileId) { mutableStateOf(creds.onvifPassword) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1030,15 +1251,28 @@ private fun DeviceOnvifCameraTab(ip: String, creds: com.lanwan.sentinel.model.De
         result?.takeIf { it.ip == ip }?.let { res ->
             if (res.snapshotBytes != null) {
                 item {
-                    val bmp = remember(res.snapshotBytes) {
-                        runCatching { BitmapFactory.decodeByteArray(res.snapshotBytes, 0, res.snapshotBytes.size) }.getOrNull()
+                    val decodedBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = res.snapshotBytes) {
+                        value = withContext(Dispatchers.Default) {
+                            runCatching {
+                                val bytes = res.snapshotBytes
+                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                                val sampleSize = DeviceCredentialsResolver.calculateInSampleSize(
+                                    rawWidth = bounds.outWidth,
+                                    rawHeight = bounds.outHeight,
+                                    maxDimPx = 1280
+                                )
+                                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)?.asImageBitmap()
+                            }.getOrNull()
+                        }
                     }
-                    if (bmp != null) {
+                    decodedBitmap?.let { bmp ->
                         HyperCard(padding = 10.dp) {
                             Text("Ảnh Snapshot trực tiếp từ Camera", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                             Spacer(Modifier.height(6.dp))
                             Image(
-                                bitmap = bmp.asImageBitmap(),
+                                bitmap = bmp,
                                 contentDescription = "Camera Snapshot",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier

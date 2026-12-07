@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
+import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.AlertSeverity
 import com.lanwan.sentinel.model.BottleneckOrigin
 import com.lanwan.sentinel.model.CommandRiskLevel
@@ -110,6 +111,7 @@ fun DashboardScreen(
     val fullSweepStatus by vm.fullSweepStatus.collectAsState()
     val routerActionBusy by vm.routerActionBusy.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
+    var pendingHighRiskRouterAction by remember(activeProfileId) { mutableStateOf<AiRouterAction?>(null) }
 
     val securityScore = remember(devices, alerts, vpnRunning, wifiScan, correlation) {
         minOf(vm.repo.computeSecurityScore(), correlation.healthScore)
@@ -548,14 +550,19 @@ fun DashboardScreen(
                             val hasMatchingRouter = remember(routers, localNet, activeProfileId) {
                                 vm.repo.findMatchingRouterForCurrentNetwork() != null
                             }
-                            verdict.suggestedRouterActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED }.take(2).forEach { act ->
+                            val executableVerdictActions = verdict.suggestedRouterActions
+                                .filter { it.riskLevel != CommandRiskLevel.BLOCKED }
+                                .take(2)
+                            executableVerdictActions.forEach { act ->
                                 val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasMatchingRouter
+                                val identityValid = vm.isValidCurrentExecutionIdentity(act)
                                 HyperPrimaryButton(
-                                    text = "Chạy Router: ${act.description}",
+                                    text = if (!identityValid) "Phiên cũ — quét lại để chạy" else "Chạy Router: ${act.description}",
                                     icon = Icons.Rounded.PlayArrow,
-                                    accentColor = HyperColors.HyperIndigo,
+                                    accentColor = if (act.riskLevel == CommandRiskLevel.HIGH_IMPACT) Color(0xFFFF6B00) else HyperColors.HyperIndigo,
                                     compact = true,
-                                    enabled = !routerActionBusy && canRun,
+                                    maxLines = 2,
+                                    enabled = !routerActionBusy && identityValid,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(top = 4.dp),
@@ -564,13 +571,25 @@ fun DashboardScreen(
                                             vm.postToast("Chưa có tài khoản Router cho mạng hiện tại — thêm trong Thiết bị -> Router & Site.")
                                             return@HyperPrimaryButton
                                         }
-                                        val run = { vm.executeAiRouterAction(act) }
-                                        if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
-                                            onRequestBiometricGate("Xác thực chạy lệnh Router: ${act.description}", run)
+                                        if (act.riskLevel == CommandRiskLevel.HIGH_IMPACT) {
+                                            pendingHighRiskRouterAction = act
                                         } else {
-                                            run()
+                                            val run = { vm.executeAiRouterAction(act) }
+                                            if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                                                onRequestBiometricGate("Xác thực chạy lệnh Router: ${act.description}", run)
+                                            } else {
+                                                run()
+                                            }
                                         }
                                     }
+                                )
+                            }
+                            if (!hasMatchingRouter && executableVerdictActions.any { it.target != RouterCommandTarget.LOCAL_DPI_RULE }) {
+                                Text(
+                                    text = "Chưa có tài khoản Router cho mạng hiện tại — thêm trong Thiết bị -> Router & Site để chạy trực tiếp.",
+                                    color = HyperColors.HyperAmber,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(top = 4.dp)
                                 )
                             }
                         }
@@ -582,6 +601,7 @@ fun DashboardScreen(
                                     icon = Icons.Rounded.GppGood,
                                     accentColor = HyperColors.HyperCrimson,
                                     compact = true,
+                                    maxLines = 2,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(top = 4.dp),
@@ -1348,6 +1368,31 @@ fun DashboardScreen(
                 }
             }
         }
+    }
+
+    pendingHighRiskRouterAction?.let { act ->
+        val matchedRouter = remember(routers, localNet, activeProfileId) {
+            vm.repo.findMatchingRouterForCurrentNetwork()
+        }
+        val targetLabel = matchedRouter?.let { "${it.name} (${it.urlOrHost})" }
+            ?: localNet.gatewayIp.ifBlank { act.target.labelVi }
+        AiRouterActionHighImpactDialog(
+            action = act,
+            targetRouterLabel = targetLabel,
+            onConfirm = {
+                pendingHighRiskRouterAction = null
+                val run = { vm.executeAiRouterAction(act) }
+                if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                    onRequestBiometricGate("Xác thực chạy lệnh Router: ${act.description}", run)
+                } else {
+                    run()
+                }
+            },
+            onDismiss = {
+                pendingHighRiskRouterAction = null
+                vm.postToast("Đã hủy lệnh Router tác động cao: ${act.description}")
+            }
+        )
     }
 }
 

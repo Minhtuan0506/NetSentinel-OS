@@ -34,10 +34,11 @@ fun PacketDpiScreen(
     vm: MainViewModel,
     onToggleVpnRequest: () -> Unit,
     onShareFile: (String) -> Unit,
-    onAnalyzeAlertWithAi: (SecurityAlert) -> Unit
+    onAnalyzeAlertWithAi: (SecurityAlert) -> Unit,
+    selectedSubTab: Int = 0,
+    onSelectSubTab: (Int) -> Unit = {}
 ) {
-    val p = LocalHyperPalette.current
-    var subTab by remember { mutableIntStateOf(0) }
+    val activeSubTab = selectedSubTab.coerceIn(0, 2)
     val alerts by vm.repo.alerts.collectAsState()
     val unacked = alerts.count { !it.acknowledged }
 
@@ -49,12 +50,12 @@ fun PacketDpiScreen(
                     "Firewall & DLP",
                     if (unacked > 0) "IDS ($unacked)" else "Cảnh báo IDS"
                 ),
-                selectedIndex = subTab,
-                onSelect = { subTab = it }
+                selectedIndex = activeSubTab,
+                onSelect = onSelectSubTab
             )
         }
 
-        when (subTab) {
+        when (activeSubTab) {
             0 -> LivePacketsTab(vm, onToggleVpnRequest)
             1 -> FirewallDlpTab(vm, onToggleVpnRequest, onShareFile)
             2 -> SecurityAlertsTab(vm, onAnalyzeAlertWithAi)
@@ -69,12 +70,14 @@ private fun LivePacketsTab(
 ) {
     val p = LocalHyperPalette.current
     val packets by vm.repo.packets.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val vpnRunning by vm.repo.vpnRunning.collectAsState()
     val collectorRunning by vm.repo.collectorRunning.collectAsState()
 
-    var selectedProto by remember { mutableStateOf<String>("ALL") }
-    var search by remember { mutableStateOf("") }
-    var inspectedPacket by remember { mutableStateOf<PacketRecord?>(null) }
+    var selectedProto by remember(activeProfileId) { mutableStateOf<String>("ALL") }
+    var search by remember(activeProfileId) { mutableStateOf("") }
+    var inspectedPacket by remember(activeProfileId) { mutableStateOf<PacketRecord?>(null) }
+    var confirmClearPackets by remember(activeProfileId) { mutableStateOf(false) }
 
     val filtered = remember(packets, selectedProto, search) {
         val q = search.trim().lowercase()
@@ -114,7 +117,10 @@ private fun LivePacketsTab(
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp)
                 )
-                FilledTonalIconButton(onClick = { vm.repo.clearPackets() }) {
+                FilledTonalIconButton(
+                    onClick = { confirmClearPackets = true },
+                    enabled = packets.isNotEmpty()
+                ) {
                     Icon(Icons.Rounded.DeleteSweep, "Xóa log gói tin")
                 }
             }
@@ -287,6 +293,29 @@ private fun LivePacketsTab(
             }
         )
     }
+
+    if (confirmClearPackets) {
+        AlertDialog(
+            onDismissRequest = { confirmClearPackets = false },
+            title = { Text("Xóa toàn bộ log gói tin DPI?") },
+            text = { Text("Toàn bộ ${packets.size} gói tin đang hiển thị trong bộ đệm trực tiếp sẽ bị xóa.") },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa gói tin",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        vm.repo.clearPackets()
+                        confirmClearPackets = false
+                        vm.postToast("Đã xóa sạch log gói tin DPI")
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearPackets = false }) { Text("Hủy") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -305,6 +334,7 @@ private fun FirewallDlpTab(
     val lastPcap by vm.repo.lastPcapPath.collectAsState()
 
     var showAddRule by remember { mutableStateOf(false) }
+    var rulePendingDelete by remember { mutableStateOf<FirewallRule?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -396,7 +426,7 @@ private fun FirewallDlpTab(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Switch(checked = rule.enabled, onCheckedChange = { vm.repo.toggleFirewallRule(rule.id) })
-                        IconButton(onClick = { vm.repo.deleteFirewallRule(rule.id) }) {
+                        IconButton(onClick = { rulePendingDelete = rule }) {
                             Icon(Icons.Rounded.DeleteOutline, "Xóa luật", tint = p.textMuted, modifier = Modifier.size(19.dp))
                         }
                     }
@@ -488,6 +518,31 @@ private fun FirewallDlpTab(
                 )
             },
             dismissButton = { TextButton(onClick = { showAddRule = false }) { Text("Hủy") } }
+        )
+    }
+
+    rulePendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { rulePendingDelete = null },
+            title = { Text("Xóa luật tường lửa?") },
+            text = {
+                Text("Bạn có chắc muốn xóa luật ${target.type.labelVi} '${target.value}' khỏi danh sách chặn không?")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa luật",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        vm.repo.deleteFirewallRule(target.id)
+                        vm.postToast("Đã xóa luật tường lửa: ${target.value}")
+                        rulePendingDelete = null
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { rulePendingDelete = null }) { Text("Hủy") }
+            }
         )
     }
 }

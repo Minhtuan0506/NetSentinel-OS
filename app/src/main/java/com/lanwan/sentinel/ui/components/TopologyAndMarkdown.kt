@@ -23,6 +23,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -37,6 +38,17 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
+object TopologyLayoutHelper {
+    const val SATELLITE_RADIUS_X_FACTOR = 0.42f
+    const val SATELLITE_RADIUS_Y_FACTOR = 0.36f
+
+    fun satelliteAngleRadians(index: Int, totalCount: Int): Double {
+        if (totalCount <= 1) return PI * 0.5
+        val clamped = index.coerceIn(0, totalCount - 1)
+        return PI * (0.12 + 0.76 * (clamped.toDouble() / (totalCount - 1).toDouble()))
+    }
+}
+
 /**
  * Interactive HyperOS 4 Live LAN/WAN Network Topology Map Canvas.
  * Visualizes WAN Internet -> Core Gateway -> Discovered Routers/Cameras/PCs/Rogue devices.
@@ -49,7 +61,7 @@ fun HyperTopologyMapCard(
     onSelectDevice: (String) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val satellites = devices.filterNot { it.isGateway }.take(10)
+    val satellites = remember(devices) { devices.filterNot { it.isGateway }.take(10) }
 
     HyperCard(padding = 14.dp) {
         Row(
@@ -57,15 +69,25 @@ fun HyperTopologyMapCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text("Sơ đồ Topology LAN ↔ WAN trực quan", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Sơ đồ Topology LAN ↔ WAN trực quan",
+                    color = p.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Text(
                     text = "WAN ${wan.publicIp}  ↔  GW ${localNet.gatewayIp.ifBlank { "—" }}  ↔  ${devices.size} nút mạng",
                     color = p.textSecondary,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+            Spacer(Modifier.width(8.dp))
             HyperBadge("${devices.count { it.isOnline }} Live", HyperColors.HyperEmerald)
         }
 
@@ -95,11 +117,10 @@ fun HyperTopologyMapCard(
                 )
 
                 // Gateway -> LAN satellite arcs
-                val count = satellites.size.coerceAtLeast(1)
                 satellites.forEachIndexed { idx, dev ->
-                    val angle = PI * (0.12 + 0.76 * (idx.toDouble() / (count - 1).coerceAtLeast(1).toDouble()))
-                    val radiusX = w * 0.42f
-                    val radiusY = h * 0.42f
+                    val angle = TopologyLayoutHelper.satelliteAngleRadians(idx, satellites.size)
+                    val radiusX = w * TopologyLayoutHelper.SATELLITE_RADIUS_X_FACTOR
+                    val radiusY = h * TopologyLayoutHelper.SATELLITE_RADIUS_Y_FACTOR
                     val pos = Offset(
                         x = gwNode.x + (cos(angle) * radiusX).toFloat(),
                         y = gwNode.y + (sin(angle) * radiusY).toFloat()
@@ -219,7 +240,12 @@ fun HyperRichMarkdownView(
                     color = Color(0xFF0C111B),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
                         block.text.lines().forEach { line ->
                             val lineColor = when {
                                 line.startsWith("+") && !line.startsWith("+++") -> Color(0xFF4ADE80)
@@ -232,7 +258,8 @@ fun HyperRichMarkdownView(
                                 color = lineColor,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
-                                lineHeight = 15.sp
+                                lineHeight = 15.sp,
+                                softWrap = false
                             )
                         }
                     }
@@ -242,6 +269,16 @@ fun HyperRichMarkdownView(
                     val line = rawLine.trimEnd()
                     when {
                         line.isBlank() -> Spacer(Modifier.height(2.dp))
+                        line.startsWith("#### ") -> {
+                            val title = line.trimStart('#', ' ')
+                            Text(
+                                text = title,
+                                color = HyperColors.HyperBlue,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(top = 3.dp)
+                            )
+                        }
                         line.startsWith("### ") || line.startsWith("## ") || line.startsWith("# ") -> {
                             val title = line.trimStart('#', ' ')
                             Text(

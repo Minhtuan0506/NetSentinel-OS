@@ -36,6 +36,7 @@ fun WanSecurityScreen(
     val localNet by vm.repo.localNetwork.collectAsState()
     val wan by vm.repo.wanTelemetry.collectAsState()
     val pingTargets by vm.repo.pingTargets.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val slaMonitoring by vm.slaMonitoring.collectAsState()
     val speedBusy by vm.speedTestBusy.collectAsState()
     val sslResult by vm.sslAuditResult.collectAsState()
@@ -44,6 +45,10 @@ fun WanSecurityScreen(
     var customSlaHost by remember { mutableStateOf("") }
     var sslHost by remember { mutableStateOf("cloudflare.com") }
     var sslPort by remember { mutableStateOf("443") }
+    var exportingReport by remember(activeProfileId) { mutableStateOf(false) }
+    val sslPortValid = remember(sslPort) {
+        sslPort.isBlank() || RouterProfileFormHelper.isValidTcpUdpPort(sslPort)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -85,11 +90,14 @@ fun WanSecurityScreen(
 
                 Spacer(Modifier.height(10.dp))
                 HyperPrimaryButton(
-                    text = "Xuất Báo cáo Kiểm toán LAN/WAN (.md)",
+                    text = if (exportingReport) "Đang xuất báo cáo..." else "Xuất Báo cáo Kiểm toán LAN/WAN (.md)",
                     icon = Icons.Rounded.Description,
+                    enabled = !exportingReport,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
+                        exportingReport = true
                         vm.exportAuditReportAsync { file ->
+                            exportingReport = false
                             onShareFile(file.absolutePath)
                         }
                     }
@@ -239,6 +247,7 @@ fun WanSecurityScreen(
                         value = sslPort,
                         onValueChange = { sslPort = it },
                         label = { Text("Port") },
+                        isError = !sslPortValid,
                         modifier = Modifier.width(84.dp),
                         singleLine = true
                     )
@@ -247,9 +256,12 @@ fun WanSecurityScreen(
                 HyperPrimaryButton(
                     text = if (sslBusy) "Đang bắt tay TLS..." else "Kiểm tra SSL/TLS Certificate",
                     icon = Icons.Rounded.Https,
-                    enabled = !sslBusy,
+                    enabled = !sslBusy && sslHost.isNotBlank() && sslPortValid,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.auditSslCertificate(sslHost, sslPort.toIntOrNull() ?: 443) }
+                    onClick = {
+                        val effectivePort = sslPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 443
+                        vm.auditSslCertificate(sslHost, effectivePort)
+                    }
                 )
 
                 sslResult?.let { res ->

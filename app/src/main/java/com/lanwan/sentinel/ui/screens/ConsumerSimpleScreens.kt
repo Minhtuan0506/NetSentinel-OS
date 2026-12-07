@@ -43,6 +43,144 @@ import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import java.io.File
 import java.util.Locale
 
+object ConsumerTextFormatter {
+    private val RAW_APP_STATE_REGEX = Regex("""(mode=|VPN=|Watchdog=|Collector=|AI-Observer=)""")
+    private val DPI_COUNT_REGEX = Regex("""(\d+)\s+luật chặn DPI""", RegexOption.IGNORE_CASE)
+    private val PORT23_REGEX = Regex("""\bport\s*23\b|\b23/tcp\b""", RegexOption.IGNORE_CASE)
+    private val TECH_ACRONYM_REGEX = Regex("""\b(CVE-\d+|TCP/\d+|UDP/\d+|SNMPv?\d*c?|SSHv?\d?|ARP|ICMP|MTU|BSSID|CNXN|HTTP)\b""")
+
+    fun formatVerifiedAfterFixForConsumer(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (RAW_APP_STATE_REGEX.containsMatchIn(trimmed)) {
+            val parts = mutableListOf<String>()
+            val modeVal = Regex("""mode=([^,\s]+)""").find(trimmed)?.groupValues?.get(1)
+            when (modeVal?.uppercase()) {
+                "SIMPLE" -> parts += "Chế độ Phổ thông"
+                "IT_PRO" -> parts += "Chế độ Kỹ sư IT"
+            }
+            val vpnVal = Regex("""VPN=(true|false)""", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.get(1)
+            if (vpnVal != null) {
+                parts += if (vpnVal.equals("true", true)) "Lá chắn bảo vệ đang bật" else "Lá chắn bảo vệ đang tắt"
+            }
+            val wdVal = Regex("""Watchdog=(true|false)""", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.get(1)
+            if (wdVal != null) {
+                parts += if (wdVal.equals("true", true)) "Cảnh báo nền đang bật" else "Cảnh báo nền đang tắt"
+            }
+            val profVal = Regex("""Profile=([^,\r\n]+)""").find(trimmed)?.groupValues?.get(1)?.trim()
+            if (!profVal.isNullOrBlank() && profVal != "-") {
+                parts += "Mạng '$profVal'"
+            }
+            return if (parts.isNotEmpty()) {
+                "Đã kiểm tra lại ứng dụng: ${parts.joinToString(" • ")}"
+            } else {
+                "Đã kiểm tra lại trạng thái ứng dụng."
+            }
+        }
+        val low = trimmed.lowercase()
+        val isFailed = trimmed.startsWith("✗") || low.contains("thất bại") || low.contains("chưa đạt")
+        if (low.contains("luật chặn dpi") || low.contains("luật dpi")) {
+            return if (isFailed || low.contains("hoàn tác")) {
+                "Một số mục chặn chưa kích hoạt đúng và đã được khôi phục an toàn."
+            } else {
+                val count = DPI_COUNT_REGEX.find(trimmed)?.groupValues?.get(1)
+                "Đã xác nhận ${count ?: "các"} mục chặn kết nối xấu đang hoạt động trên Lá chắn bảo vệ."
+            }
+        }
+        if (low.contains("dns")) {
+            return if (isFailed) {
+                "Cần lưu ý: Kiểm tra lại kết nối truy cập web chưa đạt như kỳ vọng."
+            } else {
+                "Đã kiểm tra lại kết nối truy cập web: Hoạt động thông suốt và ổn định."
+            }
+        }
+        if (low.contains("model ai")) {
+            return if (isFailed) {
+                "Trợ lý AI gặp trục trặc khi kiểm tra kết nối, bạn hãy thử lại sau."
+            } else {
+                "Trợ lý AI đã kiểm tra lại kết nối: Hoạt động ổn định."
+            }
+        }
+        if (isFailed) {
+            return "Một thiết lập chưa đạt như kỳ vọng sau khi thay đổi — bạn hãy kiểm tra lại."
+        }
+        return trimmed
+            .replace(Regex("""\bDPI\b"""), "Lá chắn bảo vệ")
+            .replace(Regex("""\bRouterOS\b""", RegexOption.IGNORE_CASE), "Modem/Router")
+            .replace(Regex("""\b(SNMP|SSH|REST API|rollback)\b""", RegexOption.IGNORE_CASE), "cài đặt mạng")
+    }
+
+    fun formatDeviceFaultForConsumer(rawFault: String): String {
+        val trimmed = rawFault.trim()
+        if (trimmed.isEmpty()) return "Cần kiểm tra bảo mật thiết bị này."
+        val low = trimmed.lowercase()
+        return when {
+            low.contains("snmp") ->
+                "Thiết bị đang mở chế độ đọc thông tin mạng không có mật khẩu — nên tắt hoặc đổi mật khẩu bảo vệ."
+            low.contains("adb") || low.contains("5555") || low.contains("cnxn") ->
+                "TV/Box đang bật cổng gỡ lỗi từ xa — người lạ có thể điều khiển thiết bị, nên tắt trong Cài đặt."
+            low.contains("basic auth") || low.contains("cleartext") || low.contains("telnet") || PORT23_REGEX.containsMatchIn(low) ->
+                "Trang quản trị đang dùng kết nối chưa mã hóa — nên tắt để tránh lộ mật khẩu."
+            low.contains("rtsp") || low.contains("onvif") || low.contains("554") ->
+                "Camera đang mở luồng xem chưa khóa chặt — hãy đặt mật khẩu bảo vệ ngay."
+            low.contains("smb") || low.contains("445") ->
+                "Thiết bị đang mở chia sẻ tệp mạng nội bộ kém an toàn — nên tắt nếu không sử dụng."
+            low.contains("upnp") || low.contains("tr-069") || low.contains("7547") ->
+                "Cục phát Wi-Fi đang mở cổng tự động ra Internet — nên kiểm tra lại trong trang cài đặt Modem."
+            low.contains("redis") || low.contains("mqtt") || low.contains("docker") || low.contains("vnc") || low.contains("ftp") || low.contains("rdp") ->
+                "Thiết bị đang mở dịch vụ điều khiển từ xa chưa khóa chặt — nên tắt hoặc đặt mật khẩu mạnh."
+            low.contains("dns") && (low.contains("hijack") || low.contains("sinkhole") || low.contains("lỗi")) ->
+                "Kết nối truy cập web có dấu hiệu bất thường — hãy bật Lá chắn bảo vệ."
+            low.contains("tls") || low.contains("ssl") || low.contains("self-signed") || low.contains("chứng chỉ") ->
+                "Chứng chỉ bảo mật kết nối của thiết bị cần được kiểm tra lại."
+            TECH_ACRONYM_REGEX.containsMatchIn(trimmed) ->
+                "Thiết bị có mục cài đặt mạng kém an toàn — bấm 'AI kiểm tra máy' để xem hướng dẫn đơn giản."
+            else -> trimmed
+        }
+    }
+
+    fun resolveConsumerHeaderDisplay(
+        activeProfile: NetworkProfile?,
+        localNet: LocalNetworkSnapshot
+    ): Pair<String, String?> {
+        val physicalSsid = localNet.wifiSsid.trim()
+            .takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", ignoreCase = true) }
+        val profileName = activeProfile?.name?.trim().orEmpty()
+        if (profileName.isNotBlank()) {
+            val primary = "Mạng đang xem: $profileName"
+            val isDifferentWifi = localNet.isConnected &&
+                physicalSsid != null &&
+                !activeProfile!!.ssid.trim().equals(physicalSsid, ignoreCase = true) &&
+                !profileName.equals(physicalSsid, ignoreCase = true)
+            val isDifferentCellular = localNet.isConnected &&
+                localNet.transportType.equals("CELLULAR", ignoreCase = true) &&
+                !activeProfile!!.transportType.equals("CELLULAR", ignoreCase = true)
+            val subtitle = when {
+                isDifferentWifi -> "Đang nối Wi-Fi: $physicalSsid"
+                isDifferentCellular -> "Đang dùng 4G / 5G"
+                !localNet.isConnected -> "Chưa kết nối Wi-Fi"
+                else -> null
+            }
+            return primary to subtitle
+        }
+        val fallbackPrimary = when {
+            physicalSsid != null -> "Wi-Fi: $physicalSsid"
+            localNet.isConnected -> if (localNet.transportType.equals("CELLULAR", true)) "Đang dùng 4G / 5G" else "Đã kết nối mạng"
+            else -> "Chưa kết nối Wi-Fi"
+        }
+        return fallbackPrimary to null
+    }
+
+    fun formatFirewallRuleFeedback(ruleValue: String, added: Boolean, vpnRunning: Boolean): String {
+        val v = ruleValue.trim()
+        return when {
+            !added -> "Không thể thêm luật chặn $v (không hợp lệ hoặc đã tồn tại)"
+            vpnRunning -> "Đã bật chặn $v thành công!"
+            else -> "Đã lưu luật chặn $v — chạm 'Bật Lá chắn' để kích hoạt ngay"
+        }
+    }
+}
+
 enum class ConsumerNavTab(val label: String, val icon: ImageVector) {
     HOME("Trang chủ", Icons.Rounded.Home),
     DEVICES("Thiết bị", Icons.Rounded.Devices),
@@ -68,11 +206,8 @@ fun ConsumerTopHeader(
     var showNetworkPicker by remember { mutableStateOf(false) }
 
     val activeProfile = remember(profiles, activeProfileId) { profiles.firstOrNull { it.id == activeProfileId } }
-    val friendlyNetName = when {
-        localNet.wifiSsid.isNotBlank() && !localNet.wifiSsid.equals("<unknown ssid>", true) -> "Wi-Fi: ${localNet.wifiSsid}"
-        activeProfile != null && activeProfile.name.isNotBlank() -> activeProfile.name
-        localNet.isConnected -> if (localNet.transportType.equals("CELLULAR", true)) "Đang dùng 4G / 5G" else "Đã kết nối mạng"
-        else -> "Chưa kết nối Wi-Fi"
+    val (friendlyNetName, physicalSubtitle) = remember(activeProfile, localNet) {
+        ConsumerTextFormatter.resolveConsumerHeaderDisplay(activeProfile, localNet)
     }
 
     Row(
@@ -108,11 +243,21 @@ fun ConsumerTopHeader(
                     color = p.textSecondary,
                     fontSize = 12.sp,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 if (profiles.size > 1) {
                     Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(14.dp))
                 }
+            }
+            if (!physicalSubtitle.isNullOrBlank()) {
+                Text(
+                    text = physicalSubtitle,
+                    color = p.textMuted,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
         Spacer(Modifier.width(8.dp))
@@ -297,13 +442,15 @@ fun ConsumerHomeScreen(
     onInstallApk: (File) -> Unit,
     onOpenDevicesTab: () -> Unit,
     onOpenSettingsTab: () -> Unit,
-    onOpenModemBrowser: () -> Unit
+    onOpenModemBrowser: () -> Unit,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
     val localNet by vm.repo.localNetwork.collectAsState()
     val wan by vm.repo.wanTelemetry.collectAsState()
     val devices by vm.repo.devices.collectAsState()
     val alerts by vm.repo.alerts.collectAsState()
+    val rules by vm.repo.rules.collectAsState()
     val vpnRunning by vm.repo.vpnRunning.collectAsState()
     val wifiScan by vm.repo.wifiScan.collectAsState()
     val meshReport by vm.repo.lastMeshReport.collectAsState()
@@ -325,12 +472,18 @@ fun ConsumerHomeScreen(
     val otaBusy by vm.otaBusy.collectAsState()
     val otaDownloading by vm.otaDownloading.collectAsState()
     val otaProgress by vm.otaDownloadProgress.collectAsState()
+    val routers by vm.repo.routers.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
 
-    var userQuestion by remember { mutableStateOf("") }
-    var showTechDetails by remember { mutableStateOf(false) }
+    var userQuestion by remember(activeProfileId) { mutableStateOf("") }
+    var showTechDetails by remember(activeProfileId) { mutableStateOf(false) }
+    var pendingHighRiskRouterAction by remember(activeProfileId) { mutableStateOf<AiRouterAction?>(null) }
+    var pendingShieldEnableRule by remember(activeProfileId) { mutableStateOf<String?>(null) }
 
-    val onlineCount = devices.count { it.isOnline }
-    val strangerCount = devices.count { it.isOnline && !it.isTrusted }
+    val (onlineCount, strangerCount) = remember(devices) {
+        devices.count { it.isOnline } to devices.count { it.isOnline && !it.isTrusted }
+    }
+    val activeRuleCount = remember(rules) { rules.count { it.enabled } }
     val healthScore = remember(devices, wifiScan, alerts, vpnRunning, correlation, finalReport) {
         finalReport?.overallScore ?: minOf(vm.repo.computeSecurityScore(), correlation.healthScore).coerceIn(0, 100)
     }
@@ -339,8 +492,6 @@ fun ConsumerHomeScreen(
         animationSpec = tween(700),
         label = "consumerScoreArc"
     )
-    val routers by vm.repo.routers.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val hasMatchingRouter = remember(routers, localNet, activeProfileId) {
         vm.repo.findMatchingRouterForCurrentNetwork() != null
     }
@@ -601,7 +752,12 @@ fun ConsumerHomeScreen(
                     icon = Icons.Rounded.Wifi,
                     color = wifiShortColor,
                     modifier = Modifier.weight(1f),
-                    onClick = { if (!meshBusy && localNet.isConnected) vm.runStandaloneMeshAudit() }
+                    onClick = {
+                        when {
+                            !localNet.isConnected -> vm.postToast("Hãy kết nối Wi-Fi trước khi kiểm tra")
+                            !meshBusy -> vm.runStandaloneMeshAudit()
+                        }
+                    }
                 )
                 CompactEverydayPill(
                     title = "Thiết bị",
@@ -617,8 +773,84 @@ fun ConsumerHomeScreen(
                     icon = Icons.Rounded.Speed,
                     color = speedShortColor,
                     modifier = Modifier.weight(1f),
-                    onClick = { if (!speedTestBusy && localNet.isConnected) vm.runWanSpeedTest() }
+                    onClick = {
+                        when {
+                            !localNet.isConnected -> vm.postToast("Hãy kết nối Wi-Fi trước khi kiểm tra")
+                            !speedTestBusy -> vm.runWanSpeedTest()
+                        }
+                    }
                 )
+            }
+        }
+
+        // BLOCK 2B: 1-TAP PLAIN-VIETNAMESE SHIELD TOGGLE (DNS_GUARD)
+        item {
+            HyperCard(padding = 14.dp, cornerRadius = 22.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    (if (vpnRunning) HyperColors.HyperEmerald else HyperColors.HyperBlue).copy(alpha = 0.14f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (vpnRunning) Icons.Rounded.VerifiedUser else Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = if (vpnRunning) HyperColors.HyperEmerald else HyperColors.HyperBlue,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Lá chắn chặn kết nối xấu",
+                                    color = p.textPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                HyperBadge(
+                                    text = if (vpnRunning) "Đang bật" else "Đang tắt",
+                                    color = if (vpnRunning) HyperColors.HyperEmerald else p.textMuted
+                                )
+                            }
+                            Text(
+                                text = if (vpnRunning) {
+                                    "Đang bảo vệ nhẹ nhàng & áp dụng $activeRuleCount mục chặn kết nối xấu."
+                                } else if (activeRuleCount > 0) {
+                                    "Bạn có $activeRuleCount mục chặn đã lưu — bật công tắc để kích hoạt ngay."
+                                } else {
+                                    "Chặn trang web độc hại và các mục bạn bấm chặn (siêu nhẹ, tiết kiệm pin)."
+                                },
+                                color = p.textSecondary,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = vpnRunning,
+                        onCheckedChange = { onToggleVpnRequest(VpnInspectionMode.DNS_GUARD) }
+                    )
+                }
             }
         }
 
@@ -628,6 +860,7 @@ fun ConsumerHomeScreen(
                 ConsumerHighRiskConfirmCard(
                     commands = pendingHighRiskCommands,
                     busy = appCommandBusy,
+                    isCommandValid = { vm.isValidCurrentExecutionIdentity(it) },
                     onApprove = { cmd ->
                         val run = { vm.approveHighRiskCommand(cmd) }
                         if (bioLock) {
@@ -655,29 +888,32 @@ fun ConsumerHomeScreen(
                     routerActionBusy = routerActionBusy || appCommandBusy,
                     showTechDetails = showTechDetails,
                     pendingHighRiskIds = highRiskIds,
+                    isActionValid = { vm.isValidCurrentExecutionIdentity(it) },
+                    isCommandValid = { vm.isValidCurrentExecutionIdentity(it) },
                     onToggleTechDetails = { showTechDetails = !showTechDetails },
                     onApproveAction = { act ->
-                        val run = { vm.executeAiRouterAction(act) }
-                        if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
-                            onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
+                        if (act.riskLevel == CommandRiskLevel.HIGH_IMPACT) {
+                            pendingHighRiskRouterAction = act
                         } else {
-                            run()
+                            val run = { vm.executeAiRouterAction(act) }
+                            if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                                onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
+                            } else {
+                                run()
+                            }
                         }
                     },
                     onApproveRule = { rule ->
-                        vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
-                        vm.postToast("Đã bật chặn ${rule.value} thành công!")
+                        val added = vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
+                        vm.postToast(ConsumerTextFormatter.formatFirewallRuleFeedback(rule.value, added, vpnRunning))
+                        if (added && !vpnRunning) {
+                            pendingShieldEnableRule = rule.value
+                        }
                     },
                     onExecuteAppCommand = { cmd ->
-                        val run = { vm.executeAiAppCommand(cmd) }
-                        if (cmd.requiresExplicitConfirm && bioLock) {
-                            onRequestBiometricGate(
-                                "Xác nhận thao tác quan trọng: ${AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)}",
-                                run
-                            )
-                        } else {
-                            run()
-                        }
+                        // Never trigger biometric when merely enqueuing a requiresExplicitConfirm command;
+                        // biometric triggers ONCE upon final confirmation in ConsumerHighRiskConfirmCard.
+                        vm.executeAiAppCommand(cmd)
                     },
                     onOpenModemBrowser = onOpenModemBrowser
                 )
@@ -764,6 +1000,69 @@ fun ConsumerHomeScreen(
             }
         }
     }
+
+    pendingHighRiskRouterAction?.let { act ->
+        val matchedRouter = remember(routers, activeProfileId, localNet.gatewayIp) {
+            vm.repo.findMatchingRouterForCurrentNetwork()
+        }
+        val targetLabel = matchedRouter?.let { "${it.name} (${it.urlOrHost})" }
+            ?: localNet.gatewayIp.ifBlank { act.target.labelVi }
+        AiRouterActionHighImpactDialog(
+            action = act,
+            targetRouterLabel = targetLabel,
+            displaySummary = AiUserReportParser.toPlainVietnameseActionLabel(act),
+            onConfirm = {
+                pendingHighRiskRouterAction = null
+                val run = { vm.executeAiRouterAction(act) }
+                if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                    onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
+                } else {
+                    run()
+                }
+            },
+            onDismiss = {
+                pendingHighRiskRouterAction = null
+                vm.postToast("Đã hủy thao tác: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}")
+            }
+        )
+    }
+
+    pendingShieldEnableRule?.let { blockedValue ->
+        AlertDialog(
+            onDismissRequest = { pendingShieldEnableRule = null },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.Shield, contentDescription = null, tint = HyperColors.HyperBlue)
+                    Text("Bật Lá chắn để kích hoạt chặn?", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            },
+            text = {
+                Text(
+                    "Đã lưu mục chặn '$blockedValue'. Để chặn kết nối xấu ngay lập tức, hãy bật Lá chắn bảo vệ (chế độ siêu nhẹ, tiết kiệm pin).",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Bật Lá chắn ngay",
+                    icon = Icons.Rounded.VerifiedUser,
+                    accentColor = HyperColors.HyperEmerald,
+                    compact = true,
+                    maxLines = 2,
+                    onClick = {
+                        pendingShieldEnableRule = null
+                        if (!vpnRunning) {
+                            onToggleVpnRequest(VpnInspectionMode.DNS_GUARD)
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingShieldEnableRule = null }) { Text("Để sau") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -808,6 +1107,7 @@ private fun CompactEverydayPill(
 private fun ConsumerHighRiskConfirmCard(
     commands: List<AiAppCommand>,
     busy: Boolean,
+    isCommandValid: (AiAppCommand) -> Boolean = { true },
     onApprove: (AiAppCommand) -> Unit,
     onReject: (AiAppCommand) -> Unit
 ) {
@@ -876,16 +1176,18 @@ private fun ConsumerHighRiskConfirmCard(
                             fontSize = 11.sp
                         )
                     }
+                    val cmdValid = isCommandValid(cmd)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         HyperPrimaryButton(
-                            text = "Xác nhận thực hiện",
+                            text = if (cmdValid) "Xác nhận thực hiện" else "Phiên cũ — quét lại để chạy",
                             icon = Icons.Rounded.CheckCircle,
                             accentColor = HyperColors.HyperAmber,
                             compact = true,
-                            enabled = !busy,
+                            maxLines = 2,
+                            enabled = !busy && cmdValid,
                             modifier = Modifier.weight(1f),
                             onClick = { onApprove(cmd) }
                         )
@@ -909,6 +1211,8 @@ private fun ConsumerFinalAnswerCard(
     routerActionBusy: Boolean,
     showTechDetails: Boolean,
     pendingHighRiskIds: Set<String> = emptySet(),
+    isActionValid: (AiRouterAction) -> Boolean = { true },
+    isCommandValid: (AiAppCommand) -> Boolean = { true },
     onToggleTechDetails: () -> Unit,
     onApproveAction: (AiRouterAction) -> Unit,
     onApproveRule: (AiSuggestedRule) -> Unit,
@@ -933,15 +1237,6 @@ private fun ConsumerFinalAnswerCard(
         }
         Spacer(Modifier.height(8.dp))
         Text(report.headline, color = p.textPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 16.sp, lineHeight = 22.sp)
-        if (report.modelUsedStatus.isNotBlank()) {
-            Text(
-                text = "Model AI: ${report.modelUsedStatus}",
-                color = HyperColors.HyperCyan,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(top = 3.dp)
-            )
-        }
         if (report.plainSummary.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             Text(report.plainSummary, color = p.textSecondary, fontSize = 13.sp, lineHeight = 19.sp)
@@ -965,22 +1260,28 @@ private fun ConsumerFinalAnswerCard(
         }
 
         if (report.verifiedAfterFixItems.isNotEmpty()) {
-            Spacer(Modifier.height(8.dp))
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(HyperColors.HyperBlue.copy(alpha = if (p.isDark) 0.18f else 0.09f))
-                    .border(1.dp, HyperColors.HyperBlue.copy(alpha = 0.26f), RoundedCornerShape(16.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Rounded.Verified, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(16.dp))
-                    Text("AI đã kiểm chứng lại thực tế (Vòng 3):", color = HyperColors.HyperBlue, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                }
-                report.verifiedAfterFixItems.forEach { proof ->
-                    Text("• $proof", color = p.textPrimary, fontSize = 12.sp, lineHeight = 17.sp)
+            val friendlyProofs = remember(report.verifiedAfterFixItems) {
+                report.verifiedAfterFixItems.map { ConsumerTextFormatter.formatVerifiedAfterFixForConsumer(it) }
+                    .filter { it.isNotBlank() }
+            }
+            if (friendlyProofs.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(HyperColors.HyperBlue.copy(alpha = if (p.isDark) 0.18f else 0.09f))
+                        .border(1.dp, HyperColors.HyperBlue.copy(alpha = 0.26f), RoundedCornerShape(16.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.Verified, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(16.dp))
+                        Text("AI đã kiểm tra lại sau khi sửa:", color = HyperColors.HyperBlue, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    }
+                    friendlyProofs.forEach { proof ->
+                        Text("• $proof", color = p.textPrimary, fontSize = 12.sp, lineHeight = 17.sp)
+                    }
                 }
             }
         }
@@ -1060,24 +1361,28 @@ private fun ConsumerFinalAnswerCard(
             Spacer(Modifier.height(6.dp))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 extraAppCmds.forEach { cmd ->
+                    val cmdValid = isCommandValid(cmd)
                     HyperPrimaryButton(
-                        text = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd),
+                        text = if (cmdValid) AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd) else "Phiên cũ — quét lại để chạy",
                         icon = Icons.Rounded.AutoAwesome,
                         accentColor = if (cmd.requiresExplicitConfirm) HyperColors.HyperAmber else HyperColors.HyperIndigo,
                         compact = true,
-                        enabled = !routerActionBusy,
+                        maxLines = 2,
+                        enabled = !routerActionBusy && cmdValid,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onExecuteAppCommand(cmd) }
                     )
                 }
                 executablePending.forEach { act ->
                     val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasMatchingRouter
+                    val actValid = isActionValid(act)
                     HyperPrimaryButton(
-                        text = AiUserReportParser.toPlainVietnameseActionLabel(act),
+                        text = if (actValid) AiUserReportParser.toPlainVietnameseActionLabel(act) else "Phiên cũ — quét lại để chạy",
                         icon = Icons.Rounded.AutoFixHigh,
-                        accentColor = HyperColors.HyperIndigo,
+                        accentColor = if (act.riskLevel == CommandRiskLevel.HIGH_IMPACT) Color(0xFFFF6B00) else HyperColors.HyperIndigo,
                         compact = true,
-                        enabled = !routerActionBusy && canRun,
+                        maxLines = 2,
+                        enabled = !routerActionBusy && canRun && actValid,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onApproveAction(act) }
                     )
@@ -1088,6 +1393,7 @@ private fun ConsumerFinalAnswerCard(
                         icon = Icons.Rounded.Shield,
                         accentColor = HyperColors.HyperCrimson,
                         compact = true,
+                        maxLines = 2,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onApproveRule(r) }
                     )
@@ -1154,8 +1460,17 @@ private fun ConsumerFinalAnswerCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
                         .background(p.surfaceSubtle)
-                        .padding(12.dp)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (report.modelUsedStatus.isNotBlank()) {
+                        Text(
+                            text = "Model AI: ${report.modelUsedStatus}",
+                            color = HyperColors.HyperCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                     HyperRichMarkdownView(markdown = report.technicalReport)
                 }
             }
@@ -1181,8 +1496,15 @@ fun ConsumerDevicesScreen(
 
     var renamingDevice by remember { mutableStateOf<NetworkDevice?>(null) }
 
-    val onlineDevices = devices.filter { it.isOnline }
-    val strangers = onlineDevices.filter { !it.isTrusted }
+    val onlineDevices = remember(devices) { devices.filter { it.isOnline } }
+    val strangers = remember(onlineDevices) { onlineDevices.filter { !it.isTrusted } }
+    val sortedSimpleDevices = remember(devices) {
+        devices.sortedWith(
+            compareByDescending<NetworkDevice> { it.isOnline && !it.isTrusted }
+                .thenByDescending { it.isOnline }
+                .thenBy { it.category.ordinal }
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1229,11 +1551,6 @@ fun ConsumerDevicesScreen(
                 }
             }
         } else {
-            val sortedSimpleDevices = devices.sortedWith(
-                compareByDescending<NetworkDevice> { it.isOnline && !it.isTrusted }
-                    .thenByDescending { it.isOnline }
-                    .thenBy { it.category.ordinal }
-            )
             items(sortedSimpleDevices, key = { "${it.uniqueKey}_${it.ip}" }) { dev ->
                 val isStranger = dev.isOnline && !dev.isTrusted
                 val hasIssue = dev.detectedFaults.isNotEmpty() || dev.riskLevel == RiskLevel.HIGH || dev.riskLevel == RiskLevel.CRITICAL
@@ -1303,8 +1620,13 @@ fun ConsumerDevicesScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             if (hasIssue) {
+                                val friendlyFault = remember(dev.detectedFaults) {
+                                    ConsumerTextFormatter.formatDeviceFaultForConsumer(
+                                        dev.detectedFaults.firstOrNull().orEmpty()
+                                    )
+                                }
                                 Text(
-                                    text = "⚠ ${dev.detectedFaults.firstOrNull() ?: "Cần kiểm tra bảo mật thiết bị này"}",
+                                    text = "⚠ $friendlyFault",
                                     color = HyperColors.HyperAmber,
                                     fontSize = 11.sp,
                                     maxLines = 2,
@@ -1418,7 +1740,8 @@ fun ConsumerSettingsScreen(
     vm: MainViewModel,
     onSwitchToItPro: () -> Unit,
     onOpenModemBrowser: () -> Unit,
-    onInstallApk: (File) -> Unit
+    onInstallApk: (File) -> Unit,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsState()
@@ -1427,6 +1750,8 @@ fun ConsumerSettingsScreen(
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
     val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
     val autoProfileSwitch by vm.repo.autoProfileSwitchEnabled.collectAsState()
+    val vpnRunning by vm.repo.vpnRunning.collectAsState()
+    val rules by vm.repo.rules.collectAsState()
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaStatus by vm.otaStatus.collectAsState()
     val otaBusy by vm.otaBusy.collectAsState()
@@ -1435,8 +1760,13 @@ fun ConsumerSettingsScreen(
     val otaProgress by vm.otaDownloadProgress.collectAsState()
 
     var apiKeyDraft by remember(aiConfig.apiKey) { mutableStateOf(aiConfig.apiKey) }
-    var baseUrlDraft by remember(aiConfig.baseUrl) { mutableStateOf(aiConfig.baseUrl) }
+    var baseUrlDraft by remember(aiConfig.baseUrl) {
+        mutableStateOf(aiConfig.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL })
+    }
     var showModelPicker by remember { mutableStateOf(false) }
+    var confirmClearAiKey by remember { mutableStateOf(false) }
+    val uniqueModels = remember(aiConfig.availableModels) { aiConfig.availableModels.distinct() }
+    val activeRuleCount = remember(rules) { rules.count { it.enabled } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1459,9 +1789,45 @@ fun ConsumerSettingsScreen(
                     text = "Chuyển sang Chế độ Kỹ sư IT (5 tab chuyên sâu)",
                     icon = Icons.Rounded.Terminal,
                     accentColor = HyperColors.HyperIndigo,
+                    maxLines = 2,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = onSwitchToItPro
                 )
+            }
+        }
+
+        // 1B. Plain-Vietnamese 1-Tap Shield Protection Card (DNS_GUARD)
+        item {
+            HyperCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Lá chắn chặn kết nối xấu",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                        Text(
+                            if (vpnRunning) {
+                                "Đang bật bảo vệ siêu nhẹ ($activeRuleCount mục chặn đang hoạt động)."
+                            } else {
+                                "Bật để tự động chặn tên miền độc hại và các mục bạn bấm chặn (tiết kiệm pin)."
+                            },
+                            color = p.textSecondary,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = vpnRunning,
+                        onCheckedChange = { onToggleVpnRequest(VpnInspectionMode.DNS_GUARD) }
+                    )
+                }
             }
         }
 
@@ -1523,19 +1889,55 @@ fun ConsumerSettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     HyperPrimaryButton(
-                        text = if (aiBusy) "Đang kiểm tra..." else "Lưu & Quét Model AI",
+                        text = "Lưu khóa",
+                        icon = Icons.Rounded.Save,
+                        compact = true,
+                        enabled = !aiBusy && apiKeyDraft.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            vm.saveAiProviderSettings(
+                                baseUrlDraft.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
+                                apiKeyDraft,
+                                aiConfig.selectedModel
+                            )
+                        }
+                    )
+                    HyperTonalButton(
+                        text = if (aiBusy) "Đang dò..." else "Tự dò Model",
                         icon = Icons.Rounded.AutoAwesome,
                         compact = true,
                         enabled = !aiBusy && apiKeyDraft.isNotBlank(),
                         modifier = Modifier.weight(1f),
-                        onClick = { vm.scanAiModelsFromApi(baseUrlDraft, apiKeyDraft) }
+                        onClick = {
+                            vm.scanAiModelsFromApi(
+                                baseUrlDraft.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
+                                apiKeyDraft
+                            )
+                        }
                     )
-                    if (aiConfig.availableModels.isNotEmpty()) {
-                        HyperOutlineButton(
-                            text = "Chọn Model",
-                            compact = true,
-                            onClick = { showModelPicker = true }
-                        )
+                }
+                if (uniqueModels.isNotEmpty() || aiConfig.isConfigured) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (uniqueModels.isNotEmpty()) {
+                            HyperOutlineButton(
+                                text = "Chọn Model",
+                                compact = true,
+                                modifier = Modifier.weight(1f),
+                                onClick = { showModelPicker = true }
+                            )
+                        }
+                        if (aiConfig.isConfigured) {
+                            HyperOutlineButton(
+                                text = "Xóa khóa AI",
+                                icon = Icons.Rounded.DeleteOutline,
+                                accentColor = HyperColors.HyperCrimson,
+                                compact = true,
+                                enabled = !aiBusy,
+                                modifier = Modifier.weight(1f),
+                                onClick = { confirmClearAiKey = true }
+                            )
+                        }
                     }
                 }
                 if (aiConfig.selectedModel.isNotBlank() || aiConfig.isConfigured) {
@@ -1675,7 +2077,7 @@ fun ConsumerSettingsScreen(
             title = { Text("Chọn Model AI") },
             text = {
                 LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(aiConfig.availableModels) { m ->
+                    items(uniqueModels, key = { it }) { m ->
                         val selected = m == aiConfig.selectedModel
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -1698,6 +2100,40 @@ fun ConsumerSettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showModelPicker = false }) { Text("Đóng") }
+            }
+        )
+    }
+
+    if (confirmClearAiKey) {
+        AlertDialog(
+            onDismissRequest = { confirmClearAiKey = false },
+            title = { Text("Xóa khóa Trợ lý AI?") },
+            text = {
+                Text("Khóa AI (API Key) đang lưu trong bộ nhớ mã hóa sẽ bị xóa. Bạn có thể nhập lại bất cứ lúc nào.")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa khóa AI",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        confirmClearAiKey = false
+                        val cleared = vm.repo.updateAiConfig(
+                            AiProviderConfig(
+                                baseUrl = baseUrlDraft.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }
+                            )
+                        )
+                        if (cleared) {
+                            apiKeyDraft = ""
+                            vm.postToast("Đã xóa khóa AI khỏi bộ nhớ mã hóa")
+                        } else {
+                            vm.postToast("Không thể xóa khóa AI: ${vm.repo.vault.lastVaultError ?: "lỗi Keystore"}")
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearAiKey = false }) { Text("Hủy") }
             }
         )
     }

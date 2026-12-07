@@ -31,6 +31,27 @@ import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 
+object RouterProfileFormHelper {
+    fun defaultPortForConnector(connector: RouterConnectorType): Int = when (connector) {
+        RouterConnectorType.SSH_CLI, RouterConnectorType.OPENWRT_SSH -> 22
+        RouterConnectorType.MIKROTIK_BINARY_API -> 8728
+        RouterConnectorType.WEB_ADMIN -> 80
+        RouterConnectorType.MIKROTIK_REST_HTTPS, RouterConnectorType.UNIFI_REST_HTTPS -> 443
+    }
+
+    fun parseValidatedPort(portText: String, connector: RouterConnectorType): Int? {
+        val trimmed = portText.trim()
+        if (trimmed.isEmpty()) return defaultPortForConnector(connector)
+        val parsed = trimmed.toIntOrNull() ?: return null
+        return parsed.takeIf { it in 1..65535 }
+    }
+
+    fun isValidTcpUdpPort(portText: String): Boolean {
+        val parsed = portText.trim().toIntOrNull() ?: return false
+        return parsed in 1..65535
+    }
+}
+
 private enum class DeviceFilter(val label: String) {
     ALL("Tất cả"),
     ROGUE("Chưa cấp phép"),
@@ -74,12 +95,13 @@ private fun LanAssetsTab(
 ) {
     val p = LocalHyperPalette.current
     val devices by vm.repo.devices.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsState()
     val isScanning by vm.isScanningLan.collectAsState()
     val scanProgress by vm.scanProgress.collectAsState()
     val scanStatus by vm.scanStatus.collectAsState()
 
-    var selectedFilter by remember { mutableStateOf(DeviceFilter.ALL) }
-    var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by remember(activeProfileId) { mutableStateOf(DeviceFilter.ALL) }
+    var searchQuery by remember(activeProfileId) { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     var confirmResetWorkspace by remember { mutableStateOf(false) }
 
@@ -706,6 +728,7 @@ private fun WifiSpectrumTab(
                                     color = p.surfaceSubtle,
                                     border = androidx.compose.foundation.BorderStroke(1.dp, nodeColor.copy(alpha = 0.30f)),
                                     modifier = Modifier.fillMaxWidth(),
+                                    enabled = node.matchedLanIp.isNotBlank(),
                                     onClick = { if (node.matchedLanIp.isNotBlank()) onSelectDevice(node.matchedLanIp) }
                                 ) {
                                     Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -907,6 +930,10 @@ private fun AddRouterProfileDialog(
     var username by remember { mutableStateOf("admin") }
     var password by remember { mutableStateOf("") }
     var allowSelfSigned by remember { mutableStateOf(false) }
+    val validatedPort = remember(portText, connector) {
+        RouterProfileFormHelper.parseValidatedPort(portText, connector)
+    }
+    val portError = portText.isNotBlank() && validatedPort == null
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -963,7 +990,21 @@ private fun AddRouterProfileDialog(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("User") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = portText, onValueChange = { portText = it }, label = { Text("Port") }, modifier = Modifier.width(86.dp), singleLine = true)
+                    OutlinedTextField(
+                        value = portText,
+                        onValueChange = { portText = it },
+                        label = { Text("Port") },
+                        isError = portError,
+                        modifier = Modifier.width(86.dp),
+                        singleLine = true
+                    )
+                }
+                if (portError) {
+                    Text(
+                        text = "Cổng không hợp lệ — nhập số trong khoảng 1–65535 (hoặc để trống để dùng mặc định ${RouterProfileFormHelper.defaultPortForConnector(connector)})",
+                        color = HyperColors.HyperCrimson,
+                        fontSize = 11.sp
+                    )
                 }
                 OutlinedTextField(
                     value = password,
@@ -993,15 +1034,16 @@ private fun AddRouterProfileDialog(
             HyperPrimaryButton(
                 text = "Lưu mã hóa",
                 compact = true,
-                enabled = name.isNotBlank() && urlOrHost.isNotBlank(),
+                enabled = name.isNotBlank() && urlOrHost.isNotBlank() && validatedPort != null,
                 onClick = {
+                    val effectivePort = validatedPort ?: return@HyperPrimaryButton
                     onSave(
                         RouterProfile(
                             id = "",
                             name = name.trim(),
                             connectorType = connector,
                             urlOrHost = urlOrHost.trim(),
-                            port = portText.toIntOrNull() ?: 443,
+                            port = effectivePort,
                             mac = mac.trim(),
                             username = username.trim(),
                             password = password,

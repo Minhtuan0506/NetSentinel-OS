@@ -566,6 +566,7 @@ private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
     val busy by vm.toolBusy.collectAsState()
     var ip by remember(defaultIp) { mutableStateOf(defaultIp) }
     var ports by remember { mutableStateOf("21,22,23,53,80,443,445,554,3306,3389,8000,8080,8291,8728,37777") }
+    var lastScannedTarget by remember(defaultIp) { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -585,8 +586,36 @@ private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
                     icon = Icons.Rounded.Security,
                     enabled = !busy && ip.isNotBlank() && ports.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.runToolboxPortScan(ip, ports) }
+                    onClick = {
+                        lastScannedTarget = ip.trim()
+                        vm.runToolboxPortScan(ip, ports)
+                    }
                 )
+            }
+        }
+        if (!busy && lastScannedTarget.isNotBlank() && results.isEmpty()) {
+            item {
+                HyperCard(padding = 16.dp) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.VerifiedUser, null, tint = HyperColors.HyperEmerald, modifier = Modifier.size(24.dp))
+                        Column {
+                            Text(
+                                "0 cổng mở trên $lastScannedTarget",
+                                color = p.textPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp
+                            )
+                            Text(
+                                "Không phát hiện cổng TCP nào phản hồi trong dải vừa quét (tất cả đều đóng hoặc bị lọc).",
+                                color = p.textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
             }
         }
         items(results, key = { it.port }) { pf ->
@@ -801,6 +830,7 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
     var isUdp by remember { mutableStateOf(false) }
     var isHex by remember { mutableStateOf(false) }
     var payload by remember(defaultHost) { mutableStateOf("HEAD / HTTP/1.0\\r\\nHost: $defaultHost\\r\\n\\r\\n") }
+    val portValid = remember(port) { RouterProfileFormHelper.isValidTcpUdpPort(port) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -813,7 +843,22 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("Port") }, modifier = Modifier.width(88.dp), singleLine = true)
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it },
+                        label = { Text("Port") },
+                        isError = !portValid,
+                        modifier = Modifier.width(88.dp),
+                        singleLine = true
+                    )
+                }
+                if (!portValid) {
+                    Text(
+                        text = "Cổng phải là số nguyên từ 1 đến 65535",
+                        color = HyperColors.HyperCrimson,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
                 }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -835,9 +880,12 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
                 HyperPrimaryButton(
                     text = if (busy) "Đang gửi gói..." else "Gửi gói Raw ${if (isUdp) "UDP" else "TCP"}",
                     icon = Icons.AutoMirrored.Rounded.Send,
-                    enabled = !busy && host.isNotBlank(),
+                    enabled = !busy && host.isNotBlank() && portValid,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.runRawSocketTool(host, port.toIntOrNull() ?: 80, isUdp, payload, isHex) }
+                    onClick = {
+                        val validPort = port.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@HyperPrimaryButton
+                        vm.runRawSocketTool(host, validPort, isUdp, payload, isHex)
+                    }
                 )
             }
         }
@@ -912,10 +960,11 @@ private fun WakeOnLanToolView(vm: MainViewModel) {
 private fun OuiLookupToolView() {
     val p = LocalHyperPalette.current
     var query by remember { mutableStateOf("") }
+    val allOuiList = remember { OuiDatabase.allVendors() }
     val lookupRes = remember(query) { if (query.length >= 6) OuiDatabase.lookup(query) else null }
-    val allVendors = remember(query) {
+    val allVendors = remember(query, allOuiList) {
         val q = query.trim().lowercase()
-        OuiDatabase.allVendors().filter {
+        allOuiList.filter {
             q.isEmpty() || it.first.lowercase().contains(q) || it.second.lowercase().contains(q)
         }
     }

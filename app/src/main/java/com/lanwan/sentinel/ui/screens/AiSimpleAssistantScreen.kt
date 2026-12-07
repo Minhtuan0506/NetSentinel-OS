@@ -30,6 +30,7 @@ import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.model.AiAppCommand
 import com.lanwan.sentinel.model.AiFinalUserReport
+import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.SimpleHealthStatus
@@ -103,6 +104,7 @@ private fun SimpleAiAutopilotContent(
     val currentNetLabel by vm.repo.currentNetworkLabel.collectAsState()
     val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
+    val vpnRunning by vm.repo.vpnRunning.collectAsState()
     val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsState()
     val appCommandBusy by vm.appCommandBusy.collectAsState()
     val aiBusy by vm.aiBusy.collectAsState()
@@ -116,9 +118,10 @@ private fun SimpleAiAutopilotContent(
     val otaProgress by vm.otaDownloadProgress.collectAsState()
 
     var lastCrashLog by remember { mutableStateOf(SentinelApplication.instance.readLastCrashReport()) }
-    var userRequest by remember { mutableStateOf("") }
-    var showTechDetails by remember { mutableStateOf(false) }
+    var userRequest by remember(activeProfileId) { mutableStateOf("") }
+    var showTechDetails by remember(activeProfileId) { mutableStateOf(false) }
     var confirmCleanWorkspace by remember { mutableStateOf(false) }
+    var pendingHighRiskRouterAction by remember(activeProfileId) { mutableStateOf<AiRouterAction?>(null) }
 
     val onlineCount = devices.count { it.isOnline }
 
@@ -559,6 +562,7 @@ private fun SimpleAiAutopilotContent(
                 SimpleAiHighRiskConfirmCard(
                     commands = pendingHighRiskCommands,
                     busy = appCommandBusy,
+                    isCommandValid = { vm.isValidCurrentExecutionIdentity(it) },
                     onApprove = { cmd ->
                         val run = { vm.approveHighRiskCommand(cmd) }
                         if (bioLock) {
@@ -589,33 +593,58 @@ private fun SimpleAiAutopilotContent(
                     routerActionBusy = routerActionBusy || appCommandBusy,
                     showTechDetails = showTechDetails,
                     pendingHighRiskIds = highRiskIds,
+                    isActionValid = { vm.isValidCurrentExecutionIdentity(it) },
+                    isCommandValid = { vm.isValidCurrentExecutionIdentity(it) },
                     onToggleTechDetails = { showTechDetails = !showTechDetails },
                     onApproveAction = { act ->
-                        val run = { vm.executeAiRouterAction(act) }
-                        if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
-                            onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
+                        if (act.riskLevel == CommandRiskLevel.HIGH_IMPACT) {
+                            pendingHighRiskRouterAction = act
                         } else {
-                            run()
+                            val run = { vm.executeAiRouterAction(act) }
+                            if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                                onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
+                            } else {
+                                run()
+                            }
                         }
                     },
                     onApproveRule = { rule ->
                         val ok = vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
-                        vm.postToast(if (ok) "Đã bật chặn ${rule.value} thành công!" else "Luật chặn ${rule.value} không hợp lệ hoặc đã tồn tại")
+                        vm.postToast(ConsumerTextFormatter.formatFirewallRuleFeedback(rule.value, ok, vpnRunning))
                     },
                     onExecuteAppCommand = { cmd ->
-                        val run = { vm.executeAiAppCommand(cmd) }
-                        if (cmd.requiresExplicitConfirm && bioLock) {
-                            onRequestBiometricGate(
-                                "Xác nhận thao tác quan trọng: ${AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)}",
-                                run
-                            )
-                        } else {
-                            run()
-                        }
+                        // Never double-prompt biometric when enqueuing into pendingHighRiskCommands
+                        vm.executeAiAppCommand(cmd)
                     }
                 )
             }
         }
+    }
+
+    pendingHighRiskRouterAction?.let { act ->
+        val matchedRouter = remember(routers, localNet, activeProfileId) {
+            vm.repo.findMatchingRouterForCurrentNetwork()
+        }
+        val targetLabel = matchedRouter?.let { "${it.name} (${it.urlOrHost})" }
+            ?: localNet.gatewayIp.ifBlank { act.target.labelVi }
+        AiRouterActionHighImpactDialog(
+            action = act,
+            targetRouterLabel = targetLabel,
+            displaySummary = AiUserReportParser.toPlainVietnameseActionLabel(act),
+            onConfirm = {
+                pendingHighRiskRouterAction = null
+                val run = { vm.executeAiRouterAction(act) }
+                if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                    onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
+                } else {
+                    run()
+                }
+            },
+            onDismiss = {
+                pendingHighRiskRouterAction = null
+                vm.postToast("Đã hủy thao tác: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}")
+            }
+        )
     }
 
     if (confirmCleanWorkspace) {
@@ -647,6 +676,7 @@ private fun SimpleAiAutopilotContent(
 private fun SimpleAiHighRiskConfirmCard(
     commands: List<AiAppCommand>,
     busy: Boolean,
+    isCommandValid: (AiAppCommand) -> Boolean = { true },
     onApprove: (AiAppCommand) -> Unit,
     onReject: (AiAppCommand) -> Unit
 ) {
@@ -711,13 +741,15 @@ private fun SimpleAiHighRiskConfirmCard(
                             fontSize = 11.sp
                         )
                     }
+                    val cmdValid = isCommandValid(cmd)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         HyperPrimaryButton(
-                            text = "Xác nhận thực hiện",
+                            text = if (cmdValid) "Xác nhận thực hiện" else "Phiên cũ — quét lại để chạy",
                             icon = Icons.Rounded.CheckCircle,
                             accentColor = HyperColors.HyperAmber,
                             compact = true,
-                            enabled = !busy,
+                            maxLines = 2,
+                            enabled = !busy && cmdValid,
                             modifier = Modifier.weight(1f),
                             onClick = { onApprove(cmd) }
                         )
@@ -741,8 +773,10 @@ private fun FinalPlainResultCard(
     routerActionBusy: Boolean,
     showTechDetails: Boolean,
     pendingHighRiskIds: Set<String> = emptySet(),
+    isActionValid: (AiRouterAction) -> Boolean = { true },
+    isCommandValid: (AiAppCommand) -> Boolean = { true },
     onToggleTechDetails: () -> Unit,
-    onApproveAction: (com.lanwan.sentinel.model.AiRouterAction) -> Unit,
+    onApproveAction: (AiRouterAction) -> Unit,
     onApproveRule: (com.lanwan.sentinel.model.AiSuggestedRule) -> Unit,
     onExecuteAppCommand: (AiAppCommand) -> Unit = {}
 ) {
@@ -932,24 +966,28 @@ private fun FinalPlainResultCard(
             Spacer(Modifier.height(6.dp))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 extraAppCmds.forEach { cmd ->
+                    val cmdValid = isCommandValid(cmd)
                     HyperPrimaryButton(
-                        text = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd),
+                        text = if (cmdValid) AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd) else "Phiên cũ — quét lại để chạy",
                         icon = Icons.Rounded.AutoAwesome,
                         accentColor = if (cmd.requiresExplicitConfirm) HyperColors.HyperAmber else HyperColors.HyperIndigo,
                         compact = true,
-                        enabled = !routerActionBusy,
+                        maxLines = 2,
+                        enabled = !routerActionBusy && cmdValid,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onExecuteAppCommand(cmd) }
                     )
                 }
                 executablePending.forEach { act ->
                     val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasRouterSaved
+                    val actValid = isActionValid(act)
                     HyperPrimaryButton(
-                        text = AiUserReportParser.toPlainVietnameseActionLabel(act),
+                        text = if (actValid) AiUserReportParser.toPlainVietnameseActionLabel(act) else "Phiên cũ — quét lại để chạy",
                         icon = Icons.Rounded.AutoFixHigh,
-                        accentColor = HyperColors.HyperIndigo,
+                        accentColor = if (act.riskLevel == CommandRiskLevel.HIGH_IMPACT) Color(0xFFFF6B00) else HyperColors.HyperIndigo,
                         compact = true,
-                        enabled = !routerActionBusy && canRun,
+                        maxLines = 2,
+                        enabled = !routerActionBusy && canRun && actValid,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onApproveAction(act) }
                     )
@@ -960,6 +998,7 @@ private fun FinalPlainResultCard(
                         icon = Icons.Rounded.Shield,
                         accentColor = HyperColors.HyperCrimson,
                         compact = true,
+                        maxLines = 2,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = { onApproveRule(r) }
                     )

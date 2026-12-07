@@ -624,8 +624,9 @@ private fun CreateNetworkProfileDialog(
     onDismiss: () -> Unit,
     onCreate: (name: String, bindCurrentNetwork: Boolean) -> Unit
 ) {
-    var profileName by remember(suggestedName) { mutableStateOf(suggestedName) }
-    var bindCurrent by remember(isConnected) { mutableStateOf(isConnected) }
+    // Initialize ONCE when dialog opens so background WAN/forensics refreshes never clobber user typing
+    var profileName by remember { mutableStateOf(suggestedName) }
+    var bindCurrent by remember { mutableStateOf(isConnected) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

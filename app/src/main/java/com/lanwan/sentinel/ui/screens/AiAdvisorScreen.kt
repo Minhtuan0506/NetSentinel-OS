@@ -106,12 +106,15 @@ private fun AiAnalysisChatTab(
             .sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
     }
     var selectedMode by remember { mutableStateOf(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX) }
-    var customQuestion by remember { mutableStateOf("") }
+    var customQuestion by remember(activeProfileId) { mutableStateOf("") }
     var selectedRouterId by remember(profileRouters, activeProfileId, localNet.gatewayIp) {
         mutableStateOf(vm.repo.findMatchingRouterForCurrentNetwork()?.id ?: profileRouters.firstOrNull()?.id)
     }
     var confirmClearChat by remember { mutableStateOf(false) }
     var showModelQuickPicker by remember { mutableStateOf(false) }
+    var pendingHighRiskRouterAction by remember(activeProfileId) { mutableStateOf<AiRouterAction?>(null) }
+    val reversedMessages = remember(aiMessages) { aiMessages.reversed() }
+    val uniqueModels = remember(aiConfig.availableModels) { aiConfig.availableModels.distinct() }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -403,6 +406,7 @@ private fun AiAnalysisChatTab(
                 HighRiskGateSectionCard(
                     commands = pendingHighRiskCommands,
                     busy = appCommandBusy,
+                    isCommandValid = { vm.isValidCurrentExecutionIdentity(it) },
                     onApprove = { cmd ->
                         val run = { vm.approveHighRiskCommand(cmd) }
                         if (bioLock) {
@@ -506,7 +510,7 @@ private fun AiAnalysisChatTab(
                 }
             }
         } else {
-            items(aiMessages.reversed(), key = { it.id }) { msg ->
+            items(reversedMessages, key = { it.id }) { msg ->
                 val isUser = msg.role == "user"
                 HyperCard(
                     padding = 14.dp,
@@ -567,13 +571,10 @@ private fun AiAnalysisChatTab(
                                 AiAppCommandCard(
                                     command = cmd,
                                     busy = appCommandBusy,
+                                    isIdentityValid = vm.isValidCurrentExecutionIdentity(cmd),
                                     onExecute = {
-                                        val run = { vm.executeAiAppCommand(cmd) }
-                                        if (cmd.requiresExplicitConfirm && bioLock) {
-                                            onRequestBiometricGate("Xác thực chạy lệnh: ${cmd.target.labelVi}", run)
-                                        } else {
-                                            run()
-                                        }
+                                        // Never trigger biometric when merely enqueuing into HighRiskGateSectionCard
+                                        vm.executeAiAppCommand(cmd)
                                     }
                                 )
                             }
@@ -619,12 +620,17 @@ private fun AiAnalysisChatTab(
                                     action = act,
                                     busy = routerActionBusy,
                                     hasRouter = profileRouters.isNotEmpty() || act.target == RouterCommandTarget.LOCAL_DPI_RULE,
+                                    isIdentityValid = vm.isValidCurrentExecutionIdentity(act),
                                     onExecute = {
-                                        val run = { vm.executeAiRouterAction(act, selectedRouterId) }
-                                        if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
-                                            onRequestBiometricGate("Xác thực thực thi lệnh lên Router: ${act.description}", run)
+                                        if (act.riskLevel == CommandRiskLevel.HIGH_IMPACT) {
+                                            pendingHighRiskRouterAction = act
                                         } else {
-                                            run()
+                                            val run = { vm.executeAiRouterAction(act, selectedRouterId) }
+                                            if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                                                onRequestBiometricGate("Xác thực thực thi lệnh lên Router: ${act.description}", run)
+                                            } else {
+                                                run()
+                                            }
                                         }
                                     }
                                 )
@@ -648,10 +654,14 @@ private fun AiAnalysisChatTab(
                                     icon = Icons.Rounded.GppGood,
                                     accentColor = HyperColors.HyperCrimson,
                                     compact = true,
+                                    maxLines = 2,
                                     modifier = Modifier.fillMaxWidth(),
                                     onClick = {
-                                        vm.repo.addFirewallRule(rule.type, rule.value, "[AI SOC] ${rule.reason}")
-                                        vm.postToast("Đã áp dụng luật ${rule.type.labelVi}: ${rule.value}")
+                                        val added = vm.repo.addFirewallRule(rule.type, rule.value, "[AI SOC] ${rule.reason}")
+                                        vm.postToast(
+                                            if (added) "Đã áp dụng luật ${rule.type.labelVi}: ${rule.value}"
+                                            else "Không thể thêm luật ${rule.value} (không hợp lệ hoặc đã tồn tại)"
+                                        )
                                     }
                                 )
                             }
@@ -713,7 +723,7 @@ private fun AiAnalysisChatTab(
             title = { Text("Chọn nhanh Model AI") },
             text = {
                 LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(aiConfig.availableModels) { m ->
+                    items(uniqueModels, key = { it }) { m ->
                         val selected = m == aiConfig.selectedModel
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -740,6 +750,31 @@ private fun AiAnalysisChatTab(
             },
             confirmButton = {
                 TextButton(onClick = { showModelQuickPicker = false }) { Text("Đóng") }
+            }
+        )
+    }
+
+    pendingHighRiskRouterAction?.let { act ->
+        val selectedRouter = remember(profileRouters, selectedRouterId) {
+            profileRouters.firstOrNull { it.id == selectedRouterId } ?: vm.repo.findMatchingRouterForCurrentNetwork()
+        }
+        val targetLabel = selectedRouter?.let { "${it.name} (${it.urlOrHost})" }
+            ?: localNet.gatewayIp.ifBlank { act.target.labelVi }
+        AiRouterActionHighImpactDialog(
+            action = act,
+            targetRouterLabel = targetLabel,
+            onConfirm = {
+                pendingHighRiskRouterAction = null
+                val run = { vm.executeAiRouterAction(act, selectedRouterId) }
+                if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
+                    onRequestBiometricGate("Xác thực thực thi lệnh lên Router: ${act.description}", run)
+                } else {
+                    run()
+                }
+            },
+            onDismiss = {
+                pendingHighRiskRouterAction = null
+                vm.postToast("Đã hủy lệnh Router tác động cao: ${act.description}")
             }
         )
     }
@@ -772,6 +807,7 @@ private fun AiAnalysisChatTab(
 private fun HighRiskGateSectionCard(
     commands: List<AiAppCommand>,
     busy: Boolean,
+    isCommandValid: (AiAppCommand) -> Boolean = { true },
     onApprove: (AiAppCommand) -> Unit,
     onReject: (AiAppCommand) -> Unit
 ) {
@@ -836,13 +872,15 @@ private fun HighRiskGateSectionCard(
                     if (cmd.rollbackHint.isNotBlank()) {
                         Text("Rollback: ${cmd.rollbackHint}", color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
                     }
+                    val cmdValid = isCommandValid(cmd)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         HyperPrimaryButton(
-                            text = "Duyệt & Thực thi",
+                            text = if (cmdValid) "Duyệt & Thực thi" else "Phiên cũ — quét lại để chạy",
                             icon = Icons.Rounded.CheckCircle,
                             accentColor = Color(0xFFFF6B00),
                             compact = true,
-                            enabled = !busy,
+                            maxLines = 2,
+                            enabled = !busy && cmdValid,
                             modifier = Modifier.weight(1f),
                             onClick = { onApprove(cmd) }
                         )
@@ -864,6 +902,7 @@ private fun HighRiskGateSectionCard(
 private fun AiAppCommandCard(
     command: AiAppCommand,
     busy: Boolean,
+    isIdentityValid: Boolean = true,
     onExecute: () -> Unit
 ) {
     val p = LocalHyperPalette.current
@@ -909,11 +948,16 @@ private fun AiAppCommandCard(
         }
         Spacer(Modifier.height(8.dp))
         HyperPrimaryButton(
-            text = if (command.requiresExplicitConfirm) "Đưa vào Cổng Xác nhận" else "Thực thi ngay",
+            text = when {
+                !isIdentityValid -> "Phiên cũ — quét lại để chạy"
+                command.requiresExplicitConfirm -> "Đưa vào Cổng Xác nhận"
+                else -> "Thực thi ngay"
+            },
             icon = Icons.Rounded.PlayArrow,
             accentColor = if (command.requiresExplicitConfirm) Color(0xFFFF6B00) else HyperColors.HyperBlue,
             compact = true,
-            enabled = !busy && command.riskLevel != CommandRiskLevel.BLOCKED,
+            maxLines = 2,
+            enabled = !busy && isIdentityValid && command.riskLevel != CommandRiskLevel.BLOCKED,
             modifier = Modifier.fillMaxWidth(),
             onClick = onExecute
         )
@@ -1004,6 +1048,7 @@ private fun AiRouterActionCard(
     action: AiRouterAction,
     busy: Boolean,
     hasRouter: Boolean,
+    isIdentityValid: Boolean = true,
     onExecute: () -> Unit
 ) {
     val p = LocalHyperPalette.current
@@ -1055,14 +1100,20 @@ private fun AiRouterActionCard(
         HyperPrimaryButton(
             text = when {
                 action.riskLevel == CommandRiskLevel.BLOCKED -> "Bị chặn bởi lớp bảo vệ an toàn"
+                !isIdentityValid -> "Phiên cũ — quét lại để chạy"
                 busy -> "Đang thực thi lên Router..."
                 action.target == RouterCommandTarget.LOCAL_DPI_RULE -> "Áp dụng lên DPI Firewall"
                 else -> "Duyệt & Thực thi lên Router"
             },
             icon = if (action.riskLevel == CommandRiskLevel.BLOCKED) Icons.Rounded.Block else Icons.Rounded.PlayArrow,
-            accentColor = if (action.riskLevel == CommandRiskLevel.BLOCKED) HyperColors.HyperCrimson else HyperColors.HyperIndigo,
+            accentColor = when {
+                action.riskLevel == CommandRiskLevel.BLOCKED -> HyperColors.HyperCrimson
+                action.riskLevel == CommandRiskLevel.HIGH_IMPACT -> Color(0xFFFF6B00)
+                else -> HyperColors.HyperIndigo
+            },
             compact = true,
-            enabled = !busy && hasRouter && action.riskLevel != CommandRiskLevel.BLOCKED,
+            maxLines = 2,
+            enabled = !busy && hasRouter && isIdentityValid && action.riskLevel != CommandRiskLevel.BLOCKED,
             modifier = Modifier.fillMaxWidth(),
             onClick = onExecute
         )
@@ -1174,10 +1225,11 @@ fun AiSettingsAndVaultTab(
                 )
 
                 // Discovered models from GET /models
-                if (aiConfig.availableModels.isNotEmpty()) {
+                val distinctSettingsModels = remember(aiConfig.availableModels) { aiConfig.availableModels.distinct() }
+                if (distinctSettingsModels.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "Chọn nhanh từ ${aiConfig.availableModels.size} Model đã quét:",
+                        "Chọn nhanh từ ${distinctSettingsModels.size} Model đã quét:",
                         color = p.textSecondary,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold
@@ -1187,7 +1239,7 @@ fun AiSettingsAndVaultTab(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        aiConfig.availableModels.forEach { m ->
+                        distinctSettingsModels.forEach { m ->
                             FilterChip(
                                 selected = selectedModel == m,
                                 onClick = {

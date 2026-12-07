@@ -106,11 +106,11 @@ class MainActivity : FragmentActivity() {
                 NetSentinelRoot(
                     vm = vm,
                     deepLinkFlow = remember(deepLinkChannel) { deepLinkChannel.receiveAsFlow() },
-                    onRequestBiometric = { reason, onSuccess ->
+                    onRequestBiometric = { reason, onSuccess, onDenied ->
                         authenticateWithBiometricOrPin(
                             reason = reason,
                             onSuccess = onSuccess,
-                            onDenied = {},
+                            onDenied = onDenied,
                             onError = { err -> vm.postToast(err) }
                         )
                     }
@@ -224,8 +224,11 @@ class MainActivity : FragmentActivity() {
 private fun NetSentinelRoot(
     vm: MainViewModel,
     deepLinkFlow: kotlinx.coroutines.flow.Flow<NotificationDeepLink>,
-    onRequestBiometric: (reason: String, onAuthenticated: () -> Unit) -> Unit
+    onRequestBiometric: (reason: String, onAuthenticated: () -> Unit, onDenied: () -> Unit) -> Unit
 ) {
+    val requestBiometricSimple: (String, () -> Unit) -> Unit = { reason, onSuccess ->
+        onRequestBiometric(reason, onSuccess, {})
+    }
     val ctx = LocalContext.current
     val p = LocalHyperPalette.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -312,9 +315,12 @@ private fun NetSentinelRoot(
                 vm.setVpnModeAndNotify(desiredMode)
             }
             vm.startVpnService()
-            vm.postToast("Đã kích hoạt DPI Firewall Shield!")
+            vm.postToast(
+                if (desiredMode == VpnInspectionMode.DNS_GUARD) "Đã bật Lá chắn chặn kết nối xấu!"
+                else "Đã kích hoạt DPI Firewall Shield!"
+            )
         } else {
-            vm.postToast("Bạn cần cấp quyền VPN cục bộ để kiểm tra gói tin DPI")
+            vm.postToast("Bạn cần cấp quyền VPN cục bộ để bật Lá chắn bảo vệ mạng")
         }
     }
 
@@ -469,17 +475,27 @@ private fun NetSentinelRoot(
         }
     }
 
-    fun toggleVpnWithConsent() {
+    fun toggleVpnWithConsent(preferredMode: VpnInspectionMode? = null) {
         if (vpnRunning) {
             vm.stopVpnService()
-            vm.postToast("Đã tắt DPI Firewall Shield")
+            vm.postToast(
+                if (preferredMode == VpnInspectionMode.DNS_GUARD) "Đã tắt Lá chắn chặn kết nối xấu"
+                else "Đã tắt DPI Firewall Shield"
+            )
         } else {
             val prepIntent = VpnService.prepare(ctx)
             if (prepIntent != null) {
+                pendingVpnConsentMode = preferredMode
                 vpnPermissionLauncher.launch(prepIntent)
             } else {
+                if (preferredMode != null) {
+                    vm.setVpnModeAndNotify(preferredMode)
+                }
                 vm.startVpnService()
-                vm.postToast("Đã kích hoạt DPI Firewall Shield!")
+                vm.postToast(
+                    if (preferredMode == VpnInspectionMode.DNS_GUARD) "Đã bật Lá chắn chặn kết nối xấu!"
+                    else "Đã kích hoạt DPI Firewall Shield!"
+                )
             }
         }
     }
@@ -624,11 +640,12 @@ private fun NetSentinelRoot(
                             when (consumerTab) {
                                 ConsumerNavTab.HOME -> ConsumerHomeScreen(
                                     vm = vm,
-                                    onRequestBiometricGate = onRequestBiometric,
+                                    onRequestBiometricGate = requestBiometricSimple,
                                     onInstallApk = { apk -> installDownloadedApk(apk) },
                                     onOpenDevicesTab = { consumerTab = ConsumerNavTab.DEVICES },
                                     onOpenSettingsTab = { consumerTab = ConsumerNavTab.SETTINGS },
-                                    onOpenModemBrowser = { showConsumerBrowser = true }
+                                    onOpenModemBrowser = { showConsumerBrowser = true },
+                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) }
                                 )
                                 ConsumerNavTab.DEVICES -> ConsumerDevicesScreen(
                                     vm = vm,
@@ -644,7 +661,8 @@ private fun NetSentinelRoot(
                                         vm.setAppExperienceMode(AppExperienceMode.IT_PRO)
                                     },
                                     onOpenModemBrowser = { showConsumerBrowser = true },
-                                    onInstallApk = { apk -> installDownloadedApk(apk) }
+                                    onInstallApk = { apk -> installDownloadedApk(apk) },
+                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) }
                                 )
                             }
                         }
@@ -686,7 +704,7 @@ private fun NetSentinelRoot(
                                 vm = vm,
                                 selectedModeTab = aiModeTab,
                                 onSelectModeTab = { aiModeTab = it },
-                                onRequestBiometricGate = onRequestBiometric,
+                                onRequestBiometricGate = requestBiometricSimple,
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
                                 onOpenSettingsTab = {
                                     settingsSubTab = 0
@@ -721,7 +739,7 @@ private fun NetSentinelRoot(
                                 },
                                 onSelectDevice = { ip -> openDeviceDetail(ip) },
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
-                                onRequestBiometricGate = onRequestBiometric,
+                                onRequestBiometricGate = requestBiometricSimple,
                                 onAnalyzeAlertWithAi = { alert ->
                                     vm.analyzeSpecificAlertWithAi(alert)
                                     aiModeTab = 1
@@ -732,7 +750,7 @@ private fun NetSentinelRoot(
                                 vm = vm,
                                 subTab = settingsSubTab,
                                 onSelectSubTab = { settingsSubTab = it },
-                                onRequestBiometricGate = onRequestBiometric,
+                                onRequestBiometricGate = requestBiometricSimple,
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
                                 onShareFile = { shareExportFile(it) }
                             )
@@ -794,7 +812,7 @@ private fun MonitorCenterContainer(
     vm: MainViewModel,
     subTab: Int,
     onSelectSubTab: (Int) -> Unit,
-    @Suppress("UNUSED_PARAMETER") packetSubTab: Int,
+    packetSubTab: Int,
     onSelectPacketSubTab: (Int) -> Unit,
     onToggleVpnRequest: () -> Unit,
     onShareFile: (String) -> Unit,
@@ -835,7 +853,9 @@ private fun MonitorCenterContainer(
                     vm = vm,
                     onToggleVpnRequest = onToggleVpnRequest,
                     onShareFile = onShareFile,
-                    onAnalyzeAlertWithAi = onAnalyzeAlertWithAi
+                    onAnalyzeAlertWithAi = onAnalyzeAlertWithAi,
+                    selectedSubTab = packetSubTab,
+                    onSelectSubTab = onSelectPacketSubTab
                 )
             }
         }

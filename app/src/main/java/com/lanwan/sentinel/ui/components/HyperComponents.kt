@@ -82,7 +82,8 @@ fun HyperCard(
 
 /**
  * Standardized HyperOS 4 Primary Pill Button:
- * Consistent height, crisp single-line text (never wraps awkwardly), spring press scale & haptic feedback.
+ * Consistent height, crisp text (supports optional multi-line wrapping for dynamic CTAs),
+ * spring press scale & haptic feedback.
  */
 @Composable
 fun HyperPrimaryButton(
@@ -92,7 +93,8 @@ fun HyperPrimaryButton(
     icon: ImageVector? = null,
     enabled: Boolean = true,
     accentColor: Color = HyperColors.HyperBlue,
-    compact: Boolean = false
+    compact: Boolean = false,
+    maxLines: Int = 1
 ) {
     val haptic = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
@@ -102,6 +104,8 @@ fun HyperPrimaryButton(
         animationSpec = spring(stiffness = 600f),
         label = "btnScale"
     )
+    val baseHeight = if (compact) 40.dp else 46.dp
+    val multiLine = maxLines > 1
 
     Button(
         onClick = {
@@ -111,7 +115,7 @@ fun HyperPrimaryButton(
         enabled = enabled,
         interactionSource = interaction,
         modifier = modifier
-            .height(if (compact) 40.dp else 46.dp)
+            .then(if (multiLine) Modifier.heightIn(min = baseHeight) else Modifier.height(baseHeight))
             .scale(scale),
         shape = RoundedCornerShape(if (compact) 14.dp else 16.dp),
         colors = ButtonDefaults.buttonColors(
@@ -120,7 +124,7 @@ fun HyperPrimaryButton(
             disabledContainerColor = accentColor.copy(alpha = 0.35f),
             disabledContentColor = Color.White.copy(alpha = 0.7f)
         ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = if (multiLine) 7.dp else 0.dp),
         elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp, pressedElevation = 0.dp)
     ) {
         if (icon != null) {
@@ -131,8 +135,9 @@ fun HyperPrimaryButton(
             text = text,
             fontWeight = FontWeight.SemiBold,
             fontSize = if (compact) 12.sp else 13.sp,
-            maxLines = 1,
-            softWrap = false,
+            lineHeight = if (compact) 16.sp else 18.sp,
+            maxLines = maxLines,
+            softWrap = multiLine,
             overflow = TextOverflow.Ellipsis
         )
     }
@@ -149,7 +154,8 @@ fun HyperTonalButton(
     icon: ImageVector? = null,
     enabled: Boolean = true,
     accentColor: Color = HyperColors.HyperBlue,
-    compact: Boolean = false
+    compact: Boolean = false,
+    maxLines: Int = 1
 ) {
     val p = LocalHyperPalette.current
     val haptic = LocalHapticFeedback.current
@@ -160,6 +166,8 @@ fun HyperTonalButton(
         animationSpec = spring(stiffness = 600f),
         label = "tonalScale"
     )
+    val baseHeight = if (compact) 40.dp else 46.dp
+    val multiLine = maxLines > 1
 
     Button(
         onClick = {
@@ -169,7 +177,7 @@ fun HyperTonalButton(
         enabled = enabled,
         interactionSource = interaction,
         modifier = modifier
-            .height(if (compact) 40.dp else 46.dp)
+            .then(if (multiLine) Modifier.heightIn(min = baseHeight) else Modifier.height(baseHeight))
             .scale(scale),
         shape = RoundedCornerShape(if (compact) 14.dp else 16.dp),
         colors = ButtonDefaults.buttonColors(
@@ -178,7 +186,7 @@ fun HyperTonalButton(
             disabledContainerColor = p.surfaceSubtle,
             disabledContentColor = p.textMuted
         ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = if (multiLine) 7.dp else 0.dp),
         elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp, pressedElevation = 0.dp)
     ) {
         if (icon != null) {
@@ -189,8 +197,9 @@ fun HyperTonalButton(
             text = text,
             fontWeight = FontWeight.SemiBold,
             fontSize = if (compact) 12.sp else 13.sp,
-            maxLines = 1,
-            softWrap = false,
+            lineHeight = if (compact) 16.sp else 18.sp,
+            maxLines = maxLines,
+            softWrap = multiLine,
             overflow = TextOverflow.Ellipsis
         )
     }
@@ -471,6 +480,8 @@ fun HyperTrafficSparkline(
     modifier: Modifier = Modifier
 ) {
     val p = LocalHyperPalette.current
+    val linePath = remember { Path() }
+    val fillPath = remember { Path() }
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
@@ -491,8 +502,8 @@ fun HyperTrafficSparkline(
         val stepX = w / (samples.size - 1).coerceAtLeast(1)
 
         fun drawSeries(values: List<Float>, strokeColor: Color) {
-            val linePath = Path()
-            val fillPath = Path()
+            linePath.reset()
+            fillPath.reset()
             values.forEachIndexed { idx, v ->
                 val x = idx * stepX
                 val y = h - (v / maxVal).coerceIn(0f, 1f) * (h - 8f) - 4f
@@ -788,3 +799,81 @@ private val timestampFormatter = object : ThreadLocal<SimpleDateFormat>() {
 
 fun formatTimestamp(ms: Long): String =
     timestampFormatter.get()?.format(Date(ms)) ?: SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(ms))
+
+/**
+ * Shared explicit confirmation gate for HIGH_IMPACT AiRouterAction operations
+ * across Consumer, Simple AI, IT Pro AI SOC, Dashboard, and Admin Browser screens.
+ */
+@Composable
+fun AiRouterActionHighImpactDialog(
+    action: AiRouterAction,
+    targetRouterLabel: String,
+    displaySummary: String = action.description,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalHyperPalette.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = Color(0xFFFF6B00))
+                Text("Xác nhận thao tác Router tác động cao", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Thiết bị đích: ${targetRouterLabel.ifBlank { action.target.labelVi }}",
+                    color = HyperColors.HyperBlue,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.5.sp
+                )
+                Text(
+                    text = displaySummary.ifBlank { action.description },
+                    color = p.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF0C111B),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "${action.action} -> ${action.payload}",
+                        color = Color(0xFFFCA5A5),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(9.dp)
+                    )
+                }
+                Text(
+                    text = "⚠ Cảnh báo ảnh hưởng: ${action.safetyReason.ifBlank { "Thao tác tác động cao có thể thay đổi cấu hình mạng/bảo mật hoặc gây gián đoạn kết nối tạm thời." }}",
+                    color = HyperColors.HyperCrimson,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Text(
+                    text = "Hoàn tác (Rollback): ${action.rollbackHint.ifBlank { "Đảm bảo bạn đã sao lưu cấu hình Router trước khi thực hiện để khôi phục nếu cần." }}",
+                    color = p.textSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
+                )
+            }
+        },
+        confirmButton = {
+            HyperPrimaryButton(
+                text = "Xác nhận chạy lệnh",
+                icon = Icons.Rounded.CheckCircle,
+                accentColor = Color(0xFFFF6B00),
+                compact = true,
+                maxLines = 2,
+                onClick = onConfirm
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Hủy") }
+        }
+    )
+}
