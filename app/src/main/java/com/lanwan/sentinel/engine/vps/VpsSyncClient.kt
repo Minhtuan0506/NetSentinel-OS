@@ -31,7 +31,7 @@ object VpsSyncClient {
     private const val BASE_BACKOFF_MS = 200L
 
     private val SECRET_KV_REGEX = Regex(
-        """(?i)\b(password|passwd|pwd|passphrase|psk|secret|token|api[_-]?key|access[_-]?key|auth[_-]?key|community)\s*[:=]\s*("[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,\]\}"']+)"""
+        """(?i)(["']?)(\b[A-Za-z0-9_-]{0,32}?(?:password|passwd|pwd|passphrase|pre[_-]?shared[_-]?key|psk|secret|token|api[_-]?key|access[_-]?key|auth[_-]?key|community))\1\s*([:=])\s*("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s&;,|\]\}"']+)"""
     )
     private val AUTH_HEADER_SECRET_REGEX = Regex(
         """(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"""
@@ -45,7 +45,13 @@ object VpsSyncClient {
         val window = raw.take(maxLen + 256)
         var cleaned = URI_CRED_REGEX.replace(window, "$1://[REDACTED]@")
         cleaned = AUTH_HEADER_SECRET_REGEX.replace(cleaned, "$1 [REDACTED]")
-        cleaned = SECRET_KV_REGEX.replace(cleaned, "$1=[REDACTED]")
+        cleaned = SECRET_KV_REGEX.replace(cleaned) { m ->
+            val quote = m.groupValues[1]
+            val key = m.groupValues[2]
+            val sep = m.groupValues[3]
+            if (quote.isNotEmpty()) "$quote$key$quote$sep$quote[REDACTED]$quote"
+            else "$key=[REDACTED]"
+        }
         return cleaned.take(maxLen)
     }
 
@@ -176,7 +182,7 @@ object VpsSyncClient {
         put("agentName", redactInlineSecrets(agentName.trim().ifBlank { "Android-SOC-Admin" }, 80))
         put("siteName", redactInlineSecrets(siteName.trim().ifBlank { "Default Site" }, 80))
         put("networkProfileId", networkProfileId.trim().take(64))
-        put("networkKey", networkKey.trim().take(160))
+        put("networkKey", redactInlineSecrets(networkKey.trim(), 160))
         put("healthScore", correlation.healthScore)
         put("threatLevel", correlation.threatLevelLabel.take(60))
         putJsonObject("lan") {

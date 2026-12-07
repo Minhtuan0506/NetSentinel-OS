@@ -415,7 +415,9 @@ class BackgroundWatchdogService : Service() {
                                 correlation = corr,
                                 devices = repo.devices.value,
                                 alerts = repo.alerts.value,
-                                wifiScan = repo.wifiScan.value
+                                wifiScan = repo.wifiScan.value,
+                                networkProfileId = repo.activeProfileId.value,
+                                networkKey = repo.currentNetworkKey.value
                             )
                             val latestVps = repo.vpsConfig.value
                             if (latestVps.apiToken.isNotBlank() && epoch == repo.currentProfileEpoch()) {

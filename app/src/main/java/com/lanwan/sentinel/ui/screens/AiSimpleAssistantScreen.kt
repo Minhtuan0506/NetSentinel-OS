@@ -105,6 +105,7 @@ private fun SimpleAiAutopilotContent(
     val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
     val bioLock by vm.repo.biometricLockEnabled.collectAsState()
     val vpnRunning by vm.repo.vpnRunning.collectAsState()
+    val vpnMode by vm.repo.vpnMode.collectAsState()
     val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsState()
     val appCommandBusy by vm.appCommandBusy.collectAsState()
     val aiBusy by vm.aiBusy.collectAsState()
@@ -610,7 +611,15 @@ private fun SimpleAiAutopilotContent(
                     },
                     onApproveRule = { rule ->
                         val ok = vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
-                        vm.postToast(ConsumerTextFormatter.formatFirewallRuleFeedback(rule.value, ok, vpnRunning))
+                        vm.postToast(
+                            ConsumerTextFormatter.formatFirewallRuleFeedback(
+                                ruleType = rule.type,
+                                ruleValue = rule.value,
+                                added = ok,
+                                vpnRunning = vpnRunning,
+                                vpnMode = vpnMode
+                            )
+                        )
                     },
                     onExecuteAppCommand = { cmd ->
                         // Never double-prompt biometric when enqueuing into pendingHighRiskCommands

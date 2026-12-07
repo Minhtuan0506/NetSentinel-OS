@@ -419,4 +419,121 @@ class SuperpowersTask6UiHelpersTest {
         assertEquals(4, DeviceCredentialsResolver.calculateInSampleSize(4096, 3072, 1280))
         assertEquals(1, DeviceCredentialsResolver.calculateInSampleSize(0, 0, 1280))
     }
+
+    @Test
+    fun test_13_consumer_firewall_rule_feedback_distinguishes_dns_guard_vs_full_dpi() {
+        // 1. BLOCK_DOMAIN works under DNS_GUARD -> immediate success, no shield upgrade needed
+        val domainDnsGuard = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_DOMAIN,
+            ruleValue = "malware.example",
+            added = true,
+            vpnRunning = true,
+            vpnMode = VpnInspectionMode.DNS_GUARD
+        )
+        assertEquals("Đã bật chặn malware.example thành công!", domainDnsGuard.message)
+        assertFalse(domainDnsGuard.needsShieldAction)
+        assertNull(domainDnsGuard.requiredShieldMode)
+        assertEquals(
+            domainDnsGuard.message,
+            ConsumerTextFormatter.formatFirewallRuleFeedback(
+                RuleType.BLOCK_DOMAIN, "malware.example", added = true, vpnRunning = true, vpnMode = VpnInspectionMode.DNS_GUARD
+            )
+        )
+
+        // 2. BLOCK_IP under DNS_GUARD -> truthful warning + FULL_DPI upgrade prompt
+        val ipDnsGuard = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_IP,
+            ruleValue = "192.168.1.99",
+            added = true,
+            vpnRunning = true,
+            vpnMode = VpnInspectionMode.DNS_GUARD
+        )
+        assertFalse("BLOCK_IP under DNS_GUARD must NOT claim active success", ipDnsGuard.message.contains("thành công"))
+        assertTrue("Must mention Full DPI requirement", ipDnsGuard.message.contains("Full DPI"))
+        assertTrue(ipDnsGuard.needsShieldAction)
+        assertEquals(VpnInspectionMode.FULL_DPI, ipDnsGuard.requiredShieldMode)
+        assertTrue(ipDnsGuard.isUpgradeFromDnsGuard)
+
+        // 3. BLOCK_PORT under DNS_GUARD -> truthful warning + FULL_DPI upgrade prompt
+        val portDnsGuard = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_PORT,
+            ruleValue = "23",
+            added = true,
+            vpnRunning = true,
+            vpnMode = VpnInspectionMode.DNS_GUARD
+        )
+        assertFalse("BLOCK_PORT under DNS_GUARD must NOT claim active success", portDnsGuard.message.contains("thành công"))
+        assertTrue("Must mention Full DPI requirement", portDnsGuard.message.contains("Full DPI"))
+        assertTrue(portDnsGuard.needsShieldAction)
+        assertEquals(VpnInspectionMode.FULL_DPI, portDnsGuard.requiredShieldMode)
+        assertTrue(portDnsGuard.isUpgradeFromDnsGuard)
+
+        // 4. BLOCK_IP & BLOCK_PORT under FULL_DPI -> immediate active success
+        val ipFullDpi = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_IP,
+            ruleValue = "192.168.1.99",
+            added = true,
+            vpnRunning = true,
+            vpnMode = VpnInspectionMode.FULL_DPI
+        )
+        assertEquals("Đã bật chặn 192.168.1.99 thành công!", ipFullDpi.message)
+        assertFalse(ipFullDpi.needsShieldAction)
+        assertNull(ipFullDpi.requiredShieldMode)
+
+        val portFullDpi = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_PORT,
+            ruleValue = "23",
+            added = true,
+            vpnRunning = true,
+            vpnMode = VpnInspectionMode.FULL_DPI
+        )
+        assertEquals("Đã bật chặn 23 thành công!", portFullDpi.message)
+        assertFalse(portFullDpi.needsShieldAction)
+
+        // 5. VPN stopped -> BLOCK_DOMAIN prompts DNS_GUARD; BLOCK_IP & BLOCK_PORT prompt FULL_DPI
+        val domainStopped = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_DOMAIN,
+            ruleValue = "bad.example.com",
+            added = true,
+            vpnRunning = false,
+            vpnMode = VpnInspectionMode.DNS_GUARD
+        )
+        assertTrue(domainStopped.needsShieldAction)
+        assertEquals(VpnInspectionMode.DNS_GUARD, domainStopped.requiredShieldMode)
+        assertFalse(domainStopped.isUpgradeFromDnsGuard)
+
+        val ipStopped = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_IP,
+            ruleValue = "10.0.0.55",
+            added = true,
+            vpnRunning = false,
+            vpnMode = VpnInspectionMode.DNS_GUARD
+        )
+        assertTrue(ipStopped.needsShieldAction)
+        assertEquals(VpnInspectionMode.FULL_DPI, ipStopped.requiredShieldMode)
+        assertFalse(ipStopped.isUpgradeFromDnsGuard)
+        assertTrue(ipStopped.message.contains("Full DPI"))
+
+        val portStopped = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_PORT,
+            ruleValue = "5555",
+            added = true,
+            vpnRunning = false,
+            vpnMode = VpnInspectionMode.DNS_GUARD
+        )
+        assertTrue(portStopped.needsShieldAction)
+        assertEquals(VpnInspectionMode.FULL_DPI, portStopped.requiredShieldMode)
+        assertFalse(portStopped.isUpgradeFromDnsGuard)
+
+        // 6. Failed add -> no shield action
+        val failed = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+            ruleType = RuleType.BLOCK_IP,
+            ruleValue = "invalid-ip",
+            added = false,
+            vpnRunning = false,
+            vpnMode = VpnInspectionMode.DNS_GUARD
+        )
+        assertFalse(failed.needsShieldAction)
+        assertNull(failed.requiredShieldMode)
+    }
 }

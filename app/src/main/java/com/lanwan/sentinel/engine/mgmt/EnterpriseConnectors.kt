@@ -28,6 +28,7 @@ object EnterpriseConnectors {
     private val STRICT_MAC_REGEX = Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 
     fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
+    fun lastObservedCertSha256(host: String, port: Int): String? = LanTlsPinning.lastObservedCertSha256(host, port)
 
     suspend fun fetchUniFiSnapshot(
         baseUrl: String,
@@ -281,7 +282,13 @@ object EnterpriseConnectors {
             setRequestProperty("User-Agent", "NetSentinelOS/2.6.1")
         }
         if (conn is HttpsURLConnection) {
-            val sslInfo = LanTlsPinning.createSslContextIfNeeded(parsedUrl.host, allowSelfSigned, pinnedCertSha256)
+            val effectivePort = if (parsedUrl.port > 0) parsedUrl.port else parsedUrl.defaultPort.takeIf { it > 0 } ?: 443
+            val sslInfo = LanTlsPinning.createSslContextIfNeeded(
+                host = parsedUrl.host,
+                allowSelfSignedLan = allowSelfSigned,
+                pinnedCertSha256 = pinnedCertSha256,
+                port = effectivePort
+            )
             if (sslInfo != null) {
                 conn.sslSocketFactory = sslInfo.first.socketFactory
                 if (sslInfo.second) {

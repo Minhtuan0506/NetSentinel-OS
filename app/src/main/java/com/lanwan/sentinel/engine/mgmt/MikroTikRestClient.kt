@@ -36,15 +36,28 @@ object LanTlsPinning {
 
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
     private val observedCertSha256 = ConcurrentHashMap<String, String>()
+    private val latestObservedByHost = ConcurrentHashMap<String, String>()
 
     fun normalizeSha256(raw: String): String =
         raw.trim().lowercase().replace(":", "").replace(" ", "")
 
-    fun lastObservedCertSha256(host: String): String? =
-        observedCertSha256[host.trim().trim('[', ']').lowercase()]
+    private fun pinKey(host: String, port: Int): String {
+        val cleanHost = host.trim().trim('[', ']').lowercase()
+        val effectivePort = if (port > 0) port else 443
+        return "$cleanHost:$effectivePort"
+    }
+
+    fun lastObservedCertSha256(host: String, port: Int): String? =
+        observedCertSha256[pinKey(host, port)]
+
+    fun lastObservedCertSha256(host: String): String? {
+        val cleanHost = host.trim().trim('[', ']').lowercase()
+        return observedCertSha256["$cleanHost:443"] ?: latestObservedByHost[cleanHost]
+    }
 
     fun clearObservedPins() {
         observedCertSha256.clear()
+        latestObservedByHost.clear()
     }
 
     fun computeLeafSha256(cert: X509Certificate): String =
@@ -55,9 +68,13 @@ object LanTlsPinning {
     fun createSslContextIfNeeded(
         host: String,
         allowSelfSignedLan: Boolean,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        port: Int = 443,
+        allowChangedPin: Boolean = false
     ): Pair<SSLContext, Boolean>? {
         val cleanHost = host.trim().trim('[', ']').lowercase()
+        val effectivePort = if (port > 0) port else 443
+        val endpointKey = "$cleanHost:$effectivePort"
         val cleanPin = normalizeSha256(pinnedCertSha256)
         if (cleanPin.isNotEmpty() && !SHA256_HEX_REGEX.matches(cleanPin)) {
             throw SSLPeerUnverifiedException("Mã pin SHA-256 chứng chỉ TLS không hợp lệ (cần đúng 64 ký tự hex)")
@@ -72,17 +89,34 @@ object LanTlsPinning {
                         throw CertificateException("Máy chủ LAN không cung cấp chứng chỉ TLS")
                     }
                     val actualSha = computeLeafSha256(chain[0])
-                    if (cleanPin.isNotEmpty() &&
-                        !MessageDigest.isEqual(
-                            actualSha.toByteArray(Charsets.US_ASCII),
-                            cleanPin.toByteArray(Charsets.US_ASCII)
-                        )
-                    ) {
-                        throw CertificateException(
-                            "CẢNH BÁO MITM TLS: Chứng chỉ của $cleanHost không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
-                        )
+                    if (cleanPin.isNotEmpty()) {
+                        if (!MessageDigest.isEqual(
+                                actualSha.toByteArray(Charsets.US_ASCII),
+                                cleanPin.toByteArray(Charsets.US_ASCII)
+                            )
+                        ) {
+                            throw CertificateException(
+                                "CẢNH BÁO MITM TLS: Chứng chỉ của $endpointKey không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
+                            )
+                        }
+                        observedCertSha256[endpointKey] = actualSha
+                        latestObservedByHost[cleanHost] = actualSha
+                    } else if (allowChangedPin) {
+                        observedCertSha256[endpointKey] = actualSha
+                        latestObservedByHost[cleanHost] = actualSha
+                    } else {
+                        val prevSha = observedCertSha256.putIfAbsent(endpointKey, actualSha)
+                        if (prevSha != null && !MessageDigest.isEqual(
+                                actualSha.toByteArray(Charsets.US_ASCII),
+                                prevSha.toByteArray(Charsets.US_ASCII)
+                            )
+                        ) {
+                            throw CertificateException(
+                                "TLS MITM suspected: certificate SHA-256 changed for $endpointKey (expected=$prevSha actual=$actualSha)"
+                            )
+                        }
+                        latestObservedByHost[cleanHost] = actualSha
                     }
-                    observedCertSha256[cleanHost] = actualSha
                 }
                 override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             }
@@ -111,10 +145,11 @@ object LanTlsPinning {
                         )
                     ) {
                         throw CertificateException(
-                            "CẢNH BÁO MITM TLS: Chứng chỉ của $cleanHost không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
+                            "CẢNH BÁO MITM TLS: Chứng chỉ của $endpointKey không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
                         )
                     }
-                    observedCertSha256[cleanHost] = actualSha
+                    observedCertSha256[endpointKey] = actualSha
+                    latestObservedByHost[cleanHost] = actualSha
                 }
                 override fun getAcceptedIssuers(): Array<X509Certificate> = defaultTm.acceptedIssuers
             }
@@ -159,6 +194,7 @@ object MikroTikRestClient {
     private val WIFI_FORBIDDEN_IFACE_NAMES = setOf("security", "security-profiles")
 
     fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
+    fun lastObservedCertSha256(host: String, port: Int): String? = LanTlsPinning.lastObservedCertSha256(host, port)
 
     private inline fun <T> runCatchingNonCancel(block: () -> T): Result<T> = try {
         Result.success(block())
@@ -705,7 +741,13 @@ object MikroTikRestClient {
             }
         }
         if (conn is HttpsURLConnection) {
-            val sslInfo = LanTlsPinning.createSslContextIfNeeded(parsedUrl.host, allowSelfSignedLan, pinnedCertSha256)
+            val effectivePort = if (parsedUrl.port > 0) parsedUrl.port else parsedUrl.defaultPort.takeIf { it > 0 } ?: 443
+            val sslInfo = LanTlsPinning.createSslContextIfNeeded(
+                host = parsedUrl.host,
+                allowSelfSignedLan = allowSelfSignedLan,
+                pinnedCertSha256 = pinnedCertSha256,
+                port = effectivePort
+            )
             if (sslInfo != null) {
                 conn.sslSocketFactory = sslInfo.first.socketFactory
                 if (sslInfo.second) {

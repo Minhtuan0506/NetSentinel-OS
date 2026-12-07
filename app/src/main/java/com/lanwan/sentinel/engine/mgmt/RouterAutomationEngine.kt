@@ -440,7 +440,8 @@ object RouterAutomationEngine {
                             password = router.password,
                             targetIp = cmd.payload,
                             comment = "$ruleTag: ${cmd.description.take(40)}",
-                            allowSelfSignedLan = router.allowSelfSignedLan
+                            allowSelfSignedLan = router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.blockIpOnRouter(
@@ -451,7 +452,8 @@ object RouterAutomationEngine {
                             useTls = router.port == 8729,
                             targetIp = cmd.payload,
                             comment = "$ruleTag: ${cmd.description.take(40)}",
-                            allowSelfSignedLan = router.allowSelfSignedLan
+                            allowSelfSignedLan = router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload, "targetIp") }.fold(
@@ -478,7 +480,8 @@ object RouterAutomationEngine {
                             username = router.username,
                             password = router.password,
                             serviceName = cmd.payload,
-                            allowSelfSignedLan = router.allowSelfSignedLan
+                            allowSelfSignedLan = router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.disableIpService(
@@ -488,7 +491,8 @@ object RouterAutomationEngine {
                             password = router.password,
                             useTls = router.port == 8729,
                             serviceName = cmd.payload,
-                            allowSelfSignedLan = router.allowSelfSignedLan
+                            allowSelfSignedLan = router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload.lowercase(), "serviceName") }.fold(
@@ -515,7 +519,8 @@ object RouterAutomationEngine {
                             username = router.username,
                             password = router.password,
                             serversCsv = cmd.payload,
-                            allowSelfSignedLan = router.allowSelfSignedLan
+                            allowSelfSignedLan = router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.configureSecureDns(
@@ -525,7 +530,8 @@ object RouterAutomationEngine {
                             password = router.password,
                             useTls = router.port == 8729,
                             serversCsv = cmd.payload,
-                            allowSelfSignedLan = router.allowSelfSignedLan
+                            allowSelfSignedLan = router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload, "dnsServers") }.fold(
@@ -560,7 +566,8 @@ object RouterAutomationEngine {
                             protocol = proto,
                             dstPort = portSpec,
                             comment = "$ruleTag: ${cmd.description.take(36)}",
-                            allowSelfSignedLan = router.allowSelfSignedLan
+                            allowSelfSignedLan = router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addFirewallDropPort(
@@ -573,7 +580,8 @@ object RouterAutomationEngine {
                             protocol = proto,
                             dstPort = portSpec,
                             comment = "$ruleTag: ${cmd.description.take(36)}",
-                            allowSelfSignedLan = router.allowSelfSignedLan
+                            allowSelfSignedLan = router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -604,12 +612,14 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.isolateHostFromWan(
                             router.urlOrHost, router.username, router.password, srcAddr,
-                            "$ruleTag: ${cmd.description.take(36)}", router.allowSelfSignedLan
+                            "$ruleTag: ${cmd.description.take(36)}", router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.isolateHostFromWan(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            srcAddr, "$ruleTag: ${cmd.description.take(36)}", router.allowSelfSignedLan
+                            srcAddr, "$ruleTag: ${cmd.description.take(36)}", router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(srcAddr, "srcAddr") }.fold(
@@ -632,12 +642,14 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.setSimpleQueueLimit(
                             router.urlOrHost, router.username, router.password, targetIp, limit,
-                            "$ruleTag QoS", router.allowSelfSignedLan
+                            "$ruleTag QoS", router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.setSimpleQueueLimit(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            targetIp, limit, "$ruleTag QoS", router.allowSelfSignedLan
+                            targetIp, limit, "$ruleTag QoS", router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -669,12 +681,14 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.addNatPortForward(
                             router.urlOrHost, router.username, router.password, proto, wanPort, lanIp, lanPort,
-                            "$ruleTag NAT", router.allowSelfSignedLan
+                            "$ruleTag NAT", router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addNatPortForward(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            proto, wanPort, lanIp, lanPort, "$ruleTag NAT", router.allowSelfSignedLan
+                            proto, wanPort, lanIp, lanPort, "$ruleTag NAT", router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -705,7 +719,8 @@ object RouterAutomationEngine {
                 when (router.connectorType) {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.configureWifiBasic(
-                            router.urlOrHost, router.username, router.password, iface, ssid, freq, router.allowSelfSignedLan
+                            router.urlOrHost, router.username, router.password, iface, ssid, freq, router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -740,12 +755,14 @@ object RouterAutomationEngine {
                 when (router.connectorType) {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.addStaticDhcpLease(
-                            router.urlOrHost, router.username, router.password, ip, mac, note, router.allowSelfSignedLan
+                            router.urlOrHost, router.username, router.password, ip, mac, note, router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addStaticDhcpLease(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
-                            ip, mac, note, router.allowSelfSignedLan
+                            ip, mac, note, router.allowSelfSignedLan,
+                            pinnedCertSha256 = router.pinnedCertSha256
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -783,7 +800,8 @@ object RouterAutomationEngine {
                     method = cmd.action,
                     restPath = pathPart,
                     jsonBody = jsonPart,
-                    allowSelfSignedLan = router.allowSelfSignedLan
+                    allowSelfSignedLan = router.allowSelfSignedLan,
+                    pinnedCertSha256 = router.pinnedCertSha256
                 )
             }
 

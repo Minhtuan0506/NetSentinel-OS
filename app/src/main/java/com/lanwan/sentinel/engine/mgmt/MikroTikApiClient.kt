@@ -26,6 +26,7 @@ object MikroTikApiClient {
     private class MikroTikApiTrapException(message: String) : IllegalStateException(message)
 
     fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
+    fun lastObservedCertSha256(host: String, port: Int): String? = LanTlsPinning.lastObservedCertSha256(host, port)
 
     suspend fun fetchDashboard(
         host: String,
@@ -380,7 +381,12 @@ object MikroTikApiClient {
         pinnedCertSha256: String = ""
     ): Socket {
         return if (useTls) {
-            val sslInfo = LanTlsPinning.createSslContextIfNeeded(host, allowSelfSignedLan, pinnedCertSha256)
+            val sslInfo = LanTlsPinning.createSslContextIfNeeded(
+                host = host,
+                allowSelfSignedLan = allowSelfSignedLan,
+                pinnedCertSha256 = pinnedCertSha256,
+                port = port
+            )
             val s = if (sslInfo != null) {
                 sslInfo.first.socketFactory.createSocket().also { sock ->
                     if (!sslInfo.second && sock is SSLSocket) {

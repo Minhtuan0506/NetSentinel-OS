@@ -966,7 +966,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     baseUrl = profile.urlOrHost,
                     username = profile.username,
                     password = profile.password,
-                    allowSelfSignedLan = profile.allowSelfSignedLan
+                    allowSelfSignedLan = profile.allowSelfSignedLan,
+                    pinnedCertSha256 = profile.pinnedCertSha256
                 )
                 if (epoch == repo.currentProfileEpoch()) {
                     _mikrotikRestState.value = snap
@@ -998,7 +999,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         baseUrl = profile.urlOrHost,
                         username = profile.username,
                         password = profile.password,
-                        allowSelfSignedLan = profile.allowSelfSignedLan
+                        allowSelfSignedLan = profile.allowSelfSignedLan,
+                        pinnedCertSha256 = profile.pinnedCertSha256
                     )
                     RouterConnectorType.OPENWRT_SSH -> EnterpriseConnectors.fetchOpenWrtSnapshot(
                         host = profile.urlOrHost,
@@ -1126,7 +1128,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     correlation = corr,
                     devices = repo.devices.value,
                     alerts = repo.alerts.value,
-                    wifiScan = repo.wifiScan.value
+                    wifiScan = repo.wifiScan.value,
+                    networkProfileId = repo.activeProfileId.value,
+                    networkKey = repo.currentNetworkKey.value
                 )
                 val latestVps = repo.vpsConfig.value
                 if (canCommitPostAwaitVpsConfig(latestVps)) {
@@ -1765,7 +1769,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     baseUrl = primaryRouter.urlOrHost,
                                     username = primaryRouter.username,
                                     password = primaryRouter.password,
-                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan,
+                                    pinnedCertSha256 = primaryRouter.pinnedCertSha256
                                 )
                                 if (epoch == repo.currentProfileEpoch()) {
                                     _mikrotikRestState.value = mk
@@ -1780,7 +1785,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     baseUrl = primaryRouter.urlOrHost,
                                     username = primaryRouter.username,
                                     password = primaryRouter.password,
-                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan,
+                                    pinnedCertSha256 = primaryRouter.pinnedCertSha256
                                 )
                                 if (epoch == repo.currentProfileEpoch()) {
                                     _enterpriseConnectorState.value = uSnap
@@ -2007,7 +2013,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 baseUrl = primaryRouter.urlOrHost,
                                 username = primaryRouter.username,
                                 password = primaryRouter.password,
-                                allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                allowSelfSignedLan = primaryRouter.allowSelfSignedLan,
+                                pinnedCertSha256 = primaryRouter.pinnedCertSha256
                             ).getOrNull()
                         }
 
@@ -2162,7 +2169,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     password = primaryRouter.password,
                                     serversCsv = prevRouterDnsServers,
                                     allowSelfSignedLan = primaryRouter.allowSelfSignedLan,
-                                    allowRemoteRequests = null
+                                    allowRemoteRequests = null,
+                                    pinnedCertSha256 = primaryRouter.pinnedCertSha256
                                 )
                                 val rbOk = rbRes.isSuccess
                                 val rbSummary = if (rbOk) {
@@ -2215,7 +2223,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     baseUrl = mkRouter.urlOrHost,
                                     username = mkRouter.username,
                                     password = mkRouter.password,
-                                    allowSelfSignedLan = mkRouter.allowSelfSignedLan
+                                    allowSelfSignedLan = mkRouter.allowSelfSignedLan,
+                                    pinnedCertSha256 = mkRouter.pinnedCertSha256
                                 )
                                 postMikroTikSnap = postMk
                                 if (postMk.error == null && epoch == repo.currentProfileEpoch()) {
@@ -2526,7 +2535,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     baseUrl = primaryRouter.urlOrHost,
                                     username = primaryRouter.username,
                                     password = primaryRouter.password,
-                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan,
+                                    pinnedCertSha256 = primaryRouter.pinnedCertSha256
                                 )
                                 if (epoch == repo.currentProfileEpoch()) {
                                     _mikrotikRestState.value = mk
@@ -2541,7 +2551,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     baseUrl = primaryRouter.urlOrHost,
                                     username = primaryRouter.username,
                                     password = primaryRouter.password,
-                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan
+                                    allowSelfSignedLan = primaryRouter.allowSelfSignedLan,
+                                    pinnedCertSha256 = primaryRouter.pinnedCertSha256
                                 )
                                 if (epoch == repo.currentProfileEpoch()) {
                                     _enterpriseConnectorState.value = uSnap
@@ -3333,6 +3344,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun findPinnedCertSha256ForRouterHost(host: String): String {
+        val cleanHost = RouterAutomationEngine.extractHostFromUrlOrHost(host).lowercase()
+        if (cleanHost.isBlank()) return ""
+        val activeProfId = repo.activeProfileId.value
+        return repo.routers.value.firstOrNull { r ->
+            r.pinnedCertSha256.isNotBlank() &&
+                (activeProfId.isBlank() || r.networkProfileId.isBlank() || r.networkProfileId == activeProfId) &&
+                RouterAutomationEngine.extractHostFromUrlOrHost(r.urlOrHost).equals(cleanHost, ignoreCase = true)
+        }?.pinnedCertSha256.orEmpty()
+    }
+
     // --- Infrastructure Management ---
     fun queryMikroTik(ip: String, port: Int, user: String, pass: String, useTls: Boolean) {
         if (_mikrotikBusy.value) return
@@ -3346,7 +3368,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     mikrotikUseTls = useTls
                 )
                 repo.saveDeviceCredentials(creds, expectedEpoch = epoch)
-                val mkRes = MikroTikApiClient.fetchDashboard(ip, port, user, pass, useTls, allowSelfSignedLan = true)
+                val pinnedSha = findPinnedCertSha256ForRouterHost(ip)
+                val mkRes = MikroTikApiClient.fetchDashboard(
+                    host = ip,
+                    port = port,
+                    username = user,
+                    password = pass,
+                    useTls = useTls,
+                    allowSelfSignedLan = true,
+                    pinnedCertSha256 = pinnedSha
+                )
                 if (epoch == repo.currentProfileEpoch()) {
                     _mikrotikState.value = mkRes
                     if (mkRes.error == null) repo.markRouterDataAvailable(true, expectedEpoch = epoch)
@@ -3367,7 +3398,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newJob = launchProfileJob(start = CoroutineStart.LAZY) { epoch ->
             _mikrotikBusy.value = true
             try {
-                val res = MikroTikApiClient.blockIpOnRouter(routerIp, port, user, pass, useTls, ipToBlock, allowSelfSignedLan = true)
+                val pinnedSha = findPinnedCertSha256ForRouterHost(routerIp)
+                val res = MikroTikApiClient.blockIpOnRouter(
+                    host = routerIp,
+                    port = port,
+                    username = user,
+                    password = pass,
+                    useTls = useTls,
+                    targetIp = ipToBlock,
+                    allowSelfSignedLan = true,
+                    pinnedCertSha256 = pinnedSha
+                )
                 if (epoch == repo.currentProfileEpoch()) {
                     postToast(res.fold({ it }, { "Lỗi MikroTik: ${it.message}" }))
                 }
@@ -4827,7 +4868,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 RouterConnectorType.MIKROTIK_REST_HTTPS -> {
                     val restRes = MikroTikRestClient.executeConfirmedHighRiskAction(
                         router.urlOrHost, router.username, router.password,
-                        AiAppCommandTarget.ROUTER_REBOOT, cmd.payload, router.allowSelfSignedLan
+                        AiAppCommandTarget.ROUTER_REBOOT, cmd.payload, router.allowSelfSignedLan,
+                        pinnedCertSha256 = router.pinnedCertSha256
                     )
                     if (restRes.isSuccess) restRes
                     else runSuspendCatching {
@@ -4837,7 +4879,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 RouterConnectorType.MIKROTIK_BINARY_API ->
                     MikroTikApiClient.executeRawApiCommand(
                         hostOnly, router.port, router.username, router.password,
-                        router.port == 8729, listOf("/system/reboot"), router.allowSelfSignedLan
+                        router.port == 8729, listOf("/system/reboot"), router.allowSelfSignedLan,
+                        pinnedCertSha256 = router.pinnedCertSha256
                     ).map { "Đã gửi lệnh khởi động lại (/system/reboot) qua MikroTik Binary API!" }
                 RouterConnectorType.SSH_CLI ->
                     SshClientManager.executeCommand(hostOnly, router.port, router.username, router.password, "/system reboot")
@@ -4852,12 +4895,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 RouterConnectorType.MIKROTIK_REST_HTTPS ->
                     MikroTikRestClient.executeConfirmedHighRiskAction(
                         router.urlOrHost, router.username, router.password,
-                        AiAppCommandTarget.ROUTER_FACTORY_RESET, cmd.payload, router.allowSelfSignedLan
+                        AiAppCommandTarget.ROUTER_FACTORY_RESET, cmd.payload, router.allowSelfSignedLan,
+                        pinnedCertSha256 = router.pinnedCertSha256
                     )
                 RouterConnectorType.MIKROTIK_BINARY_API ->
                     MikroTikApiClient.executeRawApiCommand(
                         hostOnly, router.port, router.username, router.password,
-                        router.port == 8729, listOf("/system/reset-configuration"), router.allowSelfSignedLan
+                        router.port == 8729, listOf("/system/reset-configuration"), router.allowSelfSignedLan,
+                        pinnedCertSha256 = router.pinnedCertSha256
                     ).map { "Đã gửi lệnh reset cài đặt gốc qua MikroTik Binary API!" }
                 RouterConnectorType.SSH_CLI ->
                     SshClientManager.executeCommand(hostOnly, router.port, router.username, router.password, "/system reset-configuration no-defaults=yes")
@@ -4879,7 +4924,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         RouterConnectorType.MIKROTIK_REST_HTTPS ->
                             MikroTikRestClient.executeConfirmedHighRiskAction(
                                 router.urlOrHost, router.username, router.password,
-                                AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE, cmd.payload, router.allowSelfSignedLan
+                                AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE, cmd.payload, router.allowSelfSignedLan,
+                                pinnedCertSha256 = router.pinnedCertSha256
                             )
                         RouterConnectorType.SSH_CLI -> runSuspendCatching {
                             val safePass = RouterAutomationEngine.sanitizeQuotedCliValue(newPass, "wifiPassword")
@@ -5239,7 +5285,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     correlation = corr,
                     devices = repo.devices.value,
                     alerts = repo.alerts.value,
-                    wifiScan = repo.wifiScan.value
+                    wifiScan = repo.wifiScan.value,
+                    networkProfileId = repo.activeProfileId.value,
+                    networkKey = repo.currentNetworkKey.value
                 )
                 // I5: Re-read repo.vpsConfig.value after await — never resurrect wiped apiToken!
                 val latestVps = repo.vpsConfig.value
@@ -7035,7 +7083,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var changedBaseUrl = false
 
             for (pair in pairs) {
-                val k = pair.substringBefore('=').trim().lowercase()
+                val k = pair.substringBefore('=').trim().lowercase().replace('-', '_')
                 val v = pair.substringAfter('=').trim()
                 when (k) {
                     "baseurl", "base_url", "url" -> {

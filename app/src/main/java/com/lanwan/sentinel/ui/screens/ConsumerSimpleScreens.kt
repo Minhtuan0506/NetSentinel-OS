@@ -171,14 +171,68 @@ object ConsumerTextFormatter {
         return fallbackPrimary to null
     }
 
-    fun formatFirewallRuleFeedback(ruleValue: String, added: Boolean, vpnRunning: Boolean): String {
+    data class FirewallRuleFeedback(
+        val message: String,
+        val requiredShieldMode: VpnInspectionMode? = null,
+        val isUpgradeFromDnsGuard: Boolean = false
+    ) {
+        val needsShieldAction: Boolean get() = requiredShieldMode != null
+    }
+
+    fun evaluateFirewallRuleFeedback(
+        ruleType: RuleType,
+        ruleValue: String,
+        added: Boolean,
+        vpnRunning: Boolean,
+        vpnMode: VpnInspectionMode = VpnInspectionMode.FULL_DPI
+    ): FirewallRuleFeedback {
         val v = ruleValue.trim()
+        if (!added) {
+            return FirewallRuleFeedback(
+                message = "Không thể thêm luật chặn $v (không hợp lệ hoặc đã tồn tại)"
+            )
+        }
+        val requiresFullDpi = ruleType == RuleType.BLOCK_IP || ruleType == RuleType.BLOCK_PORT
         return when {
-            !added -> "Không thể thêm luật chặn $v (không hợp lệ hoặc đã tồn tại)"
-            vpnRunning -> "Đã bật chặn $v thành công!"
-            else -> "Đã lưu luật chặn $v — chạm 'Bật Lá chắn' để kích hoạt ngay"
+            vpnRunning && (vpnMode == VpnInspectionMode.FULL_DPI || ruleType == RuleType.BLOCK_DOMAIN) ->
+                FirewallRuleFeedback(
+                    message = "Đã bật chặn $v thành công!"
+                )
+            vpnRunning && vpnMode == VpnInspectionMode.DNS_GUARD && requiresFullDpi ->
+                FirewallRuleFeedback(
+                    message = "Đã lưu luật chặn $v — chế độ Lá chắn DNS hiện chỉ chặn tên miền; hãy bật Lá chắn Toàn phần (Full DPI) để chặn IP/Cổng này",
+                    requiredShieldMode = VpnInspectionMode.FULL_DPI,
+                    isUpgradeFromDnsGuard = true
+                )
+            !vpnRunning && requiresFullDpi ->
+                FirewallRuleFeedback(
+                    message = "Đã lưu luật chặn $v — hãy bật Lá chắn Toàn phần (Full DPI) để chặn IP/Cổng này ngay",
+                    requiredShieldMode = VpnInspectionMode.FULL_DPI,
+                    isUpgradeFromDnsGuard = false
+                )
+            else ->
+                FirewallRuleFeedback(
+                    message = "Đã lưu luật chặn $v — chạm 'Bật Lá chắn' để kích hoạt ngay",
+                    requiredShieldMode = VpnInspectionMode.DNS_GUARD,
+                    isUpgradeFromDnsGuard = false
+                )
         }
     }
+
+    fun formatFirewallRuleFeedback(
+        ruleType: RuleType,
+        ruleValue: String,
+        added: Boolean,
+        vpnRunning: Boolean,
+        vpnMode: VpnInspectionMode = VpnInspectionMode.FULL_DPI
+    ): String = evaluateFirewallRuleFeedback(ruleType, ruleValue, added, vpnRunning, vpnMode).message
+
+    fun formatFirewallRuleFeedback(
+        ruleValue: String,
+        added: Boolean,
+        vpnRunning: Boolean,
+        vpnMode: VpnInspectionMode = VpnInspectionMode.FULL_DPI
+    ): String = formatFirewallRuleFeedback(RuleType.BLOCK_DOMAIN, ruleValue, added, vpnRunning, vpnMode)
 }
 
 enum class ConsumerNavTab(val label: String, val icon: ImageVector) {
@@ -452,6 +506,7 @@ fun ConsumerHomeScreen(
     val alerts by vm.repo.alerts.collectAsState()
     val rules by vm.repo.rules.collectAsState()
     val vpnRunning by vm.repo.vpnRunning.collectAsState()
+    val vpnMode by vm.repo.vpnMode.collectAsState()
     val wifiScan by vm.repo.wifiScan.collectAsState()
     val meshReport by vm.repo.lastMeshReport.collectAsState()
     val correlation by vm.repo.correlationReport.collectAsState()
@@ -478,7 +533,9 @@ fun ConsumerHomeScreen(
     var userQuestion by remember(activeProfileId) { mutableStateOf("") }
     var showTechDetails by remember(activeProfileId) { mutableStateOf(false) }
     var pendingHighRiskRouterAction by remember(activeProfileId) { mutableStateOf<AiRouterAction?>(null) }
-    var pendingShieldEnableRule by remember(activeProfileId) { mutableStateOf<String?>(null) }
+    var pendingShieldEnablePrompt by remember(activeProfileId) {
+        mutableStateOf<Pair<String, ConsumerTextFormatter.FirewallRuleFeedback>?>(null)
+    }
 
     val (onlineCount, strangerCount) = remember(devices) {
         devices.count { it.isOnline } to devices.count { it.isOnline && !it.isTrusted }
@@ -832,8 +889,10 @@ fun ConsumerHomeScreen(
                                 )
                             }
                             Text(
-                                text = if (vpnRunning) {
-                                    "Đang bảo vệ nhẹ nhàng & áp dụng $activeRuleCount mục chặn kết nối xấu."
+                                text = if (vpnRunning && vpnMode == VpnInspectionMode.FULL_DPI) {
+                                    "Đang bật Lá chắn Toàn phần (Full DPI) & áp dụng $activeRuleCount mục chặn kết nối xấu."
+                                } else if (vpnRunning) {
+                                    "Đang bật Lá chắn DNS (siêu nhẹ, chặn tên miền) & $activeRuleCount mục đã lưu."
                                 } else if (activeRuleCount > 0) {
                                     "Bạn có $activeRuleCount mục chặn đã lưu — bật công tắc để kích hoạt ngay."
                                 } else {
@@ -848,7 +907,9 @@ fun ConsumerHomeScreen(
                     Spacer(Modifier.width(8.dp))
                     Switch(
                         checked = vpnRunning,
-                        onCheckedChange = { onToggleVpnRequest(VpnInspectionMode.DNS_GUARD) }
+                        onCheckedChange = {
+                            onToggleVpnRequest(if (vpnRunning) vpnMode else VpnInspectionMode.DNS_GUARD)
+                        }
                     )
                 }
             }
@@ -905,9 +966,16 @@ fun ConsumerHomeScreen(
                     },
                     onApproveRule = { rule ->
                         val added = vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
-                        vm.postToast(ConsumerTextFormatter.formatFirewallRuleFeedback(rule.value, added, vpnRunning))
-                        if (added && !vpnRunning) {
-                            pendingShieldEnableRule = rule.value
+                        val feedback = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                            ruleType = rule.type,
+                            ruleValue = rule.value,
+                            added = added,
+                            vpnRunning = vpnRunning,
+                            vpnMode = vpnMode
+                        )
+                        vm.postToast(feedback.message)
+                        if (added && feedback.needsShieldAction) {
+                            pendingShieldEnablePrompt = rule.value to feedback
                         }
                     },
                     onExecuteAppCommand = { cmd ->
@@ -1027,39 +1095,64 @@ fun ConsumerHomeScreen(
         )
     }
 
-    pendingShieldEnableRule?.let { blockedValue ->
+    pendingShieldEnablePrompt?.let { (blockedValue, feedback) ->
+        val targetMode = feedback.requiredShieldMode ?: VpnInspectionMode.DNS_GUARD
+        val isFullDpiTarget = targetMode == VpnInspectionMode.FULL_DPI
         AlertDialog(
-            onDismissRequest = { pendingShieldEnableRule = null },
+            onDismissRequest = { pendingShieldEnablePrompt = null },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Rounded.Shield, contentDescription = null, tint = HyperColors.HyperBlue)
-                    Text("Bật Lá chắn để kích hoạt chặn?", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = when {
+                            feedback.isUpgradeFromDnsGuard -> "Chuyển sang Lá chắn Toàn phần (Full DPI)?"
+                            isFullDpiTarget -> "Bật Lá chắn Toàn phần để chặn IP/Cổng?"
+                            else -> "Bật Lá chắn để kích hoạt chặn?"
+                        },
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             text = {
                 Text(
-                    "Đã lưu mục chặn '$blockedValue'. Để chặn kết nối xấu ngay lập tức, hãy bật Lá chắn bảo vệ (chế độ siêu nhẹ, tiết kiệm pin).",
+                    text = when {
+                        feedback.isUpgradeFromDnsGuard ->
+                            "Đã lưu mục chặn '$blockedValue'. Chế độ Lá chắn DNS hiện chỉ chặn tên miền — hãy chuyển sang Lá chắn Toàn phần (Full DPI) để chặn địa chỉ IP/Cổng này ngay."
+                        isFullDpiTarget ->
+                            "Đã lưu mục chặn '$blockedValue'. Để chặn địa chỉ IP/Cổng này ngay lập tức, hãy bật Lá chắn Toàn phần (Full DPI)."
+                        else ->
+                            "Đã lưu mục chặn '$blockedValue'. Để chặn kết nối xấu ngay lập tức, hãy bật Lá chắn bảo vệ (chế độ siêu nhẹ, tiết kiệm pin)."
+                    },
                     fontSize = 13.sp,
                     lineHeight = 18.sp
                 )
             },
             confirmButton = {
                 HyperPrimaryButton(
-                    text = "Bật Lá chắn ngay",
+                    text = when {
+                        feedback.isUpgradeFromDnsGuard -> "Chuyển sang Full DPI"
+                        isFullDpiTarget -> "Bật Full DPI ngay"
+                        else -> "Bật Lá chắn ngay"
+                    },
                     icon = Icons.Rounded.VerifiedUser,
                     accentColor = HyperColors.HyperEmerald,
                     compact = true,
                     maxLines = 2,
                     onClick = {
-                        pendingShieldEnableRule = null
-                        if (!vpnRunning) {
-                            onToggleVpnRequest(VpnInspectionMode.DNS_GUARD)
+                        pendingShieldEnablePrompt = null
+                        if (vpnRunning) {
+                            if (vpnMode != targetMode) {
+                                vm.setVpnModeAndNotify(targetMode)
+                            }
+                        } else {
+                            onToggleVpnRequest(targetMode)
                         }
                     }
                 )
             },
             dismissButton = {
-                TextButton(onClick = { pendingShieldEnableRule = null }) { Text("Để sau") }
+                TextButton(onClick = { pendingShieldEnablePrompt = null }) { Text("Để sau") }
             }
         )
     }
@@ -1751,6 +1844,7 @@ fun ConsumerSettingsScreen(
     val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
     val autoProfileSwitch by vm.repo.autoProfileSwitchEnabled.collectAsState()
     val vpnRunning by vm.repo.vpnRunning.collectAsState()
+    val vpnMode by vm.repo.vpnMode.collectAsState()
     val rules by vm.repo.rules.collectAsState()
     val otaUpdate by vm.otaUpdateInfo.collectAsState()
     val otaStatus by vm.otaStatus.collectAsState()
@@ -1812,8 +1906,10 @@ fun ConsumerSettingsScreen(
                             fontSize = 15.sp
                         )
                         Text(
-                            if (vpnRunning) {
-                                "Đang bật bảo vệ siêu nhẹ ($activeRuleCount mục chặn đang hoạt động)."
+                            if (vpnRunning && vpnMode == VpnInspectionMode.FULL_DPI) {
+                                "Đang bật Lá chắn Toàn phần (Full DPI) ($activeRuleCount mục chặn đang hoạt động)."
+                            } else if (vpnRunning) {
+                                "Đang bật Lá chắn DNS siêu nhẹ ($activeRuleCount mục đã lưu)."
                             } else {
                                 "Bật để tự động chặn tên miền độc hại và các mục bạn bấm chặn (tiết kiệm pin)."
                             },
@@ -1825,7 +1921,9 @@ fun ConsumerSettingsScreen(
                     Spacer(Modifier.width(8.dp))
                     Switch(
                         checked = vpnRunning,
-                        onCheckedChange = { onToggleVpnRequest(VpnInspectionMode.DNS_GUARD) }
+                        onCheckedChange = {
+                            onToggleVpnRequest(if (vpnRunning) vpnMode else VpnInspectionMode.DNS_GUARD)
+                        }
                     )
                 }
             }

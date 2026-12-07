@@ -70,6 +70,12 @@ object SecurityConfigValidator {
         if (profile.username.length > 128 || profile.password.length > 256) {
             return ValidationResult(false, "Username/Password vượt quá giới hạn độ dài")
         }
+        if (profile.pinnedCertSha256.isNotBlank()) {
+            val cleanPin = profile.pinnedCertSha256.trim().lowercase().replace(":", "").replace(" ", "")
+            if (!cleanPin.matches(Regex("^[0-9a-f]{64}$"))) {
+                return ValidationResult(false, "Mã pin SHA-256 chứng chỉ TLS phải gồm đúng 64 ký tự hex")
+            }
+        }
         return ValidationResult(true)
     }
 

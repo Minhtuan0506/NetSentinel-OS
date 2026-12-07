@@ -48,6 +48,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HostnameVerifier
@@ -55,6 +56,7 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 
 /**
@@ -73,8 +75,8 @@ import javax.net.ssl.TrustManagerFactory
 class SuperpowersTask3ProtocolsRepoTest {
 
     companion object {
-        private val testSslContext: SSLContext by lazy {
-            val keystoreFile = File.createTempFile("netsentinel-task3-tls-", ".p12").apply {
+        private fun createTestSslContext(alias: String): SSLContext {
+            val keystoreFile = File.createTempFile("netsentinel-task3-tls-$alias-", ".p12").apply {
                 delete()
                 deleteOnExit()
             }
@@ -87,7 +89,7 @@ class SuperpowersTask3ProtocolsRepoTest {
             val proc = ProcessBuilder(
                 keytoolBin,
                 "-genkeypair",
-                "-alias", "localhost",
+                "-alias", alias,
                 "-keyalg", "RSA",
                 "-keysize", "2048",
                 "-storetype", "PKCS12",
@@ -110,10 +112,13 @@ class SuperpowersTask3ProtocolsRepoTest {
             val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
                 init(ks)
             }
-            SSLContext.getInstance("TLS").apply {
+            return SSLContext.getInstance("TLS").apply {
                 init(kmf.keyManagers, tmf.trustManagers, null)
             }
         }
+
+        private val testSslContext: SSLContext by lazy { createTestSslContext("localhost") }
+        private val secondTestSslContext: SSLContext by lazy { createTestSslContext("localhost-alt") }
     }
 
     private data class LocalHttpRequest(
@@ -1531,6 +1536,176 @@ class SuperpowersTask3ProtocolsRepoTest {
                 "Benign 'want' token MUST NOT false-positive as high-risk: ${act.selectorOrTarget} / ${act.description}",
                 WebViewAiBridge.isHighRiskWebAction(act)
             )
+        }
+    }
+
+    private suspend fun withSwitchableLocalHttpsServer(
+        sslContextRef: AtomicReference<SSLContext>,
+        handler: (LocalHttpRequest) -> LocalHttpResponse,
+        block: suspend (baseUrl: String, port: Int) -> Unit
+    ) {
+        val rawServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val executor = Executors.newCachedThreadPool()
+        val running = AtomicBoolean(true)
+        val acceptThread = Thread {
+            while (running.get()) {
+                val rawClient = try {
+                    rawServer.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                executor.execute {
+                    try {
+                        val sslSock = sslContextRef.get().socketFactory.createSocket(
+                            rawClient,
+                            rawClient.inetAddress.hostAddress,
+                            rawClient.port,
+                            true
+                        ) as SSLSocket
+                        sslSock.useClientMode = false
+                        sslSock.soTimeout = 10_000
+                        sslSock.use { sock ->
+                            sock.startHandshake()
+                            val req = readHttpRequest(BufferedInputStream(sock.inputStream)) ?: return@execute
+                            val resp = try {
+                                handler(req)
+                            } catch (e: Exception) {
+                                LocalHttpResponse(500, """{"error":"${e.message}"}""")
+                            }
+                            val bodyBytes = resp.body.toByteArray(Charsets.UTF_8)
+                            val sb = StringBuilder()
+                            sb.append("HTTP/1.1 ").append(resp.status).append(" OK\r\n")
+                            sb.append("Content-Type: application/json; charset=utf-8\r\n")
+                            sb.append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+                            sb.append("Connection: close\r\n")
+                            resp.headers.forEach { (k, v) -> sb.append(k).append(": ").append(v).append("\r\n") }
+                            sb.append("\r\n")
+                            val out = sock.outputStream
+                            out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+                            out.write(bodyBytes)
+                            out.flush()
+                        }
+                    } catch (_: Exception) {
+                        runCatching { rawClient.close() }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            block("https://127.0.0.1:${rawServer.localPort}", rawServer.localPort)
+        } finally {
+            running.set(false)
+            runCatching { rawServer.close() }
+            executor.shutdownNow()
+            acceptThread.join(500)
+        }
+    }
+
+    @Test
+    fun test_23_lan_tls_session_tofu_host_port_isolation_and_router_profile_pin_wiring() = runTest {
+        LanTlsPinning.clearObservedPins()
+        val ctxRef1 = AtomicReference(testSslContext)
+        val ctxRef2 = AtomicReference(secondTestSslContext)
+
+        withSwitchableLocalHttpsServer(
+            sslContextRef = ctxRef1,
+            handler = { LocalHttpResponse(200, """{"servers":"1.1.1.1"}""") }
+        ) { baseUrl1, port1 ->
+            // 1. First-contact automatic session TOFU succeeds when allowSelfSignedLan=true and pinnedCertSha256=""
+            val firstConnect = MikroTikRestClient.fetchDnsServers(
+                baseUrl1, "admin", "pw", allowSelfSignedLan = true, pinnedCertSha256 = ""
+            )
+            assertTrue("First-contact session TOFU should succeed: $firstConnect", firstConnect.isSuccess)
+            val shaA = LanTlsPinning.lastObservedCertSha256("127.0.0.1", port1)
+            assertNotNull("Observed SHA-256 must be recorded per host:port", shaA)
+            assertEquals(64, shaA!!.length)
+            assertEquals(shaA, MikroTikRestClient.lastObservedCertSha256("127.0.0.1", port1))
+
+            // 2. Subsequent connect with same cert & empty pinnedCertSha256 succeeds
+            val repeatConnect = MikroTikRestClient.fetchDnsServers(
+                baseUrl1, "admin", "pw", allowSelfSignedLan = true, pinnedCertSha256 = ""
+            )
+            assertTrue("Repeat connect with matching session TOFU cert should succeed: $repeatConnect", repeatConnect.isSuccess)
+
+            // 3. Swap cert on the SAME host:port (MITM simulation) -> automatic session TOFU MUST reject even when pinnedCertSha256 == ""!
+            ctxRef1.set(secondTestSslContext)
+            val mitmConnect = MikroTikRestClient.fetchDnsServers(
+                baseUrl1, "admin", "pw", allowSelfSignedLan = true, pinnedCertSha256 = ""
+            )
+            assertTrue("Changed cert on same host:port MUST be rejected by automatic session TOFU!", mitmConnect.isFailure)
+            val errMsg = mitmConnect.exceptionOrNull()?.let { ex ->
+                generateSequence<Throwable>(ex) { it.cause }.joinToString(" | ") { it.message.orEmpty() }
+            }.orEmpty()
+            assertTrue(
+                "MITM rejection should mention TLS MITM / SHA-256 change, got: $errMsg",
+                errMsg.contains("TLS MITM suspected", ignoreCase = true) || errMsg.contains("SHA-256", ignoreCase = true)
+            )
+            assertEquals(
+                "Rejected MITM cert MUST NOT overwrite existing session TOFU pin for $port1",
+                shaA,
+                LanTlsPinning.lastObservedCertSha256("127.0.0.1", port1)
+            )
+
+            // 4. Distinct port on the SAME host maintains an independent pin!
+            withSwitchableLocalHttpsServer(
+                sslContextRef = ctxRef2,
+                handler = { LocalHttpResponse(200, """{"ok":true}""") }
+            ) { baseUrl2, port2 ->
+                assertNotEquals(port1, port2)
+                val port2Connect = MikroTikRestClient.fetchDnsServers(
+                    baseUrl2, "admin", "pw", allowSelfSignedLan = true, pinnedCertSha256 = ""
+                )
+                assertTrue("Distinct port on same host with different cert must succeed cleanly: $port2Connect", port2Connect.isSuccess)
+                val shaB = LanTlsPinning.lastObservedCertSha256("127.0.0.1", port2)
+                assertNotNull(shaB)
+                assertNotEquals("Two distinct self-signed certs must have different SHA-256", shaA, shaB)
+                assertEquals("Port 1 pin must remain untouched after port 2 TOFU", shaA, LanTlsPinning.lastObservedCertSha256("127.0.0.1", port1))
+
+                // 5. RouterProfile.pinnedCertSha256 is wired through RouterAutomationEngine into MikroTikRestClient
+                val blockAction = AiRouterAction(
+                    id = "act-pin-1",
+                    target = RouterCommandTarget.MIKROTIK_BLOCK_IP,
+                    action = "ADD",
+                    payload = "203.0.113.55",
+                    description = "Block test IP",
+                    riskLevel = CommandRiskLevel.SAFE
+                )
+                val mismatchedRouter = RouterProfile(
+                    id = "rtr-pin-bad",
+                    name = "TestMK",
+                    connectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+                    urlOrHost = baseUrl2,
+                    port = port2,
+                    username = "admin",
+                    password = "pw",
+                    allowSelfSignedLan = true,
+                    pinnedCertSha256 = shaA
+                )
+                val badPinRes = RouterAutomationEngine.executeAction(blockAction, mismatchedRouter)
+                assertTrue("RouterProfile with mismatched pinnedCertSha256 MUST fail closed!", badPinRes.isFailure)
+
+                val matchedRouter = mismatchedRouter.copy(id = "rtr-pin-ok", pinnedCertSha256 = shaB!!)
+                val goodPinRes = RouterAutomationEngine.executeAction(blockAction, matchedRouter)
+                assertTrue("RouterProfile with matching pinnedCertSha256 must succeed: $goodPinRes", goodPinRes.isSuccess)
+            }
+
+            // 6. Explicit allowChangedPin=true permits deliberate re-pinning on port1
+            val retrustCtx = LanTlsPinning.createSslContextIfNeeded(
+                host = "127.0.0.1",
+                allowSelfSignedLan = true,
+                pinnedCertSha256 = "",
+                port = port1,
+                allowChangedPin = true
+            )!!
+            val retrustSock = retrustCtx.first.socketFactory.createSocket("127.0.0.1", port1) as SSLSocket
+            retrustSock.use { sock ->
+                sock.soTimeout = 5_000
+                sock.startHandshake()
+            }
+            val updatedPin = LanTlsPinning.lastObservedCertSha256("127.0.0.1", port1)
+            assertNotNull(updatedPin)
+            assertNotEquals("Explicit allowChangedPin=true must update the stored host:port pin", shaA, updatedPin)
         }
     }
 }

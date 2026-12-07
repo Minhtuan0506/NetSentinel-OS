@@ -904,6 +904,35 @@ class SuperpowersTask5OrchestrationTest {
         assertTrue(explicitUiKeep.ok)
         assertEquals("https://openrouter.ai/api/v1", explicitUiKeep.nextConfig.baseUrl)
         assertEquals("sk-secret-openai-key", explicitUiKeep.nextConfig.apiKey)
+
+        // Hyphenated keys (base-url, api-key) must be normalized and handled identically to snake/camelCase
+        val hyphenUnconfirmed = MainViewModel.applyAiModelConfigureSpec(
+            prevCfg = prevCfg,
+            prevAdv = prevAdv,
+            rawSpec = "base-url=https://proxy.example/v1,api-key=sk-hyphen-new",
+            confirmedByUser = false
+        )
+        assertFalse("Unconfirmed hyphenated base-url/api-key must be rejected", hyphenUnconfirmed.ok)
+
+        val hyphenConfirmed = MainViewModel.applyAiModelConfigureSpec(
+            prevCfg = prevCfg,
+            prevAdv = prevAdv,
+            rawSpec = "base-url=https://proxy.example/v1,api-key=sk-hyphen-new",
+            confirmedByUser = true
+        )
+        assertTrue("Confirmed hyphenated base-url/api-key must succeed: ${hyphenConfirmed.message}", hyphenConfirmed.ok)
+        assertEquals("https://proxy.example/v1", hyphenConfirmed.nextConfig.baseUrl)
+        assertEquals("sk-hyphen-new", hyphenConfirmed.nextConfig.apiKey)
+
+        val hyphenOriginClear = MainViewModel.applyAiModelConfigureSpec(
+            prevCfg = prevCfg,
+            prevAdv = prevAdv,
+            rawSpec = "base-url=https://other-host.example/v1",
+            confirmedByUser = true
+        )
+        assertTrue("Confirmed hyphenated base-url must succeed: ${hyphenOriginClear.message}", hyphenOriginClear.ok)
+        assertEquals("https://other-host.example/v1", hyphenOriginClear.nextConfig.baseUrl)
+        assertEquals("Stale apiKey must be cleared when hyphenated base-url changes origin", "", hyphenOriginClear.nextConfig.apiKey)
     }
 
     // ==================== 12. REVIEW FIX #2: JOB ANCESTRY & PROFILE TRANSITION GUARD ====================

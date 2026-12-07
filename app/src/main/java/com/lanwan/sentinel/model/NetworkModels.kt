@@ -643,10 +643,11 @@ data class RouterProfile(
     val allowSelfSignedLan: Boolean = false,
     val siteId: String = "",
     val networkProfileId: String = "",
-    val notes: String = ""
+    val notes: String = "",
+    val pinnedCertSha256: String = ""
 ) {
     override fun toString(): String =
-        "RouterProfile(id=$id, name=$name, vendor=$vendor, connectorType=$connectorType, urlOrHost=$urlOrHost, port=$port, mac=$mac, username=$username, password=${if (password.isNotBlank()) "***REDACTED***" else ""}, allowSelfSignedLan=$allowSelfSignedLan, siteId=$siteId, networkProfileId=$networkProfileId)"
+        "RouterProfile(id=$id, name=$name, vendor=$vendor, connectorType=$connectorType, urlOrHost=$urlOrHost, port=$port, mac=$mac, username=$username, password=${if (password.isNotBlank()) "***REDACTED***" else ""}, allowSelfSignedLan=$allowSelfSignedLan, siteId=$siteId, networkProfileId=$networkProfileId, pinnedCertSha256=${if (pinnedCertSha256.isNotBlank()) pinnedCertSha256.take(12) + "..." else ""})"
 }
 
 @Serializable

@@ -491,6 +491,14 @@ class ProtocolAndSecurityEnginesTest {
                 title = "HTTP Cleartext Credential",
                 detail = "GET /login?password=SuperUserPass42&token=tok_secret_12345 Authorization: Bearer eyJhbGciOi.secretPayload.sig",
                 sourceIp = "192.168.1.64"
+            ),
+            SecurityAlert(
+                id = "a-secret-kv-json",
+                severity = AlertSeverity.HIGH,
+                category = AlertCategory.EXFILTRATION_DLP,
+                title = "Extended KV & JSON Secret Leak",
+                detail = """access_token=AccTokVal111 refresh_token=RefTokVal222 wifi_password=WifiPassVal333 client_secret=CliSecVal444 wpa_psk=WpaPskVal555 {"password": "JsonPassVal666", "api_token": "JsonApiTok777"}""",
+                sourceIp = "192.168.1.65"
             )
         )
         val vpsJson = VpsSyncClient.buildRedactedTelemetryJson(
@@ -501,7 +509,9 @@ class ProtocolAndSecurityEnginesTest {
             correlation = reportWithSecrets,
             devices = listOf(riskyCamWithSecrets),
             alerts = alertsWithSecrets,
-            wifiScan = wifiWithEvilTwin
+            wifiScan = wifiWithEvilTwin,
+            networkProfileId = "prof-hq-sec",
+            networkKey = "wifi|ssid=Corp_WiFi|wifi_password=NetKeyWifiPass888|access_token=NetKeyAccTok999"
         )
         assertTrue(vpsJson.contains("\"schema\":\"netsentinel-v1.2\""))
         assertFalse("Port banner secret must never leak to VPS JSON", vpsJson.contains("CamBannerSecret99!"))
@@ -511,6 +521,17 @@ class ProtocolAndSecurityEnginesTest {
         assertFalse("Alert query password must be redacted in VPS JSON", vpsJson.contains("SuperUserPass42"))
         assertFalse("Alert query token must be redacted in VPS JSON", vpsJson.contains("tok_secret_12345"))
         assertFalse("Alert Bearer token must be redacted in VPS JSON", vpsJson.contains("eyJhbGciOi.secretPayload.sig"))
+        assertFalse("Underscore-prefixed access_token must be redacted", vpsJson.contains("AccTokVal111"))
+        assertFalse("Underscore-prefixed refresh_token must be redacted", vpsJson.contains("RefTokVal222"))
+        assertFalse("Underscore-prefixed wifi_password must be redacted", vpsJson.contains("WifiPassVal333"))
+        assertFalse("Underscore-prefixed client_secret must be redacted", vpsJson.contains("CliSecVal444"))
+        assertFalse("Underscore-prefixed wpa_psk must be redacted", vpsJson.contains("WpaPskVal555"))
+        assertFalse("JSON-quoted password must be redacted", vpsJson.contains("JsonPassVal666"))
+        assertFalse("JSON-quoted api_token must be redacted", vpsJson.contains("JsonApiTok777"))
+        assertFalse("Secret-bearing networkKey wifi_password must be redacted", vpsJson.contains("NetKeyWifiPass888"))
+        assertFalse("Secret-bearing networkKey access_token must be redacted", vpsJson.contains("NetKeyAccTok999"))
+        assertTrue("Non-secret networkKey prefix must be preserved", vpsJson.contains("wifi|ssid=Corp_WiFi"))
+        assertTrue("networkProfileId must be serialized", vpsJson.contains("\"networkProfileId\":\"prof-hq-sec\""))
         assertTrue("Inline secrets must be replaced with [REDACTED]", vpsJson.contains("[REDACTED]"))
 
         val polRules = VpsSyncClient.parsePolicyRules("""{"rules":[{"type":"BLOCK_DOMAIN","value":"*.malware.test","reason":"VPS Policy"}]}""")
