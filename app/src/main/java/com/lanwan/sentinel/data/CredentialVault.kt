@@ -650,7 +650,8 @@ class CredentialVault internal constructor(
                         }
                         VaultLoadResult.Found(migrated)
                     }
-                    else -> VaultLoadResult.NotFound
+                    is VaultLoadResult.DecryptError -> legacyRes
+                    is VaultLoadResult.NotFound -> VaultLoadResult.NotFound
                 }
             }
         }
@@ -663,11 +664,22 @@ class CredentialVault internal constructor(
     }
 
     @Synchronized
-    fun saveAiHubConfig(cfg: AiHubConfig): Boolean {
-        val hubSaved = runCatching {
+    internal fun saveAiHubConfigOnly(cfg: AiHubConfig): Boolean {
+        if (!aiHubFile.exists() && aiFile.exists()) {
+            if (isFileLocked(FILE_AI) || loadAiProviderResult() is VaultLoadResult.DecryptError) {
+                lastVaultError = "Từ chối tạo '${FILE_AI_HUB}' mới khi '${FILE_AI}' đang bị khóa giải mã — dùng Xóa sạch Kho khóa để đặt lại an toàn"
+                return false
+            }
+        }
+        return runCatching {
             encryptAndWrite(aiHubFile, KEY_ALIAS_AI_HUB, json.encodeToString(cfg))
             true
         }.getOrDefault(false)
+    }
+
+    @Synchronized
+    fun saveAiHubConfig(cfg: AiHubConfig): Boolean {
+        val hubSaved = saveAiHubConfigOnly(cfg)
         if (!hubSaved) return false
 
         if (!isFileLocked(FILE_AI)) {

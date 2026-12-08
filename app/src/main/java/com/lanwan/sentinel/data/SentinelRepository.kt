@@ -97,6 +97,8 @@ class SentinelRepository internal constructor(
 
     private val effectiveFastPrefs: SentinelFastPrefs =
         fastPrefs ?: FileFastPrefs(File(stateDir, "sentinel_fast_prefs.properties"))
+    private val hadFastPrefsAtInit: Boolean = effectiveFastPrefs.hasSavedValues()
+    private val fastPrefLock = Any()
 
     private val json = Json {
         prettyPrint = false
@@ -107,6 +109,7 @@ class SentinelRepository internal constructor(
 
     private val repoIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val hydrationReady = CompletableDeferred<Unit>()
+    private val hydrationStateLoaded = AtomicBoolean(stateStore == null)
 
     // Single-threaded background persistence queue with latest-state coalescing (0ms Main-thread UI jank!)
     private val persistExecutor = Executors.newSingleThreadExecutor { r ->
@@ -123,6 +126,7 @@ class SentinelRepository internal constructor(
     private val packetRing = ArrayDeque<PacketRecord>(MAX_PACKETS)
     private var lastPacketEmitNs: Long = 0L
     private var packetEmitPending: Boolean = false
+    private var packetClearSeq: Long = 0L
     private val pendingRuleHits = ConcurrentHashMap<String, AtomicLong>()
     private val ruleHitFlushScheduled = AtomicBoolean(false)
 
@@ -157,6 +161,9 @@ class SentinelRepository internal constructor(
 
     private val _isHydrated = MutableStateFlow(false)
     val isHydrated: StateFlow<Boolean> = _isHydrated.asStateFlow()
+
+    private val _legacyMigrationWarning = MutableStateFlow<String?>(null)
+    val legacyMigrationWarning: StateFlow<String?> = _legacyMigrationWarning.asStateFlow()
 
     private val _aiHubConfig = MutableStateFlow(AiHubMigrationHelper.migrateFromLegacy(null))
     val aiHubConfig: StateFlow<AiHubConfig> = _aiHubConfig.asStateFlow()
@@ -384,6 +391,7 @@ class SentinelRepository internal constructor(
                 try {
                     hydrateFromStateStore(stateStore)
                 } finally {
+                    hydrationStateLoaded.set(true)
                     _isHydrated.value = true
                     hydrationReady.complete(Unit)
                     refreshSensorCoverage()
@@ -391,6 +399,7 @@ class SentinelRepository internal constructor(
             }
         } else {
             loadPersistedState()
+            hydrationStateLoaded.set(true)
             _isHydrated.value = true
             hydrationReady.complete(Unit)
             refreshSensorCoverage()
@@ -426,8 +435,19 @@ class SentinelRepository internal constructor(
         val loadedCreds = vault.loadDeviceCredentials()
         val loadedVps = vault.loadVpsConfig()
 
-        runCatching {
+        val migrationResult = runCatching {
             LegacyJsonMigrator.migrateIfNeeded(stateFile, store)
+        }.getOrElse { e ->
+            LegacyJsonMigrator.MigrationResult.CorruptOrFailed(
+                reason = e.message ?: "Legacy JSON migration error",
+                cause = e
+            )
+        }
+        val corruptReason = when (migrationResult) {
+            is LegacyJsonMigrator.MigrationResult.CorruptOrFailed -> migrationResult.reason
+            is LegacyJsonMigrator.MigrationResult.VerificationFailed ->
+                "Migration count mismatch: expected=${migrationResult.expected}, actual=${migrationResult.actual}"
+            else -> null
         }
         val snapshot = runCatching { store.loadSnapshot() }.getOrElse { SentinelStateSnapshot() }
 
@@ -453,17 +473,42 @@ class SentinelRepository internal constructor(
             kvMetaCache.clear()
             kvMetaCache.putAll(snapshot.kvMeta)
 
-            val hadFastPrefs = effectiveFastPrefs.hasSavedValues()
-            if (!hadFastPrefs) {
-                if (!fastPrefDirtyFlagSecure.get()) _flagSecureEnabled.value = prefs.flagSecureEnabled
-                if (!fastPrefDirtyDarkTheme.get()) _darkTheme.value = prefs.darkTheme
-                if (!fastPrefDirtyAppMode.get()) _appMode.value = prefs.appMode
-                if (!fastPrefDirtyVpnMode.get()) {
-                    _vpnMode.value = prefs.vpnMode
-                    _lastActiveVpnMode.value = prefs.lastActiveVpnMode
+            when {
+                corruptReason != null -> {
+                    val bounded = corruptReason.take(500)
+                    kvMetaCache[META_LEGACY_V2_CORRUPT_WARNING] = bounded
+                    _legacyMigrationWarning.value = bounded
                 }
-                if (!fastPrefDirtyAutoBlockIoc.get()) _autoBlockFleetIocs.value = prefs.autoBlockFleetIocs
-                writeFastPrefsFromLiveState()
+                migrationResult is LegacyJsonMigrator.MigrationResult.Migrated -> {
+                    kvMetaCache.remove(META_LEGACY_V2_CORRUPT_WARNING)
+                    _legacyMigrationWarning.value = null
+                }
+                else -> {
+                    _legacyMigrationWarning.value = kvMetaCache[META_LEGACY_V2_CORRUPT_WARNING]
+                }
+            }
+
+            val anyFastPrefDirty = synchronized(fastPrefLock) {
+                val dirtyAny = fastPrefDirtyFlagSecure.get() ||
+                    fastPrefDirtyDarkTheme.get() ||
+                    fastPrefDirtyAppMode.get() ||
+                    fastPrefDirtyVpnMode.get() ||
+                    fastPrefDirtyAutoBlockIoc.get()
+                if (!hadFastPrefsAtInit || dirtyAny) {
+                    if (!hadFastPrefsAtInit) {
+                        if (!fastPrefDirtyFlagSecure.get()) _flagSecureEnabled.value = prefs.flagSecureEnabled
+                        if (!fastPrefDirtyDarkTheme.get()) _darkTheme.value = prefs.darkTheme
+                        if (!fastPrefDirtyAppMode.get()) _appMode.value = prefs.appMode
+                        if (!fastPrefDirtyVpnMode.get()) {
+                            _vpnMode.value = prefs.vpnMode
+                            _lastActiveVpnMode.value = prefs.lastActiveVpnMode
+                        }
+                        if (!fastPrefDirtyAutoBlockIoc.get()) _autoBlockFleetIocs.value = prefs.autoBlockFleetIocs
+                    }
+                    writeFastPrefsFromLiveState()
+                }
+                hydrationStateLoaded.set(true)
+                dirtyAny
             }
 
             globalRules = snapshot.globalRules.ifEmpty { defaultRules() }
@@ -479,6 +524,7 @@ class SentinelRepository internal constructor(
             domainStatsByProfile.clear()
             domainStatsByProfile.putAll(snapshot.domainStatsByProfile)
 
+            var seededFallbackProfile = false
             if (snapshot.profiles.isNotEmpty()) {
                 val cleanProfiles = snapshot.profiles
                     .take(MAX_NETWORK_PROFILES)
@@ -496,9 +542,35 @@ class SentinelRepository internal constructor(
                     _pendingHighRiskCommands.value = emptyList()
                     refreshCombinedRulesLocked()
                 }
+            } else if (corruptReason != null) {
+                val recoveryAlert = SecurityAlert(
+                    id = "alert-legacy-corrupt-recovery",
+                    timestampMs = System.currentTimeMillis(),
+                    severity = AlertSeverity.WARNING,
+                    category = AlertCategory.SYSLOG_SECURITY,
+                    title = "Phục hồi hồ sơ mặc định do dữ liệu v2 bị hỏng",
+                    detail = "Không thể đọc sentinel_state_v2.json (${corruptReason.take(200)}). Đã giữ nguyên file gốc và tạo hồ sơ mặc định an toàn.",
+                    profileId = DEFAULT_RECOVERY_PROFILE_ID
+                )
+                val fallbackProfile = NetworkProfile(
+                    id = DEFAULT_RECOVERY_PROFILE_ID,
+                    name = "Mạng mặc định",
+                    transportType = "CUSTOM",
+                    networkKey = "",
+                    autoMatched = false,
+                    alerts = listOf(recoveryAlert)
+                )
+                playbooksByProfile[fallbackProfile.id] = defaultPlaybooksForProfile(fallbackProfile.id)
+                _networkProfiles.value = listOf(fallbackProfile)
+                applyProfileToLiveStateLocked(fallbackProfile, bumpEpoch = false)
+                seededFallbackProfile = true
             } else {
                 _pendingHighRiskCommands.value = emptyList()
                 refreshCombinedRulesLocked()
+            }
+
+            if (anyFastPrefDirty || corruptReason != null || seededFallbackProfile) {
+                savePersistedState()
             }
         }
     }
@@ -761,15 +833,16 @@ class SentinelRepository internal constructor(
             packetRing.clear()
             lastPacketEmitNs = 0L
             packetEmitPending = false
+            packetClearSeq++
+            _packets.value = emptyList()
+            _totalPacketsInspected.value = 0L
+            _totalPacketsBlocked.value = 0L
+            _totalBytesOut.value = 0L
+            _totalBytesIn.value = 0L
         }
         pendingRuleHits.clear()
-        _packets.value = emptyList()
         _dlpStats.value = emptyList()
         _trafficHistory.value = emptyList()
-        _totalPacketsInspected.value = 0L
-        _totalPacketsBlocked.value = 0L
-        _totalBytesOut.value = 0L
-        _totalBytesIn.value = 0L
         lastMikroTikRestSnapshot = null
         hasRouterSnapshot = false
         lastFusedFromRouterCount = 0
@@ -909,6 +982,7 @@ class SentinelRepository internal constructor(
 
     @Synchronized
     fun savePersistedState() {
+        if (stateStore != null && !hydrationStateLoaded.get()) return
         try {
             syncLiveStateIntoActiveProfileLocked()
             val orderedProfiles = _networkProfiles.value
@@ -1053,232 +1127,288 @@ class SentinelRepository internal constructor(
     fun nextPacketId(): Long = packetIdSeq.getAndIncrement()
 
     fun toggleDarkTheme() {
-        fastPrefDirtyDarkTheme.set(true)
-        _darkTheme.update { !it }
-        writeFastPrefsFromLiveState()
-        savePersistedState()
+        val shouldSave = synchronized(fastPrefLock) {
+            fastPrefDirtyDarkTheme.set(true)
+            _darkTheme.update { !it }
+            writeFastPrefsFromLiveState()
+            stateStore == null || hydrationStateLoaded.get()
+        }
+        if (shouldSave) savePersistedState()
     }
 
     fun setDarkTheme(enabled: Boolean) {
-        if (_darkTheme.value == enabled && fastPrefDirtyDarkTheme.get()) return
-        fastPrefDirtyDarkTheme.set(true)
-        _darkTheme.value = enabled
-        writeFastPrefsFromLiveState()
-        savePersistedState()
+        val shouldSave = synchronized(fastPrefLock) {
+            if (_darkTheme.value == enabled && fastPrefDirtyDarkTheme.get()) return@synchronized false
+            fastPrefDirtyDarkTheme.set(true)
+            _darkTheme.value = enabled
+            writeFastPrefsFromLiveState()
+            stateStore == null || hydrationStateLoaded.get()
+        }
+        if (shouldSave) savePersistedState()
     }
 
     fun setFlagSecure(enabled: Boolean) {
-        fastPrefDirtyFlagSecure.set(true)
-        _flagSecureEnabled.value = enabled
-        writeFastPrefsFromLiveState()
-        savePersistedState()
+        val shouldSave = synchronized(fastPrefLock) {
+            fastPrefDirtyFlagSecure.set(true)
+            _flagSecureEnabled.value = enabled
+            writeFastPrefsFromLiveState()
+            stateStore == null || hydrationStateLoaded.get()
+        }
+        if (shouldSave) savePersistedState()
     }
 
     fun setFlagSecureEnabled(enabled: Boolean) = setFlagSecure(enabled)
 
     fun setBiometricLock(enabled: Boolean) {
-        _biometricLockEnabled.value = enabled
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _biometricLockEnabled.value = enabled
+            savePersistedState()
+        }
     }
 
     fun setBiometricLockEnabled(enabled: Boolean) = setBiometricLock(enabled)
 
     fun setAutoProfileSwitch(enabled: Boolean) {
-        _autoProfileSwitchEnabled.value = enabled
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _autoProfileSwitchEnabled.value = enabled
+            savePersistedState()
+        }
     }
 
     fun setAppMode(mode: AppExperienceMode) {
-        fastPrefDirtyAppMode.set(true)
-        _appMode.value = mode
-        writeFastPrefsFromLiveState()
-        savePersistedState()
+        val shouldSave = synchronized(fastPrefLock) {
+            fastPrefDirtyAppMode.set(true)
+            _appMode.value = mode
+            writeFastPrefsFromLiveState()
+            stateStore == null || hydrationStateLoaded.get()
+        }
+        if (shouldSave) savePersistedState()
     }
 
     fun setAutoBlockFleetIocs(enabled: Boolean) {
-        fastPrefDirtyAutoBlockIoc.set(true)
-        _autoBlockFleetIocs.value = enabled
-        writeFastPrefsFromLiveState()
-        savePersistedState()
+        val shouldSave = synchronized(fastPrefLock) {
+            fastPrefDirtyAutoBlockIoc.set(true)
+            _autoBlockFleetIocs.value = enabled
+            writeFastPrefsFromLiveState()
+            stateStore == null || hydrationStateLoaded.get()
+        }
+        if (shouldSave) savePersistedState()
     }
 
-    @Synchronized
     fun updateForensicsReport(report: DeepForensicsReport?, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _lastForensicsReport.value = report
-        savePersistedState()
-        refreshSensorCoverage()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _lastForensicsReport.value = report
+            savePersistedState()
+            refreshSensorCoverage()
+        }
     }
 
-    @Synchronized
     fun updateMeshReport(report: MeshTopologyReport?, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _lastMeshReport.value = report
-        savePersistedState()
-        refreshSensorCoverage()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _lastMeshReport.value = report
+            savePersistedState()
+            refreshSensorCoverage()
+        }
     }
 
-    @Synchronized
     fun updateDeepAuditReport(report: DeepSystemAuditReport?, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _lastDeepAuditReport.value = report
-        savePersistedState()
-        refreshSensorCoverage()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _lastDeepAuditReport.value = report
+            savePersistedState()
+            refreshSensorCoverage()
+        }
     }
 
     // --- AI Provider & Per-Profile History ---
-    @Synchronized
     fun updateAiConfig(config: AiProviderConfig): Boolean {
-        val saved = vault.saveAiProvider(config)
-        if (saved) {
-            _aiConfig.value = config
-            val curHub = _aiHubConfig.value
-            val activeId = curHub.activeSlotId
-            val updatedSlots = if (curHub.slots.any { it.id == activeId }) {
-                curHub.slots.map {
-                    if (it.id == activeId) {
-                        it.copy(
-                            baseUrl = config.baseUrl,
-                            apiKey = config.apiKey,
-                            model = config.selectedModel,
-                            dialect = AiHubMigrationHelper.inferDialect(config.baseUrl)
-                        )
-                    } else it
+        awaitHydratedSync()
+        synchronized(this) {
+            val saved = vault.saveAiProvider(config)
+            if (saved) {
+                _aiConfig.value = config
+                val curHub = _aiHubConfig.value
+                val activeId = curHub.activeSlotId
+                val nextHub = if (curHub.slots.any { it.id == activeId }) {
+                    val updatedSlots = curHub.slots.map {
+                        if (it.id == activeId) {
+                            it.copy(
+                                baseUrl = config.baseUrl,
+                                apiKey = config.apiKey,
+                                model = config.selectedModel,
+                                dialect = AiHubMigrationHelper.inferDialect(config.baseUrl)
+                            )
+                        } else it
+                    }
+                    curHub.copy(slots = updatedSlots)
+                } else if (curHub.slots.isEmpty()) {
+                    AiHubMigrationHelper.migrateFromLegacy(config)
+                } else {
+                    curHub
                 }
-            } else curHub.slots
-            _aiHubConfig.value = curHub.copy(slots = updatedSlots)
+                _aiHubConfig.value = nextHub
+                if (!vault.isFileLocked(CredentialVault.FILE_AI_HUB)) {
+                    vault.saveAiHubConfigOnly(nextHub)
+                }
+            }
+            return saved
         }
-        return saved
     }
 
-    @Synchronized
     fun updateAiHubConfig(config: AiHubConfig): Boolean {
-        val saved = vault.saveAiHubConfig(config)
-        if (saved) {
-            _aiHubConfig.value = config
-            _aiConfig.value = AiHubMigrationHelper.toLegacyConfig(config, _aiConfig.value)
+        awaitHydratedSync()
+        synchronized(this) {
+            val saved = vault.saveAiHubConfig(config)
+            if (saved) {
+                _aiHubConfig.value = config
+                _aiConfig.value = AiHubMigrationHelper.toLegacyConfig(config, _aiConfig.value)
+            }
+            return saved
         }
-        return saved
     }
 
-    @Synchronized
     fun setActiveShieldPacks(packs: Set<ShieldPackId>, expectedEpoch: Long = -1L) {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
-        val pid = _activeProfileId.value
-        _activeShieldPacks.value = packs.toSet()
-        if (pid.isNotBlank()) {
-            activeShieldPacksByProfile[pid] = packs.toSet()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+            val pid = _activeProfileId.value
+            _activeShieldPacks.value = packs.toSet()
+            if (pid.isNotBlank()) {
+                activeShieldPacksByProfile[pid] = packs.toSet()
+            }
+            savePersistedState()
         }
-        savePersistedState()
     }
 
-    @Synchronized
     fun setShieldPackEnabled(packId: ShieldPackId, enabled: Boolean, expectedEpoch: Long = -1L) {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
-        val next = if (enabled) _activeShieldPacks.value + packId else _activeShieldPacks.value - packId
-        setActiveShieldPacks(next, expectedEpoch)
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+            val next = if (enabled) _activeShieldPacks.value + packId else _activeShieldPacks.value - packId
+            setActiveShieldPacks(next, expectedEpoch)
+        }
     }
 
-    @Synchronized
     fun updateDomainStats(stats: List<DomainTrafficStat>, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
-        val bounded = stats.sortedByDescending { it.bytesOut + it.bytesIn + it.queryCount }.take(500)
-        _domainStats.value = bounded
-        val pid = _activeProfileId.value
-        if (pid.isNotBlank()) {
-            domainStatsByProfile[pid] = bounded
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
+            val bounded = stats.sortedByDescending { it.bytesOut + it.bytesIn + it.queryCount }.take(500)
+            _domainStats.value = bounded
+            val pid = _activeProfileId.value
+            if (pid.isNotBlank()) {
+                domainStatsByProfile[pid] = bounded
+            }
         }
     }
 
-    @Synchronized
     fun updateProfileBaseline(baseline: ProfileBaseline?, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
-        _profileBaseline.value = baseline
-        val pid = _activeProfileId.value
-        if (pid.isNotBlank()) {
-            if (baseline != null) {
-                baselinesByProfile[pid] = baseline
-            } else {
-                baselinesByProfile.remove(pid)
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
+            _profileBaseline.value = baseline
+            val pid = _activeProfileId.value
+            if (pid.isNotBlank()) {
+                if (baseline != null) {
+                    baselinesByProfile[pid] = baseline
+                } else {
+                    baselinesByProfile.remove(pid)
+                }
             }
+            savePersistedState()
         }
-        savePersistedState()
     }
 
-    @Synchronized
     fun setPlaybookEnabled(playbookId: String, enabled: Boolean, expectedEpoch: Long = -1L): Boolean {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
-        var changed = false
-        _playbooks.update { list ->
-            list.map { pb ->
-                if (pb.id == playbookId) {
-                    changed = true
-                    pb.copy(enabled = enabled)
-                } else pb
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+            var changed = false
+            _playbooks.update { list ->
+                list.map { pb ->
+                    if (pb.id == playbookId) {
+                        changed = true
+                        pb.copy(enabled = enabled)
+                    } else pb
+                }
             }
+            if (changed) {
+                val pid = _activeProfileId.value
+                if (pid.isNotBlank()) playbooksByProfile[pid] = _playbooks.value
+                savePersistedState()
+            }
+            return changed
         }
-        if (changed) {
+    }
+
+    fun updatePlaybook(playbook: AutomationPlaybook, expectedEpoch: Long = -1L) {
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+            _playbooks.update { list ->
+                val exists = list.any { it.id == playbook.id }
+                if (exists) list.map { if (it.id == playbook.id) playbook else it } else list + playbook
+            }
             val pid = _activeProfileId.value
             if (pid.isNotBlank()) playbooksByProfile[pid] = _playbooks.value
             savePersistedState()
         }
-        return changed
     }
 
-    @Synchronized
-    fun updatePlaybook(playbook: AutomationPlaybook, expectedEpoch: Long = -1L) {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
-        _playbooks.update { list ->
-            val exists = list.any { it.id == playbook.id }
-            if (exists) list.map { if (it.id == playbook.id) playbook else it } else list + playbook
-        }
-        val pid = _activeProfileId.value
-        if (pid.isNotBlank()) playbooksByProfile[pid] = _playbooks.value
-        savePersistedState()
-    }
-
-    @Synchronized
     fun recordPlaybookRun(run: PlaybookRunRecord, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
-        val pid = _activeProfileId.value
-        val stamped = run.copy(profileId = run.profileId.ifBlank { pid })
-        _playbookRuns.update { (listOf(stamped) + it.filterNot { r -> r.id == stamped.id }).take(200) }
-        if (pid.isNotBlank()) playbookRunsByProfile[pid] = _playbookRuns.value
-        savePersistedState()
-    }
-
-    @Synchronized
-    fun markPlaybookRunUndone(runId: String, expectedEpoch: Long = -1L): Boolean {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
-        var found = false
-        _playbookRuns.update { list ->
-            list.map { r ->
-                if (r.id == runId) {
-                    found = true
-                    r.copy(undone = true)
-                } else r
-            }
-        }
-        if (found) {
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
             val pid = _activeProfileId.value
+            val stamped = run.copy(profileId = run.profileId.ifBlank { pid })
+            _playbookRuns.update { (listOf(stamped) + it.filterNot { r -> r.id == stamped.id }).take(200) }
             if (pid.isNotBlank()) playbookRunsByProfile[pid] = _playbookRuns.value
             savePersistedState()
         }
-        return found
     }
 
-    @Synchronized
-    fun updateFleetIocs(iocs: List<FleetIocNotice>, syncRevision: Long? = null) {
-        _fleetIocs.value = iocs.take(200)
-        if (syncRevision != null && syncRevision >= 0L) {
-            vpsSyncRevision.set(syncRevision)
+    fun markPlaybookRunUndone(runId: String, expectedEpoch: Long = -1L): Boolean {
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+            var found = false
+            _playbookRuns.update { list ->
+                list.map { r ->
+                    if (r.id == runId) {
+                        found = true
+                        r.copy(undone = true)
+                    } else r
+                }
+            }
+            if (found) {
+                val pid = _activeProfileId.value
+                if (pid.isNotBlank()) playbookRunsByProfile[pid] = _playbookRuns.value
+                savePersistedState()
+            }
+            return found
         }
-        savePersistedState()
+    }
+
+    fun updateFleetIocs(iocs: List<FleetIocNotice>, syncRevision: Long? = null) {
+        awaitHydratedSync()
+        synchronized(this) {
+            _fleetIocs.value = iocs.take(200)
+            if (syncRevision != null && syncRevision >= 0L) {
+                vpsSyncRevision.set(syncRevision)
+            }
+            savePersistedState()
+        }
     }
 
     fun currentVpsSyncRevision(): Long = vpsSyncRevision.get()
 
-    @Synchronized
     fun appendAiMessage(
         role: String,
         content: String,
@@ -1289,75 +1419,87 @@ class SentinelRepository internal constructor(
         suggestedAppCommands: List<AiAppCommand> = emptyList(),
         expectedEpoch: Long? = null
     ) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        val msg = AiMessage(
-            id = "ai-${UUID.randomUUID().toString().take(8)}",
-            role = role,
-            modeLabel = modeLabel,
-            modelUsed = modelUsed,
-            content = content,
-            suggestedRules = suggestedRules,
-            suggestedRouterActions = suggestedRouterActions,
-            suggestedAppCommands = suggestedAppCommands
-        )
-        _aiMessages.update { (it + msg).takeLast(40) }
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            val msg = AiMessage(
+                id = "ai-${UUID.randomUUID().toString().take(8)}",
+                role = role,
+                modeLabel = modeLabel,
+                modelUsed = modelUsed,
+                content = content,
+                suggestedRules = suggestedRules,
+                suggestedRouterActions = suggestedRouterActions,
+                suggestedAppCommands = suggestedAppCommands
+            )
+            _aiMessages.update { (it + msg).takeLast(40) }
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun addAiCommandAuditEntry(entry: AiCommandAuditEntry, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        val stamped = entry.copy(profileId = entry.profileId.ifBlank { _activeProfileId.value })
-        _aiCommandAuditLogs.update { (listOf(stamped) + it).take(80) }
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            val stamped = entry.copy(profileId = entry.profileId.ifBlank { _activeProfileId.value })
+            _aiCommandAuditLogs.update { (listOf(stamped) + it).take(80) }
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun markAiCommandAuditUndone(entryId: String, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _aiCommandAuditLogs.update { list ->
-            list.map { if (it.id == entryId) it.copy(undone = true) else it }
-        }
-        savePersistedState()
-    }
-
-    @Synchronized
-    fun enqueuePendingHighRiskCommand(cmd: AiAppCommand, expectedEpoch: Long? = null) {
-        val currentEpoch = profileEpochSeq.get()
-        if (expectedEpoch != null && expectedEpoch != currentEpoch) return
-        // Require explicit non-blank sessionId and positive matching profileEpoch (fail closed)
-        if (cmd.sessionId.isBlank() || cmd.sessionId != sessionId) return
-        if (cmd.profileEpoch <= 0L || cmd.profileEpoch != currentEpoch) return
-        val activeProfId = _activeProfileId.value
-        if (activeProfId.isNotBlank() && cmd.profileId != activeProfId) return
-        if (activeProfId.isBlank() && cmd.profileId.isNotBlank()) return
-
-        val sig = "${cmd.target.name}:${cmd.action.uppercase()}:${cmd.payload.lowercase()}:${cmd.targetRouterId.trim()}"
-        _pendingHighRiskCommands.update { current ->
-            val filtered = current.filterNot {
-                it.id == cmd.id ||
-                    "${it.target.name}:${it.action.uppercase()}:${it.payload.lowercase()}:${it.targetRouterId.trim()}" == sig
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _aiCommandAuditLogs.update { list ->
+                list.map { if (it.id == entryId) it.copy(undone = true) else it }
             }
-            (listOf(cmd) + filtered).take(20)
+            savePersistedState()
         }
-        savePersistedState()
     }
 
-    @Synchronized
+    fun enqueuePendingHighRiskCommand(cmd: AiAppCommand, expectedEpoch: Long? = null) {
+        awaitHydratedSync()
+        synchronized(this) {
+            val currentEpoch = profileEpochSeq.get()
+            if (expectedEpoch != null && expectedEpoch != currentEpoch) return
+            // Require explicit non-blank sessionId and positive matching profileEpoch (fail closed)
+            if (cmd.sessionId.isBlank() || cmd.sessionId != sessionId) return
+            if (cmd.profileEpoch <= 0L || cmd.profileEpoch != currentEpoch) return
+            val activeProfId = _activeProfileId.value
+            if (activeProfId.isNotBlank() && cmd.profileId != activeProfId) return
+            if (activeProfId.isBlank() && cmd.profileId.isNotBlank()) return
+
+            val sig = "${cmd.target.name}:${cmd.action.uppercase()}:${cmd.payload.lowercase()}:${cmd.targetRouterId.trim()}"
+            _pendingHighRiskCommands.update { current ->
+                val filtered = current.filterNot {
+                    it.id == cmd.id ||
+                        "${it.target.name}:${it.action.uppercase()}:${it.payload.lowercase()}:${it.targetRouterId.trim()}" == sig
+                }
+                (listOf(cmd) + filtered).take(20)
+            }
+            savePersistedState()
+        }
+    }
+
     fun removePendingHighRiskCommand(cmdId: String, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _pendingHighRiskCommands.update { it.filterNot { cmd -> cmd.id == cmdId } }
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _pendingHighRiskCommands.update { it.filterNot { cmd -> cmd.id == cmdId } }
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun clearPendingHighRiskCommands(expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _pendingHighRiskCommands.value = emptyList()
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _pendingHighRiskCommands.value = emptyList()
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun addRouterExecutionLog(
         routerName: String,
         commandSummary: String,
@@ -1366,93 +1508,115 @@ class SentinelRepository internal constructor(
         rollbackHint: String = "",
         expectedEpoch: Long? = null
     ) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        val entry = RouterExecutionLog(
-            id = "exec-${UUID.randomUUID().toString().take(8)}",
-            routerName = routerName,
-            commandSummary = commandSummary,
-            success = success,
-            output = output.take(400),
-            rollbackHint = rollbackHint
-        )
-        _routerExecLogs.update { (listOf(entry) + it).take(50) }
-        savePersistedState()
-    }
-
-    @Synchronized
-    fun updateMikroTikRestSnapshot(snap: MikroTikRestSnapshot?, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        lastMikroTikRestSnapshot = snap
-        if (snap != null && snap.error == null) hasRouterSnapshot = true
-        recomputeCorrelation()
-    }
-
-    @Synchronized
-    fun updateVpsConfig(config: VpsSyncConfig): Boolean {
-        val saved = vault.saveVpsConfig(config)
-        if (saved) {
-            _vpsConfig.value = config
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            val entry = RouterExecutionLog(
+                id = "exec-${UUID.randomUUID().toString().take(8)}",
+                routerName = routerName,
+                commandSummary = commandSummary,
+                success = success,
+                output = output.take(400),
+                rollbackHint = rollbackHint
+            )
+            _routerExecLogs.update { (listOf(entry) + it).take(50) }
+            savePersistedState()
         }
-        return saved
+    }
+
+    fun updateMikroTikRestSnapshot(snap: MikroTikRestSnapshot?, expectedEpoch: Long? = null) {
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            lastMikroTikRestSnapshot = snap
+            if (snap != null && snap.error == null) hasRouterSnapshot = true
+            recomputeCorrelation()
+        }
+    }
+
+    fun updateVpsConfig(config: VpsSyncConfig): Boolean {
+        awaitHydratedSync()
+        synchronized(this) {
+            val saved = vault.saveVpsConfig(config)
+            if (saved) {
+                _vpsConfig.value = config
+            }
+            return saved
+        }
     }
 
     fun setWatchdogRunning(running: Boolean) {
         _watchdogRunning.value = running
     }
 
-    @Synchronized
     fun updateAiAutoObserver(config: AiAutoObserverConfig, expectedEpoch: Long = -1L) {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
-        _aiAutoObserver.value = config
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+            _aiAutoObserver.value = config
+            savePersistedState()
+        }
     }
 
     fun updateAiAdvancedSettings(settings: AiAdvancedSettings) {
-        _aiAdvancedSettings.value = settings
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _aiAdvancedSettings.value = settings
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun addCustomBookmark(url: String) {
-        val clean = url.trim()
-        if (clean.isBlank()) return
-        _customBookmarks.update { (listOf(clean) + it.filterNot { x -> x.equals(clean, ignoreCase = true) }).take(30) }
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            val clean = url.trim()
+            if (clean.isBlank()) return
+            _customBookmarks.update { (listOf(clean) + it.filterNot { x -> x.equals(clean, ignoreCase = true) }).take(30) }
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun removeCustomBookmark(url: String) {
-        _customBookmarks.update { it.filterNot { x -> x.equals(url, ignoreCase = true) } }
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _customBookmarks.update { it.filterNot { x -> x.equals(url, ignoreCase = true) } }
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun updateAiExecutiveVerdict(
         verdict: AiExecutiveVerdict?,
         expectedEpoch: Long? = null,
         suggestedAppCommands: List<AiAppCommand> = emptyList()
     ) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _aiExecutiveVerdict.value = if (verdict != null && suggestedAppCommands.isNotEmpty() && verdict.suggestedAppCommands.isEmpty()) {
-            verdict.copy(suggestedAppCommands = suggestedAppCommands)
-        } else {
-            verdict
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _aiExecutiveVerdict.value = if (verdict != null && suggestedAppCommands.isNotEmpty() && verdict.suggestedAppCommands.isEmpty()) {
+                verdict.copy(suggestedAppCommands = suggestedAppCommands)
+            } else {
+                verdict
+            }
+            savePersistedState()
         }
-        savePersistedState()
     }
 
-    @Synchronized
     fun updateFinalUserReport(report: AiFinalUserReport?, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _lastFinalUserReport.value = report
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _lastFinalUserReport.value = report
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun markRouterDataAvailable(available: Boolean = true, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        hasRouterSnapshot = available
-        refreshSensorCoverage()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            hasRouterSnapshot = available
+            refreshSensorCoverage()
+        }
     }
 
     fun refreshSensorCoverage() {
@@ -1471,22 +1635,24 @@ class SentinelRepository internal constructor(
         )
     }
 
-    @Synchronized
     fun fuseRouterLeases(leases: List<DhcpLeaseEntry>, expectedEpoch: Long? = null): Int {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return 0
-        if (leases.isEmpty()) return 0
-        val (merged, count) = ThreatCorrelationEngine.fuseRouterLeasesIntoDevices(
-            existingDevices = _devices.value,
-            leases = leases,
-            gatewayIp = _localNetwork.value.gatewayIp
-        )
-        lastFusedFromRouterCount = count
-        hasRouterSnapshot = true
-        if (count > 0) {
-            upsertDevices(merged, markMissingOffline = false, expectedEpoch = expectedEpoch)
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return 0
+            if (leases.isEmpty()) return 0
+            val (merged, count) = ThreatCorrelationEngine.fuseRouterLeasesIntoDevices(
+                existingDevices = _devices.value,
+                leases = leases,
+                gatewayIp = _localNetwork.value.gatewayIp
+            )
+            lastFusedFromRouterCount = count
+            hasRouterSnapshot = true
+            if (count > 0) {
+                upsertDevices(merged, markMissingOffline = false, expectedEpoch = expectedEpoch)
+            }
+            recomputeCorrelation()
+            return count
         }
-        recomputeCorrelation()
-        return count
     }
 
     @Synchronized
@@ -1514,96 +1680,118 @@ class SentinelRepository internal constructor(
         return report
     }
 
-    @Synchronized
     fun clearAiMessages() {
-        _aiMessages.value = emptyList()
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _aiMessages.value = emptyList()
+            savePersistedState()
+        }
     }
 
     // --- Encrypted Router Profiles (scoped to active NetworkProfile when created) ---
-    @Synchronized
     fun saveRouterProfile(profile: RouterProfile, expectedEpoch: Long = -1L): Boolean {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
-        val normMac = if (profile.mac.isNotBlank()) OuiDatabase.normalizeMac(profile.mac) else ""
-        val boundProfileId = profile.networkProfileId.ifBlank { _activeProfileId.value }
-        val cleaned = profile.copy(
-            id = profile.id.ifBlank { "rtr-${UUID.randomUUID().toString().take(8)}" },
-            mac = normMac,
-            networkProfileId = boundProfileId
-        )
-        val nextList = run {
-            val filtered = _routers.value.filterNot { existing ->
-                existing.id == cleaned.id ||
-                    (normMac.isNotBlank() && existing.mac.equals(normMac, ignoreCase = true))
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+            val normMac = if (profile.mac.isNotBlank()) OuiDatabase.normalizeMac(profile.mac) else ""
+            val boundProfileId = profile.networkProfileId.ifBlank { _activeProfileId.value }
+            val cleaned = profile.copy(
+                id = profile.id.ifBlank { "rtr-${UUID.randomUUID().toString().take(8)}" },
+                mac = normMac,
+                networkProfileId = boundProfileId
+            )
+            val nextList = run {
+                val filtered = _routers.value.filterNot { existing ->
+                    existing.id == cleaned.id ||
+                        (normMac.isNotBlank() && existing.mac.equals(normMac, ignoreCase = true))
+                }
+                listOf(cleaned) + filtered
             }
-            listOf(cleaned) + filtered
+            val saved = vault.saveRouters(nextList)
+            if (saved) {
+                _routers.value = nextList
+            }
+            return saved
         }
-        val saved = vault.saveRouters(nextList)
-        if (saved) {
-            _routers.value = nextList
-        }
-        return saved
     }
 
-    @Synchronized
     fun deleteRouterProfile(id: String) {
-        val nextList = _routers.value.filterNot { r -> r.id == id }
-        if (vault.saveRouters(nextList)) {
-            _routers.value = nextList
+        awaitHydratedSync()
+        synchronized(this) {
+            val nextList = _routers.value.filterNot { r -> r.id == id }
+            if (vault.saveRouters(nextList)) {
+                _routers.value = nextList
+            }
         }
     }
 
-    @Synchronized
     fun wipeAllVaultCredentials() {
-        vault.wipeAllSecrets()
-        _aiConfig.value = AiProviderConfig()
-        _aiHubConfig.value = AiHubMigrationHelper.migrateFromLegacy(null)
-        _routers.value = emptyList()
-        _credentials.value = emptyMap()
-        _vpsConfig.value = VpsSyncConfig()
+        awaitHydratedSync()
+        synchronized(this) {
+            vault.wipeAllSecrets()
+            _aiConfig.value = AiProviderConfig()
+            _aiHubConfig.value = AiHubMigrationHelper.migrateFromLegacy(null)
+            _routers.value = emptyList()
+            _credentials.value = emptyMap()
+            _vpsConfig.value = VpsSyncConfig()
+        }
     }
 
     // --- Wi-Fi Spectrum & Live Mesh Correlation ---
-    @Synchronized
     fun updateWifiScan(scan: WifiScanSnapshot, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _wifiScan.value = scan
-        if (scan.accessPoints.isNotEmpty()) {
-            val mesh = com.lanwan.sentinel.engine.lan.MeshNetworkAnalyzer.analyzeMeshTopology(
-                localNet = _localNetwork.value,
-                wifiScan = scan,
-                devices = _devices.value,
-                roamingHistory = _roamingHistory.value
-            )
-            _lastMeshReport.value = mesh
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _wifiScan.value = scan
+            if (scan.accessPoints.isNotEmpty()) {
+                val mesh = com.lanwan.sentinel.engine.lan.MeshNetworkAnalyzer.analyzeMeshTopology(
+                    localNet = _localNetwork.value,
+                    wifiScan = scan,
+                    devices = _devices.value,
+                    roamingHistory = _roamingHistory.value
+                )
+                _lastMeshReport.value = mesh
+            }
+            recomputeCorrelation()
         }
-        recomputeCorrelation()
     }
 
     // --- Multi-Company Site Profiles ---
     fun saveCompanySite(site: CompanySiteProfile) {
-        val cleaned = site.copy(id = site.id.ifBlank { "site-${UUID.randomUUID().toString().take(8)}" })
-        _sites.update { list ->
-            listOf(cleaned) + list.filterNot { it.id == cleaned.id }
+        awaitHydratedSync()
+        synchronized(this) {
+            val cleaned = site.copy(id = site.id.ifBlank { "site-${UUID.randomUUID().toString().take(8)}" })
+            _sites.update { list ->
+                listOf(cleaned) + list.filterNot { it.id == cleaned.id }
+            }
+            _activeSiteId.value = cleaned.id
+            savePersistedState()
         }
-        _activeSiteId.value = cleaned.id
-        savePersistedState()
     }
 
     fun selectCompanySite(siteId: String) {
-        _activeSiteId.value = siteId
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _activeSiteId.value = siteId
+            savePersistedState()
+        }
     }
 
     fun toggleCompanySiteActive(siteId: String) {
-        _activeSiteId.value = if (_activeSiteId.value == siteId) "" else siteId
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _activeSiteId.value = if (_activeSiteId.value == siteId) "" else siteId
+            savePersistedState()
+        }
     }
 
     fun deleteCompanySite(siteId: String) {
-        _sites.update { it.filterNot { s -> s.id == siteId } }
-        if (_activeSiteId.value == siteId) _activeSiteId.value = ""
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _sites.update { it.filterNot { s -> s.id == siteId } }
+            if (_activeSiteId.value == siteId) _activeSiteId.value = ""
+            savePersistedState()
+        }
     }
 
     fun activeSite(): CompanySiteProfile? = _sites.value.firstOrNull { it.id == _activeSiteId.value }
@@ -1637,228 +1825,239 @@ class SentinelRepository internal constructor(
      * Switches cleanly to an existing [NetworkProfile], archiving current profile state first
      * and zeroing all live transient sensors & counters.
      */
-    @Synchronized
     fun switchToProfile(profileId: String): NetworkProfile? {
-        val target = _networkProfiles.value.firstOrNull { it.id == profileId } ?: return null
-        if (target.id == _activeProfileId.value) return target
+        awaitHydratedSync()
+        synchronized(this) {
+            val target = _networkProfiles.value.firstOrNull { it.id == profileId } ?: return null
+            if (target.id == _activeProfileId.value) return target
 
-        val prevLabel = activeProfile()?.name ?: _currentNetworkLabel.value
-        syncLiveStateIntoActiveProfileLocked()
-        val refreshedTarget = _networkProfiles.value.firstOrNull { it.id == profileId } ?: target
-        applyProfileToLiveStateLocked(refreshedTarget, bumpEpoch = true)
+            val prevLabel = activeProfile()?.name ?: _currentNetworkLabel.value
+            syncLiveStateIntoActiveProfileLocked()
+            val refreshedTarget = _networkProfiles.value.firstOrNull { it.id == profileId } ?: target
+            applyProfileToLiveStateLocked(refreshedTarget, bumpEpoch = true)
 
-        val liveKey = NetworkContextManager.computeNetworkKey(_localNetwork.value)
-        if (liveKey.isNotBlank()) lastObservedPhysicalKey = liveKey
+            val liveKey = NetworkContextManager.computeNetworkKey(_localNetwork.value)
+            if (liveKey.isNotBlank()) lastObservedPhysicalKey = liveKey
 
-        _lastNetworkSwitch.value = NetworkSwitchNotice(
-            previousLabel = prevLabel,
-            currentLabel = refreshedTarget.name,
-            currentKey = refreshedTarget.networkKey,
-            restoredFromCache = true,
-            restoredDeviceCount = refreshedTarget.devices.size,
-            profileId = refreshedTarget.id,
-            profileName = refreshedTarget.name,
-            isManualSwitch = true
-        )
-        recomputeCorrelation()
-        savePersistedState()
-        return refreshedTarget
+            _lastNetworkSwitch.value = NetworkSwitchNotice(
+                previousLabel = prevLabel,
+                currentLabel = refreshedTarget.name,
+                currentKey = refreshedTarget.networkKey,
+                restoredFromCache = true,
+                restoredDeviceCount = refreshedTarget.devices.size,
+                profileId = refreshedTarget.id,
+                profileName = refreshedTarget.name,
+                isManualSwitch = true
+            )
+            recomputeCorrelation()
+            savePersistedState()
+            return refreshedTarget
+        }
     }
 
     /**
      * Creates a brand-new 100% EMPTY [NetworkProfile] and immediately activates it so the user
      * gets a completely clean slate for the current network (or a custom standalone profile).
      */
-    @Synchronized
     fun createNewProfile(
         name: String,
         bindCurrentNetwork: Boolean = true,
         liveSnapshot: LocalNetworkSnapshot? = null
     ): NetworkProfile {
-        val prevLabel = activeProfile()?.name ?: _currentNetworkLabel.value
-        syncLiveStateIntoActiveProfileLocked()
+        awaitHydratedSync()
+        synchronized(this) {
+            val prevLabel = activeProfile()?.name ?: _currentNetworkLabel.value
+            syncLiveStateIntoActiveProfileLocked()
 
-        if (liveSnapshot != null) {
-            _localNetwork.value = liveSnapshot
-        }
-        val snap = _localNetwork.value
-        // NEVER carry the outgoing profile's WAN IP / ISP / DNS integrity error into a brand-new profile!
-        val freshWan = WanTelemetry()
-        val fresh = if (bindCurrentNetwork && snap.isConnected) {
-            buildFreshProfileForSnapshot(snap, freshWan, customName = name, autoMatched = true)
-        } else {
-            NetworkProfile(
-                id = "prof-${UUID.randomUUID().toString().take(8)}",
-                name = name.trim().ifBlank { "Profile Mạng mới" },
-                transportType = "CUSTOM",
-                networkKey = "",
-                autoMatched = false
-            )
-        }
-
-        // If binding to the current network, detach autoMatched from ANY older profile matching this live network
-        // so returning to or staying on this network stays locked cleanly on the NEW profile (never snapping back!).
-        val updatedList = _networkProfiles.value.map { existing ->
-            val conflictsWithNew = bindCurrentNetwork && snap.isConnected && (
-                (fresh.networkKey.isNotBlank() && existing.networkKey == fresh.networkKey) ||
-                    NetworkContextManager.scoreProfileMatch(existing, snap) >= 50
+            if (liveSnapshot != null) {
+                _localNetwork.value = liveSnapshot
+            }
+            val snap = _localNetwork.value
+            // NEVER carry the outgoing profile's WAN IP / ISP / DNS integrity error into a brand-new profile!
+            val freshWan = WanTelemetry()
+            val fresh = if (bindCurrentNetwork && snap.isConnected) {
+                buildFreshProfileForSnapshot(snap, freshWan, customName = name, autoMatched = true)
+            } else {
+                NetworkProfile(
+                    id = "prof-${UUID.randomUUID().toString().take(8)}",
+                    name = name.trim().ifBlank { "Profile Mạng mới" },
+                    transportType = "CUSTOM",
+                    networkKey = "",
+                    autoMatched = false
                 )
-            if (conflictsWithNew) existing.copy(autoMatched = false) else existing
-        }
-        _networkProfiles.value = (listOf(fresh) + updatedList).take(MAX_NETWORK_PROFILES)
-        applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
-
-        if (snap.isConnected) {
-            val liveKey = NetworkContextManager.computeNetworkKey(snap)
-            if (liveKey.isNotBlank()) lastObservedPhysicalKey = liveKey
-            if (bindCurrentNetwork) {
-                autoMatchCompanySite(snap)
             }
-        }
 
-        _lastNetworkSwitch.value = NetworkSwitchNotice(
-            previousLabel = prevLabel,
-            currentLabel = fresh.name,
-            currentKey = fresh.networkKey,
-            restoredFromCache = false,
-            restoredDeviceCount = 0,
-            profileId = fresh.id,
-            profileName = fresh.name,
-            isManualSwitch = true
-        )
-        recomputeCorrelation()
-        savePersistedState()
-        return fresh
-    }
-
-    @Synchronized
-    fun renameProfile(profileId: String, newName: String): Boolean {
-        val clean = newName.trim()
-        if (clean.isBlank()) return false
-        var changed = false
-        _networkProfiles.update { list ->
-            list.map { p ->
-                if (p.id == profileId) {
-                    changed = true
-                    p.copy(name = clean)
-                } else p
+            // If binding to the current network, detach autoMatched from ANY older profile matching this live network
+            // so returning to or staying on this network stays locked cleanly on the NEW profile (never snapping back!).
+            val updatedList = _networkProfiles.value.map { existing ->
+                val conflictsWithNew = bindCurrentNetwork && snap.isConnected && (
+                    (fresh.networkKey.isNotBlank() && existing.networkKey == fresh.networkKey) ||
+                        NetworkContextManager.scoreProfileMatch(existing, snap) >= 50
+                    )
+                if (conflictsWithNew) existing.copy(autoMatched = false) else existing
             }
-        }
-        if (changed && _activeProfileId.value == profileId) {
-            _currentNetworkLabel.value = clean
-        }
-        if (changed) savePersistedState()
-        return changed
-    }
+            _networkProfiles.value = (listOf(fresh) + updatedList).take(MAX_NETWORK_PROFILES)
+            applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
 
-    @Synchronized
-    fun bindCurrentNetworkToProfile(profileId: String): NetworkProfile? {
-        val snap = _localNetwork.value
-        if (!snap.isConnected) return null
-        val target = _networkProfiles.value.firstOrNull { it.id == profileId } ?: return null
-        syncLiveStateIntoActiveProfileLocked()
-
-        val switchingProfile = _activeProfileId.value != profileId
-        val wan = if (switchingProfile) WanTelemetry() else _wanTelemetry.value
-        val validWan = if (NetworkContextManager.isValidPublicWanIp(wan.publicIp)) wan.publicIp.trim() else ""
-        val key = NetworkContextManager.computeNetworkKey(snap, validWan)
-        val updatedTarget = target.copy(
-            transportType = snap.transportType.uppercase(),
-            networkKey = key,
-            ssid = snap.wifiSsid.trim(),
-            bssid = snap.wifiBssid.trim().uppercase(),
-            subnetCidr = snap.subnetCidr.trim(),
-            gatewayIp = snap.gatewayIp.trim(),
-            gatewayMac = snap.gatewayMac.trim().uppercase(),
-            dnsSignature = NetworkContextManager.buildDnsSignature(snap.dnsServers),
-            lastPublicIp = validWan.ifBlank { target.lastPublicIp },
-            ispName = wan.isp.takeIf { it.isNotBlank() && it != "—" }.orEmpty().ifBlank { target.ispName },
-            autoMatched = true,
-            lastActiveAtMs = System.currentTimeMillis()
-        )
-        _networkProfiles.update { list ->
-            list.map { p ->
-                val conflicts = (p.networkKey == key && key.isNotBlank()) ||
-                    NetworkContextManager.scoreProfileMatch(p, snap) >= 50
-                when {
-                    p.id == profileId -> updatedTarget
-                    conflicts -> p.copy(autoMatched = false)
-                    else -> p
+            if (snap.isConnected) {
+                val liveKey = NetworkContextManager.computeNetworkKey(snap)
+                if (liveKey.isNotBlank()) lastObservedPhysicalKey = liveKey
+                if (bindCurrentNetwork) {
+                    autoMatchCompanySite(snap)
                 }
             }
+
+            _lastNetworkSwitch.value = NetworkSwitchNotice(
+                previousLabel = prevLabel,
+                currentLabel = fresh.name,
+                currentKey = fresh.networkKey,
+                restoredFromCache = false,
+                restoredDeviceCount = 0,
+                profileId = fresh.id,
+                profileName = fresh.name,
+                isManualSwitch = true
+            )
+            recomputeCorrelation()
+            savePersistedState()
+            return fresh
         }
-        if (switchingProfile) {
-            applyProfileToLiveStateLocked(updatedTarget, bumpEpoch = true)
-            autoMatchCompanySite(snap)
-        } else {
-            _currentNetworkKey.value = key
-            _currentNetworkLabel.value = updatedTarget.name
-        }
-        lastObservedPhysicalKey = NetworkContextManager.computeNetworkKey(snap)
-        recomputeCorrelation()
-        savePersistedState()
-        return updatedTarget
     }
 
-    @Synchronized
-    fun deleteProfile(profileId: String): Boolean {
-        val exists = _networkProfiles.value.any { it.id == profileId }
-        if (!exists) return false
-
-        val deletingActive = _activeProfileId.value == profileId
-        _networkProfiles.update { it.filterNot { p -> p.id == profileId } }
-        activeShieldPacksByProfile.remove(profileId)
-        baselinesByProfile.remove(profileId)
-        playbooksByProfile.remove(profileId)
-        playbookRunsByProfile.remove(profileId)
-        domainStatsByProfile.remove(profileId)
-
-        // Unbind routers that pointed to the deleted profile (never destroy encrypted credentials silently)
-        val updatedRouters = _routers.value.map { r ->
-            if (r.networkProfileId == profileId) r.copy(networkProfileId = "") else r
-        }
-        if (updatedRouters != _routers.value) {
-            _routers.value = updatedRouters
-            vault.saveRouters(updatedRouters)
-        }
-
-        if (deletingActive) {
-            val snap = _localNetwork.value
-            val fallback = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snap)
-                ?: _networkProfiles.value.firstOrNull()
-            if (fallback != null) {
-                applyProfileToLiveStateLocked(fallback, bumpEpoch = true)
-            } else if (snap.isConnected) {
-                val fresh = buildFreshProfileForSnapshot(snap)
-                _networkProfiles.value = listOf(fresh)
-                applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
-            } else {
-                _activeProfileId.value = ""
-                _currentNetworkKey.value = ""
-                _currentNetworkLabel.value = "Chưa kết nối mạng"
-                clearLivePerProfileStateLocked(bumpEpoch = true)
+    fun renameProfile(profileId: String, newName: String): Boolean {
+        awaitHydratedSync()
+        synchronized(this) {
+            val clean = newName.trim()
+            if (clean.isBlank()) return false
+            var changed = false
+            _networkProfiles.update { list ->
+                list.map { p ->
+                    if (p.id == profileId) {
+                        changed = true
+                        p.copy(name = clean)
+                    } else p
+                }
             }
+            if (changed && _activeProfileId.value == profileId) {
+                _currentNetworkLabel.value = clean
+            }
+            if (changed) savePersistedState()
+            return changed
         }
-        recomputeCorrelation()
-        savePersistedState()
-        return true
+    }
+
+    fun bindCurrentNetworkToProfile(profileId: String): NetworkProfile? {
+        awaitHydratedSync()
+        synchronized(this) {
+            val snap = _localNetwork.value
+            if (!snap.isConnected) return null
+            val target = _networkProfiles.value.firstOrNull { it.id == profileId } ?: return null
+            syncLiveStateIntoActiveProfileLocked()
+
+            val switchingProfile = _activeProfileId.value != profileId
+            val wan = if (switchingProfile) WanTelemetry() else _wanTelemetry.value
+            val validWan = if (NetworkContextManager.isValidPublicWanIp(wan.publicIp)) wan.publicIp.trim() else ""
+            val key = NetworkContextManager.computeNetworkKey(snap, validWan)
+            val updatedTarget = target.copy(
+                transportType = snap.transportType.uppercase(),
+                networkKey = key,
+                ssid = snap.wifiSsid.trim(),
+                bssid = snap.wifiBssid.trim().uppercase(),
+                subnetCidr = snap.subnetCidr.trim(),
+                gatewayIp = snap.gatewayIp.trim(),
+                gatewayMac = snap.gatewayMac.trim().uppercase(),
+                dnsSignature = NetworkContextManager.buildDnsSignature(snap.dnsServers),
+                lastPublicIp = validWan.ifBlank { target.lastPublicIp },
+                ispName = wan.isp.takeIf { it.isNotBlank() && it != "—" }.orEmpty().ifBlank { target.ispName },
+                autoMatched = true,
+                lastActiveAtMs = System.currentTimeMillis()
+            )
+            _networkProfiles.update { list ->
+                list.map { p ->
+                    val conflicts = (p.networkKey == key && key.isNotBlank()) ||
+                        NetworkContextManager.scoreProfileMatch(p, snap) >= 50
+                    when {
+                        p.id == profileId -> updatedTarget
+                        conflicts -> p.copy(autoMatched = false)
+                        else -> p
+                    }
+                }
+            }
+            if (switchingProfile) {
+                applyProfileToLiveStateLocked(updatedTarget, bumpEpoch = true)
+                autoMatchCompanySite(snap)
+            } else {
+                _currentNetworkKey.value = key
+                _currentNetworkLabel.value = updatedTarget.name
+            }
+            lastObservedPhysicalKey = NetworkContextManager.computeNetworkKey(snap)
+            recomputeCorrelation()
+            savePersistedState()
+            return updatedTarget
+        }
+    }
+
+    fun deleteProfile(profileId: String): Boolean {
+        awaitHydratedSync()
+        synchronized(this) {
+            val exists = _networkProfiles.value.any { it.id == profileId }
+            if (!exists) return false
+
+            val deletingActive = _activeProfileId.value == profileId
+            _networkProfiles.update { it.filterNot { p -> p.id == profileId } }
+            activeShieldPacksByProfile.remove(profileId)
+            baselinesByProfile.remove(profileId)
+            playbooksByProfile.remove(profileId)
+            playbookRunsByProfile.remove(profileId)
+            domainStatsByProfile.remove(profileId)
+
+            // Unbind routers that pointed to the deleted profile (never destroy encrypted credentials silently)
+            val updatedRouters = _routers.value.map { r ->
+                if (r.networkProfileId == profileId) r.copy(networkProfileId = "") else r
+            }
+            if (updatedRouters != _routers.value) {
+                _routers.value = updatedRouters
+                vault.saveRouters(updatedRouters)
+            }
+
+            if (deletingActive) {
+                val snap = _localNetwork.value
+                val fallback = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snap)
+                    ?: _networkProfiles.value.firstOrNull()
+                if (fallback != null) {
+                    applyProfileToLiveStateLocked(fallback, bumpEpoch = true)
+                } else if (snap.isConnected) {
+                    val fresh = buildFreshProfileForSnapshot(snap)
+                    _networkProfiles.value = listOf(fresh)
+                    applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
+                } else {
+                    _activeProfileId.value = ""
+                    _currentNetworkKey.value = ""
+                    _currentNetworkLabel.value = "Chưa kết nối mạng"
+                    clearLivePerProfileStateLocked(bumpEpoch = true)
+                }
+            }
+            recomputeCorrelation()
+            savePersistedState()
+            return true
+        }
     }
 
     /**
      * Clears ALL operational data belonging ONLY to the active Network Profile
      * (keeps Profile slot, AI Key, Router Vault, Global Rules, Company Sites, and App Settings intact).
      */
-    @Synchronized
     fun resetCurrentNetworkData() {
-        clearLivePerProfileStateLocked(bumpEpoch = true)
-        _lastNetworkSwitch.value = null
-        syncLiveStateIntoActiveProfileLocked()
-        recomputeCorrelation()
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            clearLivePerProfileStateLocked(bumpEpoch = true)
+            _lastNetworkSwitch.value = null
+            syncLiveStateIntoActiveProfileLocked()
+            recomputeCorrelation()
+            savePersistedState()
+        }
     }
 
     // --- Config Backups & Diff (Per-Profile) ---
-    @Synchronized
     fun addConfigBackup(
         deviceIp: String,
         deviceName: String,
@@ -1866,31 +2065,39 @@ class SentinelRepository internal constructor(
         content: String,
         expectedEpoch: Long? = null
     ) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        val boundedContent = truncateToMaxUtf8Bytes(content, MAX_CONFIG_BACKUP_BYTES)
-        val rec = ConfigBackupRecord(
-            id = "cfg-${UUID.randomUUID().toString().take(8)}",
-            deviceIp = deviceIp,
-            deviceName = deviceName,
-            source = source,
-            content = boundedContent
-        )
-        _configBackups.update { (listOf(rec) + it).take(80) }
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            val boundedContent = truncateToMaxUtf8Bytes(content, MAX_CONFIG_BACKUP_BYTES)
+            val rec = ConfigBackupRecord(
+                id = "cfg-${UUID.randomUUID().toString().take(8)}",
+                deviceIp = deviceIp,
+                deviceName = deviceName,
+                source = source,
+                content = boundedContent
+            )
+            _configBackups.update { (listOf(rec) + it).take(80) }
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun deleteConfigBackup(id: String) {
-        _configBackups.update { it.filterNot { c -> c.id == id } }
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _configBackups.update { it.filterNot { c -> c.id == id } }
+            savePersistedState()
+        }
     }
 
     fun setVpnMode(mode: VpnInspectionMode) {
-        fastPrefDirtyVpnMode.set(true)
-        _vpnMode.value = mode
-        _lastActiveVpnMode.value = mode
-        writeFastPrefsFromLiveState()
-        savePersistedState()
+        val shouldSave = synchronized(fastPrefLock) {
+            fastPrefDirtyVpnMode.set(true)
+            _vpnMode.value = mode
+            _lastActiveVpnMode.value = mode
+            writeFastPrefsFromLiveState()
+            stateStore == null || hydrationStateLoaded.get()
+        }
+        if (shouldSave) savePersistedState()
     }
 
     fun setVpnRunning(running: Boolean) {
@@ -1910,8 +2117,11 @@ class SentinelRepository internal constructor(
     }
 
     fun setDlpThresholdMb(mb: Int) {
-        _dlpThresholdMb.value = mb.coerceIn(1, 2048)
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _dlpThresholdMb.value = mb.coerceIn(1, 2048)
+            savePersistedState()
+        }
     }
 
     /**
@@ -1923,146 +2133,148 @@ class SentinelRepository internal constructor(
      *
      * @return true if the active NetworkProfile changed (caller must cancel in-flight scans & reset transient UI/VPN).
      */
-    @Synchronized
     fun updateLocalNetwork(snapshot: LocalNetworkSnapshot): Boolean {
-        _localNetwork.value = snapshot
+        awaitHydratedSync()
+        synchronized(this) {
+            _localNetwork.value = snapshot
 
-        val newKey = NetworkContextManager.computeNetworkKey(snapshot)
-        var profileChanged = false
+            val newKey = NetworkContextManager.computeNetworkKey(snapshot)
+            var profileChanged = false
 
-        if (newKey.isNotBlank()) {
-            val currentProf = activeProfile()
-            val prevLabel = currentProf?.name ?: _currentNetworkLabel.value
-            val physicalChanged = lastObservedPhysicalKey.isNotBlank() && lastObservedPhysicalKey != newKey
+            if (newKey.isNotBlank()) {
+                val currentProf = activeProfile()
+                val prevLabel = currentProf?.name ?: _currentNetworkLabel.value
+                val physicalChanged = lastObservedPhysicalKey.isNotBlank() && lastObservedPhysicalKey != newKey
 
-            if (currentProf == null) {
-                // First connection on fresh install or after migrating unkeyed pre-v2.0 legacy state
-                val matched = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snapshot)
-                val chosen = if (matched != null) {
-                    updateProfileFingerprintLocked(matched.id, snapshot)
-                    _networkProfiles.value.first { it.id == matched.id }
-                } else {
-                    val fresh = buildFreshProfileForSnapshot(snapshot)
-                    _networkProfiles.value = (listOf(fresh) + _networkProfiles.value).take(MAX_NETWORK_PROFILES)
-                    fresh
-                }
-                applyProfileToLiveStateLocked(chosen, bumpEpoch = true)
-                profileChanged = true
-            } else if (_autoProfileSwitchEnabled.value) {
-                val matched = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snapshot)
-                // Cold-start anonymous Wi-Fi guard: when Android hides SSID/BSSID/MAC on cold launch
-                // and the active profile is already a Wi-Fi profile on the exact same subnet+gateway,
-                // keep the active profile until reconcileActiveProfileWithHardwareAndWan confirms hardware/WAN!
-                val deferAnonymousColdStart = lastObservedPhysicalKey.isBlank() &&
-                    matched == null &&
-                    NetworkContextManager.isAnonymousWifiSnapshot(snapshot) &&
-                    currentProf.transportType.equals("WI-FI", ignoreCase = true) &&
-                    currentProf.subnetCidr == snapshot.subnetCidr.trim() &&
-                    currentProf.gatewayIp == snapshot.gatewayIp.trim()
-                val shouldReconcile = !deferAnonymousColdStart && (
-                    physicalChanged ||
-                        (lastObservedPhysicalKey.isBlank() && (matched == null || matched.id != currentProf.id))
-                    )
-
-                if (shouldReconcile) {
-                    if (matched != null && matched.id != currentProf.id) {
-                        syncLiveStateIntoActiveProfileLocked()
+                if (currentProf == null) {
+                    // First connection on fresh install or after migrating unkeyed pre-v2.0 legacy state
+                    val matched = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snapshot)
+                    val chosen = if (matched != null) {
                         updateProfileFingerprintLocked(matched.id, snapshot)
-                        val refreshed = _networkProfiles.value.first { it.id == matched.id }
-                        applyProfileToLiveStateLocked(refreshed, bumpEpoch = true)
-                        _lastNetworkSwitch.value = NetworkSwitchNotice(
-                            previousLabel = prevLabel,
-                            currentLabel = refreshed.name,
-                            currentKey = refreshed.networkKey,
-                            restoredFromCache = true,
-                            restoredDeviceCount = refreshed.devices.size,
-                            profileId = refreshed.id,
-                            profileName = refreshed.name
-                        )
-                        profileChanged = true
-                    } else if (matched == null && (currentProf.networkKey != newKey ||
-                            NetworkContextManager.scoreProfileMatch(currentProf, snapshot) == Int.MIN_VALUE)
-                    ) {
-                        syncLiveStateIntoActiveProfileLocked()
+                        _networkProfiles.value.first { it.id == matched.id }
+                    } else {
                         val fresh = buildFreshProfileForSnapshot(snapshot)
                         _networkProfiles.value = (listOf(fresh) + _networkProfiles.value).take(MAX_NETWORK_PROFILES)
-                        applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
-                        _lastNetworkSwitch.value = NetworkSwitchNotice(
-                            previousLabel = prevLabel,
-                            currentLabel = fresh.name,
-                            currentKey = fresh.networkKey,
-                            restoredFromCache = false,
-                            restoredDeviceCount = 0,
-                            profileId = fresh.id,
-                            profileName = fresh.name
+                        fresh
+                    }
+                    applyProfileToLiveStateLocked(chosen, bumpEpoch = true)
+                    profileChanged = true
+                } else if (_autoProfileSwitchEnabled.value) {
+                    val matched = NetworkContextManager.findBestProfileForNetwork(_networkProfiles.value, snapshot)
+                    // Cold-start anonymous Wi-Fi guard: when Android hides SSID/BSSID/MAC on cold launch
+                    // and the active profile is already a Wi-Fi profile on the exact same subnet+gateway,
+                    // keep the active profile until reconcileActiveProfileWithHardwareAndWan confirms hardware/WAN!
+                    val deferAnonymousColdStart = lastObservedPhysicalKey.isBlank() &&
+                        matched == null &&
+                        NetworkContextManager.isAnonymousWifiSnapshot(snapshot) &&
+                        currentProf.transportType.equals("WI-FI", ignoreCase = true) &&
+                        currentProf.subnetCidr == snapshot.subnetCidr.trim() &&
+                        currentProf.gatewayIp == snapshot.gatewayIp.trim()
+                    val shouldReconcile = !deferAnonymousColdStart && (
+                        physicalChanged ||
+                            (lastObservedPhysicalKey.isBlank() && (matched == null || matched.id != currentProf.id))
                         )
-                        profileChanged = true
-                    } else if (matched != null && matched.id == currentProf.id) {
+
+                    if (shouldReconcile) {
+                        if (matched != null && matched.id != currentProf.id) {
+                            syncLiveStateIntoActiveProfileLocked()
+                            updateProfileFingerprintLocked(matched.id, snapshot)
+                            val refreshed = _networkProfiles.value.first { it.id == matched.id }
+                            applyProfileToLiveStateLocked(refreshed, bumpEpoch = true)
+                            _lastNetworkSwitch.value = NetworkSwitchNotice(
+                                previousLabel = prevLabel,
+                                currentLabel = refreshed.name,
+                                currentKey = refreshed.networkKey,
+                                restoredFromCache = true,
+                                restoredDeviceCount = refreshed.devices.size,
+                                profileId = refreshed.id,
+                                profileName = refreshed.name
+                            )
+                            profileChanged = true
+                        } else if (matched == null && (currentProf.networkKey != newKey ||
+                                NetworkContextManager.scoreProfileMatch(currentProf, snapshot) == Int.MIN_VALUE)
+                        ) {
+                            syncLiveStateIntoActiveProfileLocked()
+                            val fresh = buildFreshProfileForSnapshot(snapshot)
+                            _networkProfiles.value = (listOf(fresh) + _networkProfiles.value).take(MAX_NETWORK_PROFILES)
+                            applyProfileToLiveStateLocked(fresh, bumpEpoch = true)
+                            _lastNetworkSwitch.value = NetworkSwitchNotice(
+                                previousLabel = prevLabel,
+                                currentLabel = fresh.name,
+                                currentKey = fresh.networkKey,
+                                restoredFromCache = false,
+                                restoredDeviceCount = 0,
+                                profileId = fresh.id,
+                                profileName = fresh.name
+                            )
+                            profileChanged = true
+                        } else if (matched != null && matched.id == currentProf.id) {
+                            updateProfileFingerprintLocked(currentProf.id, snapshot)
+                        }
+                    } else if (currentProf.autoMatched && currentProf.networkKey == newKey) {
                         updateProfileFingerprintLocked(currentProf.id, snapshot)
                     }
-                } else if (currentProf.autoMatched && currentProf.networkKey == newKey) {
-                    updateProfileFingerprintLocked(currentProf.id, snapshot)
+                }
+                lastObservedPhysicalKey = newKey
+            } else if (!snapshot.isConnected) {
+                if (_activeProfileId.value.isBlank()) {
+                    _currentNetworkLabel.value = "Chưa kết nối mạng"
                 }
             }
-            lastObservedPhysicalKey = newKey
-        } else if (!snapshot.isConnected) {
-            if (_activeProfileId.value.isBlank()) {
-                _currentNetworkLabel.value = "Chưa kết nối mạng"
+
+            autoMatchCompanySite(snapshot)
+
+            // Track true Wi-Fi Roaming ONLY within the SAME SSID inside the active profile
+            val curBssid = snapshot.wifiBssid.uppercase()
+            val curSsid = snapshot.wifiSsid.trim()
+            if (snapshot.transportType.equals("WI-FI", ignoreCase = true) && curBssid.isNotBlank()) {
+                val sameSsid = curSsid.isNotBlank() && lastObservedSsid.isNotBlank() &&
+                    curSsid.equals(lastObservedSsid, ignoreCase = true)
+                if (sameSsid && lastObservedBssid.isNotBlank() && lastObservedBssid != curBssid) {
+                    val ev = RoamingEvent(
+                        ssid = curSsid,
+                        fromBssid = lastObservedBssid,
+                        toBssid = curBssid,
+                        rssiDbm = snapshot.rssiDbm,
+                        frequencyMhz = snapshot.frequencyMhz,
+                        linkSpeedMbps = snapshot.linkSpeedMbps
+                    )
+                    _roamingHistory.update { (listOf(ev) + it).take(60) }
+                    savePersistedState()
+                }
+                lastObservedBssid = curBssid
+                if (curSsid.isNotBlank()) lastObservedSsid = curSsid
             }
-        }
 
-        autoMatchCompanySite(snapshot)
+            // ARP Spoof check strictly scoped to the active profile's gateway MAC baseline (never fire on a fresh profile switch tick)
+            var gatewayMacChanged = false
+            if (snapshot.isConnected && !snapshot.transportType.equals("CELLULAR", ignoreCase = true) &&
+                snapshot.gatewayMac.isNotBlank() && snapshot.gatewayMac != "00:00:00:00:00:00"
+            ) {
+                val normalizedGwMac = snapshot.gatewayMac.trim().uppercase()
+                if (!profileChanged && knownGatewayMac.isNotBlank() && !knownGatewayMac.equals(normalizedGwMac, ignoreCase = true)) {
+                    addAlert(
+                        severity = AlertSeverity.CRITICAL,
+                        category = AlertCategory.ARP_SPOOF,
+                        title = "Phát hiện thay đổi MAC Gateway (Nghi ARP Spoofing!)",
+                        detail = "Gateway ${snapshot.gatewayIp} đổi MAC từ $knownGatewayMac sang $normalizedGwMac trong profile '${_currentNetworkLabel.value}'. Kiểm tra ngay nguy cơ MITM!",
+                        sourceIp = snapshot.gatewayIp,
+                        targetIp = snapshot.localIp,
+                        expectedEpoch = profileEpochSeq.get()
+                    )
+                }
+                if (!knownGatewayMac.equals(normalizedGwMac, ignoreCase = true)) {
+                    gatewayMacChanged = true
+                    knownGatewayMac = normalizedGwMac
+                }
+            }
 
-        // Track true Wi-Fi Roaming ONLY within the SAME SSID inside the active profile
-        val curBssid = snapshot.wifiBssid.uppercase()
-        val curSsid = snapshot.wifiSsid.trim()
-        if (snapshot.transportType.equals("WI-FI", ignoreCase = true) && curBssid.isNotBlank()) {
-            val sameSsid = curSsid.isNotBlank() && lastObservedSsid.isNotBlank() &&
-                curSsid.equals(lastObservedSsid, ignoreCase = true)
-            if (sameSsid && lastObservedBssid.isNotBlank() && lastObservedBssid != curBssid) {
-                val ev = RoamingEvent(
-                    ssid = curSsid,
-                    fromBssid = lastObservedBssid,
-                    toBssid = curBssid,
-                    rssiDbm = snapshot.rssiDbm,
-                    frequencyMhz = snapshot.frequencyMhz,
-                    linkSpeedMbps = snapshot.linkSpeedMbps
-                )
-                _roamingHistory.update { (listOf(ev) + it).take(60) }
+            if (profileChanged || gatewayMacChanged) {
                 savePersistedState()
             }
-            lastObservedBssid = curBssid
-            if (curSsid.isNotBlank()) lastObservedSsid = curSsid
+            recomputeCorrelation()
+            return profileChanged
         }
-
-        // ARP Spoof check strictly scoped to the active profile's gateway MAC baseline (never fire on a fresh profile switch tick)
-        var gatewayMacChanged = false
-        if (snapshot.isConnected && !snapshot.transportType.equals("CELLULAR", ignoreCase = true) &&
-            snapshot.gatewayMac.isNotBlank() && snapshot.gatewayMac != "00:00:00:00:00:00"
-        ) {
-            val normalizedGwMac = snapshot.gatewayMac.trim().uppercase()
-            if (!profileChanged && knownGatewayMac.isNotBlank() && !knownGatewayMac.equals(normalizedGwMac, ignoreCase = true)) {
-                addAlert(
-                    severity = AlertSeverity.CRITICAL,
-                    category = AlertCategory.ARP_SPOOF,
-                    title = "Phát hiện thay đổi MAC Gateway (Nghi ARP Spoofing!)",
-                    detail = "Gateway ${snapshot.gatewayIp} đổi MAC từ $knownGatewayMac sang $normalizedGwMac trong profile '${_currentNetworkLabel.value}'. Kiểm tra ngay nguy cơ MITM!",
-                    sourceIp = snapshot.gatewayIp,
-                    targetIp = snapshot.localIp,
-                    expectedEpoch = profileEpochSeq.get()
-                )
-            }
-            if (!knownGatewayMac.equals(normalizedGwMac, ignoreCase = true)) {
-                gatewayMacChanged = true
-                knownGatewayMac = normalizedGwMac
-            }
-        }
-
-        if (profileChanged || gatewayMacChanged) {
-            savePersistedState()
-        }
-        recomputeCorrelation()
-        return profileChanged
     }
 
     @Synchronized
@@ -2118,92 +2330,94 @@ class SentinelRepository internal constructor(
      * Automatically detects hidden physical network switches even when Android hides SSID/BSSID/MAC
      * on identical 192.168.1.0/24 subnets AND recalls previously visited profiles even when ISP rotates dynamic WAN IP!
      */
-    @Synchronized
     fun reconcileActiveProfileWithHardwareAndWan(
         gatewaySig: GatewayHardwareSignature? = null,
         wan: WanTelemetry? = null,
         snapshot: LocalNetworkSnapshot = _localNetwork.value,
         expectedEpoch: Long? = null
     ): Boolean {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return false
-        if (wan != null) _wanTelemetry.value = wan
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return false
+            if (wan != null) _wanTelemetry.value = wan
 
-        val effectiveWan = wan ?: _wanTelemetry.value
-        val cleanWanIp = if (NetworkContextManager.isValidPublicWanIp(effectiveWan.publicIp)) effectiveWan.publicIp.trim() else ""
-        val cleanIsp = effectiveWan.isp.takeIf { it.isNotBlank() && it != "—" && !it.equals("Offline", true) }.orEmpty()
-        val cleanAsn = NetworkContextManager.normalizeAsn(effectiveWan.asn)
-        val hasHwInfo = gatewaySig != null && (gatewaySig.tlsCertThumbprint.isNotBlank() || gatewaySig.compositeHardwareId.isNotBlank())
+            val effectiveWan = wan ?: _wanTelemetry.value
+            val cleanWanIp = if (NetworkContextManager.isValidPublicWanIp(effectiveWan.publicIp)) effectiveWan.publicIp.trim() else ""
+            val cleanIsp = effectiveWan.isp.takeIf { it.isNotBlank() && it != "—" && !it.equals("Offline", true) }.orEmpty()
+            val cleanAsn = NetworkContextManager.normalizeAsn(effectiveWan.asn)
+            val hasHwInfo = gatewaySig != null && (gatewaySig.tlsCertThumbprint.isNotBlank() || gatewaySig.compositeHardwareId.isNotBlank())
 
-        if (cleanWanIp.isBlank() && cleanAsn.isBlank() && !hasHwInfo) {
-            refreshSensorCoverage()
-            return false
-        }
+            if (cleanWanIp.isBlank() && cleanAsn.isBlank() && !hasHwInfo) {
+                refreshSensorCoverage()
+                return false
+            }
 
-        val currentProf = activeProfile() ?: run {
-            refreshSensorCoverage()
-            return false
-        }
+            val currentProf = activeProfile() ?: run {
+                refreshSensorCoverage()
+                return false
+            }
 
-        // Evaluate whether the active profile has a HARD CONFLICT with live router hardware / ISP ASN / WAN IP!
-        val currentScore = NetworkContextManager.scoreProfileMatch(
-            profile = currentProf,
-            snapshot = snapshot,
-            wanPublicIp = cleanWanIp,
-            ispAsn = cleanAsn,
-            gatewaySig = gatewaySig
-        )
-        if (_autoProfileSwitchEnabled.value && currentProf.autoMatched && currentScore == Int.MIN_VALUE) {
-            val prevLabel = currentProf.name
-            syncLiveStateIntoActiveProfileLocked()
-
-            val candidates = _networkProfiles.value.filterNot { it.id == currentProf.id }
-            val matched = NetworkContextManager.findBestProfileForNetwork(
-                profiles = candidates,
+            // Evaluate whether the active profile has a HARD CONFLICT with live router hardware / ISP ASN / WAN IP!
+            val currentScore = NetworkContextManager.scoreProfileMatch(
+                profile = currentProf,
                 snapshot = snapshot,
                 wanPublicIp = cleanWanIp,
                 ispAsn = cleanAsn,
                 gatewaySig = gatewaySig
             )
-            val chosen = if (matched != null) {
-                enrichProfileWithHardwareAndWanLocked(matched.id, snapshot, effectiveWan, gatewaySig)
-                _networkProfiles.value.first { it.id == matched.id }
-            } else {
-                val fresh = buildFreshProfileForSnapshot(snapshot, effectiveWan, gatewaySig = gatewaySig)
-                _networkProfiles.value = (listOf(fresh) + _networkProfiles.value).take(MAX_NETWORK_PROFILES)
-                fresh
+            if (_autoProfileSwitchEnabled.value && currentProf.autoMatched && currentScore == Int.MIN_VALUE) {
+                val prevLabel = currentProf.name
+                syncLiveStateIntoActiveProfileLocked()
+
+                val candidates = _networkProfiles.value.filterNot { it.id == currentProf.id }
+                val matched = NetworkContextManager.findBestProfileForNetwork(
+                    profiles = candidates,
+                    snapshot = snapshot,
+                    wanPublicIp = cleanWanIp,
+                    ispAsn = cleanAsn,
+                    gatewaySig = gatewaySig
+                )
+                val chosen = if (matched != null) {
+                    enrichProfileWithHardwareAndWanLocked(matched.id, snapshot, effectiveWan, gatewaySig)
+                    _networkProfiles.value.first { it.id == matched.id }
+                } else {
+                    val fresh = buildFreshProfileForSnapshot(snapshot, effectiveWan, gatewaySig = gatewaySig)
+                    _networkProfiles.value = (listOf(fresh) + _networkProfiles.value).take(MAX_NETWORK_PROFILES)
+                    fresh
+                }
+                val cleanSwitchedWan = WanTelemetry(
+                    publicIp = effectiveWan.publicIp,
+                    isp = effectiveWan.isp,
+                    asn = effectiveWan.asn,
+                    country = effectiveWan.country,
+                    city = effectiveWan.city,
+                    lastUpdatedMs = effectiveWan.lastUpdatedMs
+                )
+                applyProfileToLiveStateLocked(chosen, bumpEpoch = true)
+                _wanTelemetry.value = cleanSwitchedWan
+                autoMatchCompanySite(snapshot)
+
+                _lastNetworkSwitch.value = NetworkSwitchNotice(
+                    previousLabel = prevLabel,
+                    currentLabel = chosen.name,
+                    currentKey = chosen.networkKey,
+                    restoredFromCache = matched != null,
+                    restoredDeviceCount = matched?.devices?.size ?: 0,
+                    profileId = chosen.id,
+                    profileName = chosen.name,
+                    disambiguatedByWanIp = true
+                )
+                savePersistedState()
+                recomputeCorrelation()
+                return true
             }
-            val cleanSwitchedWan = WanTelemetry(
-                publicIp = effectiveWan.publicIp,
-                isp = effectiveWan.isp,
-                asn = effectiveWan.asn,
-                country = effectiveWan.country,
-                city = effectiveWan.city,
-                lastUpdatedMs = effectiveWan.lastUpdatedMs
-            )
-            applyProfileToLiveStateLocked(chosen, bumpEpoch = true)
-            _wanTelemetry.value = cleanSwitchedWan
-            autoMatchCompanySite(snapshot)
 
-            _lastNetworkSwitch.value = NetworkSwitchNotice(
-                previousLabel = prevLabel,
-                currentLabel = chosen.name,
-                currentKey = chosen.networkKey,
-                restoredFromCache = matched != null,
-                restoredDeviceCount = matched?.devices?.size ?: 0,
-                profileId = chosen.id,
-                profileName = chosen.name,
-                disambiguatedByWanIp = true
-            )
+            // Otherwise enrich active profile with newly discovered modem/router hardware + ISP ASN + WAN IP
+            enrichProfileWithHardwareAndWanLocked(currentProf.id, snapshot, effectiveWan, gatewaySig)
             savePersistedState()
-            recomputeCorrelation()
-            return true
+            refreshSensorCoverage()
+            return false
         }
-
-        // Otherwise enrich active profile with newly discovered modem/router hardware + ISP ASN + WAN IP
-        enrichProfileWithHardwareAndWanLocked(currentProf.id, snapshot, effectiveWan, gatewaySig)
-        savePersistedState()
-        refreshSensorCoverage()
-        return false
     }
 
     @Synchronized
@@ -2268,7 +2482,6 @@ class SentinelRepository internal constructor(
         }
     }
 
-    @Synchronized
     fun reconcileActiveProfileWithWan(
         wan: WanTelemetry,
         snapshot: LocalNetworkSnapshot = _localNetwork.value,
@@ -2280,28 +2493,34 @@ class SentinelRepository internal constructor(
         expectedEpoch = expectedEpoch
     )
 
-    @Synchronized
     fun updateWanTelemetry(telemetry: WanTelemetry, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _wanTelemetry.value = telemetry
-        refreshSensorCoverage()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _wanTelemetry.value = telemetry
+            refreshSensorCoverage()
+        }
     }
 
-    @Synchronized
     fun updateWanTelemetryTransform(
         expectedEpoch: Long = -1L,
         transform: (WanTelemetry) -> WanTelemetry
     ): Boolean {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
-        _wanTelemetry.value = transform(_wanTelemetry.value)
-        refreshSensorCoverage()
-        return true
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+            _wanTelemetry.value = transform(_wanTelemetry.value)
+            refreshSensorCoverage()
+            return true
+        }
     }
 
-    @Synchronized
     fun updatePingTargets(targets: List<PingTargetStats>, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _pingTargets.value = targets
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _pingTargets.value = targets
+        }
     }
 
     private fun normalizedValidMac(mac: String): String {
@@ -2313,153 +2532,157 @@ class SentinelRepository internal constructor(
         ) norm else ""
     }
 
-    @Synchronized
     fun upsertDevices(
         discovered: List<NetworkDevice>,
         markMissingOffline: Boolean = false,
         expectedEpoch: Long? = null
     ) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        val now = System.currentTimeMillis()
-        val newlyDetectedRogues = mutableListOf<NetworkDevice>()
-        val existingByKey = _devices.value.associateBy { it.uniqueKey }
-        // Prefer online/most-recently-seen record when indexing by IP
-        val existingByIp = LinkedHashMap<String, NetworkDevice>()
-        for (dev in _devices.value.sortedWith(compareByDescending<NetworkDevice> { it.isOnline }.thenByDescending { it.lastSeenEpochMs })) {
-            existingByIp.putIfAbsent(dev.ip, dev)
-        }
-        val hadBaseline = _devices.value.isNotEmpty()
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            val now = System.currentTimeMillis()
+            val newlyDetectedRogues = mutableListOf<NetworkDevice>()
+            val existingByKey = _devices.value.associateBy { it.uniqueKey }
+            // Prefer online/most-recently-seen record when indexing by IP
+            val existingByIp = LinkedHashMap<String, NetworkDevice>()
+            for (dev in _devices.value.sortedWith(compareByDescending<NetworkDevice> { it.isOnline }.thenByDescending { it.lastSeenEpochMs })) {
+                existingByIp.putIfAbsent(dev.ip, dev)
+            }
+            val hadBaseline = _devices.value.isNotEmpty()
 
-        val mergedMap = LinkedHashMap<String, NetworkDevice>()
-        for (old in _devices.value) {
-            mergedMap[old.uniqueKey] = if (markMissingOffline) old.copy(isOnline = false) else old
-        }
+            val mergedMap = LinkedHashMap<String, NetworkDevice>()
+            for (old in _devices.value) {
+                mergedMap[old.uniqueKey] = if (markMissingOffline) old.copy(isOnline = false) else old
+            }
 
-        for (item in discovered) {
-            val byKey = existingByKey[item.uniqueKey]
-            val itemMacNorm = normalizedValidMac(item.mac)
-            val prev: NetworkDevice? = if (byKey != null) {
-                byKey
-            } else {
-                val ipCandidate = existingByIp[item.ip]
-                if (ipCandidate == null) {
-                    null
+            for (item in discovered) {
+                val byKey = existingByKey[item.uniqueKey]
+                val itemMacNorm = normalizedValidMac(item.mac)
+                val prev: NetworkDevice? = if (byKey != null) {
+                    byKey
                 } else {
-                    val prevMacNorm = normalizedValidMac(ipCandidate.mac)
-                    if (itemMacNorm.isBlank() || prevMacNorm.isBlank() || itemMacNorm == prevMacNorm) {
-                        ipCandidate
-                    } else {
-                        // D4: Both MACs are non-blank and DIFFERENT on same IP -> distinct device (DHCP reuse / spoof).
-                        // Keep previous device marked offline and NEVER inherit its trusted flag!
-                        mergedMap[ipCandidate.uniqueKey] = ipCandidate.copy(isOnline = false)
+                    val ipCandidate = existingByIp[item.ip]
+                    if (ipCandidate == null) {
                         null
+                    } else {
+                        val prevMacNorm = normalizedValidMac(ipCandidate.mac)
+                        if (itemMacNorm.isBlank() || prevMacNorm.isBlank() || itemMacNorm == prevMacNorm) {
+                            ipCandidate
+                        } else {
+                            // D4: Both MACs are non-blank and DIFFERENT on same IP -> distinct device (DHCP reuse / spoof).
+                            // Keep previous device marked offline and NEVER inherit its trusted flag!
+                            mergedMap[ipCandidate.uniqueKey] = ipCandidate.copy(isOnline = false)
+                            null
+                        }
+                    }
+                }
+                if (prev != null) {
+                    if (prev.uniqueKey != item.uniqueKey) {
+                        mergedMap.remove(prev.uniqueKey)
+                    }
+                    val mergedPorts = if (item.openPorts.isNotEmpty()) item.openPorts else prev.openPorts
+                    val mergedServices = (prev.discoveredServices + item.discoveredServices).distinct()
+                    val mergedCategory = if (item.category != DeviceCategory.UNKNOWN) item.category else prev.category
+                    val mergedVendor = if (!item.vendor.startsWith("Không xác định")) item.vendor else prev.vendor
+                    val mergedMac = item.mac.ifBlank { prev.mac }
+                    val mergedHost = item.hostname.ifBlank { prev.hostname }
+                    val mergedGateway = prev.isGateway || item.isGateway
+                    val mergedLocal = prev.isLocalDevice || item.isLocalDevice
+                    val updated = item.copy(
+                        mac = mergedMac,
+                        hostname = mergedHost,
+                        customLabel = prev.customLabel,
+                        vendor = mergedVendor,
+                        category = mergedCategory,
+                        isGateway = mergedGateway,
+                        isLocalDevice = mergedLocal,
+                        rttMs = if (item.rttMs >= 0) item.rttMs else prev.rttMs,
+                        webAdminPort = item.webAdminPort ?: prev.webAdminPort,
+                        isTrusted = prev.isTrusted || mergedGateway || mergedLocal,
+                        openPorts = mergedPorts,
+                        discoveredServices = mergedServices,
+                        modelName = item.modelName.ifBlank { prev.modelName },
+                        osHint = item.osHint.ifBlank { prev.osHint },
+                        fingerprintSource = item.fingerprintSource.ifBlank { prev.fingerprintSource },
+                        detectedFaults = if (item.detectedFaults.isNotEmpty()) item.detectedFaults else prev.detectedFaults,
+                        riskLevel = if (item.openPorts.isNotEmpty() || item.detectedFaults.isNotEmpty()) item.riskLevel else prev.riskLevel,
+                        riskReasons = if (item.riskReasons.isNotEmpty()) item.riskReasons else prev.riskReasons,
+                        firstSeenEpochMs = prev.firstSeenEpochMs,
+                        lastSeenEpochMs = now,
+                        rtspUrl = item.rtspUrl.ifBlank { prev.rtspUrl },
+                        onvifEndpoint = item.onvifEndpoint.ifBlank { prev.onvifEndpoint }
+                    )
+                    mergedMap[updated.uniqueKey] = updated
+                } else {
+                    val trusted = item.isGateway || item.isLocalDevice || !hadBaseline
+                    val created = item.copy(
+                        isTrusted = trusted,
+                        firstSeenEpochMs = now,
+                        lastSeenEpochMs = now
+                    )
+                    mergedMap[created.uniqueKey] = created
+                    if (hadBaseline && !trusted) {
+                        newlyDetectedRogues += created
                     }
                 }
             }
-            if (prev != null) {
-                if (prev.uniqueKey != item.uniqueKey) {
-                    mergedMap.remove(prev.uniqueKey)
-                }
-                val mergedPorts = if (item.openPorts.isNotEmpty()) item.openPorts else prev.openPorts
-                val mergedServices = (prev.discoveredServices + item.discoveredServices).distinct()
-                val mergedCategory = if (item.category != DeviceCategory.UNKNOWN) item.category else prev.category
-                val mergedVendor = if (!item.vendor.startsWith("Không xác định")) item.vendor else prev.vendor
-                val mergedMac = item.mac.ifBlank { prev.mac }
-                val mergedHost = item.hostname.ifBlank { prev.hostname }
-                val mergedGateway = prev.isGateway || item.isGateway
-                val mergedLocal = prev.isLocalDevice || item.isLocalDevice
-                val updated = item.copy(
-                    mac = mergedMac,
-                    hostname = mergedHost,
-                    customLabel = prev.customLabel,
-                    vendor = mergedVendor,
-                    category = mergedCategory,
-                    isGateway = mergedGateway,
-                    isLocalDevice = mergedLocal,
-                    rttMs = if (item.rttMs >= 0) item.rttMs else prev.rttMs,
-                    webAdminPort = item.webAdminPort ?: prev.webAdminPort,
-                    isTrusted = prev.isTrusted || mergedGateway || mergedLocal,
-                    openPorts = mergedPorts,
-                    discoveredServices = mergedServices,
-                    modelName = item.modelName.ifBlank { prev.modelName },
-                    osHint = item.osHint.ifBlank { prev.osHint },
-                    fingerprintSource = item.fingerprintSource.ifBlank { prev.fingerprintSource },
-                    detectedFaults = if (item.detectedFaults.isNotEmpty()) item.detectedFaults else prev.detectedFaults,
-                    riskLevel = if (item.openPorts.isNotEmpty() || item.detectedFaults.isNotEmpty()) item.riskLevel else prev.riskLevel,
-                    riskReasons = if (item.riskReasons.isNotEmpty()) item.riskReasons else prev.riskReasons,
-                    firstSeenEpochMs = prev.firstSeenEpochMs,
-                    lastSeenEpochMs = now,
-                    rtspUrl = item.rtspUrl.ifBlank { prev.rtspUrl },
-                    onvifEndpoint = item.onvifEndpoint.ifBlank { prev.onvifEndpoint }
+
+            _devices.value = mergedMap.values.sortedWith(
+                compareByDescending<NetworkDevice> { it.isGateway }
+                    .thenByDescending { it.isOnline }
+                    .thenByDescending { !it.isTrusted }
+                    .thenByDescending { it.riskLevel.weight }
+                    .thenBy { ipToLong(it.ip) }
+            ).take(MAX_DEVICES)
+
+            for (rogue in newlyDetectedRogues) {
+                addAlert(
+                    severity = AlertSeverity.HIGH,
+                    category = AlertCategory.ROGUE_DEVICE,
+                    title = "Thiết bị mới / chưa cấp phép vào mạng LAN",
+                    detail = "IP ${rogue.ip} • MAC ${rogue.mac.ifBlank { "chưa xác định từ Android" }} • Hãng: ${rogue.vendor} • Loại: ${rogue.category.labelVi}",
+                    sourceIp = rogue.ip,
+                    expectedEpoch = expectedEpoch ?: profileEpochSeq.get()
                 )
-                mergedMap[updated.uniqueKey] = updated
-            } else {
-                val trusted = item.isGateway || item.isLocalDevice || !hadBaseline
-                val created = item.copy(
-                    isTrusted = trusted,
-                    firstSeenEpochMs = now,
-                    lastSeenEpochMs = now
-                )
-                mergedMap[created.uniqueKey] = created
-                if (hadBaseline && !trusted) {
-                    newlyDetectedRogues += created
-                }
             }
+            savePersistedState()
+            refreshSensorCoverage()
         }
-
-        _devices.value = mergedMap.values.sortedWith(
-            compareByDescending<NetworkDevice> { it.isGateway }
-                .thenByDescending { it.isOnline }
-                .thenByDescending { !it.isTrusted }
-                .thenByDescending { it.riskLevel.weight }
-                .thenBy { ipToLong(it.ip) }
-        ).take(MAX_DEVICES)
-
-        for (rogue in newlyDetectedRogues) {
-            addAlert(
-                severity = AlertSeverity.HIGH,
-                category = AlertCategory.ROGUE_DEVICE,
-                title = "Thiết bị mới / chưa cấp phép vào mạng LAN",
-                detail = "IP ${rogue.ip} • MAC ${rogue.mac.ifBlank { "chưa xác định từ Android" }} • Hãng: ${rogue.vendor} • Loại: ${rogue.category.labelVi}",
-                sourceIp = rogue.ip,
-                expectedEpoch = expectedEpoch ?: profileEpochSeq.get()
-            )
-        }
-        savePersistedState()
-        refreshSensorCoverage()
     }
 
-    @Synchronized
     fun updateSingleDevice(ip: String, expectedEpoch: Long? = null, transform: (NetworkDevice) -> NetworkDevice) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        _devices.update { list ->
-            list.map { if (it.ip == ip) transform(it) else it }
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            _devices.update { list ->
+                list.map { if (it.ip == ip) transform(it) else it }
+            }
+            savePersistedState()
         }
-        savePersistedState()
     }
 
-    @Synchronized
     fun setDeviceTrusted(ip: String, trusted: Boolean) {
         updateSingleDevice(ip) { it.copy(isTrusted = trusted) }
     }
 
-    @Synchronized
     fun setDeviceLabel(ip: String, label: String, category: DeviceCategory) {
         updateSingleDevice(ip) { it.copy(customLabel = label.trim(), category = category) }
     }
 
-    @Synchronized
     fun saveDeviceCredentials(creds: DeviceCredentials, expectedEpoch: Long = -1L): Boolean {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
-        val profId = creds.networkProfileId.ifBlank { _activeProfileId.value }
-        val scoped = creds.copy(networkProfileId = profId)
-        val key = if (profId.isBlank()) scoped.ip else "$profId|${scoped.ip}"
-        val nextMap = _credentials.value + (key to scoped)
-        val saved = vault.saveDeviceCredentials(nextMap)
-        if (saved) {
-            _credentials.value = nextMap
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+            val profId = creds.networkProfileId.ifBlank { _activeProfileId.value }
+            val scoped = creds.copy(networkProfileId = profId)
+            val key = if (profId.isBlank()) scoped.ip else "$profId|${scoped.ip}"
+            val nextMap = _credentials.value + (key to scoped)
+            val saved = vault.saveDeviceCredentials(nextMap)
+            if (saved) {
+                _credentials.value = nextMap
+            }
+            return saved
         }
-        return saved
     }
 
     fun getDeviceCredentials(ip: String): DeviceCredentials {
@@ -2483,19 +2706,22 @@ class SentinelRepository internal constructor(
      */
     fun recordPacketFast(pkt: PacketRecord, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
-        _totalPacketsInspected.update { it + 1 }
-        if (pkt.action == PacketAction.BLOCKED) {
-            _totalPacketsBlocked.update { it + 1 }
-        }
-        if (pkt.direction == TrafficDirection.OUTBOUND) {
-            _totalBytesOut.update { it + pkt.sizeBytes }
-        } else if (pkt.direction == TrafficDirection.INBOUND) {
-            _totalBytesIn.update { it + pkt.sizeBytes }
-        }
 
-        var immediateSnapshot: List<PacketRecord>? = null
         var shouldSchedule = false
+        var scheduledEpoch = 0L
+        var scheduledClearSeq = 0L
         synchronized(packetRingLock) {
+            if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
+            _totalPacketsInspected.update { it + 1 }
+            if (pkt.action == PacketAction.BLOCKED) {
+                _totalPacketsBlocked.update { it + 1 }
+            }
+            if (pkt.direction == TrafficDirection.OUTBOUND) {
+                _totalBytesOut.update { it + pkt.sizeBytes }
+            } else if (pkt.direction == TrafficDirection.INBOUND) {
+                _totalBytesIn.update { it + pkt.sizeBytes }
+            }
+
             if (packetRing.size >= MAX_PACKETS) {
                 packetRing.removeLast()
             }
@@ -2506,31 +2732,42 @@ class SentinelRepository internal constructor(
                 pkt.action == PacketAction.FLAGGED ||
                 pkt.risk.weight >= RiskLevel.HIGH.weight
             if (isUrgent || lastPacketEmitNs == 0L || (nowNs - lastPacketEmitNs) >= PACKET_EMIT_INTERVAL_NS) {
-                immediateSnapshot = ArrayList(packetRing)
                 lastPacketEmitNs = nowNs
                 packetEmitPending = false
+                _packets.value = ArrayList(packetRing)
             } else if (!packetEmitPending) {
                 packetEmitPending = true
                 shouldSchedule = true
+                scheduledEpoch = profileEpochSeq.get()
+                scheduledClearSeq = packetClearSeq
             }
         }
-        if (immediateSnapshot != null) {
-            _packets.value = immediateSnapshot!!
-        } else if (shouldSchedule) {
+        if (shouldSchedule) {
             runCatching {
-                packetFlushExecutor.schedule({ flushPendingPackets() }, PACKET_EMIT_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                packetFlushExecutor.schedule(
+                    { flushPendingPackets(expectedEpoch = scheduledEpoch, expectedClearSeq = scheduledClearSeq) },
+                    PACKET_EMIT_INTERVAL_MS,
+                    TimeUnit.MILLISECONDS
+                )
+            }.onFailure {
+                synchronized(packetRingLock) {
+                    if (packetClearSeq == scheduledClearSeq) {
+                        packetEmitPending = false
+                    }
+                }
             }
         }
     }
 
-    internal fun flushPendingPackets() {
-        val snapshot = synchronized(packetRingLock) {
+    internal fun flushPendingPackets(expectedEpoch: Long = -1L, expectedClearSeq: Long = -1L) {
+        synchronized(packetRingLock) {
             if (!packetEmitPending) return
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+            if (expectedClearSeq >= 0L && expectedClearSeq != packetClearSeq) return
             packetEmitPending = false
             lastPacketEmitNs = System.nanoTime()
-            ArrayList(packetRing)
+            _packets.value = ArrayList(packetRing)
         }
-        _packets.value = snapshot
     }
 
     fun clearPackets() {
@@ -2538,23 +2775,27 @@ class SentinelRepository internal constructor(
             packetRing.clear()
             lastPacketEmitNs = 0L
             packetEmitPending = false
+            packetClearSeq++
+            _packets.value = emptyList()
         }
-        _packets.value = emptyList()
     }
 
-    @Synchronized
     fun updateDlpStats(stats: List<DlpDestinationStat>, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
-        _dlpStats.value = stats.sortedByDescending { it.bytesOut }.take(100)
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
+            _dlpStats.value = stats.sortedByDescending { it.bytesOut }.take(100)
+        }
     }
 
-    @Synchronized
     fun appendTrafficSample(sample: TrafficSample, expectedEpoch: Long? = null) {
-        if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
-        _trafficHistory.update { list -> (list + sample).takeLast(45) }
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
+            _trafficHistory.update { list -> (list + sample).takeLast(45) }
+        }
     }
 
-    @Synchronized
     fun addFirewallRule(
         type: RuleType,
         value: String,
@@ -2565,35 +2806,38 @@ class SentinelRepository internal constructor(
         remotePolicyId: String = "",
         expiresAtEpochMs: Long? = null
     ): Boolean {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
-        val clean = value.trim()
-        if (!isValidFirewallRuleValue(type, clean)) return false
-        if (_rules.value.size >= MAX_CUSTOM_RULES) return false
-        val existing = _rules.value.any { it.type == type && it.value.equals(clean, ignoreCase = true) }
-        if (existing) return false
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+            val clean = value.trim()
+            if (!isValidFirewallRuleValue(type, clean)) return false
+            if (_rules.value.size >= MAX_CUSTOM_RULES) return false
+            val existing = _rules.value.any { it.type == type && it.value.equals(clean, ignoreCase = true) }
+            if (existing) return false
 
-        val isLanIpRule = (type == RuleType.BLOCK_IP || type == RuleType.ALLOW_IP) &&
-            PacketCodec.isPrivateOrLanIp(clean.substringBefore("/"))
-        val useProfileScope = (scopeToCurrentProfile ?: isLanIpRule) && _activeProfileId.value.isNotBlank()
-        val rule = FirewallRule(
-            id = "rule-${UUID.randomUUID().toString().take(8)}",
-            type = type,
-            value = clean,
-            enabled = true,
-            description = description.ifBlank { "${type.labelVi}: $clean" },
-            profileId = if (useProfileScope) _activeProfileId.value else "",
-            origin = origin.ifBlank { "LOCAL" },
-            remotePolicyId = remotePolicyId,
-            expiresAtEpochMs = expiresAtEpochMs
-        )
-        if (useProfileScope) {
-            profileLocalRules = (listOf(rule) + profileLocalRules).take(MAX_CUSTOM_RULES)
-        } else {
-            globalRules = (listOf(rule) + globalRules).take(MAX_CUSTOM_RULES)
+            val isLanIpRule = (type == RuleType.BLOCK_IP || type == RuleType.ALLOW_IP) &&
+                PacketCodec.isPrivateOrLanIp(clean.substringBefore("/"))
+            val useProfileScope = (scopeToCurrentProfile ?: isLanIpRule) && _activeProfileId.value.isNotBlank()
+            val rule = FirewallRule(
+                id = "rule-${UUID.randomUUID().toString().take(8)}",
+                type = type,
+                value = clean,
+                enabled = true,
+                description = description.ifBlank { "${type.labelVi}: $clean" },
+                profileId = if (useProfileScope) _activeProfileId.value else "",
+                origin = origin.ifBlank { "LOCAL" },
+                remotePolicyId = remotePolicyId,
+                expiresAtEpochMs = expiresAtEpochMs
+            )
+            if (useProfileScope) {
+                profileLocalRules = (listOf(rule) + profileLocalRules).take(MAX_CUSTOM_RULES)
+            } else {
+                globalRules = (listOf(rule) + globalRules).take(MAX_CUSTOM_RULES)
+            }
+            refreshCombinedRulesLocked()
+            savePersistedState()
+            return true
         }
-        refreshCombinedRulesLocked()
-        savePersistedState()
-        return true
     }
 
     /**
@@ -2601,101 +2845,109 @@ class SentinelRepository internal constructor(
      * adds new remote policies, updates changed remote policies (preserving local hit counts),
      * and deletes VPS policies removed remotely — NEVER mutating or deleting `origin == "LOCAL"` rules.
      */
-    @Synchronized
     fun reconcileVpsRules(remoteRules: List<FirewallRule>, expectedEpoch: Long = -1L) {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
 
-        val existingVpsByKey = LinkedHashMap<String, FirewallRule>()
-        (profileLocalRules + globalRules)
-            .filter { it.origin.equals("VPS", ignoreCase = true) }
-            .forEach { existing ->
-                val key = existing.remotePolicyId.ifBlank { existing.id }
-                existingVpsByKey[key] = existing
-            }
-
-        val localNonVpsGlobal = globalRules.filterNot { it.origin.equals("VPS", ignoreCase = true) }
-        val localNonVpsProfile = profileLocalRules.filterNot { it.origin.equals("VPS", ignoreCase = true) }
-        val nonVpsIds = (localNonVpsGlobal + localNonVpsProfile).map { it.id }.toSet()
-        val nonVpsCount = (localNonVpsProfile + localNonVpsGlobal).distinctBy { it.id }.size
-        val vpsBudget = (MAX_CUSTOM_RULES - nonVpsCount).coerceAtLeast(0)
-
-        val reconciledVps = remoteRules
-            .asSequence()
-            .filter { isValidFirewallRuleValue(it.type, it.value) }
-            .map { raw ->
-                val polId = raw.remotePolicyId.ifBlank { raw.id }
-                val cleanId = raw.id.ifBlank { "vps-$polId" }.let { candidate ->
-                    if (candidate in nonVpsIds) "vps-$candidate" else candidate
+            val existingVpsByKey = LinkedHashMap<String, FirewallRule>()
+            (profileLocalRules + globalRules)
+                .filter { it.origin.equals("VPS", ignoreCase = true) }
+                .forEach { existing ->
+                    val key = existing.remotePolicyId.ifBlank { existing.id }
+                    existingVpsByKey[key] = existing
                 }
-                val prev = existingVpsByKey[polId] ?: existingVpsByKey[cleanId]
-                raw.copy(
-                    id = prev?.id ?: cleanId,
-                    value = raw.value.trim(),
-                    origin = "VPS",
-                    remotePolicyId = polId,
-                    hitCount = prev?.hitCount ?: raw.hitCount,
-                    createdAtMs = prev?.createdAtMs ?: raw.createdAtMs,
-                    profileId = ""
-                )
-            }
-            .distinctBy { it.remotePolicyId.ifBlank { it.id } }
-            .take(vpsBudget)
-            .toList()
 
-        profileLocalRules = localNonVpsProfile
-        globalRules = localNonVpsGlobal + reconciledVps
-        refreshCombinedRulesLocked()
-        savePersistedState()
+            val localNonVpsGlobal = globalRules.filterNot { it.origin.equals("VPS", ignoreCase = true) }
+            val localNonVpsProfile = profileLocalRules.filterNot { it.origin.equals("VPS", ignoreCase = true) }
+            val nonVpsIds = (localNonVpsGlobal + localNonVpsProfile).map { it.id }.toSet()
+            val nonVpsCount = (localNonVpsProfile + localNonVpsGlobal).distinctBy { it.id }.size
+            val vpsBudget = (MAX_CUSTOM_RULES - nonVpsCount).coerceAtLeast(0)
+
+            val reconciledVps = remoteRules
+                .asSequence()
+                .filter { isValidFirewallRuleValue(it.type, it.value) }
+                .map { raw ->
+                    val polId = raw.remotePolicyId.ifBlank { raw.id }
+                    val cleanId = raw.id.ifBlank { "vps-$polId" }.let { candidate ->
+                        if (candidate in nonVpsIds) "vps-$candidate" else candidate
+                    }
+                    val prev = existingVpsByKey[polId] ?: existingVpsByKey[cleanId]
+                    raw.copy(
+                        id = prev?.id ?: cleanId,
+                        value = raw.value.trim(),
+                        origin = "VPS",
+                        remotePolicyId = polId,
+                        hitCount = prev?.hitCount ?: raw.hitCount,
+                        createdAtMs = prev?.createdAtMs ?: raw.createdAtMs,
+                        profileId = ""
+                    )
+                }
+                .distinctBy { it.remotePolicyId.ifBlank { it.id } }
+                .take(vpsBudget)
+                .toList()
+
+            profileLocalRules = localNonVpsProfile
+            globalRules = localNonVpsGlobal + reconciledVps
+            refreshCombinedRulesLocked()
+            savePersistedState()
+        }
     }
 
     fun isValidFirewallRuleValue(type: RuleType, rawValue: String): Boolean =
         Companion.isValidFirewallRuleValue(type, rawValue)
 
-    @Synchronized
     fun setFirewallRuleEnabled(id: String, enabled: Boolean, expectedEpoch: Long = -1L): Boolean {
-        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
-        var found = false
-        var changed = false
-        profileLocalRules = profileLocalRules.map {
-            if (it.id == id) {
-                found = true
-                if (it.enabled != enabled) {
-                    changed = true
-                    it.copy(enabled = enabled)
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+            var found = false
+            var changed = false
+            profileLocalRules = profileLocalRules.map {
+                if (it.id == id) {
+                    found = true
+                    if (it.enabled != enabled) {
+                        changed = true
+                        it.copy(enabled = enabled)
+                    } else it
                 } else it
-            } else it
-        }
-        globalRules = globalRules.map {
-            if (it.id == id) {
-                found = true
-                if (it.enabled != enabled) {
-                    changed = true
-                    it.copy(enabled = enabled)
+            }
+            globalRules = globalRules.map {
+                if (it.id == id) {
+                    found = true
+                    if (it.enabled != enabled) {
+                        changed = true
+                        it.copy(enabled = enabled)
+                    } else it
                 } else it
-            } else it
+            }
+            if (changed) {
+                refreshCombinedRulesLocked()
+                savePersistedState()
+            }
+            return found
         }
-        if (changed) {
+    }
+
+    fun toggleFirewallRule(id: String) {
+        awaitHydratedSync()
+        synchronized(this) {
+            profileLocalRules = profileLocalRules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+            globalRules = globalRules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
             refreshCombinedRulesLocked()
             savePersistedState()
         }
-        return found
     }
 
-    @Synchronized
-    fun toggleFirewallRule(id: String) {
-        profileLocalRules = profileLocalRules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
-        globalRules = globalRules.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
-        refreshCombinedRulesLocked()
-        savePersistedState()
-    }
-
-    @Synchronized
     fun deleteFirewallRule(id: String) {
-        pendingRuleHits.remove(id)
-        profileLocalRules = profileLocalRules.filterNot { it.id == id }
-        globalRules = globalRules.filterNot { it.id == id }
-        refreshCombinedRulesLocked()
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            pendingRuleHits.remove(id)
+            profileLocalRules = profileLocalRules.filterNot { it.id == id }
+            globalRules = globalRules.filterNot { it.id == id }
+            refreshCombinedRulesLocked()
+            savePersistedState()
+        }
     }
 
     fun incrementRuleHit(id: String, expectedEpoch: Long = -1L) {
@@ -2751,7 +3003,6 @@ class SentinelRepository internal constructor(
         }
     }
 
-    @Synchronized
     fun addAlert(
         severity: AlertSeverity,
         category: AlertCategory,
@@ -2761,39 +3012,46 @@ class SentinelRepository internal constructor(
         targetIp: String = "",
         expectedEpoch: Long? = null
     ) {
-        if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
-        val now = System.currentTimeMillis()
-        val duplicate = _alerts.value.take(15).any {
-            it.category == category && it.title == title && it.sourceIp == sourceIp && (now - it.timestampMs) < 15_000L
+        awaitHydratedSync()
+        synchronized(this) {
+            if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
+            val now = System.currentTimeMillis()
+            val duplicate = _alerts.value.take(15).any {
+                it.category == category && it.title == title && it.sourceIp == sourceIp && (now - it.timestampMs) < 15_000L
+            }
+            if (duplicate) return
+
+            val alert = SecurityAlert(
+                id = "alert-${UUID.randomUUID().toString().take(8)}",
+                timestampMs = now,
+                severity = severity,
+                category = category,
+                title = title,
+                detail = detail,
+                sourceIp = sourceIp,
+                targetIp = targetIp,
+                profileId = _activeProfileId.value
+            )
+            _alerts.update { listOf(alert) + it.take(299) }
+            savePersistedState()
         }
-        if (duplicate) return
-
-        val alert = SecurityAlert(
-            id = "alert-${UUID.randomUUID().toString().take(8)}",
-            timestampMs = now,
-            severity = severity,
-            category = category,
-            title = title,
-            detail = detail,
-            sourceIp = sourceIp,
-            targetIp = targetIp,
-            profileId = _activeProfileId.value
-        )
-        _alerts.update { listOf(alert) + it.take(299) }
-        savePersistedState()
     }
 
-    @Synchronized
     fun acknowledgeAllAlerts() {
-        _alerts.update { list -> list.map { it.copy(acknowledged = true) } }
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _alerts.update { list -> list.map { it.copy(acknowledged = true) } }
+            savePersistedState()
+        }
     }
 
-    @Synchronized
     fun clearAlerts() {
-        _alerts.value = emptyList()
-        onCancelAlertNotifications()
-        savePersistedState()
+        awaitHydratedSync()
+        synchronized(this) {
+            _alerts.value = emptyList()
+            onCancelAlertNotifications()
+            savePersistedState()
+        }
     }
 
     fun computeSecurityScore(): Int {
@@ -2814,6 +3072,8 @@ class SentinelRepository internal constructor(
 
     companion object {
         const val MAX_CUSTOM_RULES = 500
+        const val META_LEGACY_V2_CORRUPT_WARNING = "legacy_v2_corrupt_warning"
+        const val DEFAULT_RECOVERY_PROFILE_ID = "prof-default"
         private const val MAX_PACKETS = 1500
         private const val MAX_DEVICES = 256
         private const val MAX_FIREWALL_RULES = MAX_CUSTOM_RULES

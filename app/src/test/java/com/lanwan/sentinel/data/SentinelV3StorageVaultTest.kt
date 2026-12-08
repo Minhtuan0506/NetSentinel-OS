@@ -13,6 +13,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
@@ -43,11 +44,19 @@ class SentinelV3StorageVaultTest {
     }
 
     private class InMemoryFastPrefs(
-        private var current: FastPrefsSnapshot = FastPrefsSnapshot()
+        private var current: FastPrefsSnapshot = FastPrefsSnapshot(),
+        private var hasSaved: Boolean = false
     ) : SentinelFastPrefs {
+        @Synchronized
+        override fun hasSavedValues(): Boolean = hasSaved
+
+        @Synchronized
         override fun read(): FastPrefsSnapshot = current
+
+        @Synchronized
         override fun write(snapshot: FastPrefsSnapshot) {
             current = snapshot
+            hasSaved = true
         }
     }
 
@@ -245,12 +254,46 @@ class SentinelV3StorageVaultTest {
             assertTrue(repo.isHydrated.value)
             assertTrue("flagSecureEnabled must stay true after corrupt JSON recovery", repo.flagSecureEnabled.value)
             assertTrue("Corrupt file must still exist after repo boot", legacyFile.exists())
+            assertFalse("Corrupt file must still NOT be renamed to .migrated", File(tmpDir, "sentinel_state_v2.json.migrated").exists())
 
-            // Creating/activating a default profile works cleanly after corrupt recovery
-            val recovered = repo.createNewProfile("Mạng khôi phục", bindCurrentNetwork = false)
-            assertEquals(recovered.id, repo.activeProfileId.value)
+            // Offline boot after corrupt legacy JSON must seed fallback default profile + 2-ON/3-OFF playbooks + warning marker
+            assertEquals(1, repo.networkProfiles.value.size)
+            assertEquals(SentinelRepository.DEFAULT_RECOVERY_PROFILE_ID, repo.activeProfileId.value)
             assertEquals(5, repo.playbooks.value.size)
-            assertTrue(repo.rules.value.isNotEmpty())
+            assertEquals(2, repo.playbooks.value.count { it.enabled })
+            assertEquals(3, repo.playbooks.value.count { !it.enabled })
+            assertTrue("Fallback rules must stay active on offline boot", repo.rules.value.isNotEmpty())
+            assertNotNull("Corrupt migration warning must be surfaced in StateFlow", repo.legacyMigrationWarning.value)
+            assertTrue("Recovery alert must be visible in active profile", repo.alerts.value.any { it.id == "alert-legacy-corrupt-recovery" })
+
+            repo.flushPersistenceSync()
+            val persistedSnap = store.loadSnapshot()
+            assertNotNull(
+                "Corrupt warning marker must persist in kv_meta",
+                persistedSnap.kvMeta[SentinelRepository.META_LEGACY_V2_CORRUPT_WARNING]
+            )
+            assertNull(
+                "Corrupt recovery must NOT set legacy_v2_migrated=true",
+                store.getMeta(LegacyJsonMigrator.META_LEGACY_V2_MIGRATED)
+            )
+
+            // Rebooting on the same store retains fallback default profile, warning, and untouched corrupt file
+            val repoReboot = SentinelRepository(
+                stateDir = tmpDir,
+                vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = FakeVaultKeyProvider()),
+                stateStore = store,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repoReboot.awaitHydratedSync()
+            assertEquals(SentinelRepository.DEFAULT_RECOVERY_PROFILE_ID, repoReboot.activeProfileId.value)
+            assertNotNull(repoReboot.legacyMigrationWarning.value)
+            assertEquals(corruptPayload, legacyFile.readText(Charsets.UTF_8))
+
+            // Creating/activating another profile works cleanly after corrupt recovery
+            val recovered = repoReboot.createNewProfile("Mạng khôi phục", bindCurrentNetwork = false)
+            assertEquals(recovered.id, repoReboot.activeProfileId.value)
+            assertEquals(5, repoReboot.playbooks.value.size)
+            assertTrue(repoReboot.rules.value.isNotEmpty())
         } finally {
             tmpDir.deleteRecursively()
             vaultDir.deleteRecursively()
@@ -664,5 +707,372 @@ class SentinelV3StorageVaultTest {
             listOf(ConsumerNavTab.HOME, ConsumerNavTab.PROTECTION, ConsumerNavTab.DEVICES, ConsumerNavTab.SETTINGS),
             ConsumerNavTab.entries
         )
+    }
+
+    @Test
+    fun preHydrationUpdateLocalNetworkAndFastPrefPreserveMigratedProfilesAndPrefs() {
+        val stateDir = Files.createTempDirectory("ns_v3_prehyd_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v3_prehyd_vault_").toFile()
+        try {
+            val profHome = NetworkProfile(
+                id = "prof-home",
+                name = "Home Fiber",
+                transportType = "WI-FI",
+                networkKey = "wifi|homefiber|192.168.1.0/24|192.168.1.1",
+                ssid = "HomeFiber",
+                bssid = "AA:BB:CC:11:22:33",
+                subnetCidr = "192.168.1.0/24",
+                gatewayIp = "192.168.1.1",
+                devices = listOf(
+                    NetworkDevice(ip = "192.168.1.99", mac = "00:11:22:33:44:55", vendor = "Synology")
+                ),
+                localFirewallRules = listOf(
+                    FirewallRule(id = "loc-home", type = RuleType.BLOCK_IP, value = "192.168.1.99", description = "Local NAS rule", profileId = "prof-home")
+                )
+            )
+            val profOffice = NetworkProfile(
+                id = "prof-office",
+                name = "Office",
+                transportType = "WI-FI",
+                networkKey = "wifi|office|10.50.0.0/24|10.50.0.1",
+                ssid = "Office_5G",
+                gatewayIp = "10.50.0.1"
+            )
+            val legacyState = LegacyPersistedStateV2(
+                rules = listOf(
+                    FirewallRule(id = "glob-1", type = RuleType.BLOCK_DOMAIN, value = "*.bad-c2.example", description = "Global C2")
+                ),
+                sites = listOf(
+                    CompanySiteProfile(id = "site-hq", name = "HQ", expectedSsid = "Office_5G", expectedGatewayIp = "10.50.0.1")
+                ),
+                activeSiteId = "site-hq",
+                dlpThresholdMb = 77,
+                darkTheme = false,
+                flagSecureEnabled = false,
+                networkProfiles = listOf(profHome, profOffice),
+                activeProfileId = "prof-home",
+                autoProfileSwitchEnabled = true,
+                appMode = AppExperienceMode.IT_PRO,
+                vpnMode = VpnInspectionMode.DNS_GUARD
+            )
+            val legacyFile = File(stateDir, "sentinel_state_v2.json")
+            legacyFile.writeText(testJson.encodeToString(legacyState), Charsets.UTF_8)
+
+            val backingStore = InMemorySentinelStateStore()
+            val fastPrefsFile = File(stateDir, "sentinel_fast_prefs.properties")
+            val fastPrefs = FileFastPrefs(fastPrefsFile)
+            val kp = FakeVaultKeyProvider()
+
+            // Gate hydration inside loadSnapshot() so caller races pre-hydration after migration ran
+            val hydrationInFlightLatch = CountDownLatch(1)
+            val releaseHydrationLatch = CountDownLatch(1)
+            val gatedStore = object : SentinelStateStore by backingStore {
+                override fun loadSnapshot(): SentinelStateSnapshot {
+                    hydrationInFlightLatch.countDown()
+                    releaseHydrationLatch.await(5, TimeUnit.SECONDS)
+                    return backingStore.loadSnapshot()
+                }
+            }
+
+            val repo = SentinelRepository(
+                stateDir = stateDir,
+                vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = kp),
+                stateStore = gatedStore,
+                fastPrefs = fastPrefs
+            )
+            assertTrue("Hydration background coroutine must start promptly", hydrationInFlightLatch.await(5, TimeUnit.SECONDS))
+
+            // 1. Pre-hydration fast-pref toggle creates sentinel_fast_prefs.properties mid-hydration
+            repo.setDarkTheme(true)
+            assertTrue("sentinel_fast_prefs.properties now exists mid-hydration", fastPrefsFile.exists())
+            assertTrue(repo.darkTheme.value)
+
+            // 2. Concurrent updateLocalNetwork() before hydration finishes must wait rather than overwrite DB!
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                val snap = LocalNetworkSnapshot(
+                    isConnected = true,
+                    transportType = "WI-FI",
+                    wifiSsid = "HomeFiber",
+                    wifiBssid = "AA:BB:CC:11:22:33",
+                    subnetCidr = "192.168.1.0/24",
+                    gatewayIp = "192.168.1.1",
+                    localIp = "192.168.1.40"
+                )
+                val networkUpdateFuture = executor.submit(Callable { repo.updateLocalNetwork(snap) })
+                Thread.sleep(80)
+                assertFalse("Pre-hydration updateLocalNetwork must block until hydration finishes", networkUpdateFuture.isDone)
+                assertEquals(0, backingStore.loadSnapshot().profiles.count { it.id != "prof-home" && it.id != "prof-office" })
+
+                releaseHydrationLatch.countDown()
+                networkUpdateFuture.get(5, TimeUnit.SECONDS)
+                repo.awaitHydratedSync()
+                repo.flushPersistenceSync()
+            } finally {
+                executor.shutdownNow()
+            }
+
+            // Verify ZERO data loss across migrated profiles, rules, devices, sites & non-dirty prefs
+            assertEquals(2, repo.networkProfiles.value.size)
+            assertEquals("prof-home", repo.activeProfileId.value)
+            assertTrue(repo.devices.value.any { it.ip == "192.168.1.99" })
+            assertTrue(repo.rules.value.any { it.id == "glob-1" })
+            assertTrue(repo.rules.value.any { it.id == "loc-home" })
+            assertTrue(repo.sites.value.any { it.id == "site-hq" })
+            assertEquals(77, repo.dlpThresholdMb.value)
+
+            // Non-dirty migrated prefs MUST be restored even though setDarkTheme created sentinel_fast_prefs mid-hydration!
+            assertFalse("Non-dirty flagSecureEnabled=false must survive pre-hydration darkTheme write", repo.flagSecureEnabled.value)
+            assertEquals(AppExperienceMode.IT_PRO, repo.appMode.value)
+            assertEquals(VpnInspectionMode.DNS_GUARD, repo.vpnMode.value)
+            // Dirty pre-hydration user choice MUST stick AND persist to SQLite!
+            assertTrue("Dirty pre-hydration darkTheme=true must be preserved", repo.darkTheme.value)
+
+            val savedSnap = backingStore.loadSnapshot()
+            assertEquals(2, savedSnap.profiles.size)
+            assertTrue(savedSnap.globalPrefs.darkTheme)
+            assertFalse(savedSnap.globalPrefs.flagSecureEnabled)
+            assertEquals(AppExperienceMode.IT_PRO, savedSnap.globalPrefs.appMode)
+            assertEquals(1, savedSnap.globalPrefs.sites.size)
+
+            // Boot 2 (hadFastPrefsAtInit == true): pre-hydration setDarkTheme(false) must STILL persist back to SQLite!
+            val boot2InFlight = CountDownLatch(1)
+            val boot2Release = CountDownLatch(1)
+            val boot2Store = object : SentinelStateStore by backingStore {
+                override fun loadSnapshot(): SentinelStateSnapshot {
+                    boot2InFlight.countDown()
+                    boot2Release.await(5, TimeUnit.SECONDS)
+                    return backingStore.loadSnapshot()
+                }
+            }
+            val repo2 = SentinelRepository(
+                stateDir = stateDir,
+                vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = kp),
+                stateStore = boot2Store,
+                fastPrefs = FileFastPrefs(fastPrefsFile)
+            )
+            assertTrue(boot2InFlight.await(5, TimeUnit.SECONDS))
+            repo2.setDarkTheme(false)
+            boot2Release.countDown()
+            repo2.awaitHydratedSync()
+            repo2.flushPersistenceSync()
+            assertFalse(repo2.darkTheme.value)
+            assertFalse("Boot 2 dirty fast pref must persist back to SQLite after hydration", backingStore.loadSnapshot().globalPrefs.darkTheme)
+            assertEquals(2, backingStore.rowCounts().profiles)
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun updateAiConfigPersistsAiHubEncAcrossReload() {
+        val stateDir = Files.createTempDirectory("ns_v3_aicfg_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v3_aicfg_vault_").toFile()
+        try {
+            val kp = FakeVaultKeyProvider()
+            val store = InMemorySentinelStateStore()
+            val vault1 = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = kp)
+            // Pre-populate legacy ai-provider.enc so repo1's loadAiHubConfig() auto-creates ai-hub.enc
+            assertTrue(
+                vault1.saveAiProvider(
+                    AiProviderConfig(
+                        baseUrl = "https://api.openai.com/v1",
+                        apiKey = "sk-initial-key",
+                        selectedModel = "gpt-4o-mini"
+                    )
+                )
+            )
+            val repo1 = SentinelRepository(
+                stateDir = stateDir,
+                vault = vault1,
+                stateStore = store,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repo1.awaitHydratedSync()
+            assertTrue("ai-hub.enc should exist after first v3 load", File(vaultDir, CredentialVault.FILE_AI_HUB).exists())
+
+            val updatedCfg = AiProviderConfig(
+                baseUrl = "https://openrouter.ai/api/v1",
+                apiKey = "sk-or-updated-999",
+                selectedModel = "anthropic/claude-3.7-sonnet",
+                availableModels = listOf("anthropic/claude-3.7-sonnet", "openai/gpt-4o"),
+                lastTestedMs = 1_760_123_456_000L,
+                lastTestStatus = "OK"
+            )
+            assertTrue(repo1.updateAiConfig(updatedCfg))
+
+            // Reload fresh vault & repository to verify ai-hub.enc AND ai-provider.enc both persisted the update
+            val vault2 = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = kp)
+            val reloadedHub = vault2.loadAiHubConfig()
+            val activeSlot = reloadedHub.slots.first { it.id == reloadedHub.activeSlotId }
+            assertEquals("https://openrouter.ai/api/v1", activeSlot.baseUrl)
+            assertEquals("sk-or-updated-999", activeSlot.apiKey)
+            assertEquals("anthropic/claude-3.7-sonnet", activeSlot.model)
+
+            val reloadedLegacy = vault2.loadAiProvider()
+            assertEquals("sk-or-updated-999", reloadedLegacy.apiKey)
+            assertEquals("OK", reloadedLegacy.lastTestStatus)
+            assertEquals(2, reloadedLegacy.availableModels.size)
+
+            val repo2 = SentinelRepository(
+                stateDir = stateDir,
+                vault = vault2,
+                stateStore = store,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repo2.awaitHydratedSync()
+            val slotFromRepo2 = repo2.aiHubConfig.value.slots.first { it.id == repo2.aiHubConfig.value.activeSlotId }
+            assertEquals("sk-or-updated-999", slotFromRepo2.apiKey)
+            assertEquals("anthropic/claude-3.7-sonnet", slotFromRepo2.model)
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun loadAiHubConfigResultPropagatesLegacyDecryptErrorAndBlocksShadowing() {
+        val vaultDir = Files.createTempDirectory("ns_v3_lockerr_").toFile()
+        try {
+            val kp = FakeVaultKeyProvider()
+            val vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = kp)
+            assertTrue(
+                vault.saveAiProvider(
+                    AiProviderConfig(
+                        baseUrl = "https://api.openai.com/v1",
+                        apiKey = "sk-protected-secret",
+                        selectedModel = "gpt-4o"
+                    )
+                )
+            )
+            val aiHubFile = File(vaultDir, CredentialVault.FILE_AI_HUB)
+            assertFalse("ai-hub.enc must not exist yet", aiHubFile.exists())
+
+            // Corrupt ai-provider.enc AES-GCM tag (or delete key) so decryption fails with DecryptError
+            val aiFile = File(vaultDir, CredentialVault.FILE_AI)
+            val tampered = aiFile.readBytes().also { bytes ->
+                bytes[bytes.lastIndex] = (bytes[bytes.lastIndex].toInt() xor 0xFF).toByte()
+            }
+            aiFile.writeBytes(tampered)
+
+            val hubRes = vault.loadAiHubConfigResult()
+            assertTrue("Expected DecryptError propagated from ai-provider.enc, got $hubRes", hubRes is VaultLoadResult.DecryptError)
+            assertTrue("ai-provider.enc must be marked locked", vault.isFileLocked(CredentialVault.FILE_AI))
+
+            // Attempting to save empty defaults into ai-hub.enc MUST fail instead of shadowing locked ai-provider.enc
+            val shadowSaved = vault.saveAiHubConfig(AiHubMigrationHelper.migrateFromLegacy(null))
+            assertFalse("saveAiHubConfig must refuse creating ai-hub.enc while ai-provider.enc is locked", shadowSaved)
+            assertFalse("ai-hub.enc must NOT be created while ai-provider.enc is DecryptError", aiHubFile.exists())
+        } finally {
+            vaultDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun packetRingClearAndProfileSwitchDoNotLeakStaleFlushedPackets() {
+        val stateDir = Files.createTempDirectory("ns_v3_pkt_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v3_pkt_vault_").toFile()
+        try {
+            val repo = SentinelRepository(
+                stateDir = stateDir,
+                vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = FakeVaultKeyProvider()),
+                stateStore = InMemorySentinelStateStore(),
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repo.awaitHydratedSync()
+            val p1 = repo.createNewProfile("Net A", bindCurrentNetwork = false)
+            val p2 = repo.createNewProfile("Net B", bindCurrentNetwork = false)
+            assertNotNull(repo.switchToProfile(p1.id))
+            val epoch1 = repo.currentProfileEpoch()
+
+            // First normal packet emits immediately; second schedules delayed flushPendingPackets
+            repo.recordPacketFast(
+                PacketRecord(id = repo.nextPacketId(), srcIp = "10.0.0.1", srcPort = 41001, dstIp = "1.1.1.1", dstPort = 443, sizeBytes = 100),
+                expectedEpoch = epoch1
+            )
+            repo.recordPacketFast(
+                PacketRecord(id = repo.nextPacketId(), srcIp = "10.0.0.1", srcPort = 41002, dstIp = "8.8.8.8", dstPort = 443, sizeBytes = 200),
+                expectedEpoch = epoch1
+            )
+
+            // Clear & switch to p2 before the 250ms delayed timer fires
+            repo.clearPackets()
+            assertTrue(repo.packets.value.isEmpty())
+            repo.flushPendingPackets(expectedEpoch = epoch1, expectedClearSeq = 0L)
+            assertTrue("Stale flush with old clearSeq must not repopulate cleared packets", repo.packets.value.isEmpty())
+
+            // Re-enqueue pending buffered packet on p1, then switch to p2 before timer expires
+            val epBeforeSwitch = repo.currentProfileEpoch()
+            repo.recordPacketFast(
+                PacketRecord(id = repo.nextPacketId(), srcIp = "10.0.0.2", srcPort = 41003, dstIp = "9.9.9.9", dstPort = 443, sizeBytes = 64),
+                expectedEpoch = epBeforeSwitch
+            )
+            repo.recordPacketFast(
+                PacketRecord(id = repo.nextPacketId(), srcIp = "10.0.0.2", srcPort = 41004, dstIp = "9.9.9.10", dstPort = 443, sizeBytes = 64),
+                expectedEpoch = epBeforeSwitch
+            )
+            assertNotNull(repo.switchToProfile(p2.id))
+            assertTrue("Switching profile must empty _packets immediately", repo.packets.value.isEmpty())
+
+            // Attempt late packet from p1 and wait past 250ms timer
+            repo.recordPacketFast(
+                PacketRecord(id = repo.nextPacketId(), srcIp = "10.0.0.99", srcPort = 41005, dstIp = "4.4.4.4", dstPort = 443, sizeBytes = 50, action = PacketAction.BLOCKED),
+                expectedEpoch = epBeforeSwitch
+            )
+            Thread.sleep(360)
+            repo.flushPendingPackets(expectedEpoch = epBeforeSwitch)
+            assertTrue("Old profile packets/flush MUST NOT leak into new profile", repo.packets.value.isEmpty())
+            assertEquals(0L, repo.totalPacketsInspected.value)
+
+            // Concurrent producer + clearPackets stress check maintains coherent ring/_packets state
+            val epoch2 = repo.currentProfileEpoch()
+            val pool = Executors.newFixedThreadPool(4)
+            val gate = CountDownLatch(1)
+            val errors = AtomicInteger(0)
+            try {
+                val tasks = (0 until 3).map { worker ->
+                    pool.submit {
+                        gate.await(3, TimeUnit.SECONDS)
+                        repeat(150) { idx ->
+                            val urgent = (idx % 10 == 0)
+                            repo.recordPacketFast(
+                                PacketRecord(
+                                    id = repo.nextPacketId(),
+                                    srcIp = "10.20.0.$worker",
+                                    srcPort = 50000 + idx,
+                                    dstIp = "1.1.1.1",
+                                    dstPort = 443,
+                                    sizeBytes = 128,
+                                    action = if (urgent) PacketAction.BLOCKED else PacketAction.ALLOWED
+                                ),
+                                expectedEpoch = epoch2
+                            )
+                        }
+                    }
+                } + listOf(
+                    pool.submit {
+                        gate.await(3, TimeUnit.SECONDS)
+                        repeat(25) {
+                            repo.clearPackets()
+                            Thread.sleep(2)
+                        }
+                    }
+                )
+                gate.countDown()
+                tasks.forEach {
+                    runCatching { it.get(10, TimeUnit.SECONDS) }.onFailure { errors.incrementAndGet() }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+            assertEquals(0, errors.get())
+            repo.clearPackets()
+            Thread.sleep(320)
+            assertTrue("Final clear after concurrent stress must stay empty", repo.packets.value.isEmpty())
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
     }
 }

@@ -852,6 +852,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _otaBusy.value = true
             _otaChecking.value = true
             try {
+                repo.awaitHydrated()
                 val url = repo.vpsConfig.value.baseUrl.ifBlank { VpsSyncConfig.DEFAULT_VPS_URL }
                 val res = OtaUpdater.checkForUpdate(url)
                 _otaStatus.value = res.statusMessage
@@ -2941,6 +2942,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val snap = withContext(Dispatchers.IO) {
                 LocalNetworkInfoProvider.readSnapshot(getApplication())
             }
+            repo.awaitHydrated()
             val switched = runLocalProfileMutation {
                 val didSwitch = repo.updateLocalNetwork(snap)
                 if (didSwitch) {
