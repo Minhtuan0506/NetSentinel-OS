@@ -59,13 +59,13 @@ object RouterAutomationEngine {
         Regex("""^(?:logread(?:\s+-l\s+\d+)?|dmesg(?:\s+-T)?)$""", RegexOption.IGNORE_CASE)
     )
     private val OPENWRT_UCI_ALLOWLIST_REGEX = Regex(
-        """^uci set (firewall|wireless|network|dhcp)\.[A-Za-z0-9_.@\[\]-]+=[^;&|`$><{}\r\n]+(?:\s*&&\s*uci commit(?:\s+(firewall|wireless|network|dhcp))?(?:\s*&&\s*(?:wifi reload|/etc/init\.d/firewall reload))?)?$"""
+        """^uci\s+set\s+(firewall|wireless|network|dhcp)\.([A-Za-z0-9_.@\[\]-]+)=([A-Za-z0-9_.:/@-]+|'[^'"\\;&|`$><{}\r\n\u0000]+'|"[^'"\\;&|`$><{}\r\n\u0000]+")(?:\s*&&\s*uci\s+commit(?:\s+(firewall|wireless|network|dhcp))?(?:\s*&&\s*(?:wifi\s+reload|/etc/init\.d/firewall\s+reload))?)?$"""
     )
     private val FORBIDDEN_OPENWRT_UCI_PATTERNS = listOf(
         Regex("""(?i)\bwireless\.[^\s=]+\.(?:key\d*|psk\d*|sae_password)\s*="""),
-        Regex("""(?i)\bwireless\.[^\s=]+\.encryption\s*=\s*['"]?(?:none|open|)['"]?(?=\s|$|&&)"""),
-        Regex("""(?i)\bfirewall\.[^\s=]+\.input\s*=\s*['"]?ACCEPT['"]?(?=\s|$|&&)"""),
-        Regex("""(?i)\bnetwork\.lan\.(?:ipaddr|netmask|proto)\s*="""),
+        Regex("""(?i)\bwireless\.[^\s=]+\.encryption\s*=\s*(?:none|open|)(?=\s|$)"""),
+        Regex("""(?i)\bfirewall\.[^\s=]+\.input\s*=\s*ACCEPT(?=\s|$)"""),
+        Regex("""(?i)\bnetwork\.(?:lan|@interface\[-?\d+\])\.(?:ipaddr|netmask|proto|disabled)\s*="""),
         Regex("""(?i)\b(?:dropbear|uhttpd)\b""")
     )
 
@@ -158,6 +158,21 @@ object RouterAutomationEngine {
         return true
     }
 
+    private fun isAllowlistedOpenWrtUci(cmd: String): Boolean {
+        if (FORBIDDEN_OPENWRT_UCI_PATTERNS.any { it.containsMatchIn(cmd) }) return false
+        val match = OPENWRT_UCI_ALLOWLIST_REGEX.matchEntire(cmd) ?: return false
+        val pkg = match.groupValues[1]
+        val keyPath = match.groupValues[2]
+        val rawValue = match.groupValues[3]
+        val normalizedValue = rawValue
+            .removeSurrounding("'")
+            .removeSurrounding("\"")
+            .trim()
+        if (normalizedValue.isEmpty()) return false
+        val normalizedAssign = "$pkg.$keyPath=$normalizedValue"
+        return FORBIDDEN_OPENWRT_UCI_PATTERNS.none { it.containsMatchIn(normalizedAssign) }
+    }
+
     fun isAllowlistedSshAdminCommand(rawCmd: String): Boolean {
         val cmd = rawCmd.trim()
         if (cmd.isEmpty() || cmd.length > 512) return false
@@ -165,9 +180,7 @@ object RouterAutomationEngine {
         if (destructivePatterns.any { it.containsMatchIn(cmd) }) return false
         if (FORBIDDEN_SSH_BINARIES_REGEX.containsMatchIn(cmd)) return false
         if (isSafeReadOnlyDiagnosticCommand(cmd)) return true
-        if (FORBIDDEN_OPENWRT_UCI_PATTERNS.any { it.containsMatchIn(cmd) }) return false
-        return OPENWRT_UCI_ALLOWLIST_REGEX.matches(cmd) ||
-            isAllowlistedMikroTikCli(cmd)
+        return isAllowlistedOpenWrtUci(cmd) || isAllowlistedMikroTikCli(cmd)
     }
 
     fun isAllowlistedMikroTikRestWrite(restPath: String): Boolean {

@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.lan
 
 import com.lanwan.sentinel.data.InMemoryTofuPinStore
+import com.lanwan.sentinel.data.TofuPinStore
 import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.SshClientManager
@@ -706,5 +707,207 @@ class LanWifiRouterHardeningV3Test {
             "mDNS AAAA record MUST attach IPV6:fe80::1234 to 192.168.1.40, got $parsed",
             parsed["192.168.1.40"]?.contains("IPV6:fe80::1234") == true
         )
+    }
+
+    @Test
+    fun openWrtUciAllowlistBlocksShellQuotingBackslashAndPositionalBypasses() = runTest {
+        val bypassCommands = listOf(
+            "uci set wireless.@wifi-iface[0].encryption=n\\one",
+            "uci set wireless.@wifi-iface[0].encryption='no''ne'",
+            "uci set wireless.@wifi-iface[0].encryption=\"no\"\"ne\"",
+            "uci set firewall.@defaults[0].input=A\\CCEPT",
+            "uci set firewall.@defaults[0].input='ACC''EPT'",
+            "uci set wireless.@wifi-iface[0].encryption='none'\\",
+            "uci set firewall.@defaults[0].input='REJECT'\\",
+            "uci set firewall.@defaults[0].input='REJECT' extra=arg",
+            "uci set wireless.radio0.disabled=0 --force",
+            "uci set wireless.radio0.disabled='0' wireless.@wifi-iface[0].encryption=none",
+            "uci set wireless.@wifi-iface[0].encryption=' NONE '",
+            "uci set firewall.@defaults[0].input=' ACCEPT '",
+            "uci set network.@interface[1].ipaddr=10.99.99.1",
+            "uci set network.@interface[0].netmask='255.255.0.0'",
+            "uci set network.@interface[0].proto='dhcp'",
+            "uci set network.@interface[0].disabled=1",
+            "uci set network.lan.disabled=1",
+            "uci set network.lan.disabled='1' && uci commit network"
+        )
+        val dummySshRouter = RouterProfile(
+            id = "r-openwrt-bypass",
+            name = "OpenWrt Lab",
+            connectorType = RouterConnectorType.SSH_CLI,
+            urlOrHost = "192.168.1.1",
+            port = 22
+        )
+        for (cmd in bypassCommands) {
+            assertFalse(
+                "Bypass OpenWrt UCI command MUST be rejected: $cmd",
+                RouterAutomationEngine.isAllowlistedSshAdminCommand(cmd)
+            )
+            assertEquals(
+                "classifySafety MUST BLOCK OpenWrt bypass command: $cmd",
+                CommandRiskLevel.BLOCKED,
+                RouterAutomationEngine.classifySafety(RouterCommandTarget.SSH_CLI, "EXEC", cmd).first
+            )
+            val forged = AiRouterAction(
+                id = "act-uci-bypass",
+                target = RouterCommandTarget.SSH_CLI,
+                action = "EXEC",
+                payload = cmd,
+                description = "Bypass UCI",
+                riskLevel = CommandRiskLevel.SAFE
+            )
+            val execRes = RouterAutomationEngine.executeAction(forged, dummySshRouter)
+            assertTrue("executeAction MUST fail closed for bypass UCI: $cmd", execRes.isFailure)
+            assertTrue(execRes.exceptionOrNull() is SecurityException)
+        }
+
+        val validCommands = listOf(
+            "uci set firewall.@defaults[0].input='REJECT' && uci commit",
+            "uci set firewall.@zone[1].masq='1' && uci commit firewall && /etc/init.d/firewall reload",
+            "uci set wireless.radio0.disabled='0' && uci commit wireless && wifi reload",
+            "uci set dhcp.lan.leasetime=12h && uci commit dhcp"
+        )
+        for (ok in validCommands) {
+            assertTrue("Valid OpenWrt hardening UCI MUST pass: $ok", RouterAutomationEngine.isAllowlistedSshAdminCommand(ok))
+        }
+    }
+
+    @Test
+    fun lanTlsPinningPreservesFirstSeenAvoidsWriteChurnAndIsolatesStores() = runTest {
+        class CountingPinStore(private val delegate: TofuPinStore = InMemoryTofuPinStore()) : TofuPinStore by delegate {
+            var saveTlsCalls: Int = 0
+                private set
+
+            override fun saveLanTlsPin(pin: LanTlsCertPin) {
+                saveTlsCalls++
+                delegate.saveLanTlsPin(pin)
+            }
+        }
+
+        // (a) Repeat matching TOFU pins cause 0 extra saveLanTlsPin writes and preserve firstSeenMs
+        val countingStoreA = CountingPinStore()
+        val shaA = "a".repeat(64)
+        assertTrue(
+            LanTlsPinning.verifyAndPinCertSha256(
+                host = "192.168.1.1",
+                port = 443,
+                actualSha256 = shaA,
+                networkProfileId = "profile-home",
+                pinStore = countingStoreA
+            )
+        )
+        assertEquals(1, countingStoreA.saveTlsCalls)
+        val firstSeen0 = countingStoreA.getLanTlsPin("profile-home", "192.168.1.1:443")!!.firstSeenMs
+
+        Thread.sleep(20L)
+        repeat(8) {
+            assertTrue(
+                LanTlsPinning.verifyAndPinCertSha256(
+                    host = "192.168.1.1",
+                    port = 443,
+                    actualSha256 = shaA,
+                    networkProfileId = "profile-home",
+                    pinStore = countingStoreA
+                )
+            )
+        }
+        assertEquals("Matching repeat TOFU checks MUST cause 0 extra store writes", 1, countingStoreA.saveTlsCalls)
+        assertEquals(
+            "Matching repeat TOFU checks MUST preserve original firstSeenMs",
+            firstSeen0,
+            countingStoreA.getLanTlsPin("profile-home", "192.168.1.1:443")!!.firstSeenMs
+        )
+
+        // (a2) Explicit pinnedCertSha256 on TLS socket handshake also preserves firstSeenMs without write churn
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val running = AtomicBoolean(true)
+        val executor = Executors.newCachedThreadPool()
+        val acceptThread = Thread {
+            while (running.get()) {
+                try {
+                    val raw = server.accept()
+                    executor.execute {
+                        try {
+                            val ssl = certContextA.socketFactory.createSocket(
+                                raw, raw.inetAddress.hostAddress, raw.port, true
+                            ) as SSLSocket
+                            ssl.useClientMode = false
+                            ssl.use { s ->
+                                s.soTimeout = 3000
+                                s.startHandshake()
+                            }
+                        } catch (_: Exception) {
+                            runCatching { raw.close() }
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (!running.get()) break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val countingLiveStore = CountingPinStore()
+            val tofuSsl = LanTlsPinning.createSslContextIfNeeded(
+                host = "127.0.0.1",
+                allowSelfSignedLan = true,
+                port = port,
+                networkProfileId = "live-prof",
+                pinStore = countingLiveStore
+            )!!.first
+            (tofuSsl.socketFactory.createSocket("127.0.0.1", port) as SSLSocket).use { s ->
+                s.soTimeout = 3000
+                s.startHandshake()
+            }
+            assertEquals(1, countingLiveStore.saveTlsCalls)
+            val livePin = LanTlsPinning.lastObservedCertSha256("127.0.0.1", port, "live-prof", countingLiveStore)!!
+            val liveFirstSeen0 = countingLiveStore.getLanTlsPin("live-prof", "127.0.0.1:$port")!!.firstSeenMs
+
+            Thread.sleep(20L)
+            val explicitSsl = LanTlsPinning.createSslContextIfNeeded(
+                host = "127.0.0.1",
+                allowSelfSignedLan = true,
+                pinnedCertSha256 = livePin,
+                port = port,
+                networkProfileId = "live-prof",
+                pinStore = countingLiveStore
+            )!!.first
+            (explicitSsl.socketFactory.createSocket("127.0.0.1", port) as SSLSocket).use { s ->
+                s.soTimeout = 3000
+                s.startHandshake()
+            }
+            assertEquals("Explicit matching pinnedCertSha256 handshake MUST NOT rewrite stored pin", 1, countingLiveStore.saveTlsCalls)
+            assertEquals(liveFirstSeen0, countingLiveStore.getLanTlsPin("live-prof", "127.0.0.1:$port")!!.firstSeenMs)
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            executor.shutdownNow()
+            acceptThread.join(500)
+        }
+
+        // (b) Separate InMemoryTofuPinStore instances MUST NOT leak pins via lastObservedCertSha256 or clearObservedPins
+        val storeB = InMemoryTofuPinStore()
+        assertNull(
+            "Empty storeB MUST NOT observe storeA's pin via static cache",
+            LanTlsPinning.lastObservedCertSha256("192.168.1.1", 443, "profile-home", storeB)
+        )
+
+        LanTlsPinning.clearObservedPins()
+        val shaDefault = "d".repeat(64)
+        assertTrue(LanTlsPinning.verifyAndPinCertSha256("10.10.10.1", 443, shaDefault))
+        val customStore = InMemoryTofuPinStore()
+        assertTrue(LanTlsPinning.verifyAndPinCertSha256("10.10.10.2", 443, "e".repeat(64), pinStore = customStore))
+        LanTlsPinning.clearObservedPins(null, customStore)
+        assertNull(
+            "clearObservedPins(null, customStore) MUST clear customStore's default profile pin",
+            LanTlsPinning.lastObservedCertSha256("10.10.10.2", 443, pinStore = customStore)
+        )
+        assertEquals(
+            "clearObservedPins(null, customStore) MUST NOT wipe defaultPinStore",
+            shaDefault,
+            LanTlsPinning.lastObservedCertSha256("10.10.10.1", 443)
+        )
+        LanTlsPinning.clearObservedPins()
     }
 }

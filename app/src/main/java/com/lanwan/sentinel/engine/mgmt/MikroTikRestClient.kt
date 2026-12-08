@@ -22,7 +22,6 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
@@ -39,8 +38,6 @@ object LanTlsPinning {
 
     private const val DEFAULT_PROFILE_ID = "default"
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
-    private val observedCertSha256 = ConcurrentHashMap<String, String>()
-    private val latestObservedByHost = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var defaultInMemoryStore = InMemoryTofuPinStore()
@@ -65,9 +62,6 @@ object LanTlsPinning {
         return "$cleanHost:$effectivePort"
     }
 
-    private fun scopedCacheKey(profileId: String, host: String, port: Int): String =
-        "${normalizeProfileId(profileId)}::${pinKey(host, port)}"
-
     fun lastObservedCertSha256(
         host: String,
         port: Int,
@@ -77,14 +71,15 @@ object LanTlsPinning {
         val cleanProfile = normalizeProfileId(networkProfileId)
         val tk = pinKey(host, port)
         return pinStore.getLanTlsPin(cleanProfile, tk)?.sha256Fingerprint
-            ?: observedCertSha256[scopedCacheKey(cleanProfile, host, port)]
     }
 
     fun lastObservedCertSha256(host: String): String? {
         val cleanHost = host.trim().trim('[', ']').lowercase()
         return lastObservedCertSha256(host, 443, DEFAULT_PROFILE_ID, defaultPinStore)
-            ?: latestObservedByHost["$DEFAULT_PROFILE_ID::$cleanHost"]
-            ?: latestObservedByHost.entries.firstOrNull { it.key.endsWith("::$cleanHost") }?.value
+            ?: defaultPinStore.listPinsForProfile(DEFAULT_PROFILE_ID)
+                .second
+                .lastOrNull { it.targetKey.startsWith("$cleanHost:") }
+                ?.sha256Fingerprint
     }
 
     fun clearObservedPins(
@@ -92,21 +87,16 @@ object LanTlsPinning {
         pinStore: TofuPinStore = defaultPinStore
     ) {
         if (networkProfileId == null) {
-            observedCertSha256.clear()
-            latestObservedByHost.clear()
-            if (defaultPinStore === defaultInMemoryStore) {
+            if (pinStore === defaultInMemoryStore) {
                 defaultInMemoryStore = InMemoryTofuPinStore()
                 defaultPinStore = defaultInMemoryStore
             } else {
-                val ( _, tlsPins ) = pinStore.listPinsForProfile(DEFAULT_PROFILE_ID)
+                val (_, tlsPins) = pinStore.listPinsForProfile(DEFAULT_PROFILE_ID)
                 tlsPins.forEach { pinStore.clearLanTlsPin(DEFAULT_PROFILE_ID, it.targetKey) }
             }
             return
         }
         val cleanProf = normalizeProfileId(networkProfileId)
-        val prefix = "$cleanProf::"
-        observedCertSha256.keys.removeIf { it.startsWith(prefix) }
-        latestObservedByHost.keys.removeIf { it.startsWith(prefix) }
         val (_, tlsPins) = pinStore.listPinsForProfile(cleanProf)
         tlsPins.forEach { pinStore.clearLanTlsPin(cleanProf, it.targetKey) }
     }
@@ -126,18 +116,14 @@ object LanTlsPinning {
             b.toByteArray(Charsets.US_ASCII)
         )
 
-    private fun recordVerifiedPin(
+    private fun savePin(
         pinStore: TofuPinStore,
-        profileId: String,
-        host: String,
-        port: Int,
+        cleanProf: String,
+        tk: String,
         sha256: String,
         subjectCn: String = "",
         issuerCn: String = ""
     ) {
-        val cleanProf = normalizeProfileId(profileId)
-        val cleanHost = host.trim().trim('[', ']').lowercase()
-        val tk = pinKey(cleanHost, port)
         pinStore.saveLanTlsPin(
             LanTlsCertPin(
                 networkProfileId = cleanProf,
@@ -148,13 +134,32 @@ object LanTlsPinning {
                 firstSeenMs = System.currentTimeMillis()
             )
         )
-        observedCertSha256["$cleanProf::$tk"] = sha256
-        latestObservedByHost["$cleanProf::$cleanHost"] = sha256
+    }
+
+    private fun savePinIfMissingOrChanged(
+        pinStore: TofuPinStore,
+        profileId: String,
+        host: String,
+        port: Int,
+        sha256: String,
+        subjectCn: String = "",
+        issuerCn: String = ""
+    ) {
+        val cleanProf = normalizeProfileId(profileId)
+        val tk = pinKey(host, port)
+        synchronized(pinStore) {
+            val existing = pinStore.getLanTlsPin(cleanProf, tk)
+            if (existing != null && sha256Equals(sha256, normalizeSha256(existing.sha256Fingerprint))) {
+                return
+            }
+            savePin(pinStore, cleanProf, tk, sha256, subjectCn, issuerCn)
+        }
     }
 
     /**
      * Verifies and persists a LAN TLS leaf SHA-256 pin scoped by `"$networkProfileId::$host:$port"` (**C4**).
-     * Rejects mismatched pins unless [allowChangedHostKey] is explicitly true.
+     * Preserves `firstSeenMs` without redundant store writes on matching pins and rejects mismatched pins
+     * unless [allowChangedHostKey] is explicitly true.
      */
     fun verifyAndPinCertSha256(
         host: String,
@@ -172,13 +177,16 @@ object LanTlsPinning {
         if (!SHA256_HEX_REGEX.matches(cleanActual)) return false
         synchronized(pinStore) {
             val existing = pinStore.getLanTlsPin(cleanProf, tk)
-            if (existing != null && !allowChangedHostKey) {
+            if (existing != null) {
                 val expected = normalizeSha256(existing.sha256Fingerprint)
-                if (!sha256Equals(cleanActual, expected)) {
+                if (sha256Equals(cleanActual, expected)) {
+                    return true
+                }
+                if (!allowChangedHostKey) {
                     return false
                 }
             }
-            recordVerifiedPin(pinStore, cleanProf, host, port, cleanActual, subjectCn, issuerCn)
+            savePin(pinStore, cleanProf, tk, cleanActual, subjectCn, issuerCn)
             return true
         }
     }
@@ -219,9 +227,7 @@ object LanTlsPinning {
                                 "CẢNH BÁO MITM TLS: Chứng chỉ của $endpointKey không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
                             )
                         }
-                        synchronized(pinStore) {
-                            recordVerifiedPin(pinStore, cleanProf, cleanHost, effectivePort, actualSha, subjectCn, issuerCn)
-                        }
+                        savePinIfMissingOrChanged(pinStore, cleanProf, cleanHost, effectivePort, actualSha, subjectCn, issuerCn)
                     } else {
                         val accepted = verifyAndPinCertSha256(
                             host = cleanHost,
@@ -268,17 +274,15 @@ object LanTlsPinning {
                             "CẢNH BÁO MITM TLS: Chứng chỉ của $endpointKey không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
                         )
                     }
-                    synchronized(pinStore) {
-                        recordVerifiedPin(
-                            pinStore,
-                            cleanProf,
-                            cleanHost,
-                            effectivePort,
-                            actualSha,
-                            extractDistinguishedCn(leaf.subjectX500Principal?.name.orEmpty()),
-                            extractDistinguishedCn(leaf.issuerX500Principal?.name.orEmpty())
-                        )
-                    }
+                    savePinIfMissingOrChanged(
+                        pinStore,
+                        cleanProf,
+                        cleanHost,
+                        effectivePort,
+                        actualSha,
+                        extractDistinguishedCn(leaf.subjectX500Principal?.name.orEmpty()),
+                        extractDistinguishedCn(leaf.issuerX500Principal?.name.orEmpty())
+                    )
                 }
                 override fun getAcceptedIssuers(): Array<X509Certificate> = defaultTm.acceptedIssuers
             }
