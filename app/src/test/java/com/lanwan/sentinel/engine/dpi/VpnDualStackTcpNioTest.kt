@@ -863,6 +863,379 @@ class VpnDualStackTcpNioTest {
         }
     }
 
+    // ==================== 7. FIX ROUND 1 REGRESSION TESTS ====================
+
+    @Test
+    fun halfCloseAndLastAckDoNotCloseSessionWhileFinPendingHasBufferedPayload() {
+        val srcIp = byteArrayOf(10, 215.toByte(), 0, 1)
+        val dstIp = byteArrayOf(93, 184.toByte(), 216.toByte(), 34)
+
+        // Path A: CLOSE_WAIT -> LAST_ACK -> CLOSED with finPending=true must NOT return closeSession or expire mid-drain
+        val smLastAck = TcpSessionStateMachine(
+            isIpv6 = false,
+            srcIpBytes = srcIp,
+            srcPort = 56001,
+            dstIpBytes = dstIp,
+            dstPort = 80,
+            initialClientSeq = 1_000L,
+            initialServerSeq = 5_000L,
+            outboundQueueCapacity = 2,
+            createdAtMs = 1_000L
+        )
+        smLastAck.onUpstreamConnected(1_005L)
+        smLastAck.onClientAck(5_001L, 65535, 1_010L)
+
+        val req1 = "POST /a HTTP/1.1\r\nHost: x.test\r\n\r\n".toByteArray()
+        val req2 = "BODY2".toByteArray()
+        val reqFinal = "FINAL_A".toByteArray()
+        var seq = 1_000L
+        smLastAck.onClientSegment(seq, 5_001L, PacketCodec.TCP_PSH or PacketCodec.TCP_ACK, 65535, req1, 1_020L)
+        seq += req1.size
+        smLastAck.onClientSegment(seq, 5_001L, PacketCodec.TCP_PSH or PacketCodec.TCP_ACK, 65535, req2, 1_025L)
+        seq += req2.size
+        // Queue is 2/2 full; client sends PSH+FIN -> enters CLOSE_WAIT with finPending=true & pendingOverflowBytes
+        smLastAck.onClientSegment(
+            seq, 5_001L, PacketCodec.TCP_PSH or PacketCodec.TCP_ACK or PacketCodec.TCP_FIN, 65535, reqFinal, 1_030L
+        )
+        assertEquals(TcpSessionState.CLOSE_WAIT, smLastAck.state)
+        assertTrue(smLastAck.finPending)
+        assertTrue(smLastAck.hasOutboundDataPending())
+
+        // Upstream hits EOF -> LAST_ACK; client immediately ACKs server's FIN before OP_WRITE drains queue
+        smLastAck.onUpstreamEof(1_040L)
+        assertEquals(TcpSessionState.LAST_ACK, smLastAck.state)
+        val finalAckRes = smLastAck.onClientSegment(
+            seq + reqFinal.size + 1L, smLastAck.serverSeq, PacketCodec.TCP_ACK, 65535, ByteArray(0), 1_050L
+        )
+        assertEquals(TcpSessionState.CLOSED, smLastAck.state)
+        assertFalse("Must NOT close session while finPending/outboundQueue still has pending upload bytes", finalAckRes.closeSession)
+        assertFalse("Must NOT report idle expired while draining pending upload bytes", smLastAck.isIdleExpired(1_070L))
+
+        val dupAckRes = smLastAck.onClientSegment(
+            seq + reqFinal.size + 1L, smLastAck.serverSeq, PacketCodec.TCP_ACK, 65535, ByteArray(0), 1_075L
+        )
+        assertFalse("Already-CLOSED session still draining outbound bytes must NOT close prematurely", dupAckRes.closeSession)
+
+        // Drain slowly and verify 100% of bytes are written before shutdownOutput & close readiness
+        val drainedA = ByteArrayOutputStream()
+        var shutdownA = 0
+        while (true) {
+            val step = smLastAck.drainOneOutboundChunk(1_100L) { chunk ->
+                drainedA.write(chunk)
+                chunk.size
+            }
+            if (step.shutdownOutput) shutdownA++
+            if (!step.moreToWrite && !smLastAck.finPending && step.wroteBytes == 0) break
+        }
+        assertEquals(1, shutdownA)
+        assertEquals(String(req1) + "BODY2FINAL_A", String(drainedA.toByteArray()))
+        assertTrue(smLastAck.isIdleExpired(1_110L))
+
+        // Path B: UPSTREAM_FIN_SENT -> CLOSED (client sends PSH+FIN onto full queue after ACKing server FIN)
+        val smHalf = TcpSessionStateMachine(
+            isIpv6 = false,
+            srcIpBytes = srcIp,
+            srcPort = 56002,
+            dstIpBytes = dstIp,
+            dstPort = 80,
+            initialClientSeq = 2_000L,
+            initialServerSeq = 6_000L,
+            outboundQueueCapacity = 2,
+            createdAtMs = 2_000L
+        )
+        smHalf.onUpstreamConnected(2_005L)
+        smHalf.onClientAck(6_001L, 65535, 2_010L)
+        smHalf.onUpstreamEof(2_015L)
+        assertEquals(TcpSessionState.UPSTREAM_FIN_SENT, smHalf.state)
+        smHalf.onClientAck(smHalf.serverSeq, 65535, 2_020L)
+
+        val up1 = "POST /up HTTP/1.1\r\nHost: up.test\r\n\r\n".toByteArray()
+        val up2 = "MID".toByteArray()
+        val upFinal = "TAIL".toByteArray()
+        var uSeq = 2_000L
+        smHalf.onClientSegment(uSeq, smHalf.serverSeq, PacketCodec.TCP_PSH or PacketCodec.TCP_ACK, 65535, up1, 2_030L)
+        uSeq += up1.size
+        smHalf.onClientSegment(uSeq, smHalf.serverSeq, PacketCodec.TCP_PSH or PacketCodec.TCP_ACK, 65535, up2, 2_035L)
+        uSeq += up2.size
+        val finPushRes = smHalf.onClientSegment(
+            uSeq, smHalf.serverSeq, PacketCodec.TCP_PSH or PacketCodec.TCP_ACK or PacketCodec.TCP_FIN, 65535, upFinal, 2_040L
+        )
+        assertEquals(TcpSessionState.CLOSED, smHalf.state)
+        assertTrue(smHalf.finPending)
+        assertTrue(smHalf.hasOutboundDataPending())
+        assertFalse("UPSTREAM_FIN_SENT -> CLOSED with buffered PSH+FIN must NOT close before drain", finPushRes.closeSession)
+        assertFalse("runTimerSweep must NOT expire CLOSED session mid-drain", smHalf.isIdleExpired(2_060L))
+
+        val drainedB = ByteArrayOutputStream()
+        var shutdownB = 0
+        while (true) {
+            val step = smHalf.drainOneOutboundChunk(2_100L) { chunk ->
+                drainedB.write(chunk)
+                chunk.size
+            }
+            if (step.shutdownOutput) shutdownB++
+            if (!step.moreToWrite && !smHalf.finPending && step.wroteBytes == 0) break
+        }
+        assertEquals(1, shutdownB)
+        assertEquals(String(up1) + "MIDTAIL", String(drainedB.toByteArray()))
+        assertTrue(smHalf.isIdleExpired(2_110L))
+    }
+
+    @Test(timeout = 15_000)
+    fun upstreamTcpRelaySegmentsLargePayloadsWithinMtuAndNegotiatedMss() {
+        // 1. Pure state machine segmentation check (IPv6 localMss=1340, clientMss=1460 -> segments <= 1340B, IPv6 pkt <= 1400B)
+        val v6Sm = TcpSessionStateMachine(
+            isIpv6 = true,
+            srcIpBytes = PacketCodec.parseIpv6Bytes("fd00:215::1")!!,
+            srcPort = 57001,
+            dstIpBytes = PacketCodec.parseIpv6Bytes("2001:4860:4860::8888")!!,
+            dstPort = 443,
+            initialClientSeq = 100L,
+            initialServerSeq = 500L,
+            clientMss = 1460,
+            createdAtMs = 1_000L
+        )
+        v6Sm.onUpstreamConnected(1_005L)
+        v6Sm.onClientAck(501L, 65535, 1_010L)
+        val bigV6Payload = ByteArray(3_100) { (it and 0x7F).toByte() }
+        var v6IpId = 1
+        val v6Segments = v6Sm.onUpstreamDataSegments(bigV6Payload, nowMs = 1_020L) { v6IpId++ }
+        assertEquals(3, v6Segments.size)
+        val reassembledV6 = ByteArrayOutputStream()
+        for (pkt in v6Segments) {
+            assertTrue("IPv6 TCP frame must stay <= 1500B (was ${pkt.size})", pkt.size <= 1500)
+            val ip6 = PacketCodec.parseIpv6Packet(pkt)!!
+            val tcp6 = PacketCodec.parseTcp(pkt, ip6)!!
+            assertTrue(tcp6.payloadLength <= TcpSessionStateMachine.TCP_MSS_IPV6)
+            reassembledV6.write(pkt, tcp6.payloadOffset, tcp6.payloadLength)
+        }
+        assertArrayEquals(bigV6Payload, reassembledV6.toByteArray())
+
+        // 2. End-to-end NIO Selector TCP relay with >4 KB upstream burst and negotiated clientMss = 1000
+        val expectedPayload = ByteArray(4_500) { idx -> ('A'.code + (idx % 26)).toByte() }
+        val tcpServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                val client = tcpServer.accept()
+                client.soTimeout = 3_000
+                val buf = ByteArray(1024)
+                val r = client.getInputStream().read(buf)
+                if (r > 0) {
+                    client.getOutputStream().write(expectedPayload)
+                    client.getOutputStream().flush()
+                }
+                client.close()
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        val tunInbound = CopyOnWriteArrayList<ByteArray>()
+        val synAckLatch = CountDownLatch(1)
+        val receivedBytes = AtomicInteger(0)
+        val allBytesLatch = CountDownLatch(1)
+
+        val engine = VpnNioEngine(
+            protectTcpSocket = { true },
+            protectUdpSocket = { true },
+            writeToTun = { pkt ->
+                tunInbound += pkt
+                val ip = PacketCodec.parseIpv4(pkt)
+                if (ip != null && ip.protocol == PacketCodec.PROTO_TCP) {
+                    val tcp = PacketCodec.parseTcp(pkt, ip)
+                    if (tcp != null) {
+                        if (tcp.isSyn && tcp.isAck) synAckLatch.countDown()
+                        if (tcp.payloadLength > 0 && receivedBytes.addAndGet(tcp.payloadLength) >= expectedPayload.size) {
+                            allBytesLatch.countDown()
+                        }
+                    }
+                }
+            },
+            compiledIndexProvider = { CompiledFirewallIndex.EMPTY },
+            firewallEngine = FirewallDlpEngine(),
+            domainAggregator = DomainTrafficAggregator(),
+            profileIdProvider = { "prof-mss" },
+            epochProvider = { 1L },
+            upstreamDnsV4Provider = { "127.0.0.1" }
+        )
+
+        try {
+            engine.start()
+            val clientIp = byteArrayOf(10, 215.toByte(), 0, 1)
+            val loopIp = byteArrayOf(127, 0, 0, 1)
+
+            val syn = PacketCodec.buildIpv4TcpPacket(
+                srcIp = clientIp,
+                srcPort = 57111,
+                dstIp = loopIp,
+                dstPort = tcpServer.localPort,
+                seqNum = 10_000L,
+                ackNum = 0L,
+                flags = PacketCodec.TCP_SYN,
+                windowSize = 65535,
+                mssOption = 1000,
+                id = 1
+            )
+            engine.enqueueTunPacket(syn, syn.size)
+            assertTrue("Expected SYN-ACK", synAckLatch.await(4, TimeUnit.SECONDS))
+
+            val synAckRaw = tunInbound.first { raw ->
+                val ip = PacketCodec.parseIpv4(raw) ?: return@first false
+                ip.protocol == PacketCodec.PROTO_TCP && PacketCodec.parseTcp(raw, ip)?.isSyn == true
+            }
+            val synAckTcp = PacketCodec.parseTcp(synAckRaw, PacketCodec.parseIpv4(synAckRaw)!!)!!
+            val serverIsn = synAckTcp.seqNum
+
+            val req = "GET /large HTTP/1.1\r\nHost: mss.test\r\n\r\n".toByteArray()
+            val reqPkt = PacketCodec.buildIpv4TcpPacket(
+                srcIp = clientIp,
+                srcPort = 57111,
+                dstIp = loopIp,
+                dstPort = tcpServer.localPort,
+                seqNum = 10_001L,
+                ackNum = serverIsn + 1L,
+                flags = PacketCodec.TCP_PSH or PacketCodec.TCP_ACK,
+                windowSize = 65535,
+                payload = req,
+                id = 2
+            )
+            engine.enqueueTunPacket(reqPkt, reqPkt.size)
+
+            assertTrue("Expected full 4,500B upstream payload via NIO Selector", allBytesLatch.await(5, TimeUnit.SECONDS))
+
+            val bySeq = sortedMapOf<Long, ByteArray>()
+            for (raw in tunInbound) {
+                val ip = PacketCodec.parseIpv4(raw) ?: continue
+                if (ip.protocol != PacketCodec.PROTO_TCP) continue
+                assertTrue("Every emitted TUN packet MUST be <= 1500B (was ${raw.size})", raw.size <= 1500)
+                val tcp = PacketCodec.parseTcp(raw, ip) ?: continue
+                if (tcp.payloadLength > 0) {
+                    assertTrue(
+                        "TCP segment payload MUST respect negotiated clientMss=1000 (was ${tcp.payloadLength})",
+                        tcp.payloadLength <= 1000
+                    )
+                    bySeq[tcp.seqNum] = raw.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
+                }
+            }
+            assertTrue("Multi-MSS 4,500B payload must split into >= 5 segments at MSS=1000", bySeq.size >= 5)
+            val reassembled = ByteArrayOutputStream()
+            bySeq.values.forEach { reassembled.write(it) }
+            assertArrayEquals(expectedPayload, reassembled.toByteArray())
+        } finally {
+            runCatching { tcpServer.close() }
+            engine.stop()
+            serverThread.join(1_000)
+        }
+    }
+
+    @Test(timeout = 15_000)
+    fun dnsResponseRecordsDomainTrafficOnceWithoutDoubleCounting() {
+        val dnsDomain = "single-count.example"
+        val dnsQueryPayload = buildMinimalDnsQuery(dnsDomain, txId = 0x4242)
+        val dnsRespPayload = buildMinimalDnsAResponse(dnsDomain, txId = 0x4242, answerIp = byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
+
+        val dnsServer = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val dnsRunning = AtomicBoolean(true)
+        val dnsThread = Thread {
+            val buf = ByteArray(1024)
+            while (dnsRunning.get()) {
+                val dp = DatagramPacket(buf, buf.size)
+                try {
+                    dnsServer.receive(dp)
+                    dnsServer.send(DatagramPacket(dnsRespPayload, dnsRespPayload.size, dp.address, dp.port))
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val domainAggregator = DomainTrafficAggregator()
+        val replyLatch = CountDownLatch(1)
+        val engine = VpnNioEngine(
+            protectTcpSocket = { true },
+            protectUdpSocket = { true },
+            writeToTun = { pkt ->
+                val ip = PacketCodec.parseIpv4(pkt)
+                val udp = ip?.let { PacketCodec.parseUdp(pkt, it) }
+                if (udp != null && udp.srcPort == 53) {
+                    replyLatch.countDown()
+                }
+            },
+            compiledIndexProvider = { CompiledFirewallIndex.EMPTY },
+            firewallEngine = FirewallDlpEngine(),
+            domainAggregator = domainAggregator,
+            profileIdProvider = { "prof-dns" },
+            epochProvider = { 1L },
+            upstreamDnsV4Provider = { "127.0.0.1" },
+            upstreamDnsPortProvider = { dnsServer.localPort }
+        )
+
+        try {
+            engine.start()
+            val clientIp = byteArrayOf(10, 215.toByte(), 0, 1)
+            val virtualDns = byteArrayOf(10, 215.toByte(), 0, 53)
+            val queryPkt = PacketCodec.buildIpv4UdpPacket(clientIp, 58111, virtualDns, 53, dnsQueryPayload, id = 1)
+            engine.enqueueTunPacket(queryPkt, queryPkt.size)
+
+            assertTrue("Expected DNS reply back to TUN", replyLatch.await(4, TimeUnit.SECONDS))
+            val stat = domainAggregator.snapshot("prof-dns").firstOrNull { it.domain == dnsDomain }
+            assertNotNull(stat)
+            assertEquals("DNS query + response must count as 2 events (never double-counting response)", 2L, stat!!.queryCount)
+            assertEquals(queryPkt.size.toLong(), stat.bytesOut)
+            assertEquals("DNS response bytesIn must be recorded exactly once", dnsRespPayload.size.toLong(), stat.bytesIn)
+
+            // Regression check for NetSentinelVpnService epoch guard on onTrafficSample
+            assertTrue(NetSentinelVpnService.shouldCommitStatsForEpoch(snapshotEpoch = 5L, syncedEpoch = 5L))
+            assertFalse(NetSentinelVpnService.shouldCommitStatsForEpoch(snapshotEpoch = 4L, syncedEpoch = 5L))
+        } finally {
+            dnsRunning.set(false)
+            runCatching { dnsServer.close() }
+            engine.stop()
+            dnsThread.join(1_000)
+        }
+    }
+
+    private fun buildMinimalDnsQuery(domain: String, txId: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write((txId ushr 8) and 0xFF); out.write(txId and 0xFF)
+        out.write(0x01); out.write(0x00) // RD=1
+        out.write(0x00); out.write(0x01) // QD=1
+        out.write(0x00); out.write(0x00)
+        out.write(0x00); out.write(0x00)
+        out.write(0x00); out.write(0x00)
+        for (lbl in domain.split('.')) {
+            val b = lbl.toByteArray(Charsets.US_ASCII)
+            out.write(b.size); out.write(b)
+        }
+        out.write(0x00)
+        out.write(0x00); out.write(0x01) // QTYPE=A
+        out.write(0x00); out.write(0x01) // QCLASS=IN
+        return out.toByteArray()
+    }
+
+    private fun buildMinimalDnsAResponse(domain: String, txId: Int, answerIp: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write((txId ushr 8) and 0xFF); out.write(txId and 0xFF)
+        out.write(0x81); out.write(0x80) // QR=1, RD=1, RA=1
+        out.write(0x00); out.write(0x01) // QD=1
+        out.write(0x00); out.write(0x01) // AN=1
+        out.write(0x00); out.write(0x00)
+        out.write(0x00); out.write(0x00)
+        for (lbl in domain.split('.')) {
+            val b = lbl.toByteArray(Charsets.US_ASCII)
+            out.write(b.size); out.write(b)
+        }
+        out.write(0x00)
+        out.write(0x00); out.write(0x01)
+        out.write(0x00); out.write(0x01)
+        out.write(0xC0); out.write(0x0C) // pointer to question name
+        out.write(0x00); out.write(0x01) // A
+        out.write(0x00); out.write(0x01) // IN
+        out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x3C)
+        out.write(0x00); out.write(0x04)
+        out.write(answerIp)
+        return out.toByteArray()
+    }
+
     private fun buildIcmpv4EchoRequest(
         srcIp: ByteArray,
         dstIp: ByteArray,

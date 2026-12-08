@@ -37,6 +37,7 @@ class VpnNioEngine(
     private val epochProvider: () -> Long,
     private val upstreamDnsV4Provider: () -> String,
     private val upstreamDnsV6Provider: () -> String = { "" },
+    private val upstreamDnsPortProvider: () -> Int = { 53 },
     private val dlpThresholdMbProvider: () -> Int = { 25 },
     private val onPacketRecorded: (PacketRecord, Long) -> Unit = { _, _ -> },
     private val onRuleHit: (String, Long) -> Unit = { _, _ -> },
@@ -383,6 +384,7 @@ class VpnNioEngine(
         }
 
         val actualDstIp = resolveTargetIp(isIpv6, dstIp, udp.dstPort)
+        val actualDstPort = resolveTargetPort(isIpv6, dstIp, udp.dstPort)
         val flowKey = FlowKey(isIpv6, srcIp, udp.srcPort, dstIp, udp.dstPort)
         val existingSession = udpSessions[flowKey]
         val resolvedDomain = verdict.hostOrSni.ifBlank {
@@ -536,7 +538,7 @@ class VpnNioEngine(
                     runCatching { dc.close() }
                     return
                 }
-                dc.connect(InetSocketAddress(expectedAddr, udp.dstPort))
+                dc.connect(InetSocketAddress(expectedAddr, actualDstPort))
                 val created = UdpNioSession(
                     key = flowKey,
                     isIpv6 = isIpv6,
@@ -652,7 +654,7 @@ class VpnNioEngine(
                 }
             }
 
-            if (session.hostOrSni.isNotBlank()) {
+            if (session.key.dstPort != 53 && session.hostOrSni.isNotBlank()) {
                 domainAggregator.record(
                     profileId = session.profileId,
                     domain = session.hostOrSni,
@@ -719,6 +721,7 @@ class VpnNioEngine(
         val profileId = profileIdProvider()
         val flowKey = FlowKey(isIpv6, srcIp, tcp.srcPort, dstIp, tcp.dstPort)
         val actualDstIp = resolveTargetIp(isIpv6, dstIp, tcp.dstPort)
+        val actualDstPort = resolveTargetPort(isIpv6, dstIp, tcp.dstPort)
 
         if (tcp.isRst) {
             tcpSessions[flowKey]?.let { closeTcpSession(it, sendRst = false) }
@@ -844,7 +847,7 @@ class VpnNioEngine(
                     return
                 }
                 runCatching { sc.setOption(StandardSocketOptions.TCP_NODELAY, true) }
-                val connectedImmediately = sc.connect(InetSocketAddress(remoteAddr, tcp.dstPort))
+                val connectedImmediately = sc.connect(InetSocketAddress(remoteAddr, actualDstPort))
 
                 val sm = TcpSessionStateMachine(
                     isIpv6 = isIpv6,
@@ -985,7 +988,9 @@ class VpnNioEngine(
             var reads = 0
             while (reads < 8 && running.get() && !session.stateMachine.shouldThrottleUpstreamRead()) {
                 reads++
+                val maxSeg = session.stateMachine.maxUpstreamSegmentBytes()
                 tcpReadSlab.clear()
+                tcpReadSlab.limit(minOf(tcpReadSlab.capacity(), maxSeg))
                 val read = try {
                     session.channel.read(tcpReadSlab)
                 } catch (_: Exception) {
@@ -1008,8 +1013,10 @@ class VpnNioEngine(
                 tcpReadSlab.flip()
                 val data = ByteArray(read)
                 tcpReadSlab.get(data)
-                val pkt = session.stateMachine.onUpstreamData(data, 0, read, nowMs, ipIdCounter.getAndIncrement())
-                if (pkt != null) {
+                val pkts = session.stateMachine.onUpstreamDataSegments(data, 0, read, nowMs) {
+                    ipIdCounter.getAndIncrement()
+                }
+                for (pkt in pkts) {
                     secBytesIn.addAndGet(pkt.size.toLong())
                     secPackets.incrementAndGet()
                     emitTunPacket(pkt)
@@ -1372,16 +1379,26 @@ class VpnNioEngine(
         }
     }
 
-    private fun resolveTargetIp(isIpv6: Boolean, dstIp: String, dstPort: Int): String {
-        if (dstPort != 53) return dstIp
-        if (!isIpv6 && (dstIp == VIRTUAL_DNS_IPV4 || dstIp == LEGACY_VIRTUAL_DNS_IPV4)) {
-            return upstreamDnsV4Provider()
+    private fun isVirtualDnsTarget(isIpv6: Boolean, dstIp: String, dstPort: Int): Boolean {
+        if (dstPort != 53) return false
+        return if (!isIpv6) {
+            dstIp == VIRTUAL_DNS_IPV4 || dstIp == LEGACY_VIRTUAL_DNS_IPV4
+        } else {
+            dstIp.equals(VIRTUAL_DNS_IPV6, ignoreCase = true)
         }
-        if (isIpv6 && dstIp.equals(VIRTUAL_DNS_IPV6, ignoreCase = true)) {
-            return upstreamDnsV6Provider().ifBlank { upstreamDnsV4Provider() }
-        }
-        return dstIp
     }
+
+    private fun resolveTargetIp(isIpv6: Boolean, dstIp: String, dstPort: Int): String {
+        if (!isVirtualDnsTarget(isIpv6, dstIp, dstPort)) return dstIp
+        return if (!isIpv6) {
+            upstreamDnsV4Provider()
+        } else {
+            upstreamDnsV6Provider().ifBlank { upstreamDnsV4Provider() }
+        }
+    }
+
+    private fun resolveTargetPort(isIpv6: Boolean, dstIp: String, dstPort: Int): Int =
+        if (isVirtualDnsTarget(isIpv6, dstIp, dstPort)) upstreamDnsPortProvider() else dstPort
 
     private fun evictOldestSessionIfFull(nowMs: Long) {
         while (udpSessions.size + tcpSessions.size >= MAX_TOTAL_SESSIONS) {

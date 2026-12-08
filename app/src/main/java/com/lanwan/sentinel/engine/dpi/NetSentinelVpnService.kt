@@ -509,8 +509,8 @@ class NetSentinelVpnService : VpnService() {
         }
         refreshUpstreamDnsIp()
         if (repo != null) {
-            activeProfileEpoch = repo.currentProfileEpoch()
             activeProfileId = repo.activeProfileId.value
+            activeProfileEpoch = repo.currentProfileEpoch()
             ensureCompiledIndexFresh(repo, force = true)
         }
         currentGeneration?.nioEngine?.requestResetSessions()
@@ -635,13 +635,15 @@ class NetSentinelVpnService : VpnService() {
                     onTrafficSample = { sample, dlp, domains, epoch, runCorrelation ->
                         val syncedEpoch = syncEpochWithRepository(repo)
                         ensureCompiledIndexFresh(repo)
-                        repo.appendTrafficSample(sample, expectedEpoch = syncedEpoch)
-                        repo.updateDlpStats(dlp, expectedEpoch = syncedEpoch)
-                        repo.updateDomainStats(domains, expectedEpoch = syncedEpoch)
                         pcapWriter?.flushSafe()
                         publishPcapStatsFromWriter()
-                        if (runCorrelation && epoch == repo.currentProfileEpoch()) {
-                            repo.recomputeCorrelation()
+                        if (shouldCommitStatsForEpoch(snapshotEpoch = epoch, syncedEpoch = syncedEpoch)) {
+                            repo.appendTrafficSample(sample, expectedEpoch = epoch)
+                            repo.updateDlpStats(dlp, expectedEpoch = epoch)
+                            repo.updateDomainStats(domains, expectedEpoch = epoch)
+                            if (runCorrelation && epoch == repo.currentProfileEpoch()) {
+                                repo.recomputeCorrelation()
+                            }
                         }
                     }
                 )
@@ -923,6 +925,9 @@ class NetSentinelVpnService : VpnService() {
             } else {
                 dstIp
             }
+
+        internal fun shouldCommitStatsForEpoch(snapshotEpoch: Long, syncedEpoch: Long): Boolean =
+            snapshotEpoch == syncedEpoch
 
         fun isMulticastOrBroadcastIpv4(ipBytes: ByteArray): Boolean {
             if (ipBytes.size < 4) return false

@@ -283,12 +283,18 @@ class TcpSessionStateMachine(
         lastActiveMs = nowMs
 
         if (state == TcpSessionState.CONNECTING || state == TcpSessionState.CLOSED) {
-            return ClientSegmentResult(closeSession = state == TcpSessionState.CLOSED)
+            return ClientSegmentResult(
+                closeSession = state == TcpSessionState.CLOSED && !hasOutboundDataPending(),
+                hasOutboundData = hasOutboundDataPending()
+            )
         }
 
         if ((flags and PacketCodec.TCP_ACK) != 0) {
             if (onClientAck(ackNum, windowSize, nowMs)) {
-                return ClientSegmentResult(closeSession = true)
+                return ClientSegmentResult(
+                    closeSession = !hasOutboundDataPending(),
+                    hasOutboundData = hasOutboundDataPending()
+                )
             }
         }
 
@@ -626,6 +632,32 @@ class TcpSessionStateMachine(
         }
     }
 
+    fun maxUpstreamSegmentBytes(): Int = minOf(localMss, clientMss.coerceAtLeast(MIN_TCP_MSS))
+
+    fun onUpstreamDataSegments(
+        data: ByteArray,
+        offset: Int = 0,
+        length: Int = data.size,
+        nowMs: Long,
+        ipIdProvider: () -> Int = { 0 }
+    ): List<ByteArray> {
+        if (length <= 0 || state == TcpSessionState.CLOSED) return emptyList()
+        val maxSeg = maxUpstreamSegmentBytes()
+        if (length <= maxSeg) {
+            return listOfNotNull(onUpstreamData(data, offset, length, nowMs, ipIdProvider()))
+        }
+        val packets = ArrayList<ByteArray>((length + maxSeg - 1) / maxSeg)
+        var pos = offset
+        val end = offset + length
+        while (pos < end) {
+            val chunkLen = minOf(maxSeg, end - pos)
+            val pkt = onUpstreamData(data, pos, chunkLen, nowMs, ipIdProvider()) ?: break
+            packets += pkt
+            pos += chunkLen
+        }
+        return packets
+    }
+
     fun onUpstreamData(
         data: ByteArray,
         offset: Int = 0,
@@ -699,7 +731,7 @@ class TcpSessionStateMachine(
     }
 
     fun isIdleExpired(nowMs: Long): Boolean = when (state) {
-        TcpSessionState.CLOSED -> true
+        TcpSessionState.CLOSED -> !hasOutboundDataPending() || (nowMs - lastActiveMs) >= HALF_CLOSE_IDLE_TIMEOUT_MS
         TcpSessionState.UPSTREAM_FIN_SENT -> (nowMs - lastActiveMs) >= HALF_CLOSE_IDLE_TIMEOUT_MS
         else -> (nowMs - lastActiveMs) >= TCP_IDLE_TIMEOUT_MS
     }
@@ -815,6 +847,7 @@ class TcpSessionStateMachine(
     companion object {
         const val TCP_MSS = 1360
         const val TCP_MSS_IPV6 = 1340
+        const val MIN_TCP_MSS = 536
         const val DEFAULT_WINDOW_SCALE_SHIFT = 4
         const val OUTBOUND_QUEUE_CAPACITY = 32
         const val ZERO_WINDOW_FREE_SLOTS_THRESHOLD = 4
