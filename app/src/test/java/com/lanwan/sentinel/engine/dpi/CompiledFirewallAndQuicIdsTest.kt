@@ -665,6 +665,128 @@ class CompiledFirewallAndQuicIdsTest {
         )
     }
 
+    // ==================== 10. FIX ROUND 1 REGRESSION TESTS ====================
+
+    @Test
+    fun firewallDlpRuleCacheUsesIdentityFastPathAndHandlesBackwardTimestamp() {
+        val t0 = 1_700_000_000_000L
+        val backing = (1..100).map { idx ->
+            FirewallRule("r-$idx", RuleType.BLOCK_DOMAIN, "blocked-$idx.example.com", enabled = true)
+        } + FirewallRule(
+            id = "r-ttl",
+            type = RuleType.BLOCK_DOMAIN,
+            value = "ttl-target.example.com",
+            enabled = true,
+            expiresAtEpochMs = t0 + 1_000L
+        )
+
+        var elementAccesses = 0
+        val spyList = object : AbstractList<FirewallRule>() {
+            override val size: Int get() = backing.size
+            override fun get(index: Int): FirewallRule {
+                elementAccesses++
+                return backing[index]
+            }
+        }
+
+        val fw = FirewallDlpEngine()
+        // 1. First evaluation compiles index and accesses elements
+        assertTrue(fw.evaluateRules(spyList, "1.1.1.1", 443, "blocked-50.example.com", nowMs = t0).blocked)
+        assertTrue("Expected initial compile to read elements", elementAccesses > 0)
+
+        // 2. Repeated evaluations with same List instance MUST hit O(1) identity fast-path (0 element scans)
+        elementAccesses = 0
+        repeat(50) { i ->
+            assertTrue(fw.evaluateRules(spyList, "1.1.1.1", 443, "blocked-${(i % 100) + 1}.example.com", nowMs = t0 + 10L).blocked)
+            assertFalse(fw.evaluateRules(spyList, "1.1.1.1", 443, "clean-$i.example.com", nowMs = t0 + 10L).blocked)
+        }
+        assertEquals("Repeated calls with identical List reference must not scan elements", 0, elementAccesses)
+
+        // 3. Backward nowMs after a TTL rule already expired MUST recompile instead of reusing stale index
+        val ttlOnly = listOf(
+            FirewallRule(
+                id = "r-ttl-back",
+                type = RuleType.BLOCK_DOMAIN,
+                value = "ttl-back.example.com",
+                enabled = true,
+                expiresAtEpochMs = t0 + 1_000L
+            )
+        )
+        val fwBack = FirewallDlpEngine()
+        assertFalse(
+            "At t0+2000 TTL rule is expired so must allow",
+            fwBack.evaluateRules(ttlOnly, "1.1.1.1", 443, "ttl-back.example.com", nowMs = t0 + 2_000L).blocked
+        )
+        assertTrue(
+            "Stepping nowMs backward to t0+500 must recompile and enforce active TTL rule",
+            fwBack.evaluateRules(ttlOnly, "1.1.1.1", 443, "ttl-back.example.com", nowMs = t0 + 500L).blocked
+        )
+        assertFalse(
+            "Stepping forward again past expiry t0+1500 must expire TTL rule",
+            fwBack.evaluateRules(ttlOnly, "1.1.1.1", 443, "ttl-back.example.com", nowMs = t0 + 1_500L).blocked
+        )
+
+        // 4. In-place MutableList size growth invalidates cache cleanly
+        val mutList = mutableListOf(FirewallRule("r-m1", RuleType.BLOCK_DOMAIN, "m1.example.com"))
+        assertTrue(fwBack.evaluateRules(mutList, "1.1.1.1", 443, "m1.example.com", nowMs = t0).blocked)
+        assertFalse(fwBack.evaluateRules(mutList, "1.1.1.1", 443, "m2.example.com", nowMs = t0).blocked)
+        mutList.add(FirewallRule("r-m2", RuleType.BLOCK_DOMAIN, "m2.example.com"))
+        assertTrue(fwBack.evaluateRules(mutList, "1.1.1.1", 443, "m2.example.com", nowMs = t0).blocked)
+    }
+
+    @Test
+    fun horizontalScanAndDnsApexMapsStrictlyEnforce512KeyBoundDuringActiveBursts() {
+        val fw = FirewallDlpEngine()
+        val t0 = 1_700_000_000_000L
+
+        // 1. Active burst of 700 distinct (srcIp, dstPort) keys within < 1s (none expired!)
+        for (port in 1..700) {
+            fw.recordHorizontalScanProbe("192.168.1.55", "192.168.1.10", port, nowMs = t0 + port.toLong())
+            assertTrue(
+                "horizontalScansBySrcPort must strictly stay <= 512 during active burst (step $port, size=${fw.horizontalScanMapSize()})",
+                fw.horizontalScanMapSize() <= 512
+            )
+        }
+        // Most recent key (port 700) must still be tracked and fire at 8 distinct targets
+        var recentHit: FirewallDlpEngine.HorizontalScanEvent? = null
+        for (host in 20..27) {
+            val evt = fw.recordHorizontalScanProbe("192.168.1.55", "192.168.1.$host", 700, nowMs = t0 + 800L + host)
+            if (evt != null) {
+                recentHit = evt
+                break
+            }
+        }
+        assertNotNull("Most recent port 700 key must remain tracked after active eviction", recentHit)
+
+        // 2. Active burst of 700 distinct apex domains within < 1s (none expired!)
+        for (i in 0 until 700) {
+            fw.recordDnsApexObservation("www.apex-$i.example", qType = 1, isNxDomain = false, nowMs = t0 + i.toLong())
+            assertTrue(
+                "dnsApexWindows must strictly stay <= 512 during active burst (step $i, size=${fw.dnsApexWindowMapSize()})",
+                fw.dnsApexWindowMapSize() <= 512
+            )
+        }
+        // Most recent apex (apex-699.example) must still be tracked and fire on slow DNS tunnel burst
+        val alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        var recentDnsHit: FirewallDlpEngine.DnsTunnelApexEvent? = null
+        for (i in 0 until 26) {
+            val sub = buildString {
+                var v = i * 977 + 654321
+                repeat(24) { step ->
+                    v = (v * 1103515245 + 12345 + step * 31) and 0x7FFFFFFF
+                    append(alphabet[v % alphabet.length])
+                }
+            }
+            val evt = fw.recordDnsApexObservation("$sub.apex-699.example", qType = 16, isNxDomain = true, nowMs = t0 + 800L + i * 10L)
+            if (evt != null) {
+                recentDnsHit = evt
+                break
+            }
+        }
+        assertNotNull("Most recent apex domain must remain tracked after active eviction", recentDnsHit)
+        assertEquals("apex-699.example", recentDnsHit!!.apexDomain)
+    }
+
     // ==================== TEST PACKET BUILDERS (REAL CRYPTO / WIRE BYTES) ====================
 
     private fun buildTlsHandshakeClientHello(

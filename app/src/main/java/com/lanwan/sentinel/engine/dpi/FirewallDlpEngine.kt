@@ -81,20 +81,36 @@ class FirewallDlpEngine {
         val isNxDomain: Boolean
     )
 
+    private class HorizontalScanWindow(
+        val targets: LinkedHashMap<String, Long> = LinkedHashMap(16, 0.75f, true),
+        @Volatile var lastUpdatedMs: Long = 0L
+    )
+
     private data class DnsApexWindow(
         val entries: ArrayDeque<DnsApexObs> = ArrayDeque(128),
-        var lastAlertedMs: Long = -1L
+        var lastAlertedMs: Long = -1L,
+        @Volatile var lastUpdatedMs: Long = 0L
     )
 
     private class CachedRuleIndex(
-        val rulesRef: List<FirewallRule>,
+        val sourceRef: List<FirewallRule>,
+        val snapshot: List<FirewallRule>,
+        val snapshotSize: Int,
+        val compiledAtMs: Long,
         val earliestExpiryMs: Long?,
         val index: CompiledFirewallIndex
-    )
+    ) {
+        fun isValidFor(rules: List<FirewallRule>, nowMs: Long): Boolean {
+            if (nowMs < compiledAtMs) return false
+            if (earliestExpiryMs != null && nowMs >= earliestExpiryMs) return false
+            if (sourceRef === rules && snapshotSize == rules.size) return true
+            return snapshotSize == rules.size && snapshot == rules
+        }
+    }
 
     private val flowMap = ConcurrentHashMap<String, MutableFlowStats>()
     private val recentPortsBySrc = ConcurrentHashMap<String, MutableList<Pair<Long, Int>>>()
-    private val horizontalScansBySrcPort = ConcurrentHashMap<String, LinkedHashMap<String, Long>>()
+    private val horizontalScansBySrcPort = ConcurrentHashMap<String, HorizontalScanWindow>()
     private val beaconRings = ConcurrentHashMap<String, BeaconRingState>()
     private val dnsApexWindows = ConcurrentHashMap<String, DnsApexWindow>()
 
@@ -152,18 +168,12 @@ class FirewallDlpEngine {
 
     private fun getOrCompileIndexForRules(rules: List<FirewallRule>, nowMs: Long): CompiledFirewallIndex {
         val current = cachedRuleIndex
-        if (current != null &&
-            (current.rulesRef === rules || current.rulesRef == rules) &&
-            (current.earliestExpiryMs == null || current.earliestExpiryMs > nowMs)
-        ) {
+        if (current != null && current.isValidFor(rules, nowMs)) {
             return current.index
         }
         synchronized(this) {
             val recheck = cachedRuleIndex
-            if (recheck != null &&
-                (recheck.rulesRef === rules || recheck.rulesRef == rules) &&
-                (recheck.earliestExpiryMs == null || recheck.earliestExpiryMs > nowMs)
-            ) {
+            if (recheck != null && recheck.isValidFor(rules, nowMs)) {
                 return recheck.index
             }
             val snapshot = rules.toList()
@@ -177,7 +187,14 @@ class FirewallDlpEngine {
                 }
             }
             val compiled = CompiledFirewallIndex.compile(snapshot, emptyMap(), nowMs)
-            cachedRuleIndex = CachedRuleIndex(snapshot, earliestExp, compiled)
+            cachedRuleIndex = CachedRuleIndex(
+                sourceRef = rules,
+                snapshot = snapshot,
+                snapshotSize = snapshot.size,
+                compiledAtMs = nowMs,
+                earliestExpiryMs = earliestExp,
+                index = compiled
+            )
             return compiled
         }
     }
@@ -284,19 +301,26 @@ class FirewallDlpEngine {
     ): HorizontalScanEvent? {
         if (srcIp.isBlank() || dstIp.isBlank() || dstPort !in 1..65535) return null
         val key = "$srcIp:$dstPort"
-        if (horizontalScansBySrcPort.size >= 512 && !horizontalScansBySrcPort.containsKey(key)) {
-            horizontalScansBySrcPort.entries.removeIf { entry ->
-                synchronized(entry.value) {
-                    val iter = entry.value.entries.iterator()
+        ensureBoundedMapCapacity(
+            map = horizontalScansBySrcPort,
+            incomingKey = key,
+            maxKeys = MAX_OUTER_IDS_KEYS,
+            evictBatchSize = OUTER_IDS_EVICT_BATCH,
+            isExpiredAndEmpty = { window ->
+                synchronized(window) {
+                    val iter = window.targets.entries.iterator()
                     while (iter.hasNext()) {
                         if (nowMs - iter.next().value > HORIZONTAL_SCAN_WINDOW_MS) iter.remove()
                     }
-                    entry.value.isEmpty()
+                    window.targets.isEmpty()
                 }
-            }
-        }
-        val targets = horizontalScansBySrcPort.computeIfAbsent(key) { LinkedHashMap(16, 0.75f, true) }
-        synchronized(targets) {
+            },
+            lastUpdatedOf = { it.lastUpdatedMs }
+        )
+        val window = horizontalScansBySrcPort.computeIfAbsent(key) { HorizontalScanWindow(lastUpdatedMs = nowMs) }
+        synchronized(window) {
+            window.lastUpdatedMs = nowMs
+            val targets = window.targets
             val iter = targets.entries.iterator()
             while (iter.hasNext()) {
                 if (nowMs - iter.next().value > HORIZONTAL_SCAN_WINDOW_MS) {
@@ -421,16 +445,22 @@ class FirewallDlpEngine {
         nowMs: Long = System.currentTimeMillis()
     ): DnsTunnelApexEvent? {
         val (apex, subKey, subEntropyStr) = splitApexAndSubdomain(qName) ?: return null
-        if (dnsApexWindows.size >= 512 && !dnsApexWindows.containsKey(apex)) {
-            dnsApexWindows.entries.removeIf { entry ->
-                synchronized(entry.value) {
-                    pruneDnsWindow(entry.value, nowMs)
-                    entry.value.entries.isEmpty()
+        ensureBoundedMapCapacity(
+            map = dnsApexWindows,
+            incomingKey = apex,
+            maxKeys = MAX_OUTER_IDS_KEYS,
+            evictBatchSize = OUTER_IDS_EVICT_BATCH,
+            isExpiredAndEmpty = { window ->
+                synchronized(window) {
+                    pruneDnsWindow(window, nowMs)
+                    window.entries.isEmpty()
                 }
-            }
-        }
-        val window = dnsApexWindows.computeIfAbsent(apex) { DnsApexWindow() }
+            },
+            lastUpdatedOf = { it.lastUpdatedMs }
+        )
+        val window = dnsApexWindows.computeIfAbsent(apex) { DnsApexWindow(lastUpdatedMs = nowMs) }
         synchronized(window) {
+            window.lastUpdatedMs = nowMs
             pruneDnsWindow(window, nowMs)
             val entropy = if (subEntropyStr.isNotEmpty()) DpiInspector.shannonEntropy(subEntropyStr) else 0.0
             if (window.entries.size >= MAX_DNS_OBS_PER_APEX) {
@@ -492,6 +522,31 @@ class FirewallDlpEngine {
         return null
     }
 
+    private inline fun <V> ensureBoundedMapCapacity(
+        map: ConcurrentHashMap<String, V>,
+        incomingKey: String,
+        maxKeys: Int,
+        evictBatchSize: Int,
+        crossinline isExpiredAndEmpty: (V) -> Boolean,
+        crossinline lastUpdatedOf: (V) -> Long
+    ) {
+        if (map.size < maxKeys || map.containsKey(incomingKey)) return
+        map.entries.removeIf { entry -> isExpiredAndEmpty(entry.value) }
+        if (map.size < maxKeys) return
+        val toEvict = maxOf(evictBatchSize, map.size - maxKeys + 1)
+        val oldestKeys = map.entries
+            .map { it.key to lastUpdatedOf(it.value) }
+            .sortedBy { it.second }
+            .take(toEvict)
+        for ((k, _) in oldestKeys) {
+            map.remove(k)
+        }
+    }
+
+    internal fun horizontalScanMapSize(): Int = horizontalScansBySrcPort.size
+
+    internal fun dnsApexWindowMapSize(): Int = dnsApexWindows.size
+
     private fun pruneDnsWindow(window: DnsApexWindow, nowMs: Long) {
         while (window.entries.isNotEmpty() && nowMs - window.entries.first().timestampMs > DNS_APEX_WINDOW_MS) {
             window.entries.removeFirst()
@@ -525,6 +580,8 @@ class FirewallDlpEngine {
 
     companion object {
         const val FLOW_WINDOW_RESET_MS = 10L * 60_000L
+        const val MAX_OUTER_IDS_KEYS = 512
+        private const val OUTER_IDS_EVICT_BATCH = 64
         const val HORIZONTAL_SCAN_WINDOW_MS = 10_000L
         const val HORIZONTAL_SCAN_THRESHOLD = 8
         private const val MAX_HORIZONTAL_TARGETS_PER_KEY = 64
