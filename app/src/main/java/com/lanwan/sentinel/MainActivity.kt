@@ -20,6 +20,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.Icon
@@ -44,17 +45,20 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lanwan.sentinel.model.AppExperienceMode
+import com.lanwan.sentinel.model.ConsumerNavTab
 import com.lanwan.sentinel.model.VpnInspectionMode
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.HyperCapsuleBottomBar
 import com.lanwan.sentinel.ui.components.HyperIslandHeader
-import com.lanwan.sentinel.ui.components.HyperSegmentedTabs
+import com.lanwan.sentinel.ui.components.HyperSinglePillTabs
 import com.lanwan.sentinel.ui.components.MainNavTab
 import com.lanwan.sentinel.ui.components.NetworkProfileStrip
 import com.lanwan.sentinel.ui.screens.*
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import com.lanwan.sentinel.ui.theme.NetSentinelTheme
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import java.io.File
 
@@ -220,6 +224,7 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NetSentinelRoot(
     vm: MainViewModel,
@@ -239,8 +244,17 @@ private fun NetSentinelRoot(
     val darkTheme by vm.repo.darkTheme.collectAsStateWithLifecycle()
     val appMode by vm.repo.appMode.collectAsStateWithLifecycle()
     val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
-    val devices by vm.repo.devices.collectAsStateWithLifecycle()
-    val alerts by vm.repo.alerts.collectAsStateWithLifecycle()
+    val unackedAlerts by remember(vm) {
+        vm.repo.alerts.map { list -> list.count { !it.acknowledged } }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+    val unknownOnlineCount by remember(vm) {
+        vm.repo.devices.map { list -> list.count { it.isOnline && !it.isTrusted } }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+
+    val webViewSessionHolder = remember(ctx) { WebViewSessionHolder() }
+    DisposableEffect(webViewSessionHolder) {
+        onDispose { webViewSessionHolder.destroySession() }
+    }
 
     var currentTab by rememberSaveable(
         stateSaver = enumNameSaver(MainNavTab::valueOf, MainNavTab.DASHBOARD)
@@ -249,9 +263,9 @@ private fun NetSentinelRoot(
         stateSaver = enumNameSaver(ConsumerNavTab::valueOf, ConsumerNavTab.HOME)
     ) { mutableStateOf(ConsumerNavTab.HOME) }
     var showConsumerBrowser by rememberSaveable { mutableStateOf(false) }
+    var consumerAiSheetSignal by rememberSaveable { mutableIntStateOf(0) }
     var aiModeTab by rememberSaveable { mutableIntStateOf(0) }
     var monitorSubTab by rememberSaveable { mutableIntStateOf(0) }
-    var packetSubTab by rememberSaveable { mutableIntStateOf(0) }
     var settingsSubTab by rememberSaveable { mutableIntStateOf(0) }
     var selectedDeviceIp by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
@@ -259,6 +273,7 @@ private fun NetSentinelRoot(
 
     LaunchedEffect(activeProfileId) {
         selectedDeviceIp = null
+        webViewSessionHolder.onProfileChanged(activeProfileId)
     }
 
     fun openDeviceDetail(ip: String) {
@@ -378,28 +393,27 @@ private fun NetSentinelRoot(
         selectedDeviceIp = null
         val up = tabName.trim().uppercase()
         if (effectiveMode == AppExperienceMode.SIMPLE) {
-            when (up) {
-                "HOME", "PROTECTION", "SHIELD" -> {
-                    showConsumerBrowser = false
-                    consumerTab = ConsumerNavTab.HOME
-                }
-                "DEVICES" -> {
-                    showConsumerBrowser = false
-                    consumerTab = ConsumerNavTab.DEVICES
-                }
-                "SETTINGS" -> {
-                    showConsumerBrowser = false
-                    consumerTab = ConsumerNavTab.SETTINGS
-                }
-                "MODEM_BROWSER", "BROWSER" -> {
-                    showConsumerBrowser = true
-                }
+            val target = ConsumerDeepLinkRouter.resolve(up)
+            showConsumerBrowser = target.openModemBrowser
+            if (!target.openModemBrowser) {
+                consumerTab = target.tab
+            }
+            if (target.openAiAssistant) {
+                consumerAiSheetSignal++
             }
         } else {
             when (up) {
-                "AI_SOC", "HOME" -> {
+                "AI_SOC", "HOME", "AI_SIMPLE" -> {
                     currentTab = MainNavTab.AI_SOC
-                    subTab?.let { aiModeTab = it.coerceIn(0, 1) }
+                    subTab?.let { aiModeTab = it.coerceIn(0, 2) }
+                }
+                "AI_CONSOLE", "CONSOLE" -> {
+                    currentTab = MainNavTab.AI_SOC
+                    aiModeTab = 1
+                }
+                "SETTINGS", "AI_HUB", "AI_SETTINGS" -> {
+                    currentTab = MainNavTab.AI_SOC
+                    aiModeTab = 2
                 }
                 "BROWSER", "MODEM_BROWSER" -> {
                     currentTab = MainNavTab.BROWSER
@@ -407,23 +421,29 @@ private fun NetSentinelRoot(
                 "DEVICES" -> {
                     currentTab = MainNavTab.DEVICES
                 }
-                "DASHBOARD", "PROTECTION", "SHIELD" -> {
+                "DASHBOARD", "NOC" -> {
                     currentTab = MainNavTab.DASHBOARD
-                    monitorSubTab = if (subTab != null) subTab.coerceIn(0, 1) else 0
+                    monitorSubTab = if (subTab != null) subTab.coerceIn(0, 3) else 0
                 }
-                "PACKETS", "FIREWALL", "DPI" -> {
+                "PACKETS", "DPI" -> {
                     currentTab = MainNavTab.DASHBOARD
                     monitorSubTab = 1
-                    subTab?.let { packetSubTab = it.coerceIn(0, 2) }
+                }
+                "FIREWALL", "PROTECTION", "SHIELD" -> {
+                    currentTab = MainNavTab.DASHBOARD
+                    monitorSubTab = 2
                 }
                 "IDS", "ALERTS" -> {
                     currentTab = MainNavTab.DASHBOARD
-                    monitorSubTab = 1
-                    packetSubTab = 2
+                    monitorSubTab = 3
                 }
-                "WAN_TOOLS", "SETTINGS" -> {
+                "WAN_TOOLS", "WAN", "SPEED" -> {
                     currentTab = MainNavTab.WAN_TOOLS
-                    subTab?.let { settingsSubTab = it.coerceIn(0, 2) }
+                    settingsSubTab = if (subTab != null) subTab.coerceIn(0, 1) else 0
+                }
+                "TOOLBOX", "TOOLS" -> {
+                    currentTab = MainNavTab.WAN_TOOLS
+                    settingsSubTab = 1
                 }
             }
         }
@@ -479,15 +499,17 @@ private fun NetSentinelRoot(
 
     fun toggleVpnWithConsent(preferredMode: VpnInspectionMode? = null) {
         if (vpnRunning) {
+            val activeMode = vm.repo.vpnMode.value
             vm.stopVpnService()
             vm.postToast(
-                if (preferredMode == VpnInspectionMode.DNS_GUARD) "Đã tắt Lá chắn chặn kết nối xấu"
+                if (activeMode == VpnInspectionMode.DNS_GUARD) "Đã tắt Lá chắn chặn kết nối xấu"
                 else "Đã tắt DPI Firewall Shield"
             )
         } else {
+            val targetMode = preferredMode ?: vm.repo.vpnMode.value
             val prepIntent = VpnService.prepare(ctx)
             if (prepIntent != null) {
-                pendingVpnConsentMode = preferredMode?.name
+                pendingVpnConsentMode = targetMode.name
                 vpnPermissionLauncher.launch(prepIntent)
             } else {
                 if (preferredMode != null) {
@@ -495,7 +517,7 @@ private fun NetSentinelRoot(
                 }
                 vm.startVpnService()
                 vm.postToast(
-                    if (preferredMode == VpnInspectionMode.DNS_GUARD) "Đã bật Lá chắn chặn kết nối xấu!"
+                    if (targetMode == VpnInspectionMode.DNS_GUARD) "Đã bật Lá chắn chặn kết nối xấu!"
                     else "Đã kích hoạt DPI Firewall Shield!"
                 )
             }
@@ -544,8 +566,7 @@ private fun NetSentinelRoot(
     }
 
     val activeDeviceIp = selectedDeviceIp
-    val unackedAlerts = alerts.count { !it.acknowledged }
-    val unknownOnlineCount = devices.count { it.isOnline && !it.isTrusted }
+    val imeVisible = WindowInsets.isImeVisible
 
     BackHandler(enabled = activeDeviceIp != null) {
         selectedDeviceIp = null
@@ -565,7 +586,7 @@ private fun NetSentinelRoot(
                 modifier = Modifier
                     .navigationBarsPadding()
                     .imePadding()
-                    .padding(bottom = if (activeDeviceIp != null) 16.dp else 92.dp)
+                    .padding(bottom = if (activeDeviceIp != null || imeVisible) 16.dp else 92.dp)
             )
         }
     ) { innerPadding ->
@@ -608,7 +629,10 @@ private fun NetSentinelRoot(
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(onClick = { showConsumerBrowser = false }) {
+                            IconButton(
+                                modifier = Modifier.size(48.dp),
+                                onClick = { showConsumerBrowser = false }
+                            ) {
                                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Quay lại", tint = p.textPrimary)
                             }
                             Text(
@@ -622,7 +646,8 @@ private fun NetSentinelRoot(
                             AdminBrowserScreen(
                                 vm = vm,
                                 onRequestBiometricGate = onRequestBiometric,
-                                hasBottomBar = false
+                                hasBottomBar = false,
+                                sessionHolder = webViewSessionHolder
                             )
                         }
                     }
@@ -645,16 +670,31 @@ private fun NetSentinelRoot(
                                     onRequestBiometricGate = requestBiometricSimple,
                                     onInstallApk = { apk -> installDownloadedApk(apk) },
                                     onOpenDevicesTab = { consumerTab = ConsumerNavTab.DEVICES },
+                                    onOpenProtectionTab = { consumerTab = ConsumerNavTab.PROTECTION },
                                     onOpenSettingsTab = { consumerTab = ConsumerNavTab.SETTINGS },
                                     onOpenModemBrowser = { showConsumerBrowser = true },
-                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) }
+                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) },
+                                    openAiSheetSignal = consumerAiSheetSignal
+                                )
+                                ConsumerNavTab.PROTECTION -> ConsumerProtectionScreen(
+                                    vm = vm,
+                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) },
+                                    onAskAiExplainAlert = { alert ->
+                                        vm.runAiAutopilotRequest(
+                                            "Giải thích đơn giản giúp mình cảnh báo '${alert.title}' (${alert.category.labelVi}): có nguy hiểm không và cần xử lý gì?"
+                                        )
+                                        consumerAiSheetSignal++
+                                        consumerTab = ConsumerNavTab.HOME
+                                    }
                                 )
                                 ConsumerNavTab.DEVICES -> ConsumerDevicesScreen(
                                     vm = vm,
                                     onAskAiCheckDevice = { dev ->
                                         vm.runAiAutopilotRequest("Kiểm tra thiết bị '${dev.displayName}' (${dev.ip}, hãng ${dev.vendor}): đây là máy gì, có an toàn không hay đang dùng chùa Wi-Fi, nếu nguy hiểm thì chặn giúp mình")
+                                        consumerAiSheetSignal++
                                         consumerTab = ConsumerNavTab.HOME
-                                    }
+                                    },
+                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) }
                                 )
                                 ConsumerNavTab.SETTINGS -> ConsumerSettingsScreen(
                                     vm = vm,
@@ -670,12 +710,15 @@ private fun NetSentinelRoot(
                         }
                     }
 
-                    Box(modifier = Modifier.align(Alignment.BottomCenter)) {
-                        ConsumerBottomBar(
-                            selectedTab = consumerTab,
-                            unknownDevicesCount = unknownOnlineCount,
-                            onSelect = { consumerTab = it }
-                        )
+                    if (!imeVisible) {
+                        Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                            ConsumerBottomBar(
+                                selectedTab = consumerTab,
+                                unknownDevicesCount = unknownOnlineCount,
+                                unackedAlertsCount = unackedAlerts,
+                                onSelect = { consumerTab = it }
+                            )
+                        }
                     }
                 }
             } else {
@@ -692,7 +735,6 @@ private fun NetSentinelRoot(
 
                     NetworkProfileStrip(
                         vm = vm,
-                        simpleMode = false,
                         onSwitchToSimpleMode = {
                             consumerTab = ConsumerNavTab.HOME
                             showConsumerBrowser = false
@@ -708,16 +750,15 @@ private fun NetSentinelRoot(
                                 onSelectModeTab = { aiModeTab = it },
                                 onRequestBiometricGate = requestBiometricSimple,
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
-                                onOpenSettingsTab = {
-                                    settingsSubTab = 0
-                                    currentTab = MainNavTab.WAN_TOOLS
-                                },
-                                onOpenBrowserTab = { currentTab = MainNavTab.BROWSER }
+                                onOpenSettingsTab = { aiModeTab = 2 },
+                                onOpenBrowserTab = { currentTab = MainNavTab.BROWSER },
+                                onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) }
                             )
                             MainNavTab.BROWSER -> AdminBrowserScreen(
                                 vm = vm,
                                 onRequestBiometricGate = onRequestBiometric,
-                                hasBottomBar = true
+                                hasBottomBar = !imeVisible,
+                                sessionHolder = webViewSessionHolder
                             )
                             MainNavTab.DEVICES -> DevicesScreen(
                                 vm = vm,
@@ -726,9 +767,8 @@ private fun NetSentinelRoot(
                             MainNavTab.DASHBOARD -> MonitorCenterContainer(
                                 vm = vm,
                                 subTab = monitorSubTab,
+                                unackedAlerts = unackedAlerts,
                                 onSelectSubTab = { monitorSubTab = it },
-                                packetSubTab = packetSubTab,
-                                onSelectPacketSubTab = { packetSubTab = it },
                                 onToggleVpnRequest = { toggleVpnWithConsent() },
                                 onShareFile = { shareExportFile(it) },
                                 onNavigateTab = { tab ->
@@ -736,8 +776,12 @@ private fun NetSentinelRoot(
                                     currentTab = tab
                                 },
                                 onOpenWanSubTab = {
-                                    settingsSubTab = 1
+                                    settingsSubTab = 0
                                     currentTab = MainNavTab.WAN_TOOLS
+                                },
+                                onOpenAiHubSettings = {
+                                    aiModeTab = 2
+                                    currentTab = MainNavTab.AI_SOC
                                 },
                                 onSelectDevice = { ip -> openDeviceDetail(ip) },
                                 onInstallApk = { apk -> installDownloadedApk(apk) },
@@ -752,20 +796,24 @@ private fun NetSentinelRoot(
                                 vm = vm,
                                 subTab = settingsSubTab,
                                 onSelectSubTab = { settingsSubTab = it },
-                                onRequestBiometricGate = requestBiometricSimple,
-                                onInstallApk = { apk -> installDownloadedApk(apk) },
-                                onShareFile = { shareExportFile(it) }
+                                onShareFile = { shareExportFile(it) },
+                                onOpenAiHubSettings = {
+                                    aiModeTab = 2
+                                    currentTab = MainNavTab.AI_SOC
+                                }
                             )
                         }
                     }
                 }
 
-                Box(modifier = Modifier.align(Alignment.BottomCenter)) {
-                    HyperCapsuleBottomBar(
-                        selectedTab = currentTab,
-                        unackedAlerts = unackedAlerts,
-                        onSelect = { currentTab = it }
-                    )
+                if (!imeVisible) {
+                    Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                        HyperCapsuleBottomBar(
+                            selectedTab = currentTab,
+                            unackedAlerts = unackedAlerts,
+                            onSelect = { currentTab = it }
+                        )
+                    }
                 }
             }
         }
@@ -797,7 +845,7 @@ private fun LiveIslandHeaderBar(
             MainNavTab.BROWSER -> "Cấu hình Router • Modem • Camera với Trợ lý AI"
             MainNavTab.DEVICES -> "Thiết bị LAN • Router Vault • Sóng Wi-Fi"
             MainNavTab.DASHBOARD -> "Tổng quan NOC • Gói tin DPI • Tường lửa & IDS"
-            MainNavTab.WAN_TOOLS -> "Tùy chỉnh AI • Model • OTA • WAN • Công cụ IT"
+            MainNavTab.WAN_TOOLS -> "Đường truyền WAN • Tốc độ • Công cụ Kỹ sư IT"
         },
         vpnActive = vpnActive,
         collectorActive = collectorActive,
@@ -813,42 +861,47 @@ private fun LiveIslandHeaderBar(
 private fun MonitorCenterContainer(
     vm: MainViewModel,
     subTab: Int,
+    unackedAlerts: Int,
     onSelectSubTab: (Int) -> Unit,
-    packetSubTab: Int,
-    onSelectPacketSubTab: (Int) -> Unit,
     onToggleVpnRequest: () -> Unit,
     onShareFile: (String) -> Unit,
     onNavigateTab: (MainNavTab) -> Unit,
     onOpenWanSubTab: () -> Unit,
+    onOpenAiHubSettings: () -> Unit,
     onSelectDevice: (String) -> Unit,
     onInstallApk: (File) -> Unit,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onAnalyzeAlertWithAi: (com.lanwan.sentinel.model.SecurityAlert) -> Unit
 ) {
+    val activeSub = subTab.coerceIn(0, 3)
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-            HyperSegmentedTabs(
-                tabs = listOf("Tổng quan NOC", "Gói tin • Firewall • IDS"),
-                selectedIndex = subTab,
-                onSelect = onSelectSubTab
+            HyperSinglePillTabs(
+                tabs = listOf(
+                    "Tổng quan NOC",
+                    "Gói tin DPI",
+                    "Firewall & DLP",
+                    if (unackedAlerts > 0) "IDS ($unackedAlerts)" else "Cảnh báo IDS"
+                ),
+                selectedIndex = activeSub,
+                onSelect = onSelectSubTab,
+                scrollable = true
             )
         }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (subTab == 0) {
+            if (activeSub == 0) {
                 DashboardScreen(
                     vm = vm,
                     onToggleVpnRequest = onToggleVpnRequest,
                     onShareFile = onShareFile,
                     onNavigateTab = onNavigateTab,
                     onOpenWanSubTab = onOpenWanSubTab,
+                    onOpenAiHubSettings = onOpenAiHubSettings,
                     onSelectDevice = onSelectDevice,
                     onInstallApk = onInstallApk,
                     onRequestBiometricGate = onRequestBiometricGate,
                     onAnalyzeAlertWithAi = onAnalyzeAlertWithAi,
-                    onOpenPacketsSubTab = {
-                        onSelectPacketSubTab(2)
-                        onSelectSubTab(1)
-                    }
+                    onOpenPacketsSubTab = { onSelectSubTab(3) }
                 )
             } else {
                 PacketDpiScreen(
@@ -856,8 +909,7 @@ private fun MonitorCenterContainer(
                     onToggleVpnRequest = onToggleVpnRequest,
                     onShareFile = onShareFile,
                     onAnalyzeAlertWithAi = onAnalyzeAlertWithAi,
-                    selectedSubTab = packetSubTab,
-                    onSelectSubTab = onSelectPacketSubTab
+                    selectedSubTab = activeSub - 1
                 )
             }
         }
@@ -869,27 +921,27 @@ private fun SettingsAndToolsContainer(
     vm: MainViewModel,
     subTab: Int,
     onSelectSubTab: (Int) -> Unit,
-    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
-    onInstallApk: (File) -> Unit,
-    onShareFile: (String) -> Unit
+    onShareFile: (String) -> Unit,
+    onOpenAiHubSettings: () -> Unit
 ) {
+    val activeSub = subTab.coerceIn(0, 1)
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-            HyperSegmentedTabs(
-                tabs = listOf("Tùy chỉnh AI & App", "WAN / Tốc độ", "Công cụ IT"),
-                selectedIndex = subTab,
+            HyperSinglePillTabs(
+                tabs = listOf("WAN / Tốc độ", "Công cụ IT"),
+                selectedIndex = activeSub,
                 onSelect = onSelectSubTab
             )
         }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (subTab) {
-                0 -> AiSettingsAndVaultTab(
+            if (activeSub == 0) {
+                WanSecurityScreen(
                     vm = vm,
-                    onRequestBiometricGate = onRequestBiometricGate,
-                    onInstallApk = onInstallApk
+                    onShareFile = onShareFile,
+                    onOpenAiHubSettings = onOpenAiHubSettings
                 )
-                1 -> WanSecurityScreen(vm = vm, onShareFile = onShareFile)
-                else -> ToolboxScreen(vm = vm)
+            } else {
+                ToolboxScreen(vm = vm)
             }
         }
     }

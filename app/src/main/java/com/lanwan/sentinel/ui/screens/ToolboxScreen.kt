@@ -11,6 +11,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -22,11 +23,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
+import com.lanwan.sentinel.model.UpnpPortMapping
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 
 private enum class NetTool(val label: String) {
@@ -47,35 +51,19 @@ private enum class NetTool(val label: String) {
 
 @Composable
 fun ToolboxScreen(vm: MainViewModel) {
-    val p = LocalHyperPalette.current
-    val localNet by vm.repo.localNetwork.collectAsState()
-    var selectedTool by remember { mutableStateOf(NetTool.DEEP_AUDIT) }
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    var selectedToolName by rememberSaveable { mutableStateOf(NetTool.DEEP_AUDIT.name) }
+    val selectedTool = NetTool.entries.firstOrNull { it.name == selectedToolName } ?: NetTool.DEEP_AUDIT
+    val toolLabels = remember { NetTool.entries.map { it.label } }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            NetTool.entries.forEach { tool ->
-                val selected = tool == selectedTool
-                Surface(
-                    onClick = { selectedTool = tool },
-                    shape = RoundedCornerShape(50),
-                    color = if (selected) HyperColors.HyperBlue else p.surface,
-                    border = if (selected) null else androidx.compose.foundation.BorderStroke(1.dp, p.border)
-                ) {
-                    Text(
-                        text = tool.label,
-                        color = if (selected) Color.White else p.textPrimary,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
-                    )
-                }
-            }
+        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            HyperSinglePillTabs(
+                tabs = toolLabels,
+                selectedIndex = NetTool.entries.indexOf(selectedTool),
+                onSelect = { idx -> selectedToolName = NetTool.entries[idx].name },
+                scrollable = true
+            )
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -101,13 +89,14 @@ fun ToolboxScreen(vm: MainViewModel) {
 @Composable
 private fun DeepAuditToolView(vm: MainViewModel, defaultTarget: String) {
     val p = LocalHyperPalette.current
-    val audit by vm.repo.lastDeepAuditReport.collectAsState()
-    val busy by vm.deepAuditBusy.collectAsState()
-    val status by vm.deepAuditStatus.collectAsState()
-    val toolBusy by vm.toolBusy.collectAsState()
-    val customPortOut by vm.customPortScanOutput.collectAsState()
+    val audit by vm.repo.lastDeepAuditReport.collectAsStateWithLifecycle()
+    val busy by vm.deepAuditBusy.collectAsStateWithLifecycle()
+    val status by vm.deepAuditStatus.collectAsStateWithLifecycle()
+    val toolBusy by vm.toolBusy.collectAsStateWithLifecycle()
+    val customPortOut by vm.customPortScanOutput.collectAsStateWithLifecycle()
     var scanIp by remember(defaultTarget) { mutableStateOf(defaultTarget) }
     var portSpec by remember { mutableStateOf("1-1024") }
+    var upnpPendingDelete by remember { mutableStateOf<Triple<String, String, UpnpPortMapping>?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -194,6 +183,48 @@ private fun DeepAuditToolView(vm: MainViewModel, defaultTarget: String) {
                     onCopied = { vm.postToast("Đã copy toàn bộ Hồ sơ Kiểm toán Sâu") }
                 )
             }
+            val upnp = rep.upnpIgdReport
+            if (upnp != null && upnp.portMappings.isNotEmpty()) {
+                item {
+                    HyperCard(padding = 14.dp) {
+                        Text(
+                            "Cổng NAT UPnP IGD (${upnp.portMappings.size}) — ${upnp.gatewayIp}",
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        upnp.portMappings.forEach { m ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "${m.protocol} WAN:${m.externalPort} -> ${m.internalClient}:${m.internalPort}",
+                                        style = HyperType.codeMono,
+                                        color = p.textPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (m.description.isNotBlank()) {
+                                        Text(m.description, color = p.textSecondary, fontSize = 11.sp)
+                                    }
+                                }
+                                HyperOutlineButton(
+                                    text = "Xóa port NAT",
+                                    compact = true,
+                                    accentColor = HyperColors.HyperCrimson,
+                                    enabled = upnp.controlUrl.isNotBlank() && upnp.serviceType.isNotBlank(),
+                                    onClick = { upnpPendingDelete = Triple(upnp.controlUrl, upnp.serviceType, m) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         item {
@@ -246,13 +277,41 @@ private fun DeepAuditToolView(vm: MainViewModel, defaultTarget: String) {
             }
         }
     }
+
+    upnpPendingDelete?.let { (controlUrl, serviceType, mapping) ->
+        AlertDialog(
+            onDismissRequest = { upnpPendingDelete = null },
+            title = { Text("Xóa ánh xạ cổng UPnP NAT?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Thao tác này gửi DeletePortMapping tới Router để đóng ${mapping.protocol} cổng WAN ${mapping.externalPort} -> ${mapping.internalClient}:${mapping.internalPort}.")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa port NAT",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        vm.deleteUpnpMappingConfirmed(
+                            controlUrl = controlUrl,
+                            serviceType = serviceType,
+                            externalPort = mapping.externalPort,
+                            protocol = mapping.protocol,
+                            confirmedByUser = true
+                        )
+                        upnpPendingDelete = null
+                    }
+                )
+            },
+            dismissButton = { TextButton(onClick = { upnpPendingDelete = null }) { Text("Hủy") } }
+        )
+    }
 }
 
 @Composable
 private fun MeshProToolView(vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val mesh by vm.repo.lastMeshReport.collectAsState()
-    val busy by vm.meshBusy.collectAsState()
+    val mesh by vm.repo.lastMeshReport.collectAsStateWithLifecycle()
+    val busy by vm.meshBusy.collectAsStateWithLifecycle()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -319,9 +378,9 @@ private fun MeshProToolView(vm: MainViewModel) {
 @Composable
 private fun ForensicsProToolView(vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val forensics by vm.repo.lastForensicsReport.collectAsState()
-    val busy by vm.forensicsBusy.collectAsState()
-    val sweepStatus by vm.fullSweepStatus.collectAsState()
+    val forensics by vm.repo.lastForensicsReport.collectAsStateWithLifecycle()
+    val busy by vm.forensicsBusy.collectAsStateWithLifecycle()
+    val sweepStatus by vm.fullSweepStatus.collectAsStateWithLifecycle()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -388,8 +447,8 @@ private fun ForensicsProToolView(vm: MainViewModel) {
 @Composable
 private fun GatewayAuditToolView(vm: MainViewModel, defaultIp: String) {
     val p = LocalHyperPalette.current
-    val audit by vm.toolboxGwAudit.collectAsState()
-    val busy by vm.toolBusy.collectAsState()
+    val audit by vm.toolboxGwAudit.collectAsStateWithLifecycle()
+    val busy by vm.toolBusy.collectAsStateWithLifecycle()
     var targetIp by remember(defaultIp) { mutableStateOf(defaultIp) }
 
     LazyColumn(
@@ -463,9 +522,9 @@ private fun GatewayAuditToolView(vm: MainViewModel, defaultIp: String) {
 @Composable
 private fun PingToolView(vm: MainViewModel, defaultHost: String) {
     val p = LocalHyperPalette.current
-    val running by vm.pingRunning.collectAsState()
-    val log by vm.pingToolLog.collectAsState()
-    val history by vm.pingToolHistory.collectAsState()
+    val running by vm.pingRunning.collectAsStateWithLifecycle()
+    val log by vm.pingToolLog.collectAsStateWithLifecycle()
+    val history by vm.pingToolHistory.collectAsStateWithLifecycle()
     var host by remember(defaultHost) { mutableStateOf(defaultHost) }
 
     val valid = history.filter { it >= 0 }
@@ -520,8 +579,8 @@ private fun PingToolView(vm: MainViewModel, defaultHost: String) {
 @Composable
 private fun TracerouteToolView(vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val hops by vm.tracerouteHops.collectAsState()
-    val running by vm.tracerouteRunning.collectAsState()
+    val hops by vm.tracerouteHops.collectAsStateWithLifecycle()
+    val running by vm.tracerouteRunning.collectAsStateWithLifecycle()
     var host by remember { mutableStateOf("1.1.1.1") }
 
     LazyColumn(
@@ -562,8 +621,8 @@ private fun TracerouteToolView(vm: MainViewModel) {
 @Composable
 private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
     val p = LocalHyperPalette.current
-    val results by vm.toolboxPortResults.collectAsState()
-    val busy by vm.toolBusy.collectAsState()
+    val results by vm.toolboxPortResults.collectAsStateWithLifecycle()
+    val busy by vm.toolBusy.collectAsStateWithLifecycle()
     var ip by remember(defaultIp) { mutableStateOf(defaultIp) }
     var ports by remember { mutableStateOf("21,22,23,53,80,443,445,554,3306,3389,8000,8080,8291,8728,37777") }
     var lastScannedTarget by remember(defaultIp) { mutableStateOf("") }
@@ -634,8 +693,8 @@ private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
 @Composable
 private fun DnsDigToolView(vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val result by vm.dnsDigResult.collectAsState()
-    val busy by vm.toolBusy.collectAsState()
+    val result by vm.dnsDigResult.collectAsStateWithLifecycle()
+    val busy by vm.toolBusy.collectAsStateWithLifecycle()
     var domain by remember { mutableStateOf("google.com") }
     var server by remember { mutableStateOf("1.1.1.1") }
     var recType by remember { mutableStateOf("A") }
@@ -703,8 +762,8 @@ private fun DnsDigToolView(vm: MainViewModel) {
 @Composable
 private fun WhoisToolView(vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val output by vm.whoisOutput.collectAsState()
-    val busy by vm.toolBusy.collectAsState()
+    val output by vm.whoisOutput.collectAsStateWithLifecycle()
+    val busy by vm.toolBusy.collectAsStateWithLifecycle()
     var query by remember { mutableStateOf("cloudflare.com") }
 
     LazyColumn(
@@ -823,14 +882,14 @@ private fun CalcRow(k: String, v: String) {
 @Composable
 private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
     val p = LocalHyperPalette.current
-    val output by vm.rawSocketOutput.collectAsState()
-    val busy by vm.toolBusy.collectAsState()
+    val output by vm.rawSocketOutput.collectAsStateWithLifecycle()
+    val busy by vm.toolBusy.collectAsStateWithLifecycle()
     var host by remember(defaultHost) { mutableStateOf(defaultHost) }
     var port by remember { mutableStateOf("80") }
     var isUdp by remember { mutableStateOf(false) }
     var isHex by remember { mutableStateOf(false) }
     var payload by remember(defaultHost) { mutableStateOf("HEAD / HTTP/1.0\\r\\nHost: $defaultHost\\r\\n\\r\\n") }
-    val portValid = remember(port) { RouterProfileFormHelper.isValidTcpUdpPort(port) }
+    val portValid = remember(port) { RouterInputValidator.isValidPort(port) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -883,7 +942,7 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
                     enabled = !busy && host.isNotBlank() && portValid,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        val validPort = port.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return@HyperPrimaryButton
+                        val validPort = RouterInputValidator.parseStrictlyValidatedPort(port) ?: return@HyperPrimaryButton
                         vm.runRawSocketTool(host, validPort, isUdp, payload, isHex)
                     }
                 )
@@ -905,9 +964,10 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
 @Composable
 private fun WakeOnLanToolView(vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val devices by vm.repo.devices.collectAsState()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
     val macDevices = remember(devices) { devices.filter { it.mac.isNotBlank() }.take(12) }
     var mac by remember { mutableStateOf("") }
+    var targetIp by remember { mutableStateOf("") }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
@@ -925,6 +985,16 @@ private fun WakeOnLanToolView(vm: MainViewModel) {
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
                 )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = targetIp,
+                    onValueChange = { targetIp = it },
+                    label = { Text("IP đích / Directed Broadcast (tùy chọn — kiểm chứng bật lại)") },
+                    placeholder = { Text("VD: 192.168.1.50") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
+                )
                 if (macDevices.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     Text("Chọn nhanh thiết bị trong LAN:", color = p.textSecondary, fontSize = 11.5.sp)
@@ -937,7 +1007,10 @@ private fun WakeOnLanToolView(vm: MainViewModel) {
                     ) {
                         macDevices.forEach { d ->
                             AssistChip(
-                                onClick = { mac = d.mac },
+                                onClick = {
+                                    mac = d.mac
+                                    targetIp = d.ip
+                                },
                                 label = { Text("${d.displayName.take(16)} (${d.mac.takeLast(8)})", fontSize = 11.sp) }
                             )
                         }
@@ -949,7 +1022,7 @@ private fun WakeOnLanToolView(vm: MainViewModel) {
                     icon = Icons.Rounded.PowerSettingsNew,
                     enabled = mac.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.sendWakeOnLan(mac) }
+                    onClick = { vm.sendWakeOnLan(mac, targetIp.trim()) }
                 )
             }
         }
@@ -1028,8 +1101,8 @@ private fun CopyableTerminalBox(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (onClear != null) {
-                        IconButton(onClick = onClear, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Xóa log", tint = Color(0xFFFCA5A5), modifier = Modifier.size(16.dp))
+                        IconButton(onClick = onClear, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Xóa log", tint = Color(0xFFFCA5A5), modifier = Modifier.size(18.dp))
                         }
                     }
                     IconButton(
@@ -1037,9 +1110,9 @@ private fun CopyableTerminalBox(
                             clipboard.setText(AnnotatedString(text))
                             onCopied()
                         },
-                        modifier = Modifier.size(28.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = Color(0xFF93C5FD), modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = Color(0xFF93C5FD), modifier = Modifier.size(18.dp))
                     }
                 }
             }

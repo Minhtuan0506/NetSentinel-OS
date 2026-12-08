@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -26,12 +27,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
@@ -39,6 +43,7 @@ import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import java.io.File
 import java.util.Locale
@@ -235,16 +240,187 @@ object ConsumerTextFormatter {
     ): String = formatFirewallRuleFeedback(RuleType.BLOCK_DOMAIN, ruleValue, added, vpnRunning, vpnMode)
 }
 
-enum class ConsumerNavTab(val label: String, val icon: ImageVector) {
-    HOME("Trang chủ", Icons.Rounded.Home),
-    DEVICES("Thiết bị", Icons.Rounded.Devices),
-    SETTINGS("Cài đặt", Icons.Rounded.Tune)
+enum class ConsumerHeroTone {
+    DISCONNECTED_SLATE,
+    CRITICAL_RED,
+    CAUTION_AMBER,
+    SAFE_EMERALD,
+    HEALTHY_BLUE
+}
+
+data class ConsumerHeroUiState(
+    val tone: ConsumerHeroTone,
+    val title: String,
+    val subtitle: String,
+    val score: Int
+)
+
+/**
+ * Unified Consumer Hero card color/title/status state machine.
+ * Guarantees score < 80 never maps to calm HEALTHY_BLUE and Amber/Red states never display "An toàn".
+ */
+object ConsumerHeroStateMapper {
+    fun resolve(
+        localNet: LocalNetworkSnapshot,
+        healthScore: Int,
+        strangerCount: Int,
+        finalReport: AiFinalUserReport?,
+        unackedHighAlerts: Int = 0
+    ): ConsumerHeroUiState {
+        val safeScore = healthScore.coerceIn(0, 100)
+        if (!localNet.isConnected) {
+            return ConsumerHeroUiState(
+                tone = ConsumerHeroTone.DISCONNECTED_SLATE,
+                title = "Chưa kết nối mạng",
+                subtitle = "Hãy bật Wi-Fi hoặc 4G/5G để AI kiểm tra bảo mật mạng giúp bạn.",
+                score = safeScore
+            )
+        }
+        val reportStatus = finalReport?.status
+        val isCritical = reportStatus == SimpleHealthStatus.NGUY_HIEM ||
+            safeScore < 55 ||
+            (strangerCount > 0 && safeScore < 70) ||
+            unackedHighAlerts >= 2
+        if (isCritical) {
+            val title = when {
+                strangerCount > 0 -> "Cảnh báo: Có $strangerCount thiết bị lạ"
+                reportStatus == SimpleHealthStatus.NGUY_HIEM -> SimpleHealthStatus.NGUY_HIEM.labelVi
+                else -> "Cần kiểm tra & xử lý ngay"
+            }
+            val sub = finalReport?.headline?.ifBlank { null }
+                ?: "Phát hiện rủi ro cần xử lý — bấm nút bên dưới để AI kiểm tra & khóa an toàn."
+            return ConsumerHeroUiState(
+                tone = ConsumerHeroTone.CRITICAL_RED,
+                title = title,
+                subtitle = sub,
+                score = safeScore
+            )
+        }
+        val isCaution = strangerCount > 0 ||
+            reportStatus == SimpleHealthStatus.CAN_CHU_Y ||
+            safeScore < 80 ||
+            unackedHighAlerts > 0
+        if (isCaution) {
+            val title = when {
+                strangerCount > 0 -> "Phát hiện $strangerCount thiết bị lạ"
+                reportStatus == SimpleHealthStatus.CAN_CHU_Y -> SimpleHealthStatus.CAN_CHU_Y.labelVi
+                else -> "Mạng cần chú ý"
+            }
+            val sub = when {
+                strangerCount > 0 -> "Bấm nút bên dưới để AI kiểm tra máy lạ và xử lý giúp bạn."
+                finalReport?.headline?.isNotBlank() == true -> finalReport.headline
+                else -> "Có một vài điểm chưa tối ưu — bấm kiểm tra để AI xử lý gọn gàng."
+            }
+            return ConsumerHeroUiState(
+                tone = ConsumerHeroTone.CAUTION_AMBER,
+                title = title,
+                subtitle = sub,
+                score = safeScore
+            )
+        }
+        if (reportStatus == SimpleHealthStatus.AN_TOAN) {
+            return ConsumerHeroUiState(
+                tone = ConsumerHeroTone.SAFE_EMERALD,
+                title = SimpleHealthStatus.AN_TOAN.labelVi,
+                subtitle = finalReport.headline.ifBlank { "Mạng nhà bạn đang hoạt động an toàn và ổn định." },
+                score = safeScore
+            )
+        }
+        val isCellular = localNet.transportType.equals("CELLULAR", ignoreCase = true)
+        return ConsumerHeroUiState(
+            tone = ConsumerHeroTone.HEALTHY_BLUE,
+            title = if (isCellular) "Đang dùng 4G / 5G" else "Mạng nhà bạn ổn định",
+            subtitle = "Chỉ cần bấm 1 nút, AI sẽ tự kiểm tra Wi-Fi, TV, Camera và sửa lỗi gọn gàng.",
+            score = safeScore
+        )
+    }
+}
+
+data class ConsumerNavigationTarget(
+    val tab: ConsumerNavTab,
+    val openModemBrowser: Boolean = false,
+    val openAiAssistant: Boolean = false
+)
+
+object ConsumerDeepLinkRouter {
+    fun resolve(rawTabName: String?): ConsumerNavigationTarget {
+        val norm = rawTabName.orEmpty().trim().uppercase(Locale.US)
+        return when (norm) {
+            "PROTECTION", "SHIELD", "ALERTS", "IDS", "PACKETS", "FIREWALL", "DPI" ->
+                ConsumerNavigationTarget(tab = ConsumerNavTab.PROTECTION)
+            "DEVICES" ->
+                ConsumerNavigationTarget(tab = ConsumerNavTab.DEVICES)
+            "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS" ->
+                ConsumerNavigationTarget(tab = ConsumerNavTab.SETTINGS)
+            "MODEM_BROWSER", "BROWSER" ->
+                ConsumerNavigationTarget(tab = ConsumerNavTab.HOME, openModemBrowser = true)
+            "AI_SOC", "AI_SIMPLE", "AI_CONSOLE", "CONSOLE", "AI" ->
+                ConsumerNavigationTarget(tab = ConsumerNavTab.HOME, openAiAssistant = true)
+            "HOME", "DASHBOARD", "NOC", "" ->
+                ConsumerNavigationTarget(tab = ConsumerNavTab.HOME)
+            else ->
+                ConsumerNavigationTarget(tab = ConsumerNavTab.HOME)
+        }
+    }
+}
+
+private fun consumerTabIcon(tab: ConsumerNavTab): ImageVector = when (tab) {
+    ConsumerNavTab.HOME -> Icons.Rounded.Home
+    ConsumerNavTab.PROTECTION -> Icons.Rounded.Shield
+    ConsumerNavTab.DEVICES -> Icons.Rounded.Devices
+    ConsumerNavTab.SETTINGS -> Icons.Rounded.Tune
 }
 
 /**
- * Ultra-clean, zero-jargon top header for everyday users.
- * Shows current Wi-Fi / network name quietly (tappable to switch saved networks if >1 exist)
- * plus a single subtle pill to enter IT Pro mode.
+ * Draw-phase isolated Hero Score Arc Gauge — reads animated value strictly inside Canvas onDraw.
+ */
+@Composable
+private fun ConsumerScoreArcGauge(
+    score: Int,
+    sizeDp: Dp = 96.dp
+) {
+    val sweepState = animateFloatAsState(
+        targetValue = 270f * (score.coerceIn(0, 100) / 100f),
+        animationSpec = tween(700),
+        label = "consumerScoreArc"
+    )
+    Box(modifier = Modifier.size(sizeDp), contentAlignment = Alignment.Center) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawArc(
+                color = Color.White.copy(alpha = 0.24f),
+                startAngle = 135f,
+                sweepAngle = 270f,
+                useCenter = false,
+                style = Stroke(width = 16f, cap = StrokeCap.Round)
+            )
+            drawArc(
+                color = Color.White,
+                startAngle = 135f,
+                sweepAngle = sweepState.value,
+                useCenter = false,
+                style = Stroke(width = 16f, cap = StrokeCap.Round)
+            )
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = "$score",
+                style = HyperType.displayScore,
+                color = Color.White,
+                fontSize = 30.sp
+            )
+            Text(
+                text = "ĐIỂM",
+                style = HyperType.labelBadge,
+                color = Color.White.copy(alpha = 0.85f),
+                fontSize = 10.sp
+            )
+        }
+    }
+}
+
+/**
+ * Ultra-clean top header for everyday users.
+ * Network Profile switcher is ALWAYS clickable (even with 1 profile) and opens full NetworkProfileManagerDialog.
  */
 @Composable
 fun ConsumerTopHeader(
@@ -254,10 +430,14 @@ fun ConsumerTopHeader(
     onSwitchToItPro: () -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val profiles by vm.repo.networkProfiles.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    var showNetworkPicker by remember { mutableStateOf(false) }
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val profiles by vm.repo.networkProfiles.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val wan by vm.repo.wanTelemetry.collectAsStateWithLifecycle()
+    val forensics by vm.repo.lastForensicsReport.collectAsStateWithLifecycle()
+
+    var showProfileManager by remember { mutableStateOf(false) }
+    var showCreateProfile by remember { mutableStateOf(false) }
 
     val activeProfile = remember(profiles, activeProfileId) { profiles.firstOrNull { it.id == activeProfileId } }
     val (friendlyNetName, physicalSubtitle) = remember(activeProfile, localNet) {
@@ -274,9 +454,11 @@ fun ConsumerTopHeader(
         Column(
             modifier = Modifier
                 .weight(1f)
+                .defaultMinSize(minHeight = 48.dp)
                 .clip(RoundedCornerShape(12.dp))
-                .clickable(enabled = profiles.size > 1) { showNetworkPicker = true }
-                .padding(vertical = 2.dp)
+                .clickable { showProfileManager = true }
+                .padding(vertical = 4.dp, horizontal = 4.dp),
+            verticalArrangement = Arrangement.Center
         ) {
             Text(
                 text = "NetSentinel",
@@ -300,9 +482,7 @@ fun ConsumerTopHeader(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
-                if (profiles.size > 1) {
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(14.dp))
-                }
+                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Quản lý mạng & Profile", tint = p.textMuted, modifier = Modifier.size(16.dp))
             }
             if (!physicalSubtitle.isNullOrBlank()) {
                 Text(
@@ -324,77 +504,58 @@ fun ConsumerTopHeader(
                 color = HyperColors.HyperIndigo.copy(alpha = if (p.isDark) 0.24f else 0.12f),
                 border = BorderStroke(1.dp, HyperColors.HyperIndigo.copy(alpha = 0.30f)),
                 modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                     .clip(RoundedCornerShape(50))
                     .clickable(onClick = onSwitchToItPro)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(Icons.Rounded.Terminal, contentDescription = null, tint = HyperColors.HyperIndigo, modifier = Modifier.size(14.dp))
-                    Text("Kỹ sư IT", color = HyperColors.HyperIndigo, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    val indigoInk = p.accessibleInk(HyperColors.HyperIndigo)
+                    Icon(Icons.Rounded.Terminal, contentDescription = null, tint = indigoInk, modifier = Modifier.size(15.dp))
+                    Text("Kỹ sư IT", color = indigoInk, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                 }
             }
-            Box(
+            IconButton(
+                onClick = onToggleTheme,
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .background(p.surface)
                     .border(1.dp, p.border, CircleShape)
-                    .clickable(onClick = onToggleTheme),
-                contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = if (darkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
                     contentDescription = "Đổi giao diện",
                     tint = p.textPrimary,
-                    modifier = Modifier.size(17.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
         }
     }
 
-    if (showNetworkPicker) {
-        AlertDialog(
-            onDismissRequest = { showNetworkPicker = false },
-            title = { Text("Chọn mạng đã lưu") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    profiles.forEach { prof ->
-                        val active = prof.id == activeProfileId
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (active) HyperColors.HyperBlue.copy(alpha = 0.14f) else p.surfaceSubtle,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    vm.switchNetworkProfile(prof.id)
-                                    showNetworkPicker = false
-                                }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = prof.name,
-                                    color = if (active) HyperColors.HyperBlue else p.textPrimary,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                    fontSize = 13.5.sp
-                                )
-                                if (active) {
-                                    Icon(Icons.Rounded.Check, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showNetworkPicker = false }) { Text("Đóng") }
+    if (showProfileManager) {
+        NetworkProfileManagerDialog(
+            vm = vm,
+            onDismiss = { showProfileManager = false },
+            onRequestCreateNew = {
+                showProfileManager = false
+                showCreateProfile = true
+            }
+        )
+    }
+
+    if (showCreateProfile) {
+        CreateNetworkProfileDialog(
+            suggestedName = com.lanwan.sentinel.engine.lan.NetworkContextManager.suggestProfileName(localNet, wan, forensics?.gatewaySig),
+            liveSummary = com.lanwan.sentinel.engine.lan.NetworkContextManager.describeNetworkLabel(localNet),
+            isConnected = localNet.isConnected,
+            onDismiss = { showCreateProfile = false },
+            onCreate = { name, bindCurrent ->
+                vm.createFreshNetworkProfile(name, bindCurrent)
+                showCreateProfile = false
             }
         )
     }
@@ -404,45 +565,53 @@ fun ConsumerTopHeader(
 fun ConsumerBottomBar(
     selectedTab: ConsumerNavTab,
     unknownDevicesCount: Int,
+    unackedAlertsCount: Int = 0,
     onSelect: (ConsumerNavTab) -> Unit
 ) {
     val p = LocalHyperPalette.current
+    val bottomFade = remember(p.background) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.Transparent,
+                p.background.copy(alpha = 0.88f),
+                p.background.copy(alpha = 0.98f)
+            )
+        )
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        p.background.copy(alpha = 0.90f),
-                        p.background.copy(alpha = 0.98f)
-                    )
-                )
-            )
+            .background(bottomFade)
             .navigationBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
             shape = RoundedCornerShape(30.dp),
-            color = p.surface.copy(alpha = 0.98f),
+            color = p.navCapsule,
             border = BorderStroke(1.dp, p.border),
             shadowElevation = if (p.isDark) 8.dp else 12.dp
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 ConsumerNavTab.entries.forEach { tab ->
                     val selected = tab == selectedTab
+                    val showRedDot = when (tab) {
+                        ConsumerNavTab.DEVICES -> unknownDevicesCount > 0
+                        ConsumerNavTab.PROTECTION -> unackedAlertsCount > 0
+                        else -> false
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(RoundedCornerShape(22.dp))
-                            .background(if (selected) HyperColors.HyperBlue.copy(alpha = 0.14f) else Color.Transparent)
+                            .background(if (selected) p.blueContainer else Color.Transparent)
                             .clickable { onSelect(tab) }
                             .padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center
@@ -450,12 +619,12 @@ fun ConsumerBottomBar(
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Box {
                                 Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = tab.label,
-                                    tint = if (selected) HyperColors.HyperBlue else p.textMuted,
+                                    imageVector = consumerTabIcon(tab),
+                                    contentDescription = tab.labelVi,
+                                    tint = if (selected) p.blueInk else p.textMuted,
                                     modifier = Modifier.size(22.dp)
                                 )
-                                if (tab == ConsumerNavTab.DEVICES && unknownDevicesCount > 0) {
+                                if (showRedDot) {
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
@@ -468,11 +637,13 @@ fun ConsumerBottomBar(
                             }
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = tab.label,
-                                color = if (selected) HyperColors.HyperBlue else p.textMuted,
-                                fontSize = 11.sp,
+                                text = tab.labelVi,
+                                color = if (selected) p.blueInk else p.textMuted,
+                                fontSize = 10.5.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -489,66 +660,87 @@ fun ConsumerBottomBar(
  *   2) One compact 3-column summary row (Wi-Fi / Thiết bị / Tốc độ)
  *   3) Plain-Vietnamese AI Answer Card (when available) + simple 1-line ask bar
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConsumerHomeScreen(
     vm: MainViewModel,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onInstallApk: (File) -> Unit,
     onOpenDevicesTab: () -> Unit,
+    onOpenProtectionTab: () -> Unit = {},
     onOpenSettingsTab: () -> Unit,
     onOpenModemBrowser: () -> Unit,
-    onToggleVpnRequest: (VpnInspectionMode) -> Unit = {}
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit = {},
+    openAiSheetSignal: Int = 0
 ) {
     val p = LocalHyperPalette.current
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val wan by vm.repo.wanTelemetry.collectAsState()
-    val devices by vm.repo.devices.collectAsState()
-    val alerts by vm.repo.alerts.collectAsState()
-    val rules by vm.repo.rules.collectAsState()
-    val vpnRunning by vm.repo.vpnRunning.collectAsState()
-    val vpnMode by vm.repo.vpnMode.collectAsState()
-    val wifiScan by vm.repo.wifiScan.collectAsState()
-    val meshReport by vm.repo.lastMeshReport.collectAsState()
-    val correlation by vm.repo.correlationReport.collectAsState()
-    val forensics by vm.repo.lastForensicsReport.collectAsState()
-    val finalReport by vm.repo.lastFinalUserReport.collectAsState()
-    val aiConfig by vm.repo.aiConfig.collectAsState()
-    val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
-    val bioLock by vm.repo.biometricLockEnabled.collectAsState()
-    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsState()
-    val appCommandBusy by vm.appCommandBusy.collectAsState()
-    val aiBusy by vm.aiBusy.collectAsState()
-    val fullSweepBusy by vm.fullSweepBusy.collectAsState()
-    val autopilotProgress by vm.autopilotProgress.collectAsState()
-    val routerActionBusy by vm.routerActionBusy.collectAsState()
-    val speedTestBusy by vm.speedTestBusy.collectAsState()
-    val meshBusy by vm.meshBusy.collectAsState()
-    val otaUpdate by vm.otaUpdateInfo.collectAsState()
-    val otaBusy by vm.otaBusy.collectAsState()
-    val otaDownloading by vm.otaDownloading.collectAsState()
-    val otaProgress by vm.otaDownloadProgress.collectAsState()
-    val routers by vm.repo.routers.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val wan by vm.repo.wanTelemetry.collectAsStateWithLifecycle()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
+    val alerts by vm.repo.alerts.collectAsStateWithLifecycle()
+    val rules by vm.repo.rules.collectAsStateWithLifecycle()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
+    val lastActiveVpnMode by vm.repo.lastActiveVpnMode.collectAsStateWithLifecycle()
+    val wifiScan by vm.repo.wifiScan.collectAsStateWithLifecycle()
+    val meshReport by vm.repo.lastMeshReport.collectAsStateWithLifecycle()
+    val correlation by vm.repo.correlationReport.collectAsStateWithLifecycle()
+    val forensics by vm.repo.lastForensicsReport.collectAsStateWithLifecycle()
+    val finalReport by vm.repo.lastFinalUserReport.collectAsStateWithLifecycle()
+    val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsStateWithLifecycle()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
+    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsStateWithLifecycle()
+    val appCommandBusy by vm.appCommandBusy.collectAsStateWithLifecycle()
+    val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
+    val streamingAiText by vm.streamingAiText.collectAsStateWithLifecycle()
+    val fullSweepBusy by vm.fullSweepBusy.collectAsStateWithLifecycle()
+    val autopilotProgress by vm.autopilotProgress.collectAsStateWithLifecycle()
+    val routerActionBusy by vm.routerActionBusy.collectAsStateWithLifecycle()
+    val speedTestBusy by vm.speedTestBusy.collectAsStateWithLifecycle()
+    val meshBusy by vm.meshBusy.collectAsStateWithLifecycle()
+    val otaUpdate by vm.otaUpdateInfo.collectAsStateWithLifecycle()
+    val otaBusy by vm.otaBusy.collectAsStateWithLifecycle()
+    val otaDownloading by vm.otaDownloading.collectAsStateWithLifecycle()
+    val otaProgress by vm.otaDownloadProgress.collectAsStateWithLifecycle()
+    val routers by vm.repo.routers.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
 
     var userQuestion by remember(activeProfileId) { mutableStateOf("") }
     var showTechDetails by remember(activeProfileId) { mutableStateOf(false) }
+    var showWifiSheet by remember(activeProfileId) { mutableStateOf(false) }
+    var showSpeedSheet by remember(activeProfileId) { mutableStateOf(false) }
+    var showConsumerAiSheet by remember(activeProfileId) { mutableStateOf(false) }
     var pendingHighRiskRouterAction by remember(activeProfileId) { mutableStateOf<AiRouterAction?>(null) }
     var pendingShieldEnablePrompt by remember(activeProfileId) {
         mutableStateOf<Pair<String, ConsumerTextFormatter.FirewallRuleFeedback>?>(null)
     }
 
+    LaunchedEffect(openAiSheetSignal) {
+        if (openAiSheetSignal > 0) {
+            showConsumerAiSheet = true
+        }
+    }
+
     val (onlineCount, strangerCount) = remember(devices) {
         devices.count { it.isOnline } to devices.count { it.isOnline && !it.isTrusted }
+    }
+    val unackedHighAlerts = remember(alerts) {
+        alerts.count { !it.acknowledged && (it.severity == AlertSeverity.HIGH || it.severity == AlertSeverity.CRITICAL) }
     }
     val activeRuleCount = remember(rules) { rules.count { it.enabled } }
     val healthScore = remember(devices, wifiScan, alerts, vpnRunning, correlation, finalReport) {
         finalReport?.overallScore ?: minOf(vm.repo.computeSecurityScore(), correlation.healthScore).coerceIn(0, 100)
     }
-    val animatedScoreSweep by animateFloatAsState(
-        targetValue = 270f * (healthScore / 100f),
-        animationSpec = tween(700),
-        label = "consumerScoreArc"
-    )
+    val heroState = remember(localNet, healthScore, strangerCount, finalReport, unackedHighAlerts) {
+        ConsumerHeroStateMapper.resolve(
+            localNet = localNet,
+            healthScore = healthScore,
+            strangerCount = strangerCount,
+            finalReport = finalReport,
+            unackedHighAlerts = unackedHighAlerts
+        )
+    }
     val hasMatchingRouter = remember(routers, localNet, activeProfileId) {
         vm.repo.findMatchingRouterForCurrentNetwork() != null
     }
@@ -569,11 +761,13 @@ fun ConsumerHomeScreen(
     val speedShortLabel = when {
         speedTestBusy -> "Đang đo..."
         wan.downloadMbps > 0.0 -> "${String.format(Locale.US, "%.0f", wan.downloadMbps)} Mbps"
+        !localNet.isConnected -> "Chưa kết nối"
         forensics?.bottleneckOrigin == BottleneckOrigin.WAN_OFFLINE -> "Mất mạng"
         forensics?.bottleneckOrigin == BottleneckOrigin.HEALTHY -> "Ổn định"
         else -> "Đo tốc độ"
     }
     val speedShortColor = when {
+        !localNet.isConnected -> p.textMuted
         forensics?.bottleneckOrigin == BottleneckOrigin.WAN_OFFLINE -> HyperColors.HyperCrimson
         wan.downloadMbps > 0.0 || forensics?.bottleneckOrigin == BottleneckOrigin.HEALTHY -> HyperColors.HyperEmerald
         else -> HyperColors.HyperBlue
@@ -664,29 +858,14 @@ fun ConsumerHomeScreen(
             }
         }
 
-        // BLOCK 1: ONE CALM HERO CARD + ONE BIG BUTTON
+        // BLOCK 1: UNIFIED CONSUMER HERO STATE CARD + 1-TAP DEEP CHECK
         item {
-            val heroBrush = when {
-                !localNet.isConnected -> Brush.linearGradient(listOf(Color(0xFF475569), Color(0xFF334155)))
-                finalReport?.status == SimpleHealthStatus.NGUY_HIEM || strangerCount > 0 && healthScore < 60 ->
-                    Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFF991B1B)))
-                finalReport?.status == SimpleHealthStatus.CAN_CHU_Y || strangerCount > 0 ->
-                    Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
-                finalReport?.status == SimpleHealthStatus.AN_TOAN ->
-                    Brush.linearGradient(listOf(Color(0xFF059669), Color(0xFF047857)))
-                else -> Brush.linearGradient(listOf(Color(0xFF0A66FF), Color(0xFF2563EB)))
-            }
-            val heroTitle = when {
-                !localNet.isConnected -> "Chưa kết nối Wi-Fi"
-                finalReport != null -> finalReport!!.status.labelVi
-                strangerCount > 0 -> "Phát hiện $strangerCount thiết bị lạ"
-                else -> "Mạng nhà bạn hôm nay thế nào?"
-            }
-            val heroSub = when {
-                !localNet.isConnected -> "Bật Wi-Fi để AI kiểm tra giúp bạn."
-                finalReport != null -> finalReport!!.headline
-                strangerCount > 0 -> "Bấm nút bên dưới để AI kiểm tra máy lạ và xử lý giúp bạn."
-                else -> "Chỉ cần bấm 1 nút, AI sẽ tự kiểm tra Wi-Fi, TV, Camera và sửa lỗi gọn gàng."
+            val heroBrush = when (heroState.tone) {
+                ConsumerHeroTone.DISCONNECTED_SLATE -> Brush.linearGradient(listOf(Color(0xFF475569), Color(0xFF334155)))
+                ConsumerHeroTone.CRITICAL_RED -> Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFF991B1B)))
+                ConsumerHeroTone.CAUTION_AMBER -> Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
+                ConsumerHeroTone.SAFE_EMERALD -> Brush.linearGradient(listOf(Color(0xFF059669), Color(0xFF047857)))
+                ConsumerHeroTone.HEALTHY_BLUE -> Brush.linearGradient(listOf(Color(0xFF0A66FF), Color(0xFF2563EB)))
             }
 
             Surface(
@@ -702,49 +881,18 @@ fun ConsumerHomeScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Box(modifier = Modifier.size(96.dp), contentAlignment = Alignment.Center) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            drawArc(
-                                color = Color.White.copy(alpha = 0.24f),
-                                startAngle = 135f,
-                                sweepAngle = 270f,
-                                useCenter = false,
-                                style = Stroke(width = 16f, cap = StrokeCap.Round)
-                            )
-                            drawArc(
-                                color = Color.White,
-                                startAngle = 135f,
-                                sweepAngle = animatedScoreSweep,
-                                useCenter = false,
-                                style = Stroke(width = 16f, cap = StrokeCap.Round)
-                            )
-                        }
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "$healthScore",
-                                color = Color.White,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 30.sp
-                            )
-                            Text(
-                                text = "ĐIỂM",
-                                color = Color.White.copy(alpha = 0.85f),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp
-                            )
-                        }
-                    }
+                    ConsumerScoreArcGauge(score = heroState.score, sizeDp = 96.dp)
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = heroTitle,
+                            text = heroState.title,
                             color = Color.White,
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 19.sp,
                             maxLines = 2
                         )
                         Text(
-                            text = heroSub,
+                            text = heroState.subtitle,
                             color = Color.White.copy(alpha = 0.90f),
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
@@ -767,10 +915,11 @@ fun ConsumerHomeScreen(
                         ),
                         elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp)
                     ) {
-                        Icon(
-                            imageVector = if (fullSweepBusy) Icons.Rounded.Sync else Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            modifier = Modifier.size(21.dp)
+                        HyperAnimatedScanIcon(
+                            scanning = fullSweepBusy,
+                            icon = if (fullSweepBusy) Icons.Rounded.Sync else Icons.Rounded.AutoAwesome,
+                            tint = Color(0xFF0A3D91),
+                            size = 21.dp
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
@@ -800,21 +949,16 @@ fun ConsumerHomeScreen(
             }
         }
 
-        // BLOCK 2: ONE COMPACT 3-COLUMN STATUS ROW (Wi-Fi / Thiết bị / Tốc độ)
+        // BLOCK 2: COMPACT 3-COLUMN STATUS ROW (Wi-Fi Sheet / Devices Tab / Speed Sheet)
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 CompactEverydayPill(
                     title = "Wi-Fi",
                     value = if (meshBusy) "Đang đo..." else wifiShortLabel,
-                    icon = Icons.Rounded.Wifi,
+                    icon = if (localNet.transportType.equals("CELLULAR", true)) Icons.Rounded.CellTower else Icons.Rounded.Wifi,
                     color = wifiShortColor,
                     modifier = Modifier.weight(1f),
-                    onClick = {
-                        when {
-                            !localNet.isConnected -> vm.postToast("Hãy kết nối Wi-Fi trước khi kiểm tra")
-                            !meshBusy -> vm.runStandaloneMeshAudit()
-                        }
-                    }
+                    onClick = { showWifiSheet = true }
                 )
                 CompactEverydayPill(
                     title = "Thiết bị",
@@ -830,19 +974,14 @@ fun ConsumerHomeScreen(
                     icon = Icons.Rounded.Speed,
                     color = speedShortColor,
                     modifier = Modifier.weight(1f),
-                    onClick = {
-                        when {
-                            !localNet.isConnected -> vm.postToast("Hãy kết nối Wi-Fi trước khi kiểm tra")
-                            !speedTestBusy -> vm.runWanSpeedTest()
-                        }
-                    }
+                    onClick = { showSpeedSheet = true }
                 )
             }
         }
 
-        // BLOCK 2B: 1-TAP PLAIN-VIETNAMESE SHIELD TOGGLE (DNS_GUARD)
+        // BLOCK 2B: 1-TAP SHIELD TOGGLE (Remembers lastActiveVpnMode FULL_DPI vs DNS_GUARD!)
         item {
-            HyperCard(padding = 14.dp, cornerRadius = 22.dp) {
+            HyperCard(padding = 14.dp, cornerRadius = 22.dp, onClick = onOpenProtectionTab) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -890,13 +1029,13 @@ fun ConsumerHomeScreen(
                             }
                             Text(
                                 text = if (vpnRunning && vpnMode == VpnInspectionMode.FULL_DPI) {
-                                    "Đang bật Lá chắn Toàn phần (Full DPI) & áp dụng $activeRuleCount mục chặn kết nối xấu."
+                                    "Đang bật Lá chắn Toàn phần (Full DPI) & áp dụng $activeRuleCount mục chặn. Chạm để xem tab Bảo vệ."
                                 } else if (vpnRunning) {
-                                    "Đang bật Lá chắn DNS (siêu nhẹ, chặn tên miền) & $activeRuleCount mục đã lưu."
+                                    "Đang bật Lá chắn DNS (siêu nhẹ) & $activeRuleCount mục đã lưu. Chạm để xem tab Bảo vệ."
                                 } else if (activeRuleCount > 0) {
-                                    "Bạn có $activeRuleCount mục chặn đã lưu — bật công tắc để kích hoạt ngay."
+                                    "Bạn có $activeRuleCount mục chặn đã lưu — bật công tắc để kích hoạt (${lastActiveVpnMode.labelVi})."
                                 } else {
-                                    "Chặn trang web độc hại và các mục bạn bấm chặn (siêu nhẹ, tiết kiệm pin)."
+                                    "Chặn trang web độc hại và các mục bạn bấm chặn (${lastActiveVpnMode.labelVi})."
                                 },
                                 color = p.textSecondary,
                                 fontSize = 11.5.sp,
@@ -908,14 +1047,29 @@ fun ConsumerHomeScreen(
                     Switch(
                         checked = vpnRunning,
                         onCheckedChange = {
-                            onToggleVpnRequest(if (vpnRunning) vpnMode else VpnInspectionMode.DNS_GUARD)
+                            onToggleVpnRequest(if (vpnRunning) vpnMode else lastActiveVpnMode)
                         }
                     )
                 }
             }
         }
 
-        // HIGH-RISK APPROVAL GATE CARD (Destructive/Credential operations ALWAYS require explicit user confirmation)
+        // Live SSE Streaming Preview Bubble when AI is responding
+        if (streamingAiText.isNotBlank() && (aiBusy || fullSweepBusy)) {
+            item {
+                HyperCard(padding = 14.dp, cornerRadius = 22.dp) {
+                    val indigoInk = p.accessibleInk(HyperColors.HyperIndigo)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HyperAnimatedScanIcon(scanning = true, icon = Icons.Rounded.AutoAwesome, tint = indigoInk, size = 16.dp)
+                        Text("AI đang phân tích trực tiếp...", color = indigoInk, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    HyperRichMarkdownView(markdown = streamingAiText)
+                }
+            }
+        }
+
+        // HIGH-RISK APPROVAL GATE CARD
         if (pendingHighRiskCommands.isNotEmpty()) {
             item {
                 ConsumerHighRiskConfirmCard(
@@ -958,7 +1112,7 @@ fun ConsumerHomeScreen(
                         } else {
                             val run = { vm.executeAiRouterAction(act) }
                             if (bioLock && act.target != RouterCommandTarget.LOCAL_DPI_RULE) {
-                                onRequestBiometricGate("Xác nhận để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
+                                onRequestBiometricGate("Xác thực để AI sửa giúp: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}", run)
                             } else {
                                 run()
                             }
@@ -979,8 +1133,6 @@ fun ConsumerHomeScreen(
                         }
                     },
                     onExecuteAppCommand = { cmd ->
-                        // Never trigger biometric when merely enqueuing a requiresExplicitConfirm command;
-                        // biometric triggers ONCE upon final confirmation in ConsumerHighRiskConfirmCard.
                         vm.executeAiAppCommand(cmd)
                     },
                     onOpenModemBrowser = onOpenModemBrowser
@@ -1155,6 +1307,189 @@ fun ConsumerHomeScreen(
                 TextButton(onClick = { pendingShieldEnablePrompt = null }) { Text("Để sau") }
             }
         )
+    }
+
+    if (showWifiSheet) {
+        val isCell = localNet.transportType.equals("CELLULAR", ignoreCase = true)
+        ModalBottomSheet(onDismissRequest = { showWifiSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isCell) "Kết nối Di động 4G / 5G" else "Chi tiết Sóng Wi-Fi",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 18.sp
+                    )
+                    HyperBadge(
+                        text = if (!localNet.isConnected) "Chưa bật" else if (isCell) "4G / 5G" else wifiShortLabel,
+                        color = wifiShortColor
+                    )
+                }
+                if (!localNet.isConnected) {
+                    Text(
+                        "Thiết bị hiện chưa kết nối mạng Wi-Fi hay 4G/5G.",
+                        color = p.textSecondary,
+                        fontSize = 13.sp
+                    )
+                } else if (isCell) {
+                    Text(
+                        "Điện thoại đang dùng dữ liệu di động 4G/5G (không kết nối Wi-Fi nội bộ).",
+                        color = p.textSecondary,
+                        fontSize = 13.sp
+                    )
+                    ConsumerDetailKeyValueRow("Kiểu mạng", localNet.transportType)
+                    if (wan.isp.isNotBlank() && wan.isp != "—") {
+                        ConsumerDetailKeyValueRow("Nhà mạng", wan.isp)
+                    }
+                } else {
+                    ConsumerDetailKeyValueRow("Tên Wi-Fi", localNet.wifiSsid.ifBlank { "Đang ẩn (bật GPS để hiện SSID)" })
+                    ConsumerDetailKeyValueRow("Cường độ sóng", if (localNet.rssiDbm != 0) "${localNet.rssiDbm} dBm" else "—")
+                    ConsumerDetailKeyValueRow("Tốc độ liên kết", if (localNet.linkSpeedMbps > 0) "${localNet.linkSpeedMbps} Mbps" else "—")
+                    ConsumerDetailKeyValueRow("Tần số", if (localNet.frequencyMhz > 0) "${localNet.frequencyMhz} MHz" else "—")
+                    meshReport?.let { mr ->
+                        if (mr.analyzedAtMs > 0L) {
+                            ConsumerDetailKeyValueRow(
+                                "Hệ thống Mesh",
+                                if (mr.isMeshDetected) "${mr.nodeCount} cục Mesh (Điểm ${mr.meshHealthScore}/100)" else "1 cục phát đơn"
+                            )
+                        }
+                    }
+                    HyperPrimaryButton(
+                        text = if (meshBusy) "Đang kiểm tra sóng Wi-Fi..." else "Đo lại Sóng & Wi-Fi Mesh",
+                        icon = Icons.Rounded.WifiFind,
+                        enabled = !meshBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { vm.runStandaloneMeshAudit() }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showSpeedSheet) {
+        ModalBottomSheet(onDismissRequest = { showSpeedSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Tốc độ Mạng Thực tế", color = p.textPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                    HyperBadge(
+                        text = if (localNet.transportType.equals("CELLULAR", true)) "Qua 4G / 5G" else if (localNet.isConnected) "Qua Wi-Fi" else "Chưa nối",
+                        color = speedShortColor
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    HyperCard(modifier = Modifier.weight(1f), padding = 12.dp, cornerRadius = 18.dp) {
+                        Text("Tải xuống", color = p.textSecondary, fontSize = 11.5.sp)
+                        Text(
+                            text = if (wan.downloadMbps > 0.0) String.format(Locale.US, "%.1f Mbps", wan.downloadMbps) else "Chưa đo",
+                            style = HyperType.metricCompact,
+                            color = p.emeraldInk,
+                            fontSize = 18.sp
+                        )
+                    }
+                    HyperCard(modifier = Modifier.weight(1f), padding = 12.dp, cornerRadius = 18.dp) {
+                        Text("Tải lên", color = p.textSecondary, fontSize = 11.5.sp)
+                        Text(
+                            text = if (wan.uploadMbps > 0.0) String.format(Locale.US, "%.1f Mbps", wan.uploadMbps) else "Chưa đo",
+                            style = HyperType.metricCompact,
+                            color = p.blueInk,
+                            fontSize = 18.sp
+                        )
+                    }
+                }
+                Text(wan.speedTestStatus, color = p.textSecondary, fontSize = 12.5.sp)
+                forensics?.let { f ->
+                    if (f.capturedAtMs > 0L) {
+                        ConsumerDetailKeyValueRow("Độ ổn định", f.bottleneckOrigin.labelVi)
+                        if (f.bufferbloatGrade.isNotBlank()) {
+                            ConsumerDetailKeyValueRow("Độ trễ khi tải nặng", "Hạng ${f.bufferbloatGrade}")
+                        }
+                    }
+                }
+                HyperPrimaryButton(
+                    text = if (speedTestBusy) "Đang đo tốc độ..." else "Đo tốc độ mạng ngay",
+                    icon = Icons.Rounded.Speed,
+                    enabled = localNet.isConnected && !speedTestBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.runWanSpeedTest() }
+                )
+                if (!localNet.isConnected) {
+                    Text(
+                        "Hãy bật Wi-Fi hoặc 4G/5G để đo tốc độ kết nối.",
+                        color = p.amberInk,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+    }
+
+    if (showConsumerAiSheet) {
+        ModalBottomSheet(onDismissRequest = { showConsumerAiSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Hỏi nhanh Trợ lý AI", color = p.textPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                Text("Nhập câu hỏi bất kỳ hoặc chọn nhanh bên dưới — AI tự kiểm tra & giải thích dễ hiểu.", color = p.textSecondary, fontSize = 12.5.sp)
+                OutlinedTextField(
+                    value = userQuestion,
+                    onValueChange = { userQuestion = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("VD: Tại sao Wi-Fi phòng ngủ hay rớt?") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp)
+                )
+                HyperPrimaryButton(
+                    text = if (fullSweepBusy) "AI đang kiểm tra..." else "Gửi AI kiểm tra giúp tôi",
+                    icon = Icons.AutoMirrored.Rounded.Send,
+                    enabled = !fullSweepBusy && userQuestion.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val q = userQuestion
+                        userQuestion = ""
+                        showConsumerAiSheet = false
+                        vm.runAiAutopilotRequest(q)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConsumerDetailKeyValueRow(label: String, value: String) {
+    val p = LocalHyperPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = p.textMuted, fontSize = 12.5.sp)
+        Spacer(Modifier.width(12.dp))
+        Text(value, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1572,22 +1907,329 @@ private fun ConsumerFinalAnswerCard(
 }
 
 /**
- * TAB 2 (Consumer Simple Mode):
- * Everyday "Who is on my Wi-Fi?" list — friendly names, "Máy nhà mình" vs "Máy lạ",
- * 1-tap rename and 1-tap ask AI to check/block strangers.
+ * TAB 2 (Consumer 4-Tab Architecture — "Bảo vệ"):
+ * Plain-Vietnamese hub for Shield Packs, Top Domains blocking, Automation Playbooks + Undo, and Security Alerts.
  */
+@Composable
+fun ConsumerProtectionScreen(
+    vm: MainViewModel,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit,
+    onAskAiExplainAlert: (SecurityAlert) -> Unit
+) {
+    val p = LocalHyperPalette.current
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
+    val lastActiveVpnMode by vm.repo.lastActiveVpnMode.collectAsStateWithLifecycle()
+    val activeShieldPacks by vm.activeShieldPacks.collectAsStateWithLifecycle()
+    val domainStats by vm.domainStats.collectAsStateWithLifecycle()
+    val playbooks by vm.playbooks.collectAsStateWithLifecycle()
+    val playbookRuns by vm.playbookRuns.collectAsStateWithLifecycle()
+    val alerts by vm.repo.alerts.collectAsStateWithLifecycle()
+    val fleetIocs by vm.fleetIocs.collectAsStateWithLifecycle()
+    val totalBlocked by vm.repo.totalPacketsBlocked.collectAsStateWithLifecycle()
+    val totalInspected by vm.repo.totalPacketsInspected.collectAsStateWithLifecycle()
+
+    var pendingShieldPrompt by remember { mutableStateOf<Pair<String, ConsumerTextFormatter.FirewallRuleFeedback>?>(null) }
+    val unackedCount = remember(alerts) { alerts.count { !it.acknowledged } }
+    val sortedDomains = remember(domainStats) { domainStats.sortedByDescending { it.queryCount }.take(10) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // 1. Shield Overview & Mode Switcher
+        item {
+            HyperCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Lá chắn Bảo vệ Chủ động", color = p.textPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
+                        Text(
+                            text = if (vpnRunning) "Đang bật (${vpnMode.labelVi})" else "Đang tắt — chạm công tắc để bật",
+                            color = if (vpnRunning) p.emeraldInk else p.amberInk,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Switch(
+                        checked = vpnRunning,
+                        onCheckedChange = { onToggleVpnRequest(if (vpnRunning) vpnMode else lastActiveVpnMode) }
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = vpnMode == VpnInspectionMode.DNS_GUARD,
+                        onClick = { vm.setVpnModeAndNotify(VpnInspectionMode.DNS_GUARD) },
+                        label = { Text("Lá chắn DNS (Nhẹ)", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    )
+                    FilterChip(
+                        selected = vpnMode == VpnInspectionMode.FULL_DPI,
+                        onClick = { vm.setVpnModeAndNotify(VpnInspectionMode.FULL_DPI) },
+                        label = { Text("Toàn phần (Full DPI)", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    HyperBadge("Đã kiểm tra: $totalInspected", p.blueInk)
+                    HyperBadge("Đã chặn: $totalBlocked", if (totalBlocked > 0) p.crimsonInk else p.emeraldInk)
+                }
+            }
+        }
+
+        // 2. 1-Tap Shield Packs
+        item {
+            HyperSectionTitle(title = "Gói Bảo vệ 1 Chạm (${activeShieldPacks.size}/${ShieldPackId.entries.size})")
+        }
+        items(ShieldPackId.entries, key = { it.name }) { pack ->
+            val enabled = pack in activeShieldPacks
+            HyperCard(padding = 13.dp, cornerRadius = 20.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(pack.labelVi, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text(pack.subtitleVi, color = p.textSecondary, fontSize = 11.5.sp, lineHeight = 16.sp)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = { next -> vm.toggleShieldPack(pack, next) }
+                    )
+                }
+            }
+        }
+
+        // 3. Automation Playbooks + 1-Tap Undo
+        if (playbooks.isNotEmpty() || playbookRuns.isNotEmpty()) {
+            item {
+                HyperSectionTitle(title = "Tự động Bảo vệ (Playbooks)")
+            }
+            items(playbooks, key = { it.id }) { pb ->
+                HyperCard(padding = 13.dp, cornerRadius = 20.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(pb.name, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                            Text(pb.description, color = p.textSecondary, fontSize = 11.5.sp)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = pb.enabled,
+                            onCheckedChange = { next -> vm.togglePlaybook(pb.id, next) }
+                        )
+                    }
+                }
+            }
+            items(playbookRuns.take(4), key = { it.id }) { run ->
+                HyperCard(padding = 12.dp, cornerRadius = 18.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(run.triggerSummary, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                            Text("${run.actionTaken} • ${formatTimestamp(run.timestampMs)}", color = p.textSecondary, fontSize = 11.sp)
+                        }
+                        if (!run.undone) {
+                            HyperTonalButton(
+                                text = "Hoàn tác",
+                                icon = Icons.AutoMirrored.Rounded.Undo,
+                                accentColor = HyperColors.HyperAmber,
+                                compact = true,
+                                onClick = { vm.undoPlaybookRun(run.id) }
+                            )
+                        } else {
+                            HyperBadge("Đã hoàn tác", p.textMuted)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Top Domains Analytics + Quick Block
+        item {
+            HyperSectionTitle(title = "Tên miền truy cập gần đây (${sortedDomains.size})")
+        }
+        if (sortedDomains.isEmpty()) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Text(
+                        "Bật Lá chắn ở trên để xem các tên miền thiết bị đang truy cập và chặn nhanh mục đáng ngờ.",
+                        color = p.textSecondary,
+                        fontSize = 12.5.sp
+                    )
+                }
+            }
+        } else {
+            items(sortedDomains, key = { it.domain }) { stat ->
+                HyperCard(padding = 12.dp, cornerRadius = 18.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(stat.domain, style = HyperType.codeMono, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = "${stat.queryCount} lượt • Chặn: ${stat.blockedCount}" +
+                                    if (stat.categoryPackId.isNotBlank()) " • ${stat.categoryPackId}" else "",
+                                color = if (stat.blockedCount > 0) p.crimsonInk else p.textSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        HyperTonalButton(
+                            text = "Chặn",
+                            icon = Icons.Rounded.Block,
+                            accentColor = HyperColors.HyperCrimson,
+                            compact = true,
+                            onClick = {
+                                val added = vm.repo.addFirewallRule(RuleType.BLOCK_DOMAIN, stat.domain, "Chặn từ tab Bảo vệ")
+                                val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                                    ruleType = RuleType.BLOCK_DOMAIN,
+                                    ruleValue = stat.domain,
+                                    added = added,
+                                    vpnRunning = vpnRunning,
+                                    vpnMode = vpnMode
+                                )
+                                vm.postToast(fb.message)
+                                if (added && fb.needsShieldAction) {
+                                    pendingShieldPrompt = stat.domain to fb
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 5. Threat Advisories & Alerts Feed
+        if (fleetIocs.isNotEmpty()) {
+            item { HyperSectionTitle(title = "Cảnh báo Cộng đồng từ VPS (${fleetIocs.size})") }
+            items(fleetIocs.take(6), key = { it.id }) { ioc ->
+                HyperCard(padding = 12.dp, cornerRadius = 18.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(ioc.value, style = HyperType.codeMono, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            Text("Phát hiện ở ${ioc.siteCount} mạng • ${ioc.severity.labelVi}", color = p.textSecondary, fontSize = 11.sp)
+                        }
+                        if (ioc.blockedLocally) {
+                            HyperBadge("Đã chặn", p.emeraldInk)
+                        } else {
+                            HyperTonalButton(
+                                text = "Chặn",
+                                accentColor = HyperColors.HyperCrimson,
+                                compact = true,
+                                onClick = { vm.approveFleetIocBlock(ioc.id) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            HyperSectionTitle(
+                title = if (unackedCount > 0) "Cảnh báo An ninh ($unackedCount mới)" else "Nhật ký Cảnh báo (${alerts.size})",
+                actionText = if (alerts.isNotEmpty()) "Đã xem hết" else null,
+                onAction = if (alerts.isNotEmpty()) ({ vm.repo.acknowledgeAllAlerts() }) else null
+            )
+        }
+        if (alerts.isEmpty()) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Text("Chưa có cảnh báo nguy hiểm nào — mạng của bạn đang yên tĩnh.", color = p.textSecondary, fontSize = 12.5.sp)
+                }
+            }
+        } else {
+            items(alerts.take(15), key = { it.id }) { alert ->
+                val sevCol = severityColor(alert.severity)
+                HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        HyperBadge(alert.severity.labelVi, sevCol)
+                        Text(formatTimestamp(alert.timestampMs), style = HyperType.codeMono, color = p.textMuted, fontSize = 10.5.sp)
+                    }
+                    Spacer(Modifier.height(5.dp))
+                    Text(alert.title, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                    Text(alert.detail, color = p.textSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(8.dp))
+                    HyperTonalButton(
+                        text = "Hỏi AI giải thích đơn giản",
+                        icon = Icons.Rounded.AutoAwesome,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onAskAiExplainAlert(alert) }
+                    )
+                }
+            }
+        }
+    }
+
+    pendingShieldPrompt?.let { (valBlocked, fb) ->
+        val modeTarget = fb.requiredShieldMode ?: VpnInspectionMode.DNS_GUARD
+        AlertDialog(
+            onDismissRequest = { pendingShieldPrompt = null },
+            title = { Text("Bật Lá chắn để kích hoạt chặn '$valBlocked'?", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = { Text(fb.message, fontSize = 13.sp) },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = if (modeTarget == VpnInspectionMode.FULL_DPI) "Bật Full DPI" else "Bật Lá chắn",
+                    accentColor = HyperColors.HyperEmerald,
+                    compact = true,
+                    onClick = {
+                        pendingShieldPrompt = null
+                        if (vpnRunning) vm.setVpnModeAndNotify(modeTarget) else onToggleVpnRequest(modeTarget)
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingShieldPrompt = null }) { Text("Để sau") }
+            }
+        )
+    }
+}
+
+/**
+ * TAB 3 (Consumer Simple Mode — "Thiết bị"):
+ * Everyday "Who is on my Wi-Fi?" list — clearly dims offline devices with last-seen badge,
+ * tap any device card for full fault & risk breakdown sheet, rename any device (trusted or untrusted),
+ * mark trusted, block, or ask AI.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConsumerDevicesScreen(
     vm: MainViewModel,
-    onAskAiCheckDevice: (NetworkDevice) -> Unit
+    onAskAiCheckDevice: (NetworkDevice) -> Unit,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
-    val devices by vm.repo.devices.collectAsState()
-    val isScanning by vm.isScanningLan.collectAsState()
-    val scanProgress by vm.scanProgress.collectAsState()
-    val fullSweepBusy by vm.fullSweepBusy.collectAsState()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
+    val isScanning by vm.isScanningLan.collectAsStateWithLifecycle()
+    val scanProgress by vm.scanProgress.collectAsStateWithLifecycle()
+    val fullSweepBusy by vm.fullSweepBusy.collectAsStateWithLifecycle()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
 
     var renamingDevice by remember { mutableStateOf<NetworkDevice?>(null) }
+    var inspectedDeviceIp by remember { mutableStateOf<String?>(null) }
 
     val onlineDevices = remember(devices) { devices.filter { it.isOnline } }
     val strangers = remember(onlineDevices) { onlineDevices.filter { !it.isTrusted } }
@@ -1597,6 +2239,9 @@ fun ConsumerDevicesScreen(
                 .thenByDescending { it.isOnline }
                 .thenBy { it.category.ordinal }
         )
+    }
+    val inspectedDevice = remember(devices, inspectedDeviceIp) {
+        inspectedDeviceIp?.let { ip -> devices.firstOrNull { it.ip == ip } }
     }
 
     LazyColumn(
@@ -1646,7 +2291,7 @@ fun ConsumerDevicesScreen(
         } else {
             items(sortedSimpleDevices, key = { "${it.uniqueKey}_${it.ip}" }) { dev ->
                 val isStranger = dev.isOnline && !dev.isTrusted
-                val hasIssue = dev.detectedFaults.isNotEmpty() || dev.riskLevel == RiskLevel.HIGH || dev.riskLevel == RiskLevel.CRITICAL
+                val hasIssue = dev.detectedFaults.isNotEmpty() || dev.riskReasons.isNotEmpty() || dev.riskLevel == RiskLevel.HIGH || dev.riskLevel == RiskLevel.CRITICAL
                 val friendlyType = when {
                     dev.isGateway -> "Cục phát Wi-Fi / Modem chính"
                     dev.isLocalDevice -> "Điện thoại này của bạn"
@@ -1655,7 +2300,12 @@ fun ConsumerDevicesScreen(
                     else -> dev.category.labelVi
                 }
 
-                HyperCard(padding = 14.dp, cornerRadius = 20.dp) {
+                HyperCard(
+                    padding = 14.dp,
+                    cornerRadius = 20.dp,
+                    modifier = Modifier.graphicsLayer { alpha = if (dev.isOnline) 1f else 0.58f },
+                    onClick = { inspectedDeviceIp = dev.ip }
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1690,6 +2340,7 @@ fun ConsumerDevicesScreen(
                                 )
                                 HyperBadge(
                                     text = when {
+                                        !dev.isOnline && dev.lastSeenEpochMs > 0L -> "Tắt • ${formatTimestamp(dev.lastSeenEpochMs)}"
                                         !dev.isOnline -> "Đang tắt"
                                         dev.isTrusted -> "Quen thuộc"
                                         else -> "Máy lạ"
@@ -1713,14 +2364,14 @@ fun ConsumerDevicesScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             if (hasIssue) {
-                                val friendlyFault = remember(dev.detectedFaults) {
-                                    ConsumerTextFormatter.formatDeviceFaultForConsumer(
-                                        dev.detectedFaults.firstOrNull().orEmpty()
-                                    )
+                                val firstReason = dev.detectedFaults.firstOrNull() ?: dev.riskReasons.firstOrNull().orEmpty()
+                                val friendlyFault = remember(dev.detectedFaults, dev.riskReasons) {
+                                    ConsumerTextFormatter.formatDeviceFaultForConsumer(firstReason)
                                 }
+                                val totalIssues = dev.detectedFaults.size + dev.riskReasons.size
                                 Text(
-                                    text = "⚠ $friendlyFault",
-                                    color = HyperColors.HyperAmber,
+                                    text = "⚠ $friendlyFault" + if (totalIssues > 1) " (+${totalIssues - 1} mục nữa — chạm xem)" else "",
+                                    color = p.amberInk,
                                     fontSize = 11.sp,
                                     maxLines = 2,
                                     modifier = Modifier.padding(top = 2.dp)
@@ -1745,21 +2396,160 @@ fun ConsumerDevicesScreen(
                             )
                         } else {
                             HyperOutlineButton(
-                                text = "Đặt tên gợi nhớ",
+                                text = "Đặt tên",
                                 icon = Icons.Rounded.Edit,
                                 compact = true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(0.85f),
                                 onClick = { renamingDevice = dev }
                             )
                         }
+                        if (!dev.isTrusted) {
+                            IconButton(
+                                onClick = { renamingDevice = dev },
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            ) {
+                                Icon(Icons.Rounded.Edit, contentDescription = "Đặt tên gợi nhớ", tint = p.textSecondary)
+                            }
+                        }
                         HyperTonalButton(
-                            text = if (fullSweepBusy) "AI đang xử lý..." else if (isStranger) "AI kiểm tra & chặn" else "AI kiểm tra máy",
+                            text = if (fullSweepBusy) "AI đang xử lý..." else if (isStranger) "AI kiểm tra & chặn" else "AI kiểm tra",
                             icon = Icons.Rounded.AutoAwesome,
                             accentColor = if (isStranger) HyperColors.HyperCrimson else HyperColors.HyperBlue,
                             compact = true,
                             enabled = !fullSweepBusy,
                             modifier = Modifier.weight(1f),
                             onClick = { onAskAiCheckDevice(dev) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    inspectedDevice?.let { dev ->
+        val friendlyFaults = remember(dev.detectedFaults) {
+            dev.detectedFaults.map { ConsumerTextFormatter.formatDeviceFaultForConsumer(it) }
+        }
+        val friendlyRisks = remember(dev.riskReasons) {
+            dev.riskReasons.map { ConsumerTextFormatter.formatDeviceFaultForConsumer(it) }
+        }
+        ModalBottomSheet(onDismissRequest = { inspectedDeviceIp = null }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(dev.displayName, color = p.textPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                        Text(
+                            text = "${dev.ip} • ${dev.vendor.ifBlank { dev.category.labelVi }}",
+                            style = HyperType.codeMono,
+                            color = p.textSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    HyperBadge(
+                        text = when {
+                            !dev.isOnline -> "Đang tắt"
+                            dev.isTrusted -> "Quen thuộc"
+                            else -> "Máy lạ"
+                        },
+                        color = when {
+                            !dev.isOnline -> p.textMuted
+                            dev.isTrusted -> p.emeraldInk
+                            else -> p.crimsonInk
+                        }
+                    )
+                }
+
+                ConsumerDetailKeyValueRow(
+                    "Trạng thái kết nối",
+                    if (dev.isOnline) "Đang kết nối" else if (dev.lastSeenEpochMs > 0L) "Lần cuối: ${formatTimestamp(dev.lastSeenEpochMs)}" else "Đang tắt"
+                )
+                if (dev.mac.isNotBlank()) ConsumerDetailKeyValueRow("Địa chỉ MAC", dev.mac)
+                if (dev.modelName.isNotBlank()) ConsumerDetailKeyValueRow("Model", dev.modelName)
+
+                if (friendlyFaults.isNotEmpty() || friendlyRisks.isNotEmpty()) {
+                    HorizontalDivider(color = p.border)
+                    Text(
+                        "Chi tiết Vấn đề & Rủi ro (${friendlyFaults.size + friendlyRisks.size})",
+                        color = p.amberInk,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.5.sp
+                    )
+                    friendlyFaults.forEach { msg ->
+                        Text("• $msg", color = p.textPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                    }
+                    friendlyRisks.forEach { r ->
+                        Text("• $r", color = p.textSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                    }
+                } else {
+                    Text("Không phát hiện lỗi bảo mật hay cảnh báo nào trên thiết bị này.", color = p.emeraldInk, fontSize = 12.5.sp)
+                }
+
+                HorizontalDivider(color = p.border)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HyperOutlineButton(
+                        text = "Đặt tên gợi nhớ",
+                        icon = Icons.Rounded.Edit,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            inspectedDeviceIp = null
+                            renamingDevice = dev
+                        }
+                    )
+                    HyperTonalButton(
+                        text = if (dev.isTrusted) "Đánh dấu Máy lạ" else "Là máy nhà mình",
+                        icon = Icons.Rounded.Verified,
+                        accentColor = if (dev.isTrusted) HyperColors.HyperAmber else HyperColors.HyperEmerald,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val next = !dev.isTrusted
+                            vm.repo.setDeviceTrusted(dev.ip, next)
+                            vm.postToast(if (next) "Đã đánh dấu quen thuộc" else "Đã đánh dấu máy lạ")
+                        }
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HyperPrimaryButton(
+                        text = "AI kiểm tra máy",
+                        icon = Icons.Rounded.AutoAwesome,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            inspectedDeviceIp = null
+                            onAskAiCheckDevice(dev)
+                        }
+                    )
+                    if (!dev.isLocalDevice && !dev.isGateway) {
+                        HyperTonalButton(
+                            text = "Chặn IP",
+                            icon = Icons.Rounded.Block,
+                            accentColor = HyperColors.HyperCrimson,
+                            compact = true,
+                            onClick = {
+                                val added = vm.repo.addFirewallRule(RuleType.BLOCK_IP, dev.ip, "Chặn từ tab Thiết bị")
+                                val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                                    ruleType = RuleType.BLOCK_IP,
+                                    ruleValue = dev.ip,
+                                    added = added,
+                                    vpnRunning = vpnRunning,
+                                    vpnMode = vpnMode
+                                )
+                                vm.postToast(fb.message)
+                                if (added && fb.needsShieldAction) {
+                                    onToggleVpnRequest(fb.requiredShieldMode ?: VpnInspectionMode.FULL_DPI)
+                                }
+                            }
                         )
                     }
                 }
@@ -1825,8 +2615,8 @@ fun ConsumerDevicesScreen(
 }
 
 /**
- * TAB 3 (Consumer Simple Mode):
- * Minimalist everyday Settings: Switch to IT Pro Mode, AI Key 1-card setup, Open Modem Browser, OTA Update.
+ * TAB 4 (Consumer Simple Mode — "Cài đặt"):
+ * Switch to IT Pro Mode, remembered Shield tier toggle, AI Key 1-card setup with AiDraftGuard, OTA Update.
  */
 @Composable
 fun ConsumerSettingsScreen(
@@ -1837,26 +2627,49 @@ fun ConsumerSettingsScreen(
     onToggleVpnRequest: (VpnInspectionMode) -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
-    val aiConfig by vm.repo.aiConfig.collectAsState()
-    val aiBusy by vm.aiBusy.collectAsState()
-    val aiStatusNote by vm.aiStatusNote.collectAsState()
-    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
-    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
-    val autoProfileSwitch by vm.repo.autoProfileSwitchEnabled.collectAsState()
-    val vpnRunning by vm.repo.vpnRunning.collectAsState()
-    val vpnMode by vm.repo.vpnMode.collectAsState()
-    val rules by vm.repo.rules.collectAsState()
-    val otaUpdate by vm.otaUpdateInfo.collectAsState()
-    val otaStatus by vm.otaStatus.collectAsState()
-    val otaBusy by vm.otaBusy.collectAsState()
-    val otaChecking by vm.otaChecking.collectAsState()
-    val otaDownloading by vm.otaDownloading.collectAsState()
-    val otaProgress by vm.otaDownloadProgress.collectAsState()
+    val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
+    val aiStatusNote by vm.aiStatusNote.collectAsStateWithLifecycle()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsStateWithLifecycle()
+    val autoProfileSwitch by vm.repo.autoProfileSwitchEnabled.collectAsStateWithLifecycle()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
+    val lastActiveVpnMode by vm.repo.lastActiveVpnMode.collectAsStateWithLifecycle()
+    val rules by vm.repo.rules.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val otaUpdate by vm.otaUpdateInfo.collectAsStateWithLifecycle()
+    val otaStatus by vm.otaStatus.collectAsStateWithLifecycle()
+    val otaBusy by vm.otaBusy.collectAsStateWithLifecycle()
+    val otaChecking by vm.otaChecking.collectAsStateWithLifecycle()
+    val otaDownloading by vm.otaDownloading.collectAsStateWithLifecycle()
+    val otaProgress by vm.otaDownloadProgress.collectAsStateWithLifecycle()
 
-    var apiKeyDraft by remember(aiConfig.apiKey) { mutableStateOf(aiConfig.apiKey) }
-    var baseUrlDraft by remember(aiConfig.baseUrl) {
-        mutableStateOf(aiConfig.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL })
+    var providerDraft by remember {
+        mutableStateOf(
+            AiProviderDraft(
+                baseUrl = aiConfig.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
+                apiKey = aiConfig.apiKey,
+                selectedModel = aiConfig.selectedModel
+            )
+        )
     }
+    var providerDirty by remember { mutableStateOf(false) }
+    var lastObservedProfileId by remember { mutableStateOf(activeProfileId) }
+
+    LaunchedEffect(aiConfig, activeProfileId) {
+        val (nextDraft, nextDirty) = AiDraftGuard.reconcileProviderDraft(
+            currentDraft = providerDraft,
+            dirty = providerDirty,
+            incomingConfig = aiConfig,
+            incomingProfileId = activeProfileId,
+            lastProfileId = lastObservedProfileId
+        )
+        providerDraft = nextDraft
+        providerDirty = nextDirty
+        lastObservedProfileId = activeProfileId
+    }
+
     var showModelPicker by remember { mutableStateOf(false) }
     var confirmClearAiKey by remember { mutableStateOf(false) }
     val uniqueModels = remember(aiConfig.availableModels) { aiConfig.availableModels.distinct() }
@@ -1890,7 +2703,7 @@ fun ConsumerSettingsScreen(
             }
         }
 
-        // 1B. Plain-Vietnamese 1-Tap Shield Protection Card (DNS_GUARD)
+        // 1B. Plain-Vietnamese 1-Tap Shield Protection Card (Remembers lastActiveVpnMode!)
         item {
             HyperCard {
                 Row(
@@ -1911,7 +2724,7 @@ fun ConsumerSettingsScreen(
                             } else if (vpnRunning) {
                                 "Đang bật Lá chắn DNS siêu nhẹ ($activeRuleCount mục đã lưu)."
                             } else {
-                                "Bật để tự động chặn tên miền độc hại và các mục bạn bấm chặn (tiết kiệm pin)."
+                                "Bật để tự động chặn tên miền độc hại và các mục bạn bấm chặn (${lastActiveVpnMode.labelVi})."
                             },
                             color = p.textSecondary,
                             fontSize = 11.5.sp,
@@ -1922,7 +2735,7 @@ fun ConsumerSettingsScreen(
                     Switch(
                         checked = vpnRunning,
                         onCheckedChange = {
-                            onToggleVpnRequest(if (vpnRunning) vpnMode else VpnInspectionMode.DNS_GUARD)
+                            onToggleVpnRequest(if (vpnRunning) vpnMode else lastActiveVpnMode)
                         }
                     )
                 }
@@ -1960,7 +2773,7 @@ fun ConsumerSettingsScreen(
             }
         }
 
-        // 3. Simple 1-Card AI Setup
+        // 3. Simple 1-Card AI Setup (protected by AiDraftGuard)
         item {
             HyperCard {
                 Row(
@@ -1976,8 +2789,11 @@ fun ConsumerSettingsScreen(
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
-                    value = apiKeyDraft,
-                    onValueChange = { apiKeyDraft = it },
+                    value = providerDraft.apiKey,
+                    onValueChange = {
+                        providerDraft = providerDraft.copy(apiKey = it)
+                        providerDirty = true
+                    },
                     label = { Text("Khóa AI (API Key)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
@@ -1990,26 +2806,31 @@ fun ConsumerSettingsScreen(
                         text = "Lưu khóa",
                         icon = Icons.Rounded.Save,
                         compact = true,
-                        enabled = !aiBusy && apiKeyDraft.isNotBlank(),
+                        enabled = !aiBusy && providerDraft.apiKey.isNotBlank(),
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            vm.saveAiProviderSettings(
-                                baseUrlDraft.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
-                                apiKeyDraft,
+                            val ok = vm.saveAiProviderSettings(
+                                providerDraft.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
+                                providerDraft.apiKey,
                                 aiConfig.selectedModel
                             )
+                            if (ok) {
+                                val (cleanDraft, cleanDirty) = AiDraftGuard.markSavedProviderDraft(providerDraft)
+                                providerDraft = cleanDraft
+                                providerDirty = cleanDirty
+                            }
                         }
                     )
                     HyperTonalButton(
                         text = if (aiBusy) "Đang dò..." else "Tự dò Model",
                         icon = Icons.Rounded.AutoAwesome,
                         compact = true,
-                        enabled = !aiBusy && apiKeyDraft.isNotBlank(),
+                        enabled = !aiBusy && providerDraft.apiKey.isNotBlank(),
                         modifier = Modifier.weight(1f),
                         onClick = {
                             vm.scanAiModelsFromApi(
-                                baseUrlDraft.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
-                                apiKeyDraft
+                                providerDraft.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
+                                providerDraft.apiKey
                             )
                         }
                     )
@@ -2216,13 +3037,11 @@ fun ConsumerSettingsScreen(
                     compact = true,
                     onClick = {
                         confirmClearAiKey = false
-                        val cleared = vm.repo.updateAiConfig(
-                            AiProviderConfig(
-                                baseUrl = baseUrlDraft.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }
-                            )
-                        )
+                        val nextUrl = providerDraft.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }
+                        val cleared = vm.repo.updateAiConfig(AiProviderConfig(baseUrl = nextUrl))
                         if (cleared) {
-                            apiKeyDraft = ""
+                            providerDraft = AiProviderDraft(baseUrl = nextUrl, apiKey = "", selectedModel = "")
+                            providerDirty = false
                             vm.postToast("Đã xóa khóa AI khỏi bộ nhớ mã hóa")
                         } else {
                             vm.postToast("Không thể xóa khóa AI: ${vm.repo.vault.lastVaultError ?: "lỗi Keystore"}")

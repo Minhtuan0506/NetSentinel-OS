@@ -695,15 +695,32 @@ class AiCommandOsDispatcher(
         val rawUrl = browserUrlArg?.trim().orEmpty()
         if (rawUrl.isNotBlank() && !WebViewAiBridge.isAllowlistedBrowserUrl(rawUrl, toolbox.browserUrl.value)) return false to "Từ chối URL ngoài LAN: $rawUrl"
         val norm = rawTarget.trim().uppercase(); val parsedSub = subTabArg?.trim()?.toIntOrNull(); val isSimple = repo.appMode.value == AppExperienceMode.SIMPLE; var resolvedUrl: String? = null
-        val (tab, sub) = when (norm) {
-            "HOME" -> (if (isSimple) "HOME" to null else "AI_SOC" to (parsedSub ?: 0))
-            "MODEM_BROWSER", "BROWSER" -> { if (rawUrl.isNotBlank()) { resolvedUrl = rawUrl; toolbox.setBrowserUrlDirect(rawUrl) }; (if (isSimple) "MODEM_BROWSER" else "BROWSER") to null }
-            "DEVICES" -> "DEVICES" to null; "SETTINGS" -> if (isSimple) "SETTINGS" to null else "WAN_TOOLS" to 0
-            "AI_SOC", "AI_SIMPLE" -> (if (isSimple) "HOME" else "AI_SOC") to (parsedSub ?: 0)
-            else -> {
-                val itProRoute = NAV_IT_PRO_ROUTES[norm] ?: return false to "Màn hình không hợp lệ: '$rawTarget'"
-                if (isSimple) repo.setAppMode(AppExperienceMode.IT_PRO)
-                itProRoute.first to (if (itProRoute.second >= 0) itProRoute.second else (parsedSub ?: 0))
+        val (tab, sub) = if (isSimple) {
+            when (norm) {
+                "HOME", "DASHBOARD", "NOC" -> "HOME" to null
+                "PROTECTION", "SHIELD", "ALERTS", "IDS", "PACKETS", "FIREWALL", "DPI" -> "PROTECTION" to null
+                "DEVICES" -> "DEVICES" to null
+                "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS" -> "SETTINGS" to null
+                "AI_SOC", "AI_SIMPLE", "AI_CONSOLE", "CONSOLE", "AI_HUB", "AI_SETTINGS" -> "AI_SOC" to null
+                "MODEM_BROWSER", "BROWSER" -> {
+                    if (rawUrl.isNotBlank()) { resolvedUrl = rawUrl; toolbox.setBrowserUrlDirect(rawUrl) }
+                    "MODEM_BROWSER" to null
+                }
+                else -> return false to "Màn hình không hợp lệ: '$rawTarget'"
+            }
+        } else {
+            when (norm) {
+                "HOME", "AI_SOC", "AI_SIMPLE" -> "AI_SOC" to (parsedSub?.coerceIn(0, 2) ?: 0)
+                "MODEM_BROWSER", "BROWSER" -> {
+                    if (rawUrl.isNotBlank()) { resolvedUrl = rawUrl; toolbox.setBrowserUrlDirect(rawUrl) }
+                    "BROWSER" to null
+                }
+                "DEVICES" -> "DEVICES" to null
+                "SETTINGS", "AI_HUB", "AI_SETTINGS" -> "AI_SOC" to 2
+                else -> {
+                    val itProRoute = NAV_IT_PRO_ROUTES[norm] ?: return false to "Màn hình không hợp lệ: '$rawTarget'"
+                    itProRoute.first to (if (itProRoute.second >= 0) itProRoute.second else (parsedSub ?: 0))
+                }
             }
         }
         emitUiEvent(AiUiEvent(tabName = tab, subTab = sub, browserUrl = resolvedUrl)); return true to "Đã mở $tab"
@@ -753,10 +770,12 @@ class AiCommandOsDispatcher(
         private val ROUTER_HIGH_RISK_TARGETS = setOf(AiAppCommandTarget.ROUTER_REBOOT, AiAppCommandTarget.ROUTER_FACTORY_RESET, AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE)
         private val NAV_IT_PRO_ROUTES = mapOf(
             "AI_CONSOLE" to ("AI_SOC" to 1), "CONSOLE" to ("AI_SOC" to 1),
-            "DASHBOARD" to ("DASHBOARD" to -1), "NOC" to ("DASHBOARD" to -1),
-            "PACKETS" to ("DASHBOARD" to 1), "FIREWALL" to ("DASHBOARD" to 1), "IDS" to ("DASHBOARD" to 1), "DPI" to ("DASHBOARD" to 1),
-            "WAN_TOOLS" to ("WAN_TOOLS" to -1), "WAN" to ("WAN_TOOLS" to 1), "SPEED" to ("WAN_TOOLS" to 1),
-            "TOOLBOX" to ("WAN_TOOLS" to 2), "TOOLS" to ("WAN_TOOLS" to 2)
+            "DASHBOARD" to ("DASHBOARD" to 0), "NOC" to ("DASHBOARD" to 0),
+            "PACKETS" to ("DASHBOARD" to 1), "DPI" to ("DASHBOARD" to 1),
+            "FIREWALL" to ("DASHBOARD" to 2), "PROTECTION" to ("DASHBOARD" to 2), "SHIELD" to ("DASHBOARD" to 2),
+            "IDS" to ("DASHBOARD" to 3), "ALERTS" to ("DASHBOARD" to 3),
+            "WAN_TOOLS" to ("WAN_TOOLS" to 0), "WAN" to ("WAN_TOOLS" to 0), "SPEED" to ("WAN_TOOLS" to 0),
+            "TOOLBOX" to ("WAN_TOOLS" to 1), "TOOLS" to ("WAN_TOOLS" to 1)
         )
         private val SERVICE_KEY_BY_TARGET = mapOf(
             AiAppCommandTarget.APP_WATCHDOG_CONTROL to "WATCHDOG", AiAppCommandTarget.APP_COLLECTOR_CONTROL to "COLLECTOR",

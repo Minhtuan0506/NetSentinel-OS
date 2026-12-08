@@ -25,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
@@ -34,17 +35,18 @@ import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.CommandRiskLevel
 import com.lanwan.sentinel.model.RouterCommandTarget
 import com.lanwan.sentinel.model.SimpleHealthStatus
+import com.lanwan.sentinel.model.VpnInspectionMode
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import java.io.File
 
 /**
- * Default User-Friendly AI Autopilot Home Screen (v1.7).
- * Regular users ONLY type/tap what they want; AI runs ALL diagnostics and safe fixes automatically
- * and returns ONLY a crystal-clear, jargon-free final result card.
- * Experienced IT admins can switch 1 tap to "Chuyên sâu (IT)" at the top.
+ * Default User-Friendly AI Autopilot Home Screen (v3.0).
+ * Flattens top navigation into a single-level 3-pill strip:
+ * 0 = Trợ lý AI, 1 = IT SOC Console, 2 = AI Hub & Kho.
  */
 @Composable
 fun AiSimpleAssistantScreen(
@@ -54,30 +56,40 @@ fun AiSimpleAssistantScreen(
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onInstallApk: (File) -> Unit,
     onOpenSettingsTab: () -> Unit,
-    onOpenBrowserTab: () -> Unit
+    onOpenBrowserTab: () -> Unit,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit = {}
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-            HyperSegmentedTabs(
-                tabs = listOf("Trợ lý AI (Đơn giản)", "Chuyên sâu (IT)"),
-                selectedIndex = selectedModeTab,
+            HyperSinglePillTabs(
+                tabs = listOf("Trợ lý AI", "IT SOC Console", "AI Hub & Kho"),
+                selectedIndex = selectedModeTab.coerceIn(0, 2),
                 onSelect = onSelectModeTab
             )
         }
 
-        if (selectedModeTab == 0) {
-            SimpleAiAutopilotContent(
+        when (selectedModeTab) {
+            0 -> SimpleAiAutopilotContent(
                 vm = vm,
                 onRequestBiometricGate = onRequestBiometricGate,
                 onInstallApk = onInstallApk,
                 onOpenSettingsTab = onOpenSettingsTab,
-                onOpenBrowserTab = onOpenBrowserTab
+                onOpenBrowserTab = onOpenBrowserTab,
+                onToggleVpnRequest = onToggleVpnRequest
             )
-        } else {
-            AiAdvisorScreen(
+            1 -> AiAdvisorScreen(
                 vm = vm,
                 onRequestBiometricGate = onRequestBiometricGate,
-                onInstallApk = onInstallApk
+                onInstallApk = onInstallApk,
+                selectedSection = 0,
+                onNavigateToSection = onSelectModeTab
+            )
+            else -> AiAdvisorScreen(
+                vm = vm,
+                onRequestBiometricGate = onRequestBiometricGate,
+                onInstallApk = onInstallApk,
+                selectedSection = 1,
+                onNavigateToSection = onSelectModeTab
             )
         }
     }
@@ -89,42 +101,45 @@ private fun SimpleAiAutopilotContent(
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onInstallApk: (File) -> Unit,
     onOpenSettingsTab: () -> Unit,
-    onOpenBrowserTab: () -> Unit
+    onOpenBrowserTab: () -> Unit,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val aiConfig by vm.repo.aiConfig.collectAsState()
-    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
-    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
-    val finalReport by vm.repo.lastFinalUserReport.collectAsState()
-    val devices by vm.repo.devices.collectAsState()
-    val wifiScan by vm.repo.wifiScan.collectAsState()
-    val routers by vm.repo.routers.collectAsState()
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val currentNetLabel by vm.repo.currentNetworkLabel.collectAsState()
-    val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsState()
-    val bioLock by vm.repo.biometricLockEnabled.collectAsState()
-    val vpnRunning by vm.repo.vpnRunning.collectAsState()
-    val vpnMode by vm.repo.vpnMode.collectAsState()
-    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsState()
-    val appCommandBusy by vm.appCommandBusy.collectAsState()
-    val aiBusy by vm.aiBusy.collectAsState()
-    val fullSweepBusy by vm.fullSweepBusy.collectAsState()
-    val fullSweepStatus by vm.fullSweepStatus.collectAsState()
-    val autopilotProgress by vm.autopilotProgress.collectAsState()
-    val routerActionBusy by vm.routerActionBusy.collectAsState()
-    val otaUpdate by vm.otaUpdateInfo.collectAsState()
-    val otaBusy by vm.otaBusy.collectAsState()
-    val otaDownloading by vm.otaDownloading.collectAsState()
-    val otaProgress by vm.otaDownloadProgress.collectAsState()
+    val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsStateWithLifecycle()
+    val finalReport by vm.repo.lastFinalUserReport.collectAsStateWithLifecycle()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
+    val wifiScan by vm.repo.wifiScan.collectAsStateWithLifecycle()
+    val routers by vm.repo.routers.collectAsStateWithLifecycle()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val currentNetLabel by vm.repo.currentNetworkLabel.collectAsStateWithLifecycle()
+    val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsStateWithLifecycle()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
+    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsStateWithLifecycle()
+    val appCommandBusy by vm.appCommandBusy.collectAsStateWithLifecycle()
+    val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
+    val fullSweepBusy by vm.fullSweepBusy.collectAsStateWithLifecycle()
+    val fullSweepStatus by vm.fullSweepStatus.collectAsStateWithLifecycle()
+    val autopilotProgress by vm.autopilotProgress.collectAsStateWithLifecycle()
+    val streamingAiText by vm.streamingAiText.collectAsStateWithLifecycle()
+    val routerActionBusy by vm.routerActionBusy.collectAsStateWithLifecycle()
+    val otaUpdate by vm.otaUpdateInfo.collectAsStateWithLifecycle()
+    val otaBusy by vm.otaBusy.collectAsStateWithLifecycle()
+    val otaDownloading by vm.otaDownloading.collectAsStateWithLifecycle()
+    val otaProgress by vm.otaDownloadProgress.collectAsStateWithLifecycle()
 
     var lastCrashLog by remember { mutableStateOf(SentinelApplication.instance.readLastCrashReport()) }
     var userRequest by remember(activeProfileId) { mutableStateOf("") }
     var showTechDetails by remember(activeProfileId) { mutableStateOf(false) }
     var confirmCleanWorkspace by remember { mutableStateOf(false) }
     var pendingHighRiskRouterAction by remember(activeProfileId) { mutableStateOf<AiRouterAction?>(null) }
+    var pendingShieldFeedback by remember(activeProfileId) { mutableStateOf<ConsumerTextFormatter.FirewallRuleFeedback?>(null) }
 
-    val onlineCount = devices.count { it.isOnline }
+    val onlineCount = remember(devices) { devices.count { it.isOnline } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -580,6 +595,20 @@ private fun SimpleAiAutopilotContent(
             }
         }
 
+        // Live SSE Streaming Preview
+        if (streamingAiText.isNotBlank() && (aiBusy || fullSweepBusy)) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        HyperBadge("AI đang phân tích trực tiếp", HyperColors.HyperBlue)
+                        HyperAnimatedScanIcon(scanning = true, icon = Icons.Rounded.AutoAwesome, size = 16.dp)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(streamingAiText, style = HyperType.codeMono, color = p.textPrimary, fontSize = 11.5.sp)
+                }
+            }
+        }
+
         // 3. KẾT QUẢ CUỐI CÙNG — Zero-Jargon Final User Report Card
         val report = finalReport
         if (report != null) {
@@ -611,15 +640,17 @@ private fun SimpleAiAutopilotContent(
                     },
                     onApproveRule = { rule ->
                         val ok = vm.repo.addFirewallRule(rule.type, rule.value, "[AI Trợ lý] ${rule.reason}")
-                        vm.postToast(
-                            ConsumerTextFormatter.formatFirewallRuleFeedback(
-                                ruleType = rule.type,
-                                ruleValue = rule.value,
-                                added = ok,
-                                vpnRunning = vpnRunning,
-                                vpnMode = vpnMode
-                            )
+                        val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                            ruleType = rule.type,
+                            ruleValue = rule.value,
+                            added = ok,
+                            vpnRunning = vpnRunning,
+                            vpnMode = vpnMode
                         )
+                        vm.postToast(fb.message)
+                        if (fb.needsShieldAction) {
+                            pendingShieldFeedback = fb
+                        }
                     },
                     onExecuteAppCommand = { cmd ->
                         // Never double-prompt biometric when enqueuing into pendingHighRiskCommands
@@ -652,6 +683,39 @@ private fun SimpleAiAutopilotContent(
             onDismiss = {
                 pendingHighRiskRouterAction = null
                 vm.postToast("Đã hủy thao tác: ${AiUserReportParser.toPlainVietnameseActionLabel(act)}")
+            }
+        )
+    }
+
+    pendingShieldFeedback?.let { fb ->
+        val reqMode = fb.requiredShieldMode ?: VpnInspectionMode.FULL_DPI
+        AlertDialog(
+            onDismissRequest = { pendingShieldFeedback = null },
+            title = {
+                Text(
+                    if (fb.isUpgradeFromDnsGuard) "Cần nâng cấp Lá chắn Toàn phần" else "Bật Lá chắn để áp dụng luật chặn",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = { Text(fb.message, fontSize = 13.sp, lineHeight = 19.sp) },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = if (fb.isUpgradeFromDnsGuard) "Chuyển Full DPI" else "Bật Lá chắn",
+                    icon = Icons.Rounded.Shield,
+                    accentColor = HyperColors.HyperBlue,
+                    compact = true,
+                    onClick = {
+                        pendingShieldFeedback = null
+                        if (vpnRunning && fb.isUpgradeFromDnsGuard) {
+                            vm.setVpnModeAndNotify(reqMode)
+                        } else {
+                            onToggleVpnRequest(reqMode)
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingShieldFeedback = null }) { Text("Để sau") }
             }
         )
     }
@@ -1048,9 +1112,10 @@ private fun FinalPlainResultCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .clickable(onClick = onToggleTechDetails)
-                    .padding(vertical = 6.dp, horizontal = 4.dp),
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {

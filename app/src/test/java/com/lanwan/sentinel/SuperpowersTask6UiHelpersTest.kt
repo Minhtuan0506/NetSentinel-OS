@@ -240,9 +240,9 @@ class SuperpowersTask6UiHelpersTest {
             )
         )
 
-        // 4. LAN host + SSL_UNTRUSTED + default allowSelfSignedLan=false + not yet approved -> PROMPT_TOFU
+        // 4. LAN host + SSL_UNTRUSTED + default allowSelfSignedLan=false + not yet approved -> STRICT CANCEL (TLS Trust Shield OFF)
         assertEquals(
-            WebViewSecurityPolicy.SslDecision.PROMPT_TOFU,
+            WebViewSecurityPolicy.SslDecision.CANCEL,
             WebViewSecurityPolicy.evaluateSslError(
                 errorUrl = "https://192.168.1.1/",
                 committedUrl = "https://192.168.1.1/",
@@ -253,9 +253,9 @@ class SuperpowersTask6UiHelpersTest {
             )
         )
 
-        // 5. LAN host + SSL_UNTRUSTED + explicitly approved matching fingerprint in session -> PROCEED
+        // 5. LAN host + SSL_UNTRUSTED + allowSelfSignedLan=false MUST still CANCEL even if fingerprint was previously approved
         assertEquals(
-            WebViewSecurityPolicy.SslDecision.PROCEED,
+            WebViewSecurityPolicy.SslDecision.CANCEL,
             WebViewSecurityPolicy.evaluateSslError(
                 errorUrl = "https://192.168.1.1/status",
                 committedUrl = "https://192.168.1.1/",
@@ -329,7 +329,7 @@ class SuperpowersTask6UiHelpersTest {
         assertEquals(8728, RouterProfileFormHelper.defaultPortForConnector(RouterConnectorType.MIKROTIK_BINARY_API))
         assertEquals(80, RouterProfileFormHelper.defaultPortForConnector(RouterConnectorType.WEB_ADMIN))
         assertEquals(443, RouterProfileFormHelper.defaultPortForConnector(RouterConnectorType.MIKROTIK_REST_HTTPS))
-        assertEquals(443, RouterProfileFormHelper.defaultPortForConnector(RouterConnectorType.UNIFI_REST_HTTPS))
+        assertEquals(8443, RouterProfileFormHelper.defaultPortForConnector(RouterConnectorType.UNIFI_REST_HTTPS))
 
         assertEquals(22, RouterProfileFormHelper.parseValidatedPort("", RouterConnectorType.SSH_CLI))
         assertEquals(8728, RouterProfileFormHelper.parseValidatedPort("  ", RouterConnectorType.MIKROTIK_BINARY_API))

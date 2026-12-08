@@ -1,9 +1,11 @@
 package com.lanwan.sentinel.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.http.SslError
 import android.os.Build
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
 import android.webkit.SslErrorHandler
@@ -11,7 +13,6 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import java.security.MessageDigest
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -39,21 +41,26 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.CommandRiskLevel
+import com.lanwan.sentinel.model.LanTlsCertPin
 import com.lanwan.sentinel.model.RouterCommandTarget
+import com.lanwan.sentinel.model.RouterProfile
 import com.lanwan.sentinel.model.WebDomAction
 import com.lanwan.sentinel.model.WebDomActionType
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.URL
+import java.security.MessageDigest
 
 object WebViewSecurityPolicy {
     enum class SslDecision { PROCEED, PROMPT_TOFU, CANCEL }
@@ -74,6 +81,37 @@ object WebViewSecurityPolicy {
         val scheme = u.protocol.lowercase()
         if (scheme != "http" && scheme != "https") return false
         return u.host.trim().trim('[', ']').isNotEmpty()
+    }
+
+    /**
+     * Shared safe HTTP/HTTPS URL normalizer across AdminBrowserScreen & DeviceWebAdminTab.
+     * Rejects javascript:, file:, content:, data:, intent: and malformed URLs.
+     */
+    fun normalizeHttpOrHttpsInput(rawUrl: String): String? {
+        val clean = rawUrl.trim()
+        if (clean.isEmpty() || clean.any { it.isISOControl() }) return null
+        val hasExplicitScheme = clean.contains("://") ||
+            clean.startsWith("javascript:", ignoreCase = true) ||
+            clean.startsWith("data:", ignoreCase = true) ||
+            clean.startsWith("file:", ignoreCase = true) ||
+            clean.startsWith("content:", ignoreCase = true) ||
+            clean.startsWith("intent:", ignoreCase = true)
+        val full = if (hasExplicitScheme) clean else "http://$clean"
+        return if (isSafeHttpOrHttpsScheme(full)) full else null
+    }
+
+    fun resolveWebAdminUrl(rawHostOrUrl: String, defaultPort: Int = 80, useTls: Boolean = false): String? {
+        val clean = rawHostOrUrl.trim()
+        if (clean.isEmpty()) return null
+        if (clean.contains("://") || clean.startsWith("javascript:", true) || clean.startsWith("file:", true) ||
+            clean.startsWith("content:", true) || clean.startsWith("intent:", true) || clean.startsWith("data:", true)
+        ) {
+            return normalizeHttpOrHttpsInput(clean)
+        }
+        val hostPart = clean.trim('[', ']')
+        val scheme = if (useTls || defaultPort in setOf(443, 8443, 8006, 5001)) "https" else "http"
+        val suffix = if (defaultPort !in 1..65535 || defaultPort == 80 || defaultPort == 443) "" else ":$defaultPort"
+        return normalizeHttpOrHttpsInput("$scheme://$hostPart$suffix")
     }
 
     fun shouldAllowNavigationUrl(
@@ -144,10 +182,12 @@ object WebViewSecurityPolicy {
         errorUrl: String?,
         committedUrl: String,
         isUntrustedError: Boolean,
-        @Suppress("UNUSED_PARAMETER") allowSelfSignedLan: Boolean,
+        allowSelfSignedLan: Boolean,
         approvedFingerprints: Map<String, String>,
         certFingerprint: String
     ): SslDecision {
+        // Strict CA-only enforcement when TLS Trust Shield is OFF
+        if (!allowSelfSignedLan) return SslDecision.CANCEL
         val host = extractHost(errorUrl?.takeIf { it.isNotBlank() } ?: committedUrl)
         if (!PacketCodec.isLanNonLoopbackIp(host)) return SslDecision.CANCEL
         if (!isUntrustedError) return SslDecision.CANCEL
@@ -157,9 +197,276 @@ object WebViewSecurityPolicy {
         if (existing != null && existing.equals(cleanFp, ignoreCase = true)) {
             return SslDecision.PROCEED
         }
-        // Never silently proceed on first contact for unseen certificates or fingerprint changes,
-        // even when allowSelfSignedLan is true (protects upgrades from v2.6.0 persisted JSON).
+        // Always prompt TOFU on unseen LAN self-signed cert or rotated cert fingerprint
         return SslDecision.PROMPT_TOFU
+    }
+
+    internal fun handleSharedSslError(
+        committedUrl: String,
+        error: SslError?,
+        handler: SslErrorHandler?,
+        allowSelfSignedLan: Boolean,
+        approvedFingerprints: Map<String, String>,
+        currentPending: PendingSslTofuRequest?,
+        onUpdatePending: (PendingSslTofuRequest?) -> Unit,
+        onToast: (String) -> Unit
+    ) {
+        val host = extractHost(error?.url?.takeIf { it.isNotBlank() } ?: committedUrl)
+        val isUntrusted = error?.primaryError == SslError.SSL_UNTRUSTED
+        val (sha256, certDetail) = extractSslCertFingerprint(error)
+        when (
+            evaluateSslError(
+                errorUrl = error?.url,
+                committedUrl = committedUrl,
+                isUntrustedError = isUntrusted,
+                allowSelfSignedLan = allowSelfSignedLan,
+                approvedFingerprints = approvedFingerprints,
+                certFingerprint = sha256
+            )
+        ) {
+            SslDecision.PROCEED -> handler?.proceed()
+            SslDecision.PROMPT_TOFU -> {
+                if (currentPending != null &&
+                    currentPending.host.equals(host, ignoreCase = true) &&
+                    currentPending.sha256Fingerprint.equals(sha256, ignoreCase = true)
+                ) {
+                    if (handler != null) {
+                        onUpdatePending(currentPending.copy(handlers = currentPending.handlers + handler))
+                    }
+                } else if (currentPending != null) {
+                    handler?.cancel()
+                } else {
+                    onUpdatePending(
+                        PendingSslTofuRequest(
+                            host = host,
+                            url = error?.url ?: committedUrl,
+                            sha256Fingerprint = sha256,
+                            certDetail = certDetail,
+                            fingerprintChanged = approvedFingerprints.containsKey(host),
+                            handlers = listOfNotNull(handler)
+                        )
+                    )
+                }
+            }
+            SslDecision.CANCEL -> {
+                handler?.cancel()
+                val isLan = PacketCodec.isLanNonLoopbackIp(host)
+                val msg = when {
+                    !allowSelfSignedLan -> "TLS Trust Shield đang TẮT (chỉ tin cậy CA chuẩn) — đã chặn chứng chỉ tự ký trên $host"
+                    !isLan -> "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
+                    sha256.isBlank() -> "Chặn chứng chỉ SSL trên LAN ($host — không đọc được dấu vân tay SHA-256)"
+                    else -> "Chặn chứng chỉ SSL lỗi nghiêm trọng trên LAN ($host — hết hạn/sai tên miền/không hợp lệ)"
+                }
+                onToast(msg)
+            }
+        }
+    }
+}
+
+/**
+ * Activity-scoped retained WebView session holder so switching tabs does NOT lose modem login sessions,
+ * while profile switches, explicit "Đóng phiên", and Activity disposal cleanly destroy WebView & handlers.
+ */
+@Stable
+class WebViewSessionHolder {
+    var activeProfileId by mutableStateOf("")
+        private set
+    var webView: WebView? by mutableStateOf(null)
+        private set
+    var urlInput by mutableStateOf("")
+    var committedLoadedUrl by mutableStateOf("")
+    var loadProgress by mutableIntStateOf(100)
+    var pageTitle by mutableStateOf("")
+    var canGoBack by mutableStateOf(false)
+    var canGoForward by mutableStateOf(false)
+    internal var pendingSslTofu by mutableStateOf<PendingSslTofuRequest?>(null)
+    val approvedSslFingerprints = mutableStateMapOf<String, String>()
+    val httpAuthAttemptedHosts = mutableStateMapOf<String, Int>()
+
+    // Mutable providers updated on each composition via SideEffect to avoid stale closures across tab switches
+    var allowSelfSignedProvider: () -> Boolean = { false }
+    var desktopModeProvider: () -> Boolean = { false }
+    var routersProvider: () -> List<RouterProfile> = { emptyList() }
+    var bioLockProvider: () -> Boolean = { true }
+    var onToast: (String) -> Unit = {}
+    var onBiometricGate: (reason: String, onAuthenticated: () -> Unit, onDenied: () -> Unit) -> Unit = { _, _, _ -> }
+
+    fun seedPersistedPins(pins: List<LanTlsCertPin>) {
+        pins.forEach { pin ->
+            val host = pin.targetKey.substringBefore(':').trim().lowercase()
+            if (host.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
+                approvedSslFingerprints.putIfAbsent(host, pin.sha256Fingerprint)
+            }
+        }
+    }
+
+    fun onProfileChanged(newProfileId: String) {
+        if (activeProfileId.isNotEmpty() && activeProfileId != newProfileId) {
+            destroySession()
+        }
+        activeProfileId = newProfileId
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun obtainOrAttachWebView(context: Context, initialUrlToLoad: String): WebView {
+        val existing = webView
+        if (existing != null) {
+            (existing.parent as? ViewGroup)?.removeView(existing)
+            existing.onResume()
+            return existing
+        }
+        val created = WebView(context).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.setSupportMultipleWindows(false)
+            val wvInstance = this
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(wvInstance, false)
+            }
+            if (desktopModeProvider()) {
+                settings.userAgentString = WebViewAiBridge.DESKTOP_USER_AGENT
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    loadProgress = newProgress
+                }
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    pageTitle = title.orEmpty()
+                }
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val target = request?.url?.toString().orEmpty()
+                    val committed = view?.url?.takeIf { it.isNotBlank() } ?: committedLoadedUrl
+                    val allowed = WebViewSecurityPolicy.shouldAllowNavigationUrl(
+                        targetUrl = target,
+                        committedUrl = committed,
+                        enforceAllowlist = true
+                    )
+                    if (!allowed) {
+                        onToast("Đã chặn điều hướng không an toàn hoặc ngoài mạng LAN: ${target.take(64)}")
+                        return true
+                    }
+                    return false
+                }
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    if (!url.isNullOrBlank()) {
+                        committedLoadedUrl = url
+                        urlInput = url
+                    }
+                    canGoBack = view?.canGoBack() == true
+                    canGoForward = view?.canGoForward() == true
+                }
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (!url.isNullOrBlank()) {
+                        committedLoadedUrl = url
+                        urlInput = url
+                    }
+                    canGoBack = view?.canGoBack() == true
+                    canGoForward = view?.canGoForward() == true
+                    loadProgress = 100
+                }
+                @SuppressLint("WebViewClientOnReceivedSslError")
+                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                    val committed = view?.url?.takeIf { it.isNotBlank() } ?: committedLoadedUrl
+                    WebViewSecurityPolicy.handleSharedSslError(
+                        committedUrl = committed,
+                        error = error,
+                        handler = handler,
+                        allowSelfSignedLan = allowSelfSignedProvider(),
+                        approvedFingerprints = approvedSslFingerprints,
+                        currentPending = pendingSslTofu,
+                        onUpdatePending = { pendingSslTofu = it },
+                        onToast = onToast
+                    )
+                }
+                override fun onReceivedHttpAuthRequest(
+                    view: WebView?,
+                    handler: HttpAuthHandler?,
+                    host: String?,
+                    realm: String?
+                ) {
+                    val h = host.orEmpty().trim()
+                    val authKey = "${h.lowercase()}|${realm.orEmpty()}"
+                    val tries = httpAuthAttemptedHosts[authKey] ?: 0
+                    val matched = if (h.isNotBlank()) {
+                        routersProvider().firstOrNull { r ->
+                            NetworkContextManager.extractHost(r.urlOrHost).equals(h, ignoreCase = true)
+                        }
+                    } else null
+                    if (matched != null && matched.password.isNotBlank() && tries == 0) {
+                        httpAuthAttemptedHosts[authKey] = 1
+                        if (bioLockProvider()) {
+                            onBiometricGate(
+                                "Xác thực đăng nhập HTTP Basic vào $h",
+                                { handler?.proceed(matched.username, matched.password) },
+                                {
+                                    httpAuthAttemptedHosts.remove(authKey)
+                                    handler?.cancel()
+                                }
+                            )
+                        } else {
+                            handler?.proceed(matched.username, matched.password)
+                        }
+                    } else {
+                        httpAuthAttemptedHosts.remove(authKey)
+                        handler?.cancel()
+                        if (tries > 0) {
+                            onToast("Sai tài khoản HTTP Basic trên $h — kiểm tra mật khẩu đã lưu")
+                        }
+                    }
+                }
+            }
+            if (initialUrlToLoad.isNotBlank() && WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialUrlToLoad)) {
+                loadUrl(initialUrlToLoad)
+            }
+        }
+        webView = created
+        return created
+    }
+
+    fun detachFromComposition(wv: WebView) {
+        wv.onPause()
+        (wv.parent as? ViewGroup)?.removeView(wv)
+    }
+
+    fun clearPendingSsl() {
+        pendingSslTofu?.handlers?.forEach { it.cancel() }
+        pendingSslTofu = null
+    }
+
+    fun destroySession() {
+        clearPendingSsl()
+        val wv = webView
+        webView = null
+        if (wv != null) {
+            runCatching {
+                wv.stopLoading()
+                wv.onPause()
+                wv.webViewClient = WebViewClient()
+                wv.webChromeClient = null
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        committedLoadedUrl = ""
+        loadProgress = 100
+        pageTitle = ""
+        canGoBack = false
+        canGoForward = false
+        approvedSslFingerprints.clear()
+        httpAuthAttemptedHosts.clear()
     }
 }
 
@@ -260,22 +567,27 @@ internal fun WebViewSslTofuDialog(
  * Dedicated Built-in Enterprise Browser for Router / Modem / Switch / Camera / NAS Administration
  * paired with a Live AI Co-Pilot Bridge (reads password-redacted DOM & drives configuration directly).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun AdminBrowserScreen(
     vm: MainViewModel,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit, onDenied: () -> Unit) -> Unit,
-    hasBottomBar: Boolean = true
+    hasBottomBar: Boolean = true,
+    sessionHolder: WebViewSessionHolder? = null
 ) {
     val p = LocalHyperPalette.current
-    val initialUrl by vm.browserUrl.collectAsState()
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val devices by vm.repo.devices.collectAsState()
-    val routers by vm.repo.routers.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val customBookmarks by vm.repo.customBookmarks.collectAsState()
-    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
-    val bioLock by vm.repo.biometricLockEnabled.collectAsState()
+    val fallbackHolder = remember { WebViewSessionHolder() }
+    val holder = sessionHolder ?: fallbackHolder
+
+    val initialUrl by vm.browserUrl.collectAsStateWithLifecycle()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
+    val routers by vm.repo.routers.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val customBookmarks by vm.repo.customBookmarks.collectAsStateWithLifecycle()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsStateWithLifecycle()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
 
     val profileRouters = remember(routers, activeProfileId) {
         routers
@@ -283,52 +595,72 @@ fun AdminBrowserScreen(
             .sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
     }
 
-    val aiBusy by vm.browserAiBusy.collectAsState()
-    val aiReply by vm.browserAiReply.collectAsState()
-    val webActions by vm.browserWebActions.collectAsState()
-    val routerActions by vm.browserRouterActions.collectAsState()
-    val routerActionBusy by vm.routerActionBusy.collectAsState()
+    val aiBusy by vm.browserAiBusy.collectAsStateWithLifecycle()
+    val aiReply by vm.browserAiReply.collectAsStateWithLifecycle()
+    val webActions by vm.browserWebActions.collectAsStateWithLifecycle()
+    val routerActions by vm.browserRouterActions.collectAsStateWithLifecycle()
+    val routerActionBusy by vm.routerActionBusy.collectAsStateWithLifecycle()
 
-    var urlInput by remember(activeProfileId) { mutableStateOf(initialUrl) }
-    var committedLoadedUrl by remember(activeProfileId) { mutableStateOf("") }
     var desktopMode by remember(advSettings.browserDesktopMode) { mutableStateOf(advSettings.browserDesktopMode) }
     var allowSelfSignedLan by remember(advSettings.browserAllowSelfSignedLan) { mutableStateOf(advSettings.browserAllowSelfSignedLan) }
     var showAiPanel by remember(activeProfileId) { mutableStateOf(false) }
     var aiGoal by remember(activeProfileId) { mutableStateOf("") }
-    var loadProgress by remember(activeProfileId) { mutableIntStateOf(100) }
-    var pageTitle by remember(activeProfileId) { mutableStateOf("") }
-    var canGoBack by remember(activeProfileId) { mutableStateOf(false) }
-    var canGoForward by remember(activeProfileId) { mutableStateOf(false) }
-    var webViewRef by remember(activeProfileId) { mutableStateOf<WebView?>(null) }
     var runningWebBatch by remember(activeProfileId) { mutableStateOf(false) }
     var pendingHighRiskWebDialog by remember(activeProfileId) { mutableStateOf<Pair<WebDomAction, List<WebDomAction>>?>(null) }
-    var pendingSslTofu by remember(activeProfileId) { mutableStateOf<PendingSslTofuRequest?>(null) }
     var pendingHighRiskRouterAction by remember(activeProfileId) { mutableStateOf<AiRouterAction?>(null) }
-    val approvedSslFingerprints = remember(activeProfileId) { mutableStateMapOf<String, String>() }
     val uiScope = rememberCoroutineScope()
+    val imeVisible = WindowInsets.isImeVisible
 
-    val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
-    val latestRouters by rememberUpdatedState(profileRouters)
-    val latestCommittedUrl by rememberUpdatedState(committedLoadedUrl)
-    val latestBioLock by rememberUpdatedState(bioLock)
-    val latestBiometricGate by rememberUpdatedState(onRequestBiometricGate)
-    val httpAuthAttemptedHosts = remember(activeProfileId) { mutableStateMapOf<String, Int>() }
-
-    DisposableEffect(activeProfileId) {
-        onDispose {
-            pendingSslTofu?.handlers?.forEach { it.cancel() }
-            pendingSslTofu = null
+    LaunchedEffect(activeProfileId) {
+        holder.onProfileChanged(activeProfileId)
+        val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
+        holder.seedPersistedPins(tlsPins)
+        if (holder.urlInput.isBlank() && initialUrl.isNotBlank()) {
+            holder.urlInput = initialUrl
         }
     }
 
-    BackHandler(enabled = canGoBack) {
-        webViewRef?.goBack()
+    LaunchedEffect(activeProfileId, localNet.gatewayIp) {
+        val gw = localNet.gatewayIp.trim()
+        if (gw.isNotBlank() &&
+            !localNet.transportType.equals("CELLULAR", ignoreCase = true) &&
+            holder.webView == null &&
+            (holder.urlInput.isBlank() || holder.urlInput == "http://$gw" || holder.urlInput == "http://192.168.1.1")
+        ) {
+            val probed = vm.probeGatewayDefaultUrl(gw)
+            if (probed.isNotBlank() && WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(probed)) {
+                holder.urlInput = probed
+                vm.openInAdminBrowser(probed)
+            }
+        }
+    }
+
+    SideEffect {
+        holder.allowSelfSignedProvider = { allowSelfSignedLan }
+        holder.desktopModeProvider = { desktopMode }
+        holder.routersProvider = { profileRouters }
+        holder.bioLockProvider = { bioLock }
+        holder.onToast = { vm.postToast(it) }
+        holder.onBiometricGate = onRequestBiometricGate
+    }
+
+    DisposableEffect(holder) {
+        onDispose {
+            holder.clearPendingSsl()
+            if (sessionHolder == null) {
+                holder.destroySession()
+            }
+        }
+    }
+
+    BackHandler(enabled = holder.canGoBack) {
+        holder.webView?.goBack()
     }
 
     LaunchedEffect(initialUrl, activeProfileId) {
         if (initialUrl.isNotBlank()) {
-            urlInput = initialUrl
-            val wv = webViewRef
+            holder.urlInput = initialUrl
+            val wv = holder.webView
             if (wv != null && wv.url != initialUrl) {
                 if (!WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialUrl)) {
                     vm.postToast("Đã chặn URL không hợp lệ (chỉ hỗ trợ http/https)")
@@ -340,32 +672,24 @@ fun AdminBrowserScreen(
     }
 
     fun currentCommittedUrl(): String =
-        webViewRef?.url?.takeIf { it.isNotBlank() } ?: committedLoadedUrl
+        holder.webView?.url?.takeIf { it.isNotBlank() } ?: holder.committedLoadedUrl
 
     fun navigateTo(raw: String) {
-        val clean = raw.trim()
-        if (clean.isBlank()) return
-        val hasExplicitScheme = clean.contains("://") ||
-            clean.startsWith("javascript:", true) ||
-            clean.startsWith("data:", true) ||
-            clean.startsWith("file:", true) ||
-            clean.startsWith("content:", true) ||
-            clean.startsWith("intent:", true)
-        val full = if (hasExplicitScheme) clean else "http://$clean"
-        if (!WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(full)) {
-            vm.postToast("Chỉ cho phép mở địa chỉ http:// hoặc https://")
+        val full = WebViewSecurityPolicy.normalizeHttpOrHttpsInput(raw)
+        if (full == null) {
+            if (raw.isNotBlank()) vm.postToast("Chỉ cho phép mở địa chỉ http:// hoặc https://")
             return
         }
         val sameAsCurrent = initialUrl == full
-        urlInput = full
+        holder.urlInput = full
         vm.openInAdminBrowser(full)
-        if (sameAsCurrent) {
-            webViewRef?.loadUrl(full)
+        if (sameAsCurrent || holder.webView != null) {
+            holder.webView?.loadUrl(full)
         }
     }
 
     fun executeWebActionInBrowser(action: WebDomAction) {
-        val wv = webViewRef ?: return
+        val wv = holder.webView ?: return
         val committed = wv.url.orEmpty().trim()
         if (committed.isBlank() || !WebViewAiBridge.isAllowlistedWebAction(action, committed)) {
             vm.postToast("Thao tác DOM bị chặn bởi bộ lọc an toàn")
@@ -385,7 +709,7 @@ fun AdminBrowserScreen(
             try {
                 for (idx in actions.indices) {
                     val op = actions[idx]
-                    val committed = webViewRef?.url.orEmpty().trim()
+                    val committed = holder.webView?.url.orEmpty().trim()
                     if (committed.isBlank() || !WebViewAiBridge.isAllowlistedWebAction(op, committed)) {
                         vm.postToast("Thao tác DOM bị chặn bởi bộ lọc an toàn")
                         continue
@@ -404,7 +728,7 @@ fun AdminBrowserScreen(
     }
 
     fun requestOrRunWebAction(action: WebDomAction) {
-        val committed = webViewRef?.url.orEmpty().trim()
+        val committed = holder.webView?.url.orEmpty().trim()
         if (committed.isBlank() || !WebViewAiBridge.isAllowlistedWebAction(action, committed)) {
             vm.postToast("Thao tác DOM bị chặn bởi bộ lọc an toàn")
             return
@@ -417,7 +741,7 @@ fun AdminBrowserScreen(
     }
 
     fun triggerAiReadCurrentPage(goal: String) {
-        val wv = webViewRef
+        val wv = holder.webView
         if (wv == null) {
             vm.postToast("Trình duyệt đang khởi tạo, thử lại sau 1 giây!")
             return
@@ -425,13 +749,13 @@ fun AdminBrowserScreen(
         val committed = currentCommittedUrl()
         wv.evaluateJavascript(WebViewAiBridge.DOM_SNAPSHOT_JS) { raw ->
             val snap = WebViewAiBridge.parseDomSnapshotJson(raw.orEmpty())
-            val effectiveSnap = if (snap.url.isBlank()) snap.copy(url = committed, title = pageTitle) else snap
+            val effectiveSnap = if (snap.url.isBlank()) snap.copy(url = committed, title = holder.pageTitle) else snap
             vm.runBrowserAiAssist(effectiveSnap, goal)
         }
     }
 
     fun autofillMatchingCredentials() {
-        val wv = webViewRef ?: return
+        val wv = holder.webView ?: return
         val committed = wv.url.orEmpty().trim()
         if (committed.isBlank()) {
             vm.postToast("Trang chưa tải xong — từ chối tự điền mật khẩu")
@@ -459,7 +783,6 @@ fun AdminBrowserScreen(
             return
         }
         val doFill = {
-            // Re-verify live WebView committed URL right before JS evaluation (guards against redirect during biometric prompt)
             val liveCommitted = wv.url.orEmpty().trim()
             if (!WebViewSecurityPolicy.canAutofillCredentialsForCommittedUrl(liveCommitted, host)) {
                 vm.postToast("Trang đích đã thay đổi — hủy tự điền mật khẩu để bảo vệ tài khoản")
@@ -476,24 +799,22 @@ fun AdminBrowserScreen(
         }
     }
 
-    // Build quick-jump chips: Gateway + Active Profile's Saved Routers + LAN Web Devices + Profile Bookmarks
     val quickTargets = remember(localNet, profileRouters, devices, customBookmarks) {
-        val list = mutableListOf<Pair<String, String>>()
+        val list = mutableListOf<Triple<String, String, Boolean>>() // label, targetUrl, isGatewayProbe
         if (localNet.gatewayIp.isNotBlank() && !localNet.transportType.equals("CELLULAR", ignoreCase = true)) {
-            list += "Router chính (${localNet.gatewayIp})" to "http://${localNet.gatewayIp}"
+            list += Triple("Router chính (${localNet.gatewayIp})", localNet.gatewayIp, true)
         }
         profileRouters.forEach { r ->
-            val u = if (r.urlOrHost.startsWith("http", true)) r.urlOrHost else "https://${r.urlOrHost}"
-            list += r.name to u
+            val u = WebViewSecurityPolicy.resolveWebAdminUrl(r.urlOrHost, r.port, r.connectorType.name.contains("HTTPS"))
+            if (u != null) list += Triple(r.name, u, false)
         }
         devices.filter { it.isOnline && it.webAdminPort != null && it.ip != localNet.gatewayIp }.take(10).forEach { d ->
             val port = d.webAdminPort ?: 80
-            val scheme = if (port == 443 || port == 8443 || port == 8006 || port == 5001) "https" else "http"
-            val suffix = if (port == 80 || port == 443) "" else ":$port"
-            list += "${d.displayName.take(18)} ($port)" to "$scheme://${d.ip}$suffix"
+            val u = WebViewSecurityPolicy.resolveWebAdminUrl(d.ip, port)
+            if (u != null) list += Triple("${d.displayName.take(18)} ($port)", u, false)
         }
         customBookmarks.forEach { url ->
-            list += url.removePrefix("https://").removePrefix("http://").take(20) to url
+            list += Triple(url.removePrefix("https://").removePrefix("http://").take(20), url, false)
         }
         list.distinctBy { it.second }
     }
@@ -501,8 +822,8 @@ fun AdminBrowserScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .navigationBarsPadding()
-            .padding(bottom = if (hasBottomBar) 96.dp else 8.dp)
+            .then(if (imeVisible) Modifier else Modifier.navigationBarsPadding())
+            .padding(bottom = if (hasBottomBar && !imeVisible) 96.dp else 8.dp)
     ) {
         // 1. Address Bar + Go + Bookmark
         Row(
@@ -513,28 +834,31 @@ fun AdminBrowserScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             OutlinedTextField(
-                value = urlInput,
-                onValueChange = { urlInput = it },
+                value = holder.urlInput,
+                onValueChange = { holder.urlInput = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                placeholder = { Text("http://192.168.1.1 hoặc URL quản trị...", fontSize = 12.sp) },
-                textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                placeholder = { Text("https://192.168.1.1 hoặc URL quản trị...", fontSize = 12.sp) },
+                textStyle = HyperType.codeMono.copy(color = p.textPrimary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                keyboardActions = KeyboardActions(onGo = { navigateTo(urlInput) }),
+                keyboardActions = KeyboardActions(onGo = { navigateTo(holder.urlInput) }),
                 shape = RoundedCornerShape(14.dp),
                 trailingIcon = {
-                    val isBookmarked = customBookmarks.any { it.equals(urlInput.trim(), ignoreCase = true) }
-                    IconButton(onClick = {
-                        val trimmed = urlInput.trim()
-                        if (trimmed.isBlank()) return@IconButton
-                        if (isBookmarked) {
-                            vm.repo.removeCustomBookmark(trimmed)
-                            vm.postToast("Đã gỡ dấu trang")
-                        } else {
-                            vm.repo.addCustomBookmark(trimmed)
-                            vm.postToast("Đã lưu dấu trang nhanh")
-                        }
-                    }) {
+                    val isBookmarked = customBookmarks.any { it.equals(holder.urlInput.trim(), ignoreCase = true) }
+                    IconButton(
+                        onClick = {
+                            val trimmed = holder.urlInput.trim()
+                            if (trimmed.isBlank()) return@IconButton
+                            if (isBookmarked) {
+                                vm.repo.removeCustomBookmark(trimmed)
+                                vm.postToast("Đã gỡ dấu trang")
+                            } else {
+                                vm.repo.addCustomBookmark(trimmed)
+                                vm.postToast("Đã lưu dấu trang nhanh")
+                            }
+                        },
+                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
                         Icon(
                             if (isBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                             contentDescription = "Lưu trang",
@@ -547,12 +871,12 @@ fun AdminBrowserScreen(
             HyperPrimaryButton(
                 text = "Đi",
                 compact = true,
-                modifier = Modifier.height(50.dp),
-                onClick = { navigateTo(urlInput) }
+                modifier = Modifier.heightIn(min = 48.dp),
+                onClick = { navigateTo(holder.urlInput) }
             )
         }
 
-        // 2. Compact Browser Controls + Desktop UA + LAN HTTPS + Keystore Autofill + AI Co-Pilot Button
+        // 2. Toolbar Controls: History, In-Header AI Trigger, Autofill, PC Mode, Honest TLS Trust Shield, Close Session
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -562,37 +886,46 @@ fun AdminBrowserScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             IconButton(
-                onClick = { webViewRef?.goBack() },
-                enabled = canGoBack,
-                modifier = Modifier.size(34.dp)
+                onClick = { holder.webView?.goBack() },
+                enabled = holder.canGoBack,
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Quay lại", tint = if (canGoBack) p.textPrimary else p.textMuted, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Quay lại", tint = if (holder.canGoBack) p.textPrimary else p.textMuted, modifier = Modifier.size(18.dp))
             }
             IconButton(
-                onClick = { webViewRef?.goForward() },
-                enabled = canGoForward,
-                modifier = Modifier.size(34.dp)
+                onClick = { holder.webView?.goForward() },
+                enabled = holder.canGoForward,
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Tiến tới", tint = if (canGoForward) p.textPrimary else p.textMuted, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Tiến tới", tint = if (holder.canGoForward) p.textPrimary else p.textMuted, modifier = Modifier.size(18.dp))
             }
             IconButton(
-                onClick = { webViewRef?.reload() },
-                modifier = Modifier.size(34.dp)
+                onClick = { holder.webView?.reload() },
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             ) {
                 Icon(Icons.Rounded.Refresh, "Tải lại", tint = p.textPrimary, modifier = Modifier.size(18.dp))
             }
 
-            FilterChip(
-                selected = showAiPanel,
-                onClick = { showAiPanel = !showAiPanel },
-                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(15.dp)) },
-                label = { Text(if (showAiPanel) "Ẩn AI" else "Trợ lý AI", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+            // Moved AI trigger into top toolbar so it never obstructs router Save/Apply buttons!
+            HyperPrimaryButton(
+                text = if (showAiPanel) "Ẩn AI" else "AI Đọc & Sửa",
+                icon = Icons.Rounded.AutoAwesome,
+                accentColor = HyperColors.HyperIndigo,
+                compact = true,
+                onClick = {
+                    val nextOpen = !showAiPanel
+                    showAiPanel = nextOpen
+                    if (nextOpen && !aiBusy && aiReply.isBlank()) {
+                        triggerAiReadCurrentPage(aiGoal)
+                    }
+                }
             )
 
             AssistChip(
                 onClick = { autofillMatchingCredentials() },
                 leadingIcon = { Icon(Icons.Rounded.Key, null, Modifier.size(15.dp)) },
-                label = { Text("Điền MK", fontSize = 11.sp) }
+                label = { Text("Điền MK", fontSize = 11.sp) },
+                modifier = Modifier.heightIn(min = 48.dp)
             )
 
             FilterChip(
@@ -600,12 +933,13 @@ fun AdminBrowserScreen(
                 onClick = {
                     desktopMode = !desktopMode
                     vm.updateAiAdvancedSettings(advSettings.copy(browserDesktopMode = desktopMode))
-                    webViewRef?.let { wv ->
+                    holder.webView?.let { wv ->
                         wv.settings.userAgentString = if (desktopMode) WebViewAiBridge.DESKTOP_USER_AGENT else null
                         wv.reload()
                     }
                 },
-                label = { Text(if (desktopMode) "PC Mode" else "Mobile", fontSize = 11.sp) }
+                label = { Text(if (desktopMode) "PC Mode" else "Mobile", fontSize = 11.sp) },
+                modifier = Modifier.heightIn(min = 48.dp)
             )
 
             FilterChip(
@@ -614,13 +948,41 @@ fun AdminBrowserScreen(
                     allowSelfSignedLan = !allowSelfSignedLan
                     vm.updateAiAdvancedSettings(advSettings.copy(browserAllowSelfSignedLan = allowSelfSignedLan))
                     if (!allowSelfSignedLan) {
-                        approvedSslFingerprints.clear()
+                        holder.approvedSslFingerprints.clear()
+                        vm.postToast("TLS Trust Shield TẮT: chỉ chấp nhận chứng chỉ CA chuẩn")
                     } else {
-                        webViewRef?.reload()
+                        vm.postToast("TLS Trust Shield BẬT: hỗ trợ xác thực TOFU chứng chỉ tự ký LAN")
+                        holder.webView?.reload()
                     }
                 },
-                label = { Text("HTTPS LAN", fontSize = 11.sp) }
+                leadingIcon = {
+                    Icon(
+                        if (allowSelfSignedLan) Icons.Rounded.VerifiedUser else Icons.Rounded.GppGood,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        if (allowSelfSignedLan) "TLS Trust Shield: TOFU" else "TLS Trust Shield: CA",
+                        fontSize = 11.sp
+                    )
+                },
+                modifier = Modifier.heightIn(min = 48.dp)
             )
+
+            if (holder.webView != null) {
+                AssistChip(
+                    onClick = {
+                        holder.destroySession()
+                        showAiPanel = false
+                        vm.postToast("Đã đóng phiên WebView an toàn")
+                    },
+                    leadingIcon = { Icon(Icons.Rounded.Close, null, Modifier.size(15.dp), tint = p.crimsonInk) },
+                    label = { Text("Đóng phiên", fontSize = 11.sp, color = p.crimsonInk) },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                )
+            }
         }
 
         // 3. Quick-Jump Strip for Discovered Routers / Modems / Cameras / Bookmarks
@@ -632,18 +994,28 @@ fun AdminBrowserScreen(
                     .padding(horizontal = 12.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                quickTargets.forEach { (label, targetUrl) ->
+                quickTargets.forEach { (label, targetUrl, isGatewayProbe) ->
                     AssistChip(
-                        onClick = { navigateTo(targetUrl) },
-                        label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        onClick = {
+                            if (isGatewayProbe) {
+                                uiScope.launch {
+                                    val probed = vm.probeGatewayDefaultUrl(targetUrl)
+                                    navigateTo(probed)
+                                }
+                            } else {
+                                navigateTo(targetUrl)
+                            }
+                        },
+                        label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        modifier = Modifier.heightIn(min = 48.dp)
                     )
                 }
             }
         }
 
-        if (loadProgress in 1..99) {
+        if (holder.loadProgress in 1..99) {
             LinearProgressIndicator(
-                progress = { loadProgress / 100f },
+                progress = { holder.loadProgress / 100f },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(3.dp),
@@ -651,7 +1023,7 @@ fun AdminBrowserScreen(
             )
         }
 
-        // 4. Collapsible Live AI Co-Pilot Panel (Reads Open Web Page & Drives Actions!)
+        // 4. Collapsible Live AI Co-Pilot Panel
         if (showAiPanel) {
             Column(
                 modifier = Modifier
@@ -676,10 +1048,7 @@ fun AdminBrowserScreen(
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.5.sp
                     )
-                    HyperBadge(
-                        "Đề xuất an toàn",
-                        HyperColors.HyperAmber
-                    )
+                    HyperBadge("Đề xuất an toàn", HyperColors.HyperAmber)
                 }
 
                 OutlinedTextField(
@@ -767,7 +1136,7 @@ fun AdminBrowserScreen(
             }
         }
 
-        // 5. Embedded Enterprise WebView Surface
+        // 5. Retained Embedded Enterprise WebView Surface (preserves login session across tab switches)
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -780,193 +1149,16 @@ fun AdminBrowserScreen(
             key(activeProfileId) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.builtInZoomControls = true
-                            settings.displayZoomControls = false
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            settings.setSupportMultipleWindows(false)
-                            val wvInstance = this
-                            CookieManager.getInstance().apply {
-                                setAcceptCookie(true)
-                                setAcceptThirdPartyCookies(wvInstance, false)
-                            }
-                            if (desktopMode) {
-                                settings.userAgentString = WebViewAiBridge.DESKTOP_USER_AGENT
-                            }
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                    loadProgress = newProgress
-                                }
-                                override fun onReceivedTitle(view: WebView?, title: String?) {
-                                    pageTitle = title.orEmpty()
-                                }
-                            }
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean {
-                                    val target = request?.url?.toString().orEmpty()
-                                    val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
-                                    val allowed = WebViewSecurityPolicy.shouldAllowNavigationUrl(
-                                        targetUrl = target,
-                                        committedUrl = committed,
-                                        enforceAllowlist = true
-                                    )
-                                    if (!allowed) {
-                                        vm.postToast("Đã chặn điều hướng không an toàn hoặc ngoài mạng LAN: ${target.take(64)}")
-                                        return true
-                                    }
-                                    return false
-                                }
-                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                    if (!url.isNullOrBlank()) {
-                                        committedLoadedUrl = url
-                                        urlInput = url
-                                    }
-                                    canGoBack = view?.canGoBack() == true
-                                    canGoForward = view?.canGoForward() == true
-                                }
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (!url.isNullOrBlank()) {
-                                        committedLoadedUrl = url
-                                        urlInput = url
-                                    }
-                                    canGoBack = view?.canGoBack() == true
-                                    canGoForward = view?.canGoForward() == true
-                                    loadProgress = 100
-                                }
-                                @SuppressLint("WebViewClientOnReceivedSslError")
-                                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                    val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
-                                    val host = WebViewSecurityPolicy.extractHost(error?.url?.takeIf { it.isNotBlank() } ?: committed)
-                                    val isUntrusted = error?.primaryError == SslError.SSL_UNTRUSTED
-                                    val (sha256, certDetail) = WebViewSecurityPolicy.extractSslCertFingerprint(error)
-                                    val decision = WebViewSecurityPolicy.evaluateSslError(
-                                        errorUrl = error?.url,
-                                        committedUrl = committed,
-                                        isUntrustedError = isUntrusted,
-                                        allowSelfSignedLan = latestAllowSelfSigned,
-                                        approvedFingerprints = approvedSslFingerprints,
-                                        certFingerprint = sha256
-                                    )
-                                    when (decision) {
-                                        WebViewSecurityPolicy.SslDecision.PROCEED -> {
-                                            handler?.proceed()
-                                        }
-                                        WebViewSecurityPolicy.SslDecision.PROMPT_TOFU -> {
-                                            val existing = pendingSslTofu
-                                            if (existing != null &&
-                                                existing.host.equals(host, ignoreCase = true) &&
-                                                existing.sha256Fingerprint.equals(sha256, ignoreCase = true)
-                                            ) {
-                                                if (handler != null) {
-                                                    pendingSslTofu = existing.copy(handlers = existing.handlers + handler)
-                                                }
-                                            } else if (existing != null) {
-                                                handler?.cancel()
-                                            } else {
-                                                pendingSslTofu = PendingSslTofuRequest(
-                                                    host = host,
-                                                    url = error?.url ?: committed,
-                                                    sha256Fingerprint = sha256,
-                                                    certDetail = certDetail,
-                                                    fingerprintChanged = approvedSslFingerprints.containsKey(host),
-                                                    handlers = listOfNotNull(handler)
-                                                )
-                                            }
-                                        }
-                                        WebViewSecurityPolicy.SslDecision.CANCEL -> {
-                                            handler?.cancel()
-                                            val isLan = PacketCodec.isLanNonLoopbackIp(host)
-                                            val msg = when {
-                                                !isLan -> "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
-                                                sha256.isBlank() -> "Chặn chứng chỉ SSL trên LAN ($host — không đọc được dấu vân tay SHA-256)"
-                                                else -> "Chặn chứng chỉ SSL lỗi nghiêm trọng trên LAN ($host — hết hạn/sai tên miền/không hợp lệ)"
-                                            }
-                                            vm.postToast(msg)
-                                        }
-                                    }
-                                }
-                                override fun onReceivedHttpAuthRequest(
-                                    view: WebView?,
-                                    handler: HttpAuthHandler?,
-                                    host: String?,
-                                    realm: String?
-                                ) {
-                                    val h = host.orEmpty().trim()
-                                    val authKey = "${h.lowercase()}|${realm.orEmpty()}"
-                                    val tries = httpAuthAttemptedHosts[authKey] ?: 0
-                                    val matched = if (h.isNotBlank()) {
-                                        latestRouters.firstOrNull { r ->
-                                            NetworkContextManager.extractHost(r.urlOrHost).equals(h, ignoreCase = true)
-                                        }
-                                    } else null
-                                    if (matched != null && matched.password.isNotBlank() && tries == 0) {
-                                        httpAuthAttemptedHosts[authKey] = 1
-                                        if (latestBioLock) {
-                                            latestBiometricGate(
-                                                "Xác thực đăng nhập HTTP Basic vào $h",
-                                                { handler?.proceed(matched.username, matched.password) },
-                                                {
-                                                    httpAuthAttemptedHosts.remove(authKey)
-                                                    handler?.cancel()
-                                                }
-                                            )
-                                        } else {
-                                            handler?.proceed(matched.username, matched.password)
-                                        }
-                                    } else {
-                                        httpAuthAttemptedHosts.remove(authKey)
-                                        handler?.cancel()
-                                        if (tries > 0) {
-                                            vm.postToast("Sai tài khoản HTTP Basic trên $h — kiểm tra mật khẩu đã lưu")
-                                        }
-                                    }
-                                }
-                            }
-                            webViewRef = this
-                            if (initialUrl.isNotBlank() && WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialUrl)) {
-                                loadUrl(initialUrl)
-                            }
-                        }
+                    factory = { factoryCtx ->
+                        holder.obtainOrAttachWebView(
+                            context = factoryCtx,
+                            initialUrlToLoad = holder.urlInput.ifBlank { initialUrl }
+                        )
                     },
                     onRelease = { wv ->
-                        wv.stopLoading()
-                        wv.onPause()
-                        wv.webViewClient = WebViewClient()
-                        wv.webChromeClient = null
-                        wv.removeAllViews()
-                        wv.destroy()
-                        if (webViewRef === wv) webViewRef = null
+                        holder.detachFromComposition(wv)
                     }
                 )
-            }
-
-            // Floating 1-Tap AI Quick Trigger Pill in bottom-right of WebView when panel is closed
-            if (!showAiPanel) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(12.dp)
-                ) {
-                    HyperPrimaryButton(
-                        text = "AI Đọc & Sửa trang",
-                        icon = Icons.Rounded.AutoAwesome,
-                        accentColor = HyperColors.HyperIndigo,
-                        compact = true,
-                        onClick = {
-                            showAiPanel = true
-                            triggerAiReadCurrentPage(aiGoal)
-                        }
-                    )
-                }
             }
         }
     }
@@ -1086,20 +1278,30 @@ fun AdminBrowserScreen(
         )
     }
 
-    pendingSslTofu?.let { req ->
+    holder.pendingSslTofu?.let { req ->
         WebViewSslTofuDialog(
             req = req,
             onTrust = {
                 if (req.host.isNotBlank() && req.sha256Fingerprint.isNotBlank()) {
-                    approvedSslFingerprints[req.host] = req.sha256Fingerprint
+                    holder.approvedSslFingerprints[req.host] = req.sha256Fingerprint
+                    val pid = activeProfileId.ifBlank { "default" }
+                    val port = runCatching { URL(req.url).port.takeIf { pPort -> pPort > 0 } ?: 443 }.getOrDefault(443)
+                    vm.repo.vault.saveLanTlsPin(
+                        LanTlsCertPin(
+                            networkProfileId = pid,
+                            targetKey = "${req.host.lowercase()}:$port",
+                            sha256Fingerprint = req.sha256Fingerprint,
+                            firstSeenMs = System.currentTimeMillis()
+                        )
+                    )
                 }
                 req.handlers.forEach { it.proceed() }
-                pendingSslTofu = null
-                vm.postToast("Đã tin cậy chứng chỉ tự ký LAN '${req.host}' cho phiên hiện tại")
+                holder.pendingSslTofu = null
+                vm.postToast("Đã tin cậy & ghim TOFU '${req.host}' cho Profile hiện tại")
             },
             onCancel = {
                 req.handlers.forEach { it.cancel() }
-                pendingSslTofu = null
+                holder.pendingSslTofu = null
                 vm.postToast("Đã chặn chứng chỉ tự ký trên ${req.host}")
             }
         )

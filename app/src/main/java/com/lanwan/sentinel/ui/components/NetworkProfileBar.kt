@@ -26,10 +26,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.model.NetworkProfile
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 
 /**
@@ -40,15 +42,15 @@ import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 @Composable
 fun NetworkProfileStrip(
     vm: MainViewModel,
-    simpleMode: Boolean = false,
     onSwitchToSimpleMode: (() -> Unit)? = null
 ) {
     val p = LocalHyperPalette.current
-    val profiles by vm.repo.networkProfiles.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val wan by vm.repo.wanTelemetry.collectAsState()
-    val devices by vm.repo.devices.collectAsState()
+    val profiles by vm.repo.networkProfiles.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val wan by vm.repo.wanTelemetry.collectAsStateWithLifecycle()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
+    val forensics by vm.repo.lastForensicsReport.collectAsStateWithLifecycle()
 
     var showManager by remember { mutableStateOf(false) }
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -58,22 +60,7 @@ fun NetworkProfileStrip(
     }
     val displayName = activeProfile?.name?.ifBlank { null }
         ?: NetworkContextManager.describeNetworkLabel(localNet)
-    val subLine = if (simpleMode) {
-        buildList {
-            if (!localNet.isConnected) {
-                add("Chưa kết nối mạng")
-            } else {
-                val modem = activeProfile?.gatewayModel.orEmpty()
-                val isp = activeProfile?.ispName.orEmpty().ifBlank {
-                    wan.isp.takeIf { it.isNotBlank() && it != "—" && !it.equals("Offline", true) }.orEmpty()
-                }
-                if (modem.isNotBlank()) add(modem)
-                else if (isp.isNotBlank()) add(isp.split(" ", ",").take(2).joinToString(" "))
-                add("${devices.count { it.isOnline }} máy đang dùng")
-                if (profiles.size > 1) add("Đã nhớ ${profiles.size} mạng")
-            }
-        }.joinToString(" • ")
-    } else {
+    val subLine = remember(activeProfile, localNet, wan, devices.size, profiles.size) {
         buildList {
             if (localNet.isConnected) {
                 if (localNet.transportType.equals("CELLULAR", ignoreCase = true)) {
@@ -106,6 +93,7 @@ fun NetworkProfileStrip(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(18.dp))
             .clickable { showManager = true },
         shape = RoundedCornerShape(18.dp),
@@ -160,23 +148,25 @@ fun NetworkProfileStrip(
                 )
             }
 
-            if (!simpleMode && onSwitchToSimpleMode != null) {
+            if (onSwitchToSimpleMode != null) {
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f),
                     modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(50))
                         .clickable(onClick = onSwitchToSimpleMode)
                 ) {
-                    Text(
-                        text = "Phổ thông",
-                        color = HyperColors.HyperEmerald,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
-                    )
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)) {
+                        Text(
+                            text = "Phổ thông",
+                            color = HyperColors.HyperEmerald,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
 
@@ -184,17 +174,18 @@ fun NetworkProfileStrip(
                 shape = RoundedCornerShape(50),
                 color = HyperColors.HyperBlue.copy(alpha = if (p.isDark) 0.22f else 0.11f),
                 modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                     .clip(RoundedCornerShape(50))
                     .clickable { showManager = true }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    Icon(Icons.Rounded.SwapHoriz, contentDescription = "Đổi Profile", tint = HyperColors.HyperBlue, modifier = Modifier.size(13.dp))
+                    Icon(Icons.Rounded.SwapHoriz, contentDescription = "Đổi Profile", tint = HyperColors.HyperBlue, modifier = Modifier.size(14.dp))
                     Text(
-                        if (simpleMode) "Mạng" else "Profile",
+                        "Profile",
                         color = HyperColors.HyperBlue,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Bold,
@@ -204,15 +195,19 @@ fun NetworkProfileStrip(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .size(26.dp)
-                    .clip(CircleShape)
-                    .background(HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f))
-                    .clickable { showCreateDialog = true },
-                contentAlignment = Alignment.Center
+            IconButton(
+                onClick = { showCreateDialog = true },
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Tạo Profile mới", tint = HyperColors.HyperEmerald, modifier = Modifier.size(15.dp))
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Tạo Profile mới", tint = HyperColors.HyperEmerald, modifier = Modifier.size(16.dp))
+                }
             }
         }
     }
@@ -229,7 +224,7 @@ fun NetworkProfileStrip(
     }
 
     if (showCreateDialog) {
-        val lastGwSig = vm.repo.lastForensicsReport.collectAsState().value?.gatewaySig
+        val lastGwSig = forensics?.gatewaySig
         CreateNetworkProfileDialog(
             suggestedName = NetworkContextManager.suggestProfileName(localNet, wan, lastGwSig),
             liveSummary = NetworkContextManager.describeNetworkLabel(localNet),
@@ -244,18 +239,18 @@ fun NetworkProfileStrip(
 }
 
 @Composable
-private fun NetworkProfileManagerDialog(
+internal fun NetworkProfileManagerDialog(
     vm: MainViewModel,
     onDismiss: () -> Unit,
     onRequestCreateNew: () -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val profiles by vm.repo.networkProfiles.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val autoSwitch by vm.repo.autoProfileSwitchEnabled.collectAsState()
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val wan by vm.repo.wanTelemetry.collectAsState()
-    val routers by vm.repo.routers.collectAsState()
+    val profiles by vm.repo.networkProfiles.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val autoSwitch by vm.repo.autoProfileSwitchEnabled.collectAsStateWithLifecycle()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val wan by vm.repo.wanTelemetry.collectAsStateWithLifecycle()
+    val routers by vm.repo.routers.collectAsStateWithLifecycle()
 
     var renamingProfile by remember { mutableStateOf<NetworkProfile?>(null) }
     var deletingProfile by remember { mutableStateOf<NetworkProfile?>(null) }
@@ -522,13 +517,13 @@ private fun NetworkProfileManagerDialog(
                                     }
                                     IconButton(
                                         onClick = { renamingProfile = prof },
-                                        modifier = Modifier.size(34.dp)
+                                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     ) {
                                         Icon(Icons.Rounded.Edit, contentDescription = "Đổi tên", tint = p.textSecondary, modifier = Modifier.size(18.dp))
                                     }
                                     IconButton(
                                         onClick = { deletingProfile = prof },
-                                        modifier = Modifier.size(34.dp)
+                                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     ) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Xóa Profile", tint = HyperColors.HyperCrimson, modifier = Modifier.size(18.dp))
                                     }
@@ -617,7 +612,7 @@ private fun NetworkProfileManagerDialog(
 }
 
 @Composable
-private fun CreateNetworkProfileDialog(
+internal fun CreateNetworkProfileDialog(
     suggestedName: String,
     liveSummary: String,
     isConnected: Boolean,

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,7 +40,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.lanwan.sentinel.engine.dpi.PacketCodec
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
@@ -47,6 +48,7 @@ import com.lanwan.sentinel.engine.mgmt.SshClientManager
 import com.lanwan.sentinel.model.ConfigBackupRecord
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.DeviceCredentials
+import com.lanwan.sentinel.model.LanTlsCertPin
 import com.lanwan.sentinel.model.NetworkDevice
 import com.lanwan.sentinel.model.RouterConnectorType
 import com.lanwan.sentinel.model.RouterProfile
@@ -54,9 +56,11 @@ import com.lanwan.sentinel.model.RuleType
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.URL
 
 object DeviceCredentialsResolver {
     fun resolveEffectiveCredentials(
@@ -115,10 +119,12 @@ fun DeviceDetailScreen(
     onOpenInAiBrowser: (String) -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
-    val devices by vm.repo.devices.collectAsState()
-    val credentialsMap by vm.repo.credentials.collectAsState()
-    val routers by vm.repo.routers.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
+    val credentialsMap by vm.repo.credentials.collectAsStateWithLifecycle()
+    val routers by vm.repo.routers.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
     val device = devices.firstOrNull { it.ip == deviceIp }
     val profileRouters = remember(routers, activeProfileId) {
         routers
@@ -133,8 +139,8 @@ fun DeviceDetailScreen(
         )
     }
 
-    var activeTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Cổng/Audit", "Web Admin", "MikroTik", "SSH", "Backup/Diff", "SNMP", "Camera")
+    var activeTab by rememberSaveable(deviceIp) { mutableIntStateOf(0) }
+    val tabs = remember { listOf("Cổng/Audit", "Web Admin", "MikroTik", "SSH", "Backup/Diff", "SNMP", "Camera") }
 
     if (device == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -167,23 +173,29 @@ fun DeviceDetailScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                IconButton(onClick = onBack) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Quay lại", tint = p.textPrimary)
                 }
                 Column {
                     Text(device.displayName, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
-                    Text("${device.ip} • ${device.mac.ifBlank { "MAC N/A" }} • ${device.vendor}", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp, maxLines = 1)
+                    Text("${device.ip} • ${device.mac.ifBlank { "MAC N/A" }} • ${device.vendor}", style = HyperType.codeMono, color = p.textSecondary, fontSize = 11.sp, maxLines = 1)
                 }
             }
-            IconButton(onClick = {
-                customName = device.customLabel
-                showEditName = true
-            }) {
+            IconButton(
+                onClick = {
+                    customName = device.customLabel
+                    showEditName = true
+                },
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            ) {
                 Icon(Icons.Rounded.Edit, "Đổi tên", tint = HyperColors.HyperBlue)
             }
         }
 
-        // Quick Actions Strip: Trust, WoL, Block IP
+        // Quick Actions Strip: Trust, WoL, Web AI, Block IP (Truthful feedback!)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -195,70 +207,59 @@ fun DeviceDetailScreen(
                 selected = device.isTrusted,
                 onClick = { vm.repo.setDeviceTrusted(device.ip, !device.isTrusted) },
                 label = { Text(if (device.isTrusted) "Đã cấp phép (Tin cậy)" else "Đánh dấu Tin cậy", fontSize = 12.sp) },
-                leadingIcon = { Icon(if (device.isTrusted) Icons.Rounded.Verified else Icons.Rounded.GppMaybe, null, Modifier.size(16.dp)) }
+                leadingIcon = { Icon(if (device.isTrusted) Icons.Rounded.Verified else Icons.Rounded.GppMaybe, null, Modifier.size(16.dp)) },
+                modifier = Modifier.heightIn(min = 48.dp)
             )
             if (device.mac.isNotBlank()) {
                 AssistChip(
-                    onClick = { vm.sendWakeOnLan(device.mac) },
+                    onClick = { vm.sendWakeOnLan(device.mac, device.ip) },
                     label = { Text("Wake-on-LAN", fontSize = 12.sp) },
-                    leadingIcon = { Icon(Icons.Rounded.PowerSettingsNew, null, Modifier.size(16.dp)) }
+                    leadingIcon = { Icon(Icons.Rounded.PowerSettingsNew, null, Modifier.size(16.dp)) },
+                    modifier = Modifier.heightIn(min = 48.dp)
                 )
             }
             AssistChip(
                 onClick = {
-                    val pPort = device.webAdminPort ?: 80
-                    val scheme = if (pPort == 443 || pPort == 8443 || pPort == 8006 || pPort == 5001) "https" else "http"
-                    val suffix = if (pPort == 80 || pPort == 443) "" else ":$pPort"
-                    onOpenInAiBrowser("$scheme://${device.ip}$suffix")
+                    val resolved = WebViewSecurityPolicy.resolveWebAdminUrl(device.ip, device.webAdminPort ?: 80)
+                    if (resolved != null) onOpenInAiBrowser(resolved)
                 },
                 label = { Text("Trình duyệt AI", fontSize = 12.sp, color = HyperColors.HyperBlue) },
-                leadingIcon = { Icon(Icons.Rounded.Language, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(16.dp)) }
+                leadingIcon = { Icon(Icons.Rounded.Language, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(16.dp)) },
+                modifier = Modifier.heightIn(min = 48.dp)
             )
             AssistChip(
                 onClick = {
                     val added = vm.repo.addFirewallRule(RuleType.BLOCK_IP, device.ip, "Chặn thiết bị ${device.displayName}")
-                    vm.postToast(
-                        if (added) "Đã thêm luật chặn IP ${device.ip} vào tường lửa DPI"
-                        else "Không thể thêm luật chặn IP ${device.ip} (không hợp lệ hoặc đã tồn tại)"
+                    val feedback = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                        ruleType = RuleType.BLOCK_IP,
+                        ruleValue = device.ip,
+                        added = added,
+                        vpnRunning = vpnRunning,
+                        vpnMode = vpnMode
                     )
+                    vm.postToast(feedback.message)
                 },
                 label = { Text("Chặn IP (Firewall)", fontSize = 12.sp, color = HyperColors.HyperCrimson) },
-                leadingIcon = { Icon(Icons.Rounded.Block, null, tint = HyperColors.HyperCrimson, modifier = Modifier.size(16.dp)) }
+                leadingIcon = { Icon(Icons.Rounded.Block, null, tint = HyperColors.HyperCrimson, modifier = Modifier.size(16.dp)) },
+                modifier = Modifier.heightIn(min = 48.dp)
             )
         }
 
-        // Scrollable HyperOS 4 Sub-Tab Pills
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            tabs.forEachIndexed { idx, label ->
-                val selected = idx == activeTab
-                Surface(
-                    onClick = { activeTab = idx },
-                    shape = RoundedCornerShape(50),
-                    color = if (selected) HyperColors.HyperBlue else p.surface,
-                    border = if (selected) null else androidx.compose.foundation.BorderStroke(1.dp, p.border)
-                ) {
-                    Text(
-                        text = label,
-                        color = if (selected) Color.White else p.textPrimary,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        fontSize = 12.5.sp,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                    )
-                }
-            }
+        // Unified Single-Level Scrollable Pill Tabs
+        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            HyperSinglePillTabs(
+                tabs = tabs,
+                selectedIndex = activeTab,
+                onSelect = { activeTab = it },
+                scrollable = true
+            )
         }
 
         // Tab Body
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (activeTab) {
                 0 -> DeviceAuditPortsTab(device.ip, vm, onDiagnoseWithAi)
-                1 -> DeviceWebAdminTab(device.ip, device.webAdminPort ?: 80, onToast = { vm.postToast(it) })
+                1 -> DeviceWebAdminTab(device.ip, device.webAdminPort ?: 80, activeProfileId = activeProfileId, vm = vm, onToast = { vm.postToast(it) })
                 2 -> DeviceMikroTikTab(device.ip, creds, activeProfileId, vm)
                 3 -> DeviceSshTab(device.ip, creds, activeProfileId, vm)
                 4 -> DeviceBackupDiffTab(device.ip, device.displayName, creds, vm)
@@ -319,13 +320,13 @@ private fun DeviceAuditPortsTab(
     onDiagnoseWithAi: (NetworkDevice) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val devices by vm.repo.devices.collectAsState()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
     val device = devices.firstOrNull { it.ip == ip } ?: return
-    val scanning by vm.isScanningPorts.collectAsState()
-    val progress by vm.portScanProgress.collectAsState()
-    val aiBusy by vm.aiBusy.collectAsState()
-    val hostAuditBusy by vm.hostAuditBusy.collectAsState()
-    val hostAuditMap by vm.hostAuditFindings.collectAsState()
+    val scanning by vm.isScanningPorts.collectAsStateWithLifecycle()
+    val progress by vm.portScanProgress.collectAsStateWithLifecycle()
+    val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
+    val hostAuditBusy by vm.hostAuditBusy.collectAsStateWithLifecycle()
+    val hostAuditMap by vm.hostAuditFindings.collectAsStateWithLifecycle()
     val hostExploits = hostAuditMap[ip].orEmpty()
     var profile by remember { mutableStateOf(PortVulnerabilityScanner.ScanProfile.ENTERPRISE_TOP) }
 
@@ -420,7 +421,23 @@ private fun DeviceAuditPortsTab(
 
         item {
             HyperCard {
-                Text("Quét Cổng sâu & Đánh giá Lỗ hổng (Banner Grabbing)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Quét Cổng sâu & Đánh giá Lỗ hổng (Banner Grabbing)",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.5.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    HyperAnimatedScanIcon(
+                        scanning = scanning || hostAuditBusy,
+                        tint = if (scanning || hostAuditBusy) HyperColors.HyperBlue else p.textMuted
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -501,13 +518,13 @@ private fun DeviceAuditPortsTab(
 private fun DeviceWebAdminTab(
     ip: String,
     defaultPort: Int,
+    activeProfileId: String,
+    vm: MainViewModel,
     onToast: (String) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val initialScheme = if (defaultPort == 443 || defaultPort == 8443 || defaultPort == 8006 || defaultPort == 5001) "https" else "http"
     val initialTargetUrl = remember(ip, defaultPort) {
-        val portSuffix = if (defaultPort == 80 || defaultPort == 443) "" else ":$defaultPort"
-        "$initialScheme://$ip$portSuffix"
+        WebViewSecurityPolicy.resolveWebAdminUrl(ip, defaultPort) ?: "http://$ip"
     }
     var urlInput by remember(ip, defaultPort) { mutableStateOf(initialTargetUrl) }
     var committedLoadedUrl by remember(ip, defaultPort) { mutableStateOf("") }
@@ -516,6 +533,16 @@ private fun DeviceWebAdminTab(
     var webViewRef by remember(ip, defaultPort) { mutableStateOf<WebView?>(null) }
     var pendingSslTofu by remember(ip, defaultPort) { mutableStateOf<PendingSslTofuRequest?>(null) }
     val approvedSslFingerprints = remember(ip, defaultPort) { mutableStateMapOf<String, String>() }
+
+    LaunchedEffect(ip, activeProfileId) {
+        val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
+        tlsPins.forEach { pin ->
+            val host = pin.targetKey.substringBefore(':').trim().lowercase()
+            if (host.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
+                approvedSslFingerprints.putIfAbsent(host, pin.sha256Fingerprint)
+            }
+        }
+    }
 
     val latestAllowSelfSigned by rememberUpdatedState(allowSelfSignedLan)
     val latestCommittedUrl by rememberUpdatedState(committedLoadedUrl)
@@ -533,17 +560,9 @@ private fun DeviceWebAdminTab(
     }
 
     fun openUrlSafe(raw: String) {
-        val clean = raw.trim()
-        if (clean.isBlank()) return
-        val hasExplicitScheme = clean.contains("://") ||
-            clean.startsWith("javascript:", true) ||
-            clean.startsWith("data:", true) ||
-            clean.startsWith("file:", true) ||
-            clean.startsWith("content:", true) ||
-            clean.startsWith("intent:", true)
-        val fixed = if (hasExplicitScheme) clean else "http://$clean"
-        if (!WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(fixed)) {
-            onToast("Chỉ cho phép mở địa chỉ http:// hoặc https://")
+        val fixed = WebViewSecurityPolicy.normalizeHttpOrHttpsInput(raw)
+        if (fixed == null) {
+            if (raw.isNotBlank()) onToast("Chỉ cho phép mở địa chỉ http:// hoặc https://")
             return
         }
         urlInput = fixed
@@ -561,12 +580,12 @@ private fun DeviceWebAdminTab(
                 onValueChange = { urlInput = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                textStyle = HyperType.codeMono.copy(color = p.textPrimary),
                 shape = RoundedCornerShape(14.dp)
             )
             HyperPrimaryButton(
                 text = "Mở",
-                modifier = Modifier.height(52.dp),
+                modifier = Modifier.heightIn(min = 50.dp),
                 onClick = { openUrlSafe(urlInput) }
             )
         }
@@ -578,18 +597,20 @@ private fun DeviceWebAdminTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AssistChip(onClick = { openUrlSafe("http://$ip") }, label = { Text(":80", fontSize = 11.sp) })
-            AssistChip(onClick = { openUrlSafe("https://$ip") }, label = { Text(":443", fontSize = 11.sp) })
-            AssistChip(onClick = { openUrlSafe("http://$ip:8080") }, label = { Text(":8080", fontSize = 11.sp) })
-            AssistChip(onClick = { webViewRef?.reload() }, label = { Text("Tải lại", fontSize = 11.sp) })
+            AssistChip(onClick = { openUrlSafe("http://$ip") }, label = { Text(":80", fontSize = 11.sp) }, modifier = Modifier.heightIn(min = 48.dp))
+            AssistChip(onClick = { openUrlSafe("https://$ip") }, label = { Text(":443", fontSize = 11.sp) }, modifier = Modifier.heightIn(min = 48.dp))
+            AssistChip(onClick = { openUrlSafe("http://$ip:8080") }, label = { Text(":8080", fontSize = 11.sp) }, modifier = Modifier.heightIn(min = 48.dp))
+            AssistChip(onClick = { webViewRef?.reload() }, label = { Text("Tải lại", fontSize = 11.sp) }, modifier = Modifier.heightIn(min = 48.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("HTTPS nội bộ", fontSize = 11.sp, color = p.textSecondary)
+                Text("TLS Trust Shield", fontSize = 11.sp, color = p.textSecondary)
                 Spacer(Modifier.width(4.dp))
                 Switch(checked = allowSelfSignedLan, onCheckedChange = {
                     allowSelfSignedLan = it
                     if (!it) {
                         approvedSslFingerprints.clear()
+                        onToast("TLS Trust Shield TẮT: chỉ chấp nhận chứng chỉ CA chuẩn")
                     } else {
+                        onToast("TLS Trust Shield BẬT: xác thực TOFU chứng chỉ tự ký LAN")
                         webViewRef?.reload()
                     }
                 })
@@ -651,55 +672,16 @@ private fun DeviceWebAdminTab(
                                 @SuppressLint("WebViewClientOnReceivedSslError")
                                 override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
                                     val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
-                                    val host = WebViewSecurityPolicy.extractHost(error?.url?.takeIf { it.isNotBlank() } ?: committed)
-                                    val isUntrusted = error?.primaryError == SslError.SSL_UNTRUSTED
-                                    val (sha256, certDetail) = WebViewSecurityPolicy.extractSslCertFingerprint(error)
-                                    when (
-                                        WebViewSecurityPolicy.evaluateSslError(
-                                            errorUrl = error?.url,
-                                            committedUrl = committed,
-                                            isUntrustedError = isUntrusted,
-                                            allowSelfSignedLan = latestAllowSelfSigned,
-                                            approvedFingerprints = approvedSslFingerprints,
-                                            certFingerprint = sha256
-                                        )
-                                    ) {
-                                        WebViewSecurityPolicy.SslDecision.PROCEED -> {
-                                            handler?.proceed()
-                                        }
-                                        WebViewSecurityPolicy.SslDecision.PROMPT_TOFU -> {
-                                            val existing = pendingSslTofu
-                                            if (existing != null &&
-                                                existing.host.equals(host, ignoreCase = true) &&
-                                                existing.sha256Fingerprint.equals(sha256, ignoreCase = true)
-                                            ) {
-                                                if (handler != null) {
-                                                    pendingSslTofu = existing.copy(handlers = existing.handlers + handler)
-                                                }
-                                            } else if (existing != null) {
-                                                handler?.cancel()
-                                            } else {
-                                                pendingSslTofu = PendingSslTofuRequest(
-                                                    host = host,
-                                                    url = error?.url ?: committed,
-                                                    sha256Fingerprint = sha256,
-                                                    certDetail = certDetail,
-                                                    fingerprintChanged = approvedSslFingerprints.containsKey(host),
-                                                    handlers = listOfNotNull(handler)
-                                                )
-                                            }
-                                        }
-                                        WebViewSecurityPolicy.SslDecision.CANCEL -> {
-                                            handler?.cancel()
-                                            val isLan = PacketCodec.isLanNonLoopbackIp(host)
-                                            val msg = when {
-                                                !isLan -> "Chặn chứng chỉ SSL không hợp lệ ngoài LAN ($host)"
-                                                sha256.isBlank() -> "Chặn chứng chỉ SSL trên LAN ($host — không đọc được dấu vân tay SHA-256)"
-                                                else -> "Chặn chứng chỉ SSL lỗi nghiêm trọng trên LAN ($host — hết hạn/sai tên miền/không hợp lệ)"
-                                            }
-                                            latestOnToast(msg)
-                                        }
-                                    }
+                                    WebViewSecurityPolicy.handleSharedSslError(
+                                        committedUrl = committed,
+                                        error = error,
+                                        handler = handler,
+                                        allowSelfSignedLan = latestAllowSelfSigned,
+                                        approvedFingerprints = approvedSslFingerprints,
+                                        currentPending = pendingSslTofu,
+                                        onUpdatePending = { pendingSslTofu = it },
+                                        onToast = latestOnToast
+                                    )
                                 }
                             }
                             webViewRef = this
@@ -728,10 +710,20 @@ private fun DeviceWebAdminTab(
             onTrust = {
                 if (req.host.isNotBlank() && req.sha256Fingerprint.isNotBlank()) {
                     approvedSslFingerprints[req.host] = req.sha256Fingerprint
+                    val pid = activeProfileId.ifBlank { "default" }
+                    val port = runCatching { URL(req.url).port.takeIf { pPort -> pPort > 0 } ?: 443 }.getOrDefault(443)
+                    vm.repo.vault.saveLanTlsPin(
+                        LanTlsCertPin(
+                            networkProfileId = pid,
+                            targetKey = "${req.host.lowercase()}:$port",
+                            sha256Fingerprint = req.sha256Fingerprint,
+                            firstSeenMs = System.currentTimeMillis()
+                        )
+                    )
                 }
                 req.handlers.forEach { it.proceed() }
                 pendingSslTofu = null
-                onToast("Đã tin cậy chứng chỉ tự ký LAN '${req.host}' cho phiên hiện tại")
+                onToast("Đã tin cậy & ghim TOFU '${req.host}' cho Profile hiện tại")
             },
             onCancel = {
                 req.handlers.forEach { it.cancel() }
@@ -745,14 +737,21 @@ private fun DeviceWebAdminTab(
 @Composable
 private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfileId: String, vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val mt by vm.mikrotikState.collectAsState()
-    val busy by vm.mikrotikBusy.collectAsState()
+    val mt by vm.mikrotikState.collectAsStateWithLifecycle()
+    val busy by vm.mikrotikBusy.collectAsStateWithLifecycle()
 
     var portText by remember(ip, creds, activeProfileId) { mutableStateOf(creds.mikrotikApiPort.toString()) }
     var user by remember(ip, creds, activeProfileId) { mutableStateOf(creds.mikrotikUser) }
     var pass by remember(ip, creds, activeProfileId) { mutableStateOf(creds.mikrotikPassword) }
     var useTls by remember(ip, creds, activeProfileId) { mutableStateOf(creds.mikrotikUseTls) }
     var blockTargetIp by remember(ip) { mutableStateOf("") }
+    var confirmBlockIp by remember(ip) { mutableStateOf<String?>(null) }
+
+    val validatedPort = remember(portText) { RouterInputValidator.parseStrictlyValidatedPort(portText) }
+    val portError = validatedPort == null
+    val blockIpValid = remember(blockTargetIp) {
+        blockTargetIp.isBlank() || RouterInputValidator.isValidIpv4OrCidr(blockTargetIp)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -765,7 +764,17 @@ private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfil
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("User") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = portText, onValueChange = { portText = it }, label = { Text("Port") }, modifier = Modifier.width(96.dp), singleLine = true)
+                    OutlinedTextField(
+                        value = portText,
+                        onValueChange = { portText = it },
+                        label = { Text("Port") },
+                        isError = portError,
+                        modifier = Modifier.width(96.dp),
+                        singleLine = true
+                    )
+                }
+                if (portError) {
+                    Text("Cổng MikroTik phải từ 1–65535", color = HyperColors.HyperCrimson, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
@@ -787,14 +796,14 @@ private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfil
                 HyperPrimaryButton(
                     text = if (busy) "Đang đọc RouterOS..." else "Kết nối & Đọc RouterOS",
                     icon = Icons.Rounded.Router,
-                    enabled = !busy,
+                    enabled = !busy && validatedPort != null,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.queryMikroTik(ip, portText.toIntOrNull() ?: 8728, user, pass, useTls) }
+                    onClick = { validatedPort?.let { vm.queryMikroTik(ip, it, user, pass, useTls) } }
                 )
             }
         }
 
-        // Instant Router Firewall Blocker
+        // Instant Router Firewall Blocker (with strict IPv4/CIDR validation + confirmation dialog)
         item {
             HyperCard {
                 Text("Chặn IP ngay trên Tường lửa MikroTik (Address-List)", color = HyperColors.HyperCrimson, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
@@ -803,7 +812,8 @@ private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfil
                     OutlinedTextField(
                         value = blockTargetIp,
                         onValueChange = { blockTargetIp = it },
-                        placeholder = { Text("Nhập IP cần cô lập/chặn...") },
+                        placeholder = { Text("VD: 192.168.1.99 hoặc 10.0.0.0/24") },
+                        isError = !blockIpValid,
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp)
@@ -812,13 +822,23 @@ private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfil
                         text = "Chặn",
                         icon = Icons.Rounded.Block,
                         accentColor = HyperColors.HyperCrimson,
-                        enabled = !busy,
-                        modifier = Modifier.height(52.dp),
+                        enabled = !busy && validatedPort != null && blockTargetIp.isNotBlank() && blockIpValid,
+                        modifier = Modifier.heightIn(min = 50.dp),
                         onClick = {
-                            if (blockTargetIp.isNotBlank()) {
-                                vm.blockIpOnMikroTik(ip, portText.toIntOrNull() ?: 8728, user, pass, useTls, blockTargetIp.trim())
+                            if (RouterInputValidator.isValidIpv4OrCidr(blockTargetIp)) {
+                                confirmBlockIp = blockTargetIp.trim()
+                            } else {
+                                vm.postToast("IP/CIDR không hợp lệ (VD: 192.168.1.99 hoặc 10.0.0.0/24)")
                             }
                         }
+                    )
+                }
+                if (!blockIpValid) {
+                    Text(
+                        "Nhập đúng định dạng IPv4 hoặc CIDR (/8–/32), không chấp nhận 0.0.0.0/0",
+                        color = HyperColors.HyperCrimson,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 4.dp)
                     )
                 }
             }
@@ -881,18 +901,49 @@ private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfil
             }
         }
     }
+
+    confirmBlockIp?.let { targetToBlock ->
+        AlertDialog(
+            onDismissRequest = { confirmBlockIp = null },
+            title = { Text("Xác nhận chặn IP trên MikroTik?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Thêm '$targetToBlock' vào Address-List chặn trên MikroTik '$ip'. Nếu đây là IP quản trị hoặc Gateway, kết nối tới Router có thể bị gián đoạn.",
+                    fontSize = 12.5.sp
+                )
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Chặn IP này",
+                    icon = Icons.Rounded.Block,
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        val validPort = validatedPort ?: 8728
+                        confirmBlockIp = null
+                        vm.blockIpOnMikroTik(ip, validPort, user, pass, useTls, targetToBlock)
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBlockIp = null }) { Text("Hủy") }
+            }
+        )
+    }
 }
 
 @Composable
 private fun DeviceSshTab(ip: String, creds: DeviceCredentials, activeProfileId: String, vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val output by vm.sshOutput.collectAsState()
-    val busy by vm.sshBusy.collectAsState()
+    val output by vm.sshOutput.collectAsStateWithLifecycle()
+    val busy by vm.sshBusy.collectAsStateWithLifecycle()
 
     var portText by remember(ip, creds, activeProfileId) { mutableStateOf(creds.sshPort.toString()) }
     var user by remember(ip, creds, activeProfileId) { mutableStateOf(creds.sshUser) }
     var pass by remember(ip, creds, activeProfileId) { mutableStateOf(creds.sshPassword) }
     var cmd by remember(ip) { mutableStateOf("uname -a; ip -br addr") }
+    val validatedPort = remember(portText) { RouterInputValidator.parseStrictlyValidatedPort(portText) }
+    val portError = validatedPort == null
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -905,7 +956,17 @@ private fun DeviceSshTab(ip: String, creds: DeviceCredentials, activeProfileId: 
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Username") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = portText, onValueChange = { portText = it }, label = { Text("Port") }, modifier = Modifier.width(88.dp), singleLine = true)
+                    OutlinedTextField(
+                        value = portText,
+                        onValueChange = { portText = it },
+                        label = { Text("Port") },
+                        isError = portError,
+                        modifier = Modifier.width(88.dp),
+                        singleLine = true
+                    )
+                }
+                if (portError) {
+                    Text("Cổng SSH phải từ 1–65535", color = HyperColors.HyperCrimson, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
                 }
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
@@ -934,15 +995,15 @@ private fun DeviceSshTab(ip: String, creds: DeviceCredentials, activeProfileId: 
                     onValueChange = { cmd = it },
                     label = { Text("Lệnh SSH cần chạy") },
                     modifier = Modifier.fillMaxWidth(),
-                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    textStyle = HyperType.codeMono.copy(color = p.textPrimary)
                 )
                 Spacer(Modifier.height(10.dp))
                 HyperPrimaryButton(
                     text = if (busy) "Đang thực thi SSH..." else "Thực thi lệnh SSH",
                     icon = Icons.Rounded.Terminal,
-                    enabled = !busy,
+                    enabled = !busy && validatedPort != null && cmd.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.runSshCommand(ip, portText.toIntOrNull() ?: 22, user, pass, cmd) }
+                    onClick = { validatedPort?.let { vm.runSshCommand(ip, it, user, pass, cmd) } }
                 )
             }
         }
@@ -1004,10 +1065,9 @@ private fun DeviceBackupDiffTab(
     vm: MainViewModel
 ) {
     val p = LocalHyperPalette.current
-    val allBackups by vm.repo.configBackups.collectAsState()
+    val allBackups by vm.repo.configBackups.collectAsStateWithLifecycle()
     val deviceBackups = remember(allBackups, ip) { allBackups.filter { it.deviceIp == ip } }
-    val diffText by vm.lastConfigDiff.collectAsState()
-    val sshBusy by vm.sshBusy.collectAsState()
+    val sshBusy by vm.sshBusy.collectAsStateWithLifecycle()
 
     var exportCmd by remember(ip) { mutableStateOf("/export terse") }
     var backupPendingDelete by remember(ip) { mutableStateOf<ConfigBackupRecord?>(null) }
@@ -1040,57 +1100,46 @@ private fun DeviceBackupDiffTab(
                     label = { Text("Lệnh SSH xuất cấu hình (dùng tài khoản ở tab SSH)") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    textStyle = HyperType.codeMono.copy(color = p.textPrimary)
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HyperPrimaryButton(
-                        text = if (sshBusy) "Đang kéo..." else "Sao lưu ngay",
-                        icon = Icons.Rounded.Backup,
-                        enabled = !sshBusy,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            vm.backupDeviceConfigViaSsh(ip, deviceName, effectiveCreds.sshPort, effectiveCreds.sshUser, effectiveCreds.sshPassword, exportCmd)
-                        }
-                    )
-                    if (deviceBackups.size >= 2) {
-                        HyperTonalButton(
-                            text = "So sánh Diff",
-                            icon = Icons.Rounded.Difference,
-                            modifier = Modifier.weight(1f),
-                            onClick = { vm.compareConfigBackups(deviceBackups[1], deviceBackups[0]) }
-                        )
+                HyperPrimaryButton(
+                    text = if (sshBusy) "Đang kéo..." else "Sao lưu ngay",
+                    icon = Icons.Rounded.Backup,
+                    enabled = !sshBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        vm.backupDeviceConfigViaSsh(ip, deviceName, effectiveCreds.sshPort, effectiveCreds.sshUser, effectiveCreds.sshPassword, exportCmd)
                     }
-                }
+                )
             }
         }
 
-        if (diffText.isNotBlank()) {
+        if (deviceBackups.size >= 2) {
             item {
-                Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = diffText.take(6000),
-                        color = Color(0xFF93C5FD),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
+                ConfigDiffViewer(
+                    backups = deviceBackups,
+                    onSelectPair = { older, newer -> vm.compareConfigBackups(older, newer) }
+                )
             }
         }
 
         items(deviceBackups, key = { it.id }) { bk ->
+            val lineCount = remember(bk.id, bk.content) { bk.content.lineSequence().count() }
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("${bk.source} • ${bk.content.lines().size} dòng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                        Text(formatTimestamp(bk.createdAtMs), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text("${bk.source} • $lineCount dòng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                        Text(formatTimestamp(bk.createdAtMs), color = p.textMuted, style = HyperType.codeMono, fontSize = 11.sp)
                     }
-                    IconButton(onClick = { backupPendingDelete = bk }) {
+                    IconButton(
+                        onClick = { backupPendingDelete = bk },
+                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
                         Icon(Icons.Rounded.DeleteOutline, "Xóa backup", tint = p.textMuted)
                     }
                 }
-                Text(bk.content.take(240), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, maxLines = 4)
+                Text(bk.content.take(240), color = p.textSecondary, style = HyperType.codeMono, fontSize = 10.sp, maxLines = 4)
             }
         }
     }
@@ -1124,13 +1173,16 @@ private fun DeviceBackupDiffTab(
 @Composable
 private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId: String, vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val results by vm.snmpResults.collectAsState()
-    val status by vm.snmpStatus.collectAsState()
-    val busy by vm.snmpBusy.collectAsState()
+    val results by vm.snmpResults.collectAsStateWithLifecycle()
+    val status by vm.snmpStatus.collectAsStateWithLifecycle()
+    val busy by vm.snmpBusy.collectAsStateWithLifecycle()
 
     var community by remember(ip, creds, activeProfileId) { mutableStateOf(creds.snmpCommunity) }
     var portText by remember(ip, creds, activeProfileId) { mutableStateOf(creds.snmpPort.toString()) }
     var oid by remember(ip) { mutableStateOf(SnmpClient.MibPreset.SYSTEM.rootOid) }
+    val validatedPort = remember(portText) { RouterInputValidator.parseStrictlyValidatedPort(portText) }
+    val portError = validatedPort == null
+    val uniqueResults = remember(results) { results.distinctBy { it.oid } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1143,7 +1195,17 @@ private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId:
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = community, onValueChange = { community = it }, label = { Text("Community") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = portText, onValueChange = { portText = it }, label = { Text("UDP Port") }, modifier = Modifier.width(96.dp), singleLine = true)
+                    OutlinedTextField(
+                        value = portText,
+                        onValueChange = { portText = it },
+                        label = { Text("UDP Port") },
+                        isError = portError,
+                        modifier = Modifier.width(96.dp),
+                        singleLine = true
+                    )
+                }
+                if (portError) {
+                    Text("Cổng UDP SNMP phải từ 1–65535", color = HyperColors.HyperCrimson, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(
@@ -1164,15 +1226,15 @@ private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId:
                     label = { Text("Root OID") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    textStyle = HyperType.codeMono.copy(color = p.textPrimary)
                 )
                 Spacer(Modifier.height(10.dp))
                 HyperPrimaryButton(
                     text = if (busy) "Đang truy vấn SNMP..." else "Chạy SNMP Walk",
                     icon = Icons.Rounded.AccountTree,
-                    enabled = !busy,
+                    enabled = !busy && validatedPort != null && oid.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.runSnmpWalk(ip, portText.toIntOrNull() ?: 161, community, oid) }
+                    onClick = { validatedPort?.let { vm.runSnmpWalk(ip, it, community, oid) } }
                 )
                 if (status.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
@@ -1181,7 +1243,7 @@ private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId:
             }
         }
 
-        itemsIndexed(results, key = { idx, vb -> "${idx}_${vb.oid}" }) { _, vb ->
+        items(uniqueResults, key = { it.oid }) { vb ->
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -1191,7 +1253,7 @@ private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId:
                     Text(
                         vb.name,
                         color = HyperColors.HyperBlue,
-                        fontFamily = FontFamily.Monospace,
+                        style = HyperType.codeMono,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
                         modifier = Modifier.weight(1f)
@@ -1199,7 +1261,7 @@ private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId:
                     Spacer(Modifier.width(8.dp))
                     HyperBadge(vb.type, HyperColors.HyperIndigo)
                 }
-                Text(vb.value, color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                Text(vb.value, color = p.textPrimary, style = HyperType.codeMono, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
             }
         }
     }
@@ -1208,12 +1270,17 @@ private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId:
 @Composable
 private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activeProfileId: String, vm: MainViewModel) {
     val p = LocalHyperPalette.current
-    val result by vm.onvifResult.collectAsState()
-    val busy by vm.onvifBusy.collectAsState()
+    val result by vm.onvifResult.collectAsStateWithLifecycle()
+    val busy by vm.onvifBusy.collectAsStateWithLifecycle()
 
     var portText by remember(ip, creds, activeProfileId) { mutableStateOf(creds.onvifPort.toString()) }
     var user by remember(ip, creds, activeProfileId) { mutableStateOf(creds.onvifUser) }
     var pass by remember(ip, creds, activeProfileId) { mutableStateOf(creds.onvifPassword) }
+    var allowCleartextBasicFallback by rememberSaveable(ip, activeProfileId) { mutableStateOf(false) }
+    var confirmIsolateCamera by remember(ip) { mutableStateOf(false) }
+
+    val validatedPort = remember(portText) { RouterInputValidator.parseStrictlyValidatedPort(portText) }
+    val portError = validatedPort == null
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1226,7 +1293,17 @@ private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activePro
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("Tài khoản Cam") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = portText, onValueChange = { portText = it }, label = { Text("HTTP/ONVIF") }, modifier = Modifier.width(105.dp), singleLine = true)
+                    OutlinedTextField(
+                        value = portText,
+                        onValueChange = { portText = it },
+                        label = { Text("HTTP/ONVIF") },
+                        isError = portError,
+                        modifier = Modifier.width(105.dp),
+                        singleLine = true
+                    )
+                }
+                if (portError) {
+                    Text("Cổng ONVIF phải từ 1–65535", color = HyperColors.HyperCrimson, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
                 }
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
@@ -1237,13 +1314,39 @@ private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activePro
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true
                 )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Cho phép fallback HTTP Basic (không mã hóa)", color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                        Text(
+                            "Mặc định TẮT để bảo vệ mật khẩu ONVIF; chỉ bật tạm với Camera đời cũ không hỗ trợ Digest/WS-Security.",
+                            color = p.textSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(checked = allowCleartextBasicFallback, onCheckedChange = { allowCleartextBasicFallback = it })
+                }
                 Spacer(Modifier.height(10.dp))
                 HyperPrimaryButton(
                     text = if (busy) "Đang truy vấn ONVIF / RTSP..." else "Kiểm tra Camera ONVIF & Audit RTSP",
                     icon = Icons.Rounded.Videocam,
-                    enabled = !busy,
+                    enabled = !busy && validatedPort != null,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.probeOnvifCamera(ip, portText.toIntOrNull() ?: 80, user, pass) }
+                    onClick = { validatedPort?.let { vm.probeOnvifCamera(ip, it, user, pass, allowCleartextBasicFallback) } }
+                )
+                Spacer(Modifier.height(8.dp))
+                HyperTonalButton(
+                    text = "Cô lập Camera khỏi WAN (Firewall)",
+                    icon = Icons.Rounded.Security,
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { confirmIsolateCamera = true }
                 )
             }
         }
@@ -1269,7 +1372,19 @@ private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activePro
                     }
                     decodedBitmap?.let { bmp ->
                         HyperCard(padding = 10.dp) {
-                            Text("Ảnh Snapshot trực tiếp từ Camera", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Ảnh Snapshot trực tiếp từ Camera", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                HyperTonalButton(
+                                    text = "Lưu Snapshot",
+                                    icon = Icons.Rounded.Save,
+                                    compact = true,
+                                    onClick = { vm.saveOnvifSnapshotFile(ip) }
+                                )
+                            }
                             Spacer(Modifier.height(6.dp))
                             Image(
                                 bitmap = bmp,
@@ -1291,15 +1406,15 @@ private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activePro
                     Spacer(Modifier.height(6.dp))
                     if (res.manufacturer.isNotBlank() || res.model.isNotBlank()) {
                         Text("Hãng: ${res.manufacturer} • Model: ${res.model}", color = p.textPrimary, fontSize = 12.5.sp)
-                        Text("Firmware: ${res.firmware} • Serial: ${res.serialNumber}", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                        Text("Firmware: ${res.firmware} • Serial: ${res.serialNumber}", color = p.textSecondary, style = HyperType.codeMono, fontSize = 11.5.sp)
                     } else if (res.error != null) {
                         Text(res.error, color = HyperColors.HyperAmber, fontSize = 12.sp)
                     }
                     Spacer(Modifier.height(6.dp))
-                    Text("Trạng thái RTSP: ${res.rtspStatus}", color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    Text("Trạng thái RTSP: ${res.rtspStatus}", color = HyperColors.HyperBlue, style = HyperType.codeMono, fontSize = 12.sp)
                     Spacer(Modifier.height(6.dp))
                     res.rtspCandidates.forEach { url ->
-                        Text("• $url", color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        Text("• $url", color = p.textSecondary, style = HyperType.codeMono, fontSize = 11.sp)
                     }
                     if (res.securityFindings.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
@@ -1312,5 +1427,30 @@ private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activePro
                 }
             }
         }
+    }
+
+    if (confirmIsolateCamera) {
+        AlertDialog(
+            onDismissRequest = { confirmIsolateCamera = false },
+            title = { Text("Cô lập Camera '$ip' khỏi WAN?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Tạo luật/chính sách chặn truy cập từ Internet bên ngoài vào Camera $ip mà vẫn cho phép xem nội bộ qua LAN/VPN.")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Cô lập ngay",
+                    icon = Icons.Rounded.Security,
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        confirmIsolateCamera = false
+                        vm.isolateCameraFromWan(ip)
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmIsolateCamera = false }) { Text("Hủy") }
+            }
+        )
     }
 }

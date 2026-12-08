@@ -10,9 +10,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -22,11 +24,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @Composable
@@ -35,26 +41,11 @@ fun PacketDpiScreen(
     onToggleVpnRequest: () -> Unit,
     onShareFile: (String) -> Unit,
     onAnalyzeAlertWithAi: (SecurityAlert) -> Unit,
-    selectedSubTab: Int = 0,
-    onSelectSubTab: (Int) -> Unit = {}
+    selectedSubTab: Int = 0
 ) {
     val activeSubTab = selectedSubTab.coerceIn(0, 2)
-    val alerts by vm.repo.alerts.collectAsState()
-    val unacked = alerts.count { !it.acknowledged }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-            HyperSegmentedTabs(
-                tabs = listOf(
-                    "Gói tin DPI",
-                    "Firewall & DLP",
-                    if (unacked > 0) "IDS ($unacked)" else "Cảnh báo IDS"
-                ),
-                selectedIndex = activeSubTab,
-                onSelect = onSelectSubTab
-            )
-        }
-
+    Box(modifier = Modifier.fillMaxSize()) {
         when (activeSubTab) {
             0 -> LivePacketsTab(vm, onToggleVpnRequest)
             1 -> FirewallDlpTab(vm, onToggleVpnRequest, onShareFile)
@@ -69,31 +60,43 @@ private fun LivePacketsTab(
     onToggleVpnRequest: () -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val packets by vm.repo.packets.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val vpnRunning by vm.repo.vpnRunning.collectAsState()
-    val collectorRunning by vm.repo.collectorRunning.collectAsState()
+    val packets by vm.repo.packets.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
+    val collectorRunning by vm.repo.collectorRunning.collectAsStateWithLifecycle()
 
-    var selectedProto by remember(activeProfileId) { mutableStateOf<String>("ALL") }
+    var selectedProto by remember(activeProfileId) { mutableStateOf("ALL") }
     var search by remember(activeProfileId) { mutableStateOf("") }
+    var capturePaused by rememberSaveable(activeProfileId) { mutableStateOf(false) }
+    var pausedSnapshot by remember(activeProfileId) { mutableStateOf<List<PacketRecord>>(emptyList()) }
     var inspectedPacket by remember(activeProfileId) { mutableStateOf<PacketRecord?>(null) }
     var confirmClearPackets by remember(activeProfileId) { mutableStateOf(false) }
 
-    val filtered = remember(packets, selectedProto, search) {
-        val q = search.trim().lowercase()
-        packets.filter { pkt ->
-            val protoOk = when (selectedProto) {
-                "ALL" -> true
-                "RISK" -> pkt.action != PacketAction.ALLOWED || pkt.risk.weight >= RiskLevel.MEDIUM.weight
-                else -> pkt.protocol.name == selectedProto
-            }
-            val qOk = q.isEmpty() ||
-                pkt.srcIp.contains(q) ||
-                pkt.dstIp.contains(q) ||
-                pkt.hostOrSni.lowercase().contains(q) ||
-                pkt.l7Summary.lowercase().contains(q) ||
-                pkt.dstPort.toString() == q
-            protoOk && qOk
+    val sourcePackets = if (capturePaused) pausedSnapshot else packets
+    val filtered by produceState(
+        initialValue = emptyList<PacketRecord>(),
+        sourcePackets,
+        selectedProto,
+        search
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val q = search.trim().lowercase()
+            sourcePackets.filter { pkt ->
+                val protoOk = when (selectedProto) {
+                    "ALL" -> true
+                    "RISK" -> pkt.action != PacketAction.ALLOWED || pkt.risk.weight >= RiskLevel.MEDIUM.weight
+                    else -> pkt.protocol.name == selectedProto
+                }
+                val qOk = q.isEmpty() ||
+                    pkt.srcIp.contains(q) ||
+                    pkt.dstIp.contains(q) ||
+                    pkt.hostOrSni.lowercase().contains(q) ||
+                    pkt.l7Summary.lowercase().contains(q) ||
+                    pkt.ja4Fingerprint.lowercase().contains(q) ||
+                    pkt.dstPort.toString() == q
+                protoOk && qOk
+            }.take(250)
         }
     }
 
@@ -118,6 +121,25 @@ private fun LivePacketsTab(
                     shape = RoundedCornerShape(16.dp)
                 )
                 FilledTonalIconButton(
+                    modifier = Modifier.size(48.dp),
+                    onClick = {
+                        if (!capturePaused) {
+                            pausedSnapshot = packets
+                            capturePaused = true
+                        } else {
+                            capturePaused = false
+                            pausedSnapshot = emptyList()
+                        }
+                    }
+                ) {
+                    Icon(
+                        if (capturePaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        if (capturePaused) "Tiếp tục bắt gói" else "Tạm dừng dòng gói tin",
+                        tint = if (capturePaused) HyperColors.HyperAmber else HyperColors.HyperBlue
+                    )
+                }
+                FilledTonalIconButton(
+                    modifier = Modifier.size(48.dp),
                     onClick = { confirmClearPackets = true },
                     enabled = packets.isNotEmpty()
                 ) {
@@ -168,7 +190,7 @@ private fun LivePacketsTab(
             }
         }
 
-        items(filtered.take(250), key = { it.id }) { pkt ->
+        items(filtered, key = { it.id }) { pkt ->
             val badgeColor = when {
                 pkt.action == PacketAction.BLOCKED -> HyperColors.HyperCrimson
                 pkt.risk.weight >= RiskLevel.HIGH.weight -> HyperColors.HyperCrimson
@@ -198,7 +220,10 @@ private fun LivePacketsTab(
                         if (pkt.action == PacketAction.BLOCKED) {
                             HyperBadge("BLOCKED", HyperColors.HyperCrimson)
                         }
-                        Text(pkt.sourceEngine, color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                        if (pkt.ja4Fingerprint.isNotBlank()) {
+                            HyperBadge("JA4:${pkt.ja4Fingerprint.take(10)}", HyperColors.HyperIndigo)
+                        }
+                        Text(pkt.sourceEngine, color = p.textMuted, style = HyperType.codeMono, fontSize = 10.sp)
                     }
                     Spacer(Modifier.width(6.dp))
                     Text("${pkt.sizeBytes}B • ${formatTimestamp(pkt.timestampMs)}", color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.5.sp)
@@ -241,6 +266,7 @@ private fun LivePacketsTab(
                     Text("Hướng: ${pkt.direction.name} • TTL: ${pkt.ttl} • Kích thước: ${pkt.sizeBytes}B", fontSize = 12.sp)
                     if (pkt.tcpFlags.isNotBlank()) Text("TCP Flags: ${pkt.tcpFlags}", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                     if (pkt.hostOrSni.isNotBlank()) Text("SNI / Host: ${pkt.hostOrSni}", color = HyperColors.HyperBlue, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    if (pkt.ja4Fingerprint.isNotBlank()) Text("JA4 Fingerprint: ${pkt.ja4Fingerprint}", color = HyperColors.HyperIndigo, style = HyperType.codeMono, fontSize = 11.5.sp)
                     if (pkt.l7Summary.isNotBlank()) Text("L7 DPI: ${pkt.l7Summary}", fontSize = 12.sp)
                     if (pkt.threatReason.isNotBlank()) Text("Cảnh báo: ${pkt.threatReason}", color = HyperColors.HyperCrimson, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                     if (pkt.hexPreview.isNotBlank()) {
@@ -260,7 +286,14 @@ private fun LivePacketsTab(
                         AssistChip(
                             onClick = {
                                 val ok = vm.repo.addFirewallRule(RuleType.BLOCK_IP, pkt.dstIp, "Chặn từ Packet Inspector")
-                                vm.postToast(if (ok) "Đã chặn IP đích ${pkt.dstIp}" else "IP ${pkt.dstIp} không hợp lệ hoặc đã tồn tại")
+                                val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                                    ruleType = RuleType.BLOCK_IP,
+                                    ruleValue = pkt.dstIp,
+                                    added = ok,
+                                    vpnRunning = vpnRunning,
+                                    vpnMode = vpnMode
+                                )
+                                vm.postToast(fb.message)
                                 inspectedPacket = null
                             },
                             label = { Text("Chặn IP ${pkt.dstIp}", fontSize = 11.sp, color = HyperColors.HyperCrimson) }
@@ -269,7 +302,14 @@ private fun LivePacketsTab(
                             AssistChip(
                                 onClick = {
                                     val ok = vm.repo.addFirewallRule(RuleType.BLOCK_DOMAIN, pkt.hostOrSni, "Chặn SNI/Domain từ DPI")
-                                    vm.postToast(if (ok) "Đã chặn tên miền ${pkt.hostOrSni}" else "Domain ${pkt.hostOrSni} không hợp lệ hoặc đã tồn tại")
+                                    val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                                        ruleType = RuleType.BLOCK_DOMAIN,
+                                        ruleValue = pkt.hostOrSni,
+                                        added = ok,
+                                        vpnRunning = vpnRunning,
+                                        vpnMode = vpnMode
+                                    )
+                                    vm.postToast(fb.message)
                                     inspectedPacket = null
                                 },
                                 label = { Text("Chặn Domain", fontSize = 11.sp, color = HyperColors.HyperCrimson) }
@@ -278,8 +318,16 @@ private fun LivePacketsTab(
                         if (pkt.dstPort > 0) {
                             AssistChip(
                                 onClick = {
-                                    val ok = vm.repo.addFirewallRule(RuleType.BLOCK_PORT, pkt.dstPort.toString(), "Chặn cổng đích ${pkt.dstPort}")
-                                    vm.postToast(if (ok) "Đã chặn cổng ${pkt.dstPort}" else "Cổng ${pkt.dstPort} không hợp lệ hoặc đã tồn tại")
+                                    val portStr = pkt.dstPort.toString()
+                                    val ok = vm.repo.addFirewallRule(RuleType.BLOCK_PORT, portStr, "Chặn cổng đích $portStr")
+                                    val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                                        ruleType = RuleType.BLOCK_PORT,
+                                        ruleValue = portStr,
+                                        added = ok,
+                                        vpnRunning = vpnRunning,
+                                        vpnMode = vpnMode
+                                    )
+                                    vm.postToast(fb.message)
                                     inspectedPacket = null
                                 },
                                 label = { Text("Chặn Port ${pkt.dstPort}", fontSize = 11.sp) }
@@ -325,13 +373,23 @@ private fun FirewallDlpTab(
     onShareFile: (String) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val rules by vm.repo.rules.collectAsState()
-    val dlpStats by vm.repo.dlpStats.collectAsState()
-    val dlpThreshold by vm.repo.dlpThresholdMb.collectAsState()
-    val vpnRunning by vm.repo.vpnRunning.collectAsState()
-    val vpnMode by vm.repo.vpnMode.collectAsState()
-    val pcapRecording by vm.repo.pcapRecording.collectAsState()
-    val lastPcap by vm.repo.lastPcapPath.collectAsState()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val rules by vm.repo.rules.collectAsStateWithLifecycle()
+    val dlpStats by vm.repo.dlpStats.collectAsStateWithLifecycle()
+    val dlpThreshold by vm.repo.dlpThresholdMb.collectAsStateWithLifecycle()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
+    val pcapRecording by vm.repo.pcapRecording.collectAsStateWithLifecycle()
+    val lastPcap by vm.repo.lastPcapPath.collectAsStateWithLifecycle()
+    val pcapStats by vm.pcapStats.collectAsStateWithLifecycle()
+    val pcapFiles by vm.pcapFiles.collectAsStateWithLifecycle()
+    val activeShieldPacks by vm.activeShieldPacks.collectAsStateWithLifecycle()
+    val domainStats by vm.domainStats.collectAsStateWithLifecycle()
+    val topDomains = remember(domainStats) { domainStats.sortedByDescending { it.queryCount }.take(8) }
+
+    LaunchedEffect(activeProfileId, pcapRecording) {
+        vm.pruneAndListPcaps()
+    }
 
     var showAddRule by remember { mutableStateOf(false) }
     var rulePendingDelete by remember { mutableStateOf<FirewallRule?>(null) }
@@ -392,6 +450,133 @@ private fun FirewallDlpTab(
                         )
                     }
                 }
+                if (pcapRecording || pcapStats.packetCount > 0L || pcapStats.failed || pcapStats.limitReached) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "PCAP Live: ${pcapStats.packetCount} gói • ${formatBytes(pcapStats.byteCount)}" +
+                            (if (pcapStats.limitReached) " • ĐÃ ĐẠT GIỚI HẠN" else "") +
+                            (if (pcapStats.failed) " • LỖI GHI FILE" else ""),
+                        style = HyperType.codeMono,
+                        color = if (pcapStats.failed || pcapStats.limitReached) p.crimsonInk else p.blueInk,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+        }
+
+        // 1-Tap Shield Packs & PCAP Capture Manager
+        item {
+            HyperCard(padding = 14.dp) {
+                Text("Gói Chặn Thông minh (Shield Packs)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ShieldPackId.entries.forEach { pack ->
+                        val active = pack in activeShieldPacks
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p.surfaceSubtle)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(pack.labelVi, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                                Text(pack.subtitleVi, color = p.textSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Switch(checked = active, onCheckedChange = { vm.toggleShieldPack(pack, it) })
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            HyperCard(padding = 14.dp) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Quản lý File .PCAP (${pcapFiles.size})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    HyperTonalButton(
+                        text = "Làm mới / Dọn dẹp",
+                        icon = Icons.Rounded.CleaningServices,
+                        compact = true,
+                        onClick = { vm.pruneAndListPcaps() }
+                    )
+                }
+                if (pcapFiles.isEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("Chưa có file .pcap nào được lưu.", color = p.textMuted, fontSize = 11.5.sp)
+                } else {
+                    Spacer(Modifier.height(8.dp))
+                    pcapFiles.forEach { f ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p.surfaceSubtle)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(f.name, style = HyperType.codeMono, color = p.textPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${formatBytes(f.length())} • ${formatTimestamp(f.lastModified())}", style = HyperType.codeMono, fontSize = 10.sp, color = p.textMuted)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(modifier = Modifier.size(48.dp), onClick = { onShareFile(f.absolutePath) }) {
+                                    Icon(Icons.Rounded.Share, "Chia sẻ PCAP", tint = p.blueInk)
+                                }
+                                IconButton(modifier = Modifier.size(48.dp), onClick = {
+                                    val deleted = runCatching { f.delete() }.getOrDefault(false)
+                                    vm.postToast(if (deleted) "Đã xóa ${f.name}" else "Không thể xóa ${f.name} (có thể đang ghi)")
+                                    vm.pruneAndListPcaps()
+                                }) {
+                                    Icon(Icons.Rounded.DeleteOutline, "Xóa PCAP", tint = p.crimsonInk)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (topDomains.isNotEmpty()) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Text("Top Tên miền truy cập (${domainStats.size})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(Modifier.height(8.dp))
+                    topDomains.forEach { st ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(st.domain, style = HyperType.codeMono, color = p.textPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${st.queryCount} truy vấn • Chặn ${st.blockedCount}", style = HyperType.codeMono, fontSize = 10.sp, color = p.textMuted)
+                            }
+                            HyperTonalButton(
+                                text = "Chặn",
+                                compact = true,
+                                accentColor = HyperColors.HyperCrimson,
+                                onClick = {
+                                    val ok = vm.repo.addFirewallRule(RuleType.BLOCK_DOMAIN, st.domain, "Chặn từ Top Domains")
+                                    val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                                        ruleType = RuleType.BLOCK_DOMAIN,
+                                        ruleValue = st.domain,
+                                        added = ok,
+                                        vpnRunning = vpnRunning,
+                                        vpnMode = vpnMode
+                                    )
+                                    vm.postToast(fb.message)
+                                }
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -426,7 +611,7 @@ private fun FirewallDlpTab(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Switch(checked = rule.enabled, onCheckedChange = { vm.repo.toggleFirewallRule(rule.id) })
-                        IconButton(onClick = { rulePendingDelete = rule }) {
+                        IconButton(modifier = Modifier.size(48.dp), onClick = { rulePendingDelete = rule }) {
                             Icon(Icons.Rounded.DeleteOutline, "Xóa luật", tint = p.textMuted, modifier = Modifier.size(19.dp))
                         }
                     }
@@ -509,12 +694,15 @@ private fun FirewallDlpTab(
                     onClick = {
                         if (value.isNotBlank()) {
                             val ok = vm.repo.addFirewallRule(type, value, desc)
-                            if (ok) {
-                                showAddRule = false
-                                vm.postToast("Đã thêm luật tường lửa: ${value.trim()}")
-                            } else {
-                                vm.postToast("Luật không hợp lệ hoặc đã tồn tại (kiểm tra định dạng IP/CIDR/Port/Domain)")
-                            }
+                            val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                                ruleType = type,
+                                ruleValue = value,
+                                added = ok,
+                                vpnRunning = vpnRunning,
+                                vpnMode = vpnMode
+                            )
+                            vm.postToast(fb.message)
+                            if (ok) showAddRule = false
                         }
                     }
                 )
@@ -555,8 +743,12 @@ private fun SecurityAlertsTab(
     onAnalyzeAlertWithAi: (SecurityAlert) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val alerts by vm.repo.alerts.collectAsState()
-    val aiBusy by vm.aiBusy.collectAsState()
+    val alerts by vm.repo.alerts.collectAsStateWithLifecycle()
+    val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
+    val fleetIocs by vm.fleetIocs.collectAsStateWithLifecycle()
+    val autoBlockFleetIocs by vm.autoBlockFleetIocs.collectAsStateWithLifecycle()
+    val playbooks by vm.playbooks.collectAsStateWithLifecycle()
+    val playbookRuns by vm.playbookRuns.collectAsStateWithLifecycle()
     var confirmClearAlerts by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -583,6 +775,96 @@ private fun SecurityAlertsTab(
                     modifier = Modifier.weight(1f),
                     onClick = { confirmClearAlerts = true }
                 )
+            }
+        }
+
+        if (fleetIocs.isNotEmpty() || autoBlockFleetIocs) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Fleet Threat Intelligence (${fleetIocs.size})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("Tự chặn IOC đồng thuận cao từ VPS", color = p.textSecondary, fontSize = 11.sp)
+                        }
+                        Switch(checked = autoBlockFleetIocs, onCheckedChange = { vm.setAutoBlockFleetIocs(it) })
+                    }
+                    if (fleetIocs.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        fleetIocs.take(5).forEach { ioc ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(p.surfaceSubtle)
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(ioc.value, style = HyperType.codeMono, color = p.textPrimary, fontWeight = FontWeight.Bold)
+                                    Text("${ioc.siteCount} site • ${ioc.severity.labelVi}", fontSize = 11.sp, color = p.textSecondary)
+                                }
+                                if (ioc.blockedLocally) {
+                                    HyperBadge("ĐÃ CHẶN", HyperColors.HyperEmerald)
+                                } else {
+                                    HyperTonalButton(
+                                        text = "Chặn",
+                                        compact = true,
+                                        accentColor = HyperColors.HyperCrimson,
+                                        onClick = { vm.approveFleetIocBlock(ioc.id) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (playbooks.isNotEmpty() || playbookRuns.isNotEmpty()) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Text("Automation Playbooks & Hoàn tác (${playbooks.size})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(Modifier.height(6.dp))
+                    playbooks.forEach { pb ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(pb.name, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                                Text(pb.description, color = p.textSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Switch(checked = pb.enabled, onCheckedChange = { vm.togglePlaybook(pb.id, it) })
+                        }
+                    }
+                    playbookRuns.take(4).forEach { run ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.surfaceSubtle)
+                                .padding(8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(run.triggerSummary, color = p.textPrimary, fontWeight = FontWeight.Medium, fontSize = 11.5.sp)
+                                Text("${run.actionTaken} • ${formatTimestamp(run.timestampMs)}", fontSize = 10.5.sp, color = p.textSecondary)
+                            }
+                            if (!run.undone) {
+                                HyperTonalButton(
+                                    text = "Undo",
+                                    icon = Icons.AutoMirrored.Rounded.Undo,
+                                    compact = true,
+                                    accentColor = HyperColors.HyperAmber,
+                                    onClick = { vm.undoPlaybookRun(run.id) }
+                                )
+                            } else {
+                                HyperBadge("Đã hoàn tác", p.textMuted)
+                            }
+                        }
+                    }
+                }
             }
         }
 

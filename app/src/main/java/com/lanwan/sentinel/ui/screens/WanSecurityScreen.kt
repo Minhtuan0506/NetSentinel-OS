@@ -3,7 +3,7 @@ package com.lanwan.sentinel.ui.screens
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -20,33 +20,37 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.engine.mgmt.TelemetryCollectorService
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import java.util.Locale
 
 @Composable
 fun WanSecurityScreen(
     vm: MainViewModel,
-    onShareFile: (String) -> Unit
+    onShareFile: (String) -> Unit,
+    onOpenAiHubSettings: () -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val wan by vm.repo.wanTelemetry.collectAsState()
-    val pingTargets by vm.repo.pingTargets.collectAsState()
-    val slaMonitoring by vm.slaMonitoring.collectAsState()
-    val speedBusy by vm.speedTestBusy.collectAsState()
-    val exportingReport by vm.exportReportBusy.collectAsState()
-    val sslResult by vm.sslAuditResult.collectAsState()
-    val sslBusy by vm.sslBusy.collectAsState()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val wan by vm.repo.wanTelemetry.collectAsStateWithLifecycle()
+    val pingTargets by vm.repo.pingTargets.collectAsStateWithLifecycle()
+    val uniquePingTargets = remember(pingTargets) { pingTargets.distinctBy { it.host } }
+    val slaMonitoring by vm.slaMonitoring.collectAsStateWithLifecycle()
+    val speedBusy by vm.speedTestBusy.collectAsStateWithLifecycle()
+    val exportingReport by vm.exportReportBusy.collectAsStateWithLifecycle()
+    val sslResult by vm.sslAuditResult.collectAsStateWithLifecycle()
+    val sslBusy by vm.sslBusy.collectAsStateWithLifecycle()
 
     var customSlaHost by remember { mutableStateOf("") }
     var sslHost by remember { mutableStateOf("cloudflare.com") }
     var sslPort by remember { mutableStateOf("443") }
     val sslPortValid = remember(sslPort) {
-        sslPort.isBlank() || RouterProfileFormHelper.isValidTcpUdpPort(sslPort)
+        sslPort.isBlank() || RouterInputValidator.isValidPort(sslPort)
     }
 
     LazyColumn(
@@ -65,7 +69,10 @@ fun WanSecurityScreen(
                         fontSize = 15.5.sp,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = { vm.refreshNetworkAndWan() }) {
+                    IconButton(
+                        modifier = Modifier.size(48.dp),
+                        onClick = { vm.refreshNetworkAndWan() }
+                    ) {
                         Icon(Icons.Rounded.Refresh, "Cập nhật WAN", tint = HyperColors.HyperBlue)
                     }
                 }
@@ -125,9 +132,8 @@ fun WanSecurityScreen(
                         Text("DOWNLOAD", color = p.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
                         Text(
                             text = String.format(Locale.US, "%.1f Mbps", wan.downloadMbps),
-                            color = HyperColors.HyperEmerald,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.ExtraBold,
+                            color = p.emeraldInk,
+                            style = HyperType.metricHero,
                             fontSize = 20.sp
                         )
                     }
@@ -135,9 +141,8 @@ fun WanSecurityScreen(
                         Text("UPLOAD", color = p.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
                         Text(
                             text = String.format(Locale.US, "%.1f Mbps", wan.uploadMbps),
-                            color = HyperColors.HyperBlue,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.ExtraBold,
+                            color = p.blueInk,
+                            style = HyperType.metricHero,
                             fontSize = 20.sp
                         )
                     }
@@ -182,7 +187,7 @@ fun WanSecurityScreen(
             }
         }
 
-        itemsIndexed(pingTargets, key = { idx, t -> "${idx}_${t.host}" }) { _, t ->
+        items(uniquePingTargets, key = { it.host }) { t ->
             val ok = t.lastRttMs >= 0 && t.lossPercent < 5.0
             val isDefaultTarget = t.label in setOf("LAN Gateway", "Company/ISP DNS", "Cloudflare WAN", "Google WAN")
             HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
@@ -199,13 +204,13 @@ fun WanSecurityScreen(
                         if (!isDefaultTarget) {
                             IconButton(
                                 onClick = { vm.removeCustomSlaTarget(t.host) },
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
                                     Icons.Rounded.Close,
                                     contentDescription = "Xóa điểm SLA",
                                     tint = p.textMuted,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
@@ -256,7 +261,7 @@ fun WanSecurityScreen(
                     enabled = !sslBusy && sslHost.isNotBlank() && sslPortValid,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        val effectivePort = sslPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 443
+                        val effectivePort = if (sslPort.isBlank()) 443 else (RouterInputValidator.parseStrictlyValidatedPort(sslPort) ?: 443)
                         vm.auditSslCertificate(sslHost, effectivePort)
                     }
                 )
@@ -319,7 +324,7 @@ fun WanSecurityScreen(
                             clipboard.setText(AnnotatedString(mikrotikSnippet))
                             vm.postToast("Đã copy lệnh MikroTik Syslog/NetFlow vào Clipboard")
                         },
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             Icons.Rounded.ContentCopy,
@@ -340,10 +345,33 @@ fun WanSecurityScreen(
                     Text(
                         text = mikrotikSnippet,
                         color = Color(0xFF7DD3FC),
-                        fontFamily = FontFamily.Monospace,
+                        style = HyperType.codeMono,
                         fontSize = 10.5.sp,
                         lineHeight = 15.sp,
                         modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
+
+        // Canonical deep-link card to Multi-Provider AI Hub & VPS Settings
+        item {
+            HyperCard(padding = 14.dp) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("AI Hub • VPS Cloud • Kho Keystore", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text(
+                            "Chỉnh Multi-Provider AI Hub, Token VPS & bảo mật Keystore tại một nơi duy nhất.",
+                            color = p.textSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    HyperTonalButton(
+                        text = "Mở AI Hub",
+                        icon = Icons.Rounded.Key,
+                        compact = true,
+                        onClick = onOpenAiHubSettings
                     )
                 }
             }

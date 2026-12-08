@@ -1,0 +1,304 @@
+package com.lanwan.sentinel.ui
+
+import com.lanwan.sentinel.model.AiDialect
+import com.lanwan.sentinel.model.AiFinalUserReport
+import com.lanwan.sentinel.model.AiHubConfig
+import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.AiProviderSlot
+import com.lanwan.sentinel.model.ConsumerNavTab
+import com.lanwan.sentinel.model.LocalNetworkSnapshot
+import com.lanwan.sentinel.model.RouterConnectorType
+import com.lanwan.sentinel.model.SimpleHealthStatus
+import com.lanwan.sentinel.ui.screens.AiDraftGuard
+import com.lanwan.sentinel.ui.screens.AiProviderDraft
+import com.lanwan.sentinel.ui.screens.ConsumerDeepLinkRouter
+import com.lanwan.sentinel.ui.screens.ConsumerHeroStateMapper
+import com.lanwan.sentinel.ui.screens.ConsumerHeroTone
+import com.lanwan.sentinel.ui.screens.RouterInputValidator
+import com.lanwan.sentinel.ui.screens.RouterProfileFormHelper
+import com.lanwan.sentinel.ui.screens.WebViewSecurityPolicy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class UiPolicyAndConsumerLogicV3Test {
+
+    @Test
+    fun tlsTrustShieldOffCancelsSelfSignedLanImmediatelyAndOnPromptsTofu() {
+        val certFp = WebViewSecurityPolicy.sha256FingerprintHex("router-self-signed-v3".toByteArray())
+        val rotatedFp = WebViewSecurityPolicy.sha256FingerprintHex("rotated-mitm-cert-v3".toByteArray())
+
+        // TLS Trust Shield OFF -> ALWAYS CANCEL (strict CA-only) even on LAN & even if session map has an approved fingerprint!
+        assertEquals(
+            WebViewSecurityPolicy.SslDecision.CANCEL,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/login",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = false,
+                approvedFingerprints = emptyMap(),
+                certFingerprint = certFp
+            )
+        )
+        assertEquals(
+            WebViewSecurityPolicy.SslDecision.CANCEL,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/status",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = false,
+                approvedFingerprints = mapOf("192.168.1.1" to certFp),
+                certFingerprint = certFp
+            )
+        )
+
+        // TLS Trust Shield ON -> unseen LAN cert prompts TOFU; pinned cert proceeds; changed cert re-prompts TOFU
+        assertEquals(
+            WebViewSecurityPolicy.SslDecision.PROMPT_TOFU,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/login",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = true,
+                approvedFingerprints = emptyMap(),
+                certFingerprint = certFp
+            )
+        )
+        assertEquals(
+            WebViewSecurityPolicy.SslDecision.PROCEED,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/status",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = true,
+                approvedFingerprints = mapOf("192.168.1.1" to certFp),
+                certFingerprint = certFp
+            )
+        )
+        assertEquals(
+            WebViewSecurityPolicy.SslDecision.PROMPT_TOFU,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/status",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = true,
+                approvedFingerprints = mapOf("192.168.1.1" to certFp),
+                certFingerprint = rotatedFp
+            )
+        )
+
+        // Shared URL normalization rejects dangerous schemes
+        assertEquals("https://192.168.1.1/cgi-bin", WebViewSecurityPolicy.normalizeHttpOrHttpsInput("https://192.168.1.1/cgi-bin"))
+        assertEquals("http://192.168.1.1", WebViewSecurityPolicy.normalizeHttpOrHttpsInput("192.168.1.1"))
+        assertNull(WebViewSecurityPolicy.normalizeHttpOrHttpsInput("javascript:alert(1)"))
+        assertNull(WebViewSecurityPolicy.normalizeHttpOrHttpsInput("file:///etc/passwd"))
+        assertNull(WebViewSecurityPolicy.normalizeHttpOrHttpsInput("intent://scan/#Intent;end"))
+    }
+
+    @Test
+    fun consumerHeroStateMachineNeverShowsSafeTitleOnAmberOrBlueOnLowScore() {
+        val connectedWifi = LocalNetworkSnapshot(
+            isConnected = true,
+            wifiSsid = "Home_5G",
+            transportType = "WI-FI",
+            gatewayIp = "192.168.1.1"
+        )
+        val staleSafeReport = AiFinalUserReport(
+            status = SimpleHealthStatus.AN_TOAN,
+            headline = "Mạng nhà ổn định",
+            plainSummary = "OK"
+        )
+
+        // 1. Stale AN_TOAN report + 1 new stranger MUST become Amber/Red and NEVER display "An toàn"
+        val strangerWithSafeReport = ConsumerHeroStateMapper.resolve(
+            localNet = connectedWifi,
+            healthScore = 82,
+            strangerCount = 1,
+            finalReport = staleSafeReport
+        )
+        assertTrue(
+            "Stranger present MUST elevate card to Amber or Red",
+            strangerWithSafeReport.tone == ConsumerHeroTone.CAUTION_AMBER ||
+                strangerWithSafeReport.tone == ConsumerHeroTone.CRITICAL_RED
+        )
+        assertFalse(
+            "Amber/Red card MUST NEVER claim Safe title ('An toàn')",
+            strangerWithSafeReport.title.contains("An toàn", ignoreCase = true)
+        )
+
+        // 2. Low score (< 80) without report MUST NOT be calm HEALTHY_BLUE
+        val lowScoreNoReport = ConsumerHeroStateMapper.resolve(
+            localNet = connectedWifi,
+            healthScore = 64,
+            strangerCount = 0,
+            finalReport = null
+        )
+        assertNotEquals(ConsumerHeroTone.HEALTHY_BLUE, lowScoreNoReport.tone)
+        assertNotEquals(ConsumerHeroTone.SAFE_EMERALD, lowScoreNoReport.tone)
+        assertFalse(lowScoreNoReport.title.contains("An toàn", ignoreCase = true))
+
+        // 3. Critical low score (< 55) MUST be CRITICAL_RED even without report
+        val critScore = ConsumerHeroStateMapper.resolve(
+            localNet = connectedWifi,
+            healthScore = 42,
+            strangerCount = 0,
+            finalReport = null
+        )
+        assertEquals(ConsumerHeroTone.CRITICAL_RED, critScore.tone)
+
+        // 4. Disconnected state uses network-neutral title, and 4G Cellular connected is NOT treated as disconnected
+        val disconnected = ConsumerHeroStateMapper.resolve(
+            localNet = LocalNetworkSnapshot(isConnected = false),
+            healthScore = 90,
+            strangerCount = 0,
+            finalReport = null
+        )
+        assertEquals(ConsumerHeroTone.DISCONNECTED_SLATE, disconnected.tone)
+        assertFalse(disconnected.title.contains("Chưa kết nối Wi-Fi", ignoreCase = true))
+
+        val cellularConnected = ConsumerHeroStateMapper.resolve(
+            localNet = LocalNetworkSnapshot(isConnected = true, transportType = "CELLULAR"),
+            healthScore = 92,
+            strangerCount = 0,
+            finalReport = null
+        )
+        assertEquals(ConsumerHeroTone.HEALTHY_BLUE, cellularConnected.tone)
+        assertTrue(cellularConnected.title.contains("4G") || cellularConnected.title.contains("5G"))
+    }
+
+    @Test
+    fun consumerDeepLinkRoutesAllNotificationTargetsToValid4TabDestinations() {
+        // HOME mappings
+        assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve("HOME").tab)
+        assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve("DASHBOARD").tab)
+        assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve("NOC").tab)
+
+        // PROTECTION tab mappings (must NOT silently land on HOME!)
+        listOf("PROTECTION", "SHIELD", "ALERTS", "IDS", "PACKETS", "FIREWALL", "DPI").forEach { target ->
+            val route = ConsumerDeepLinkRouter.resolve(target)
+            assertEquals("Target '$target' must route to PROTECTION", ConsumerNavTab.PROTECTION, route.tab)
+        }
+
+        // AI_SOC / AI_SIMPLE routes to HOME + opens AI assistant panel
+        val aiRoute = ConsumerDeepLinkRouter.resolve("AI_SOC")
+        assertEquals(ConsumerNavTab.HOME, aiRoute.tab)
+        assertTrue(aiRoute.openAiAssistant)
+
+        // DEVICES & SETTINGS & BROWSER
+        assertEquals(ConsumerNavTab.DEVICES, ConsumerDeepLinkRouter.resolve("DEVICES").tab)
+        assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("SETTINGS").tab)
+        assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("WAN_TOOLS").tab)
+        assertTrue(ConsumerDeepLinkRouter.resolve("MODEM_BROWSER").openModemBrowser)
+        assertTrue(ConsumerDeepLinkRouter.resolve("BROWSER").openModemBrowser)
+    }
+
+    @Test
+    fun portAndIpValidatorsRejectInvalidInputsAndDefaultUnifiTo8443() {
+        // D6: UniFi REST HTTPS must default to 8443 consistently everywhere
+        assertEquals(8443, RouterInputValidator.defaultPort(RouterConnectorType.UNIFI_REST_HTTPS))
+        assertEquals(8443, RouterProfileFormHelper.defaultPortForConnector(RouterConnectorType.UNIFI_REST_HTTPS))
+        assertEquals(443, RouterInputValidator.defaultPort(RouterConnectorType.MIKROTIK_REST_HTTPS))
+        assertEquals(8728, RouterInputValidator.defaultPort(RouterConnectorType.MIKROTIK_BINARY_API))
+        assertEquals(22, RouterInputValidator.defaultPort(RouterConnectorType.SSH_CLI))
+        assertEquals(80, RouterInputValidator.defaultPort(RouterConnectorType.WEB_ADMIN))
+
+        // Strict TCP/UDP ports 1..65535
+        assertEquals(8443, RouterInputValidator.parseStrictlyValidatedPort("8443"))
+        assertEquals(1, RouterInputValidator.parseStrictlyValidatedPort("1"))
+        assertEquals(65535, RouterInputValidator.parseStrictlyValidatedPort("65535"))
+        assertNull(RouterInputValidator.parseStrictlyValidatedPort("0"))
+        assertNull(RouterInputValidator.parseStrictlyValidatedPort("-1"))
+        assertNull(RouterInputValidator.parseStrictlyValidatedPort("65536"))
+        assertNull(RouterInputValidator.parseStrictlyValidatedPort("ssh"))
+        assertNull(RouterInputValidator.parseStrictlyValidatedPort(""))
+
+        // MikroTik IP/CIDR block validation
+        assertTrue(RouterInputValidator.isValidIpv4OrCidr("185.220.101.4"))
+        assertTrue(RouterInputValidator.isValidIpv4OrCidr("192.168.1.0/24"))
+        assertTrue(RouterInputValidator.isValidIpv4OrCidr("10.0.0.5/32"))
+        assertFalse("Must reject 0.0.0.0/0 global blackhole", RouterInputValidator.isValidIpv4OrCidr("0.0.0.0/0"))
+        assertFalse("Must reject >32 CIDR", RouterInputValidator.isValidIpv4OrCidr("192.168.1.1/33"))
+        assertFalse("Must reject invalid octet", RouterInputValidator.isValidIpv4OrCidr("192.168.999.1"))
+        assertFalse("Must reject hostname/garbage in MikroTik IP block input", RouterInputValidator.isValidIpv4OrCidr("evil.example.com; /system reboot"))
+        assertFalse(RouterInputValidator.isValidIpv4OrCidr(""))
+    }
+
+    @Test
+    fun aiConfigDraftGuardDoesNotOverwriteDirtyUserEditsOnBackgroundProbe() {
+        val initialDraft = AiProviderDraft(
+            baseUrl = "https://custom-gateway.local/v1",
+            apiKey = "sk-typing-halfway",
+            selectedModel = "gpt-5.2"
+        )
+        val bgProbeConfig = AiProviderConfig(
+            baseUrl = "https://9r.nobihome.vn/v1",
+            apiKey = "sk-old-key",
+            selectedModel = "gemini-2.5-flash",
+            lastTestStatus = "Auto-Probe OK (95ms)"
+        )
+
+        // Dirty draft on same profile MUST be preserved against background emission
+        val (keptDraft, keptDirty) = AiDraftGuard.reconcileProviderDraft(
+            currentDraft = initialDraft,
+            dirty = true,
+            incomingConfig = bgProbeConfig,
+            incomingProfileId = "prof-home",
+            lastProfileId = "prof-home"
+        )
+        assertTrue(keptDirty)
+        assertEquals("https://custom-gateway.local/v1", keptDraft.baseUrl)
+        assertEquals("sk-typing-halfway", keptDraft.apiKey)
+        assertEquals("gpt-5.2", keptDraft.selectedModel)
+
+        // Clean draft OR profile switch syncs cleanly from incoming config
+        val (syncedClean, cleanDirty) = AiDraftGuard.reconcileProviderDraft(
+            currentDraft = initialDraft,
+            dirty = false,
+            incomingConfig = bgProbeConfig,
+            incomingProfileId = "prof-home",
+            lastProfileId = "prof-home"
+        )
+        assertFalse(cleanDirty)
+        assertEquals("gemini-2.5-flash", syncedClean.selectedModel)
+
+        val (switchedProfileDraft, switchedDirty) = AiDraftGuard.reconcileProviderDraft(
+            currentDraft = initialDraft,
+            dirty = true,
+            incomingConfig = bgProbeConfig,
+            incomingProfileId = "prof-office",
+            lastProfileId = "prof-home"
+        )
+        assertFalse(switchedDirty)
+        assertEquals("https://9r.nobihome.vn/v1", switchedProfileDraft.baseUrl)
+
+        // Multi-provider AiHubConfig draft guard
+        val editedHub = AiHubConfig(
+            slots = listOf(
+                AiProviderSlot(
+                    id = "slot-claude",
+                    displayName = "Claude Work",
+                    dialect = AiDialect.ANTHROPIC_NATIVE,
+                    baseUrl = "https://api.anthropic.com/v1",
+                    apiKey = "sk-ant-wip",
+                    model = "claude-sonnet-4-5"
+                )
+            ),
+            activeSlotId = "slot-claude",
+            autoFailoverEnabled = true
+        )
+        val backgroundHub = AiHubConfig(slots = emptyList(), activeSlotId = "", autoFailoverEnabled = false)
+        val (keptHub, hubDirty) = AiDraftGuard.reconcileHubDraft(
+            currentDraft = editedHub,
+            dirty = true,
+            incomingConfig = backgroundHub,
+            incomingProfileId = "prof-home",
+            lastProfileId = "prof-home"
+        )
+        assertTrue(hubDirty)
+        assertEquals("slot-claude", keptHub.activeSlotId)
+        assertEquals("sk-ant-wip", keptHub.slots.first().apiKey)
+    }
+}

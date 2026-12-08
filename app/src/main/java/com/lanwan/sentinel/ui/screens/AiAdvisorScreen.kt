@@ -15,6 +15,7 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -26,14 +27,18 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.model.AiAnalysisMode
 import com.lanwan.sentinel.model.AiAppCommand
 import com.lanwan.sentinel.model.AiAuthorityLevel
 import com.lanwan.sentinel.model.AiCommandAuditEntry
+import com.lanwan.sentinel.model.AiDialect
+import com.lanwan.sentinel.model.AiHubConfig
 import com.lanwan.sentinel.model.AiPersona
 import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.AiProviderSlot
 import com.lanwan.sentinel.model.AiReasoningDepth
 import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.CommandRiskLevel
@@ -44,30 +49,90 @@ import java.util.Locale
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import java.io.File
+import java.util.UUID
 import kotlin.math.roundToInt
+
+data class AiProviderDraft(
+    val baseUrl: String = AiProviderConfig.DEFAULT_AI_BASE_URL,
+    val apiKey: String = "",
+    val selectedModel: String = ""
+)
+
+object AiDraftGuard {
+    fun reconcileProviderDraft(
+        currentDraft: AiProviderDraft,
+        dirty: Boolean,
+        incomingConfig: AiProviderConfig,
+        incomingProfileId: String,
+        lastProfileId: String
+    ): Pair<AiProviderDraft, Boolean> {
+        val profileChanged = incomingProfileId != lastProfileId
+        if (!profileChanged && dirty) return currentDraft to true
+        return AiProviderDraft(
+            baseUrl = incomingConfig.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
+            apiKey = incomingConfig.apiKey,
+            selectedModel = incomingConfig.selectedModel
+        ) to false
+    }
+
+    fun markSavedProviderDraft(savedDraft: AiProviderDraft): Pair<AiProviderDraft, Boolean> =
+        savedDraft to false
+
+    fun reconcileHubDraft(
+        currentDraft: AiHubConfig,
+        dirty: Boolean,
+        incomingConfig: AiHubConfig,
+        incomingProfileId: String,
+        lastProfileId: String
+    ): Pair<AiHubConfig, Boolean> {
+        val profileChanged = incomingProfileId != lastProfileId
+        if (!profileChanged && dirty) return currentDraft to true
+        return incomingConfig to false
+    }
+
+    fun markSavedHubDraft(savedHub: AiHubConfig): Pair<AiHubConfig, Boolean> =
+        savedHub to false
+}
 
 @Composable
 fun AiAdvisorScreen(
     vm: MainViewModel,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
-    onInstallApk: (File) -> Unit
+    onInstallApk: (File) -> Unit,
+    selectedSection: Int? = null,
+    onNavigateToSection: ((Int) -> Unit)? = null
 ) {
-    var subTab by remember { mutableIntStateOf(0) }
+    var localSubTab by rememberSaveable { mutableIntStateOf(0) }
+    val activeSection = selectedSection ?: localSubTab
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-            HyperSegmentedTabs(
-                tabs = listOf("AI Quan sát & SOC", "API Key • VPS • OTA"),
-                selectedIndex = subTab,
-                onSelect = { subTab = it }
-            )
+        if (selectedSection == null) {
+            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                HyperSinglePillTabs(
+                    tabs = listOf("AI Quan sát & SOC", "AI Hub • VPS • Kho"),
+                    selectedIndex = localSubTab,
+                    onSelect = { localSubTab = it }
+                )
+            }
         }
 
-        when (subTab) {
-            0 -> AiAnalysisChatTab(vm = vm, onGoSettings = { subTab = 1 }, onRequestBiometricGate = onRequestBiometricGate)
-            1 -> AiSettingsAndVaultTab(vm = vm, onRequestBiometricGate = onRequestBiometricGate, onInstallApk = onInstallApk)
+        when (activeSection) {
+            0 -> AiAnalysisChatTab(
+                vm = vm,
+                onGoSettings = {
+                    if (onNavigateToSection != null) onNavigateToSection(2)
+                    else localSubTab = 1
+                },
+                onRequestBiometricGate = onRequestBiometricGate
+            )
+            else -> AiSettingsAndVaultTab(
+                vm = vm,
+                onRequestBiometricGate = onRequestBiometricGate,
+                onInstallApk = onInstallApk
+            )
         }
     }
 }
@@ -79,26 +144,31 @@ private fun AiAnalysisChatTab(
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val aiConfig by vm.repo.aiConfig.collectAsState()
-    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsState()
-    val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsState()
-    val sensorCoverage by vm.repo.sensorCoverage.collectAsState()
-    val aiMessages by vm.repo.aiMessages.collectAsState()
-    val routers by vm.repo.routers.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val execLogs by vm.repo.routerExecLogs.collectAsState()
-    val bioLock by vm.repo.biometricLockEnabled.collectAsState()
-    val aiBusy by vm.aiBusy.collectAsState()
-    val routerActionBusy by vm.routerActionBusy.collectAsState()
-    val fullSweepBusy by vm.fullSweepBusy.collectAsState()
-    val fullSweepStatus by vm.fullSweepStatus.collectAsState()
-    val liveToolEvents by vm.liveAiToolEvents.collectAsState()
-    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
-    val statusNote by vm.aiStatusNote.collectAsState()
-    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsState()
-    val aiCommandAuditLogs by vm.repo.aiCommandAuditLogs.collectAsState()
-    val appCommandBusy by vm.appCommandBusy.collectAsState()
+    val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
+    val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsStateWithLifecycle()
+    val sensorCoverage by vm.repo.sensorCoverage.collectAsStateWithLifecycle()
+    val aiMessages by vm.repo.aiMessages.collectAsStateWithLifecycle()
+    val routers by vm.repo.routers.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val execLogs by vm.repo.routerExecLogs.collectAsStateWithLifecycle()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
+    val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
+    val routerActionBusy by vm.routerActionBusy.collectAsStateWithLifecycle()
+    val fullSweepBusy by vm.fullSweepBusy.collectAsStateWithLifecycle()
+    val fullSweepStatus by vm.fullSweepStatus.collectAsStateWithLifecycle()
+    val liveToolEvents by vm.liveAiToolEvents.collectAsStateWithLifecycle()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsStateWithLifecycle()
+    val statusNote by vm.aiStatusNote.collectAsStateWithLifecycle()
+    val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsStateWithLifecycle()
+    val aiCommandAuditLogs by vm.repo.aiCommandAuditLogs.collectAsStateWithLifecycle()
+    val appCommandBusy by vm.appCommandBusy.collectAsStateWithLifecycle()
+    val streamingAiText by vm.streamingAiText.collectAsStateWithLifecycle()
+    val playbooks by vm.playbooks.collectAsStateWithLifecycle()
+    val playbookRuns by vm.playbookRuns.collectAsStateWithLifecycle()
+    val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
 
     val profileRouters = remember(routers, activeProfileId) {
         routers
@@ -352,7 +422,7 @@ private fun AiAnalysisChatTab(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            "AI Live Tool-Calling (${liveToolEvents.size} công cụ đã gọi • 38 tools)",
+                            "AI Live Tool-Calling (${liveToolEvents.size} công cụ đã gọi • ${AiCommandOsEngine.AI_COMMAND_TOOLS.size} tools)",
                             color = HyperColors.HyperIndigo,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.5.sp
@@ -487,6 +557,36 @@ private fun AiAnalysisChatTab(
                 if (statusNote.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
                     Text(statusNote, color = p.textMuted, fontSize = 11.5.sp)
+                }
+            }
+        }
+
+        // Live SSE Streaming Bubble
+        if (streamingAiText.isNotBlank() && (aiBusy || fullSweepBusy)) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = p.blueContainer.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, p.blueInk.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            HyperBadge("SSE STREAMING", HyperColors.HyperBlue)
+                            HyperAnimatedScanIcon(scanning = true, icon = Icons.Rounded.AutoAwesome, size = 16.dp)
+                        }
+                        Text(
+                            text = streamingAiText,
+                            style = HyperType.codeMono,
+                            color = p.textPrimary,
+                            fontSize = 11.5.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
                 }
             }
         }
@@ -658,10 +758,14 @@ private fun AiAnalysisChatTab(
                                     modifier = Modifier.fillMaxWidth(),
                                     onClick = {
                                         val added = vm.repo.addFirewallRule(rule.type, rule.value, "[AI SOC] ${rule.reason}")
-                                        vm.postToast(
-                                            if (added) "Đã áp dụng luật ${rule.type.labelVi}: ${rule.value}"
-                                            else "Không thể thêm luật ${rule.value} (không hợp lệ hoặc đã tồn tại)"
+                                        val fb = ConsumerTextFormatter.evaluateFirewallRuleFeedback(
+                                            ruleType = rule.type,
+                                            ruleValue = rule.value,
+                                            added = added,
+                                            vpnRunning = vpnRunning,
+                                            vpnMode = vpnMode
                                         )
+                                        vm.postToast(fb.message)
                                     }
                                 )
                             }
@@ -705,7 +809,81 @@ private fun AiAnalysisChatTab(
             }
         }
 
-        // 5. AI Command Audit Log & 1-Tap Undo
+        // 5. Automation Playbooks + 1-Tap Undo
+        if (playbooks.isNotEmpty() || playbookRuns.isNotEmpty()) {
+            item {
+                HyperCard(padding = 14.dp) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Playbook Tự động hóa SOC (${playbooks.size})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("Phản ứng tự động theo điều kiện kèm hoàn tác 1 chạm", color = p.textSecondary, fontSize = 11.5.sp)
+                        }
+                        HyperBadge("${playbooks.count { it.enabled }}/${playbooks.size} BẬT", p.blueInk)
+                    }
+                    if (playbooks.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            playbooks.forEach { pb ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(p.surfaceSubtle)
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(pb.name, color = p.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                                        Text(pb.description, color = p.textSecondary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Switch(
+                                        checked = pb.enabled,
+                                        onCheckedChange = { vm.togglePlaybook(pb.id, it) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (playbookRuns.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text("Lịch sử thực thi Playbook gần nhất:", color = p.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(6.dp))
+                        playbookRuns.take(5).forEach { run ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = p.surfaceSubtle,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp)
+                            ) {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text(run.triggerSummary, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                        Text(formatTimestamp(run.timestampMs), style = HyperType.codeMono, fontSize = 10.sp, color = p.textMuted)
+                                    }
+                                    Text(run.actionTaken, color = p.textSecondary, fontSize = 11.sp)
+                                    if (run.undone) {
+                                        HyperBadge("ĐÃ HOÀN TÁC", p.textMuted)
+                                    } else {
+                                        HyperTonalButton(
+                                            text = "Hoàn tác Playbook",
+                                            icon = Icons.AutoMirrored.Rounded.Undo,
+                                            accentColor = HyperColors.HyperAmber,
+                                            compact = true,
+                                            onClick = { vm.undoPlaybookRun(run.id) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. AI Command Audit Log & 1-Tap Undo
         if (aiCommandAuditLogs.isNotEmpty()) {
             item {
                 AiCommandAuditLogCard(
@@ -1127,29 +1305,76 @@ fun AiSettingsAndVaultTab(
     onInstallApk: (File) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val aiConfig by vm.repo.aiConfig.collectAsState()
-    val aiBusy by vm.aiBusy.collectAsState()
-    val statusNote by vm.aiStatusNote.collectAsState()
-    val flagSecure by vm.repo.flagSecureEnabled.collectAsState()
-    val bioLock by vm.repo.biometricLockEnabled.collectAsState()
-    val vpsConfig by vm.repo.vpsConfig.collectAsState()
-    val vpsBusy by vm.vpsBusy.collectAsState()
-    val vpsNote by vm.vpsStatusNote.collectAsState()
-    val otaUpdate by vm.otaUpdateInfo.collectAsState()
-    val otaStatus by vm.otaStatus.collectAsState()
-    val otaBusy by vm.otaBusy.collectAsState()
-    val otaChecking by vm.otaChecking.collectAsState()
-    val otaDownloading by vm.otaDownloading.collectAsState()
-    val otaProgress by vm.otaDownloadProgress.collectAsState()
-    val advSettings by vm.repo.aiAdvancedSettings.collectAsState()
-    val routers by vm.repo.routers.collectAsState()
-    val vpnMode by vm.repo.vpnMode.collectAsState()
-    val dlpThreshold by vm.repo.dlpThresholdMb.collectAsState()
-    val watchdogRunning by vm.repo.watchdogRunning.collectAsState()
+    val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
+    val statusNote by vm.aiStatusNote.collectAsStateWithLifecycle()
+    val flagSecure by vm.repo.flagSecureEnabled.collectAsStateWithLifecycle()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
+    val vpsConfig by vm.repo.vpsConfig.collectAsStateWithLifecycle()
+    val vpsBusy by vm.vpsBusy.collectAsStateWithLifecycle()
+    val vpsNote by vm.vpsStatusNote.collectAsStateWithLifecycle()
+    val fleetIocs by vm.fleetIocs.collectAsStateWithLifecycle()
+    val autoBlockFleetIocs by vm.autoBlockFleetIocs.collectAsStateWithLifecycle()
+    val otaUpdate by vm.otaUpdateInfo.collectAsStateWithLifecycle()
+    val otaStatus by vm.otaStatus.collectAsStateWithLifecycle()
+    val otaBusy by vm.otaBusy.collectAsStateWithLifecycle()
+    val otaChecking by vm.otaChecking.collectAsStateWithLifecycle()
+    val otaDownloading by vm.otaDownloading.collectAsStateWithLifecycle()
+    val otaProgress by vm.otaDownloadProgress.collectAsStateWithLifecycle()
+    val advSettings by vm.repo.aiAdvancedSettings.collectAsStateWithLifecycle()
+    val routers by vm.repo.routers.collectAsStateWithLifecycle()
+    val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
+    val dlpThreshold by vm.repo.dlpThresholdMb.collectAsStateWithLifecycle()
+    val watchdogRunning by vm.repo.watchdogRunning.collectAsStateWithLifecycle()
 
-    var baseUrl by remember(aiConfig.baseUrl) { mutableStateOf(aiConfig.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }) }
-    var apiKey by remember(aiConfig.apiKey) { mutableStateOf(aiConfig.apiKey) }
-    var selectedModel by remember(aiConfig.selectedModel) { mutableStateOf(aiConfig.selectedModel) }
+    var providerDraft by remember {
+        mutableStateOf(
+            AiProviderDraft(
+                baseUrl = aiConfig.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL },
+                apiKey = aiConfig.apiKey,
+                selectedModel = aiConfig.selectedModel
+            )
+        )
+    }
+    var providerDirty by remember { mutableStateOf(false) }
+    var lastProviderProfileId by remember { mutableStateOf(activeProfileId) }
+    LaunchedEffect(aiConfig, activeProfileId) {
+        val (next, dirty) = AiDraftGuard.reconcileProviderDraft(
+            currentDraft = providerDraft,
+            dirty = providerDirty,
+            incomingConfig = aiConfig,
+            incomingProfileId = activeProfileId,
+            lastProfileId = lastProviderProfileId
+        )
+        providerDraft = next
+        providerDirty = dirty
+        lastProviderProfileId = activeProfileId
+    }
+
+    var hubDraft by remember { mutableStateOf(aiHubConfig) }
+    var hubDirty by remember { mutableStateOf(false) }
+    var lastHubProfileId by remember { mutableStateOf(activeProfileId) }
+    LaunchedEffect(aiHubConfig, activeProfileId) {
+        val (next, dirty) = AiDraftGuard.reconcileHubDraft(
+            currentDraft = hubDraft,
+            dirty = hubDirty,
+            incomingConfig = aiHubConfig,
+            incomingProfileId = activeProfileId,
+            lastProfileId = lastHubProfileId
+        )
+        hubDraft = next
+        hubDirty = dirty
+        lastHubProfileId = activeProfileId
+    }
+    var selectedHubSlotId by remember(hubDraft.slots, hubDraft.activeSlotId) {
+        mutableStateOf(
+            hubDraft.slots.firstOrNull { it.id == hubDraft.activeSlotId }?.id
+                ?: hubDraft.slots.firstOrNull()?.id.orEmpty()
+        )
+    }
+
     var revealKey by remember { mutableStateOf(false) }
     var customPromptText by remember(advSettings.customSystemPrompt) { mutableStateOf(advSettings.customSystemPrompt) }
     var tempSlider by remember(advSettings.temperature) { mutableFloatStateOf(advSettings.temperature) }
@@ -1157,10 +1382,22 @@ fun AiSettingsAndVaultTab(
     var turnsSlider by remember(advSettings.historyTurns) { mutableFloatStateOf(advSettings.historyTurns.toFloat()) }
     var dlpSlider by remember(dlpThreshold) { mutableFloatStateOf(dlpThreshold.toFloat()) }
 
-    var vpsUrl by remember(vpsConfig.baseUrl) { mutableStateOf(vpsConfig.baseUrl.ifBlank { VpsSyncConfig.DEFAULT_VPS_URL }) }
-    var vpsToken by remember(vpsConfig.apiToken) { mutableStateOf(vpsConfig.apiToken) }
-    var vpsAgent by remember(vpsConfig.agentName) { mutableStateOf(vpsConfig.agentName) }
-    var vpsAutoSync by remember(vpsConfig.autoSyncOnWatchdog) { mutableStateOf(vpsConfig.autoSyncOnWatchdog) }
+    var vpsUrl by remember { mutableStateOf(vpsConfig.baseUrl.ifBlank { VpsSyncConfig.DEFAULT_VPS_URL }) }
+    var vpsToken by remember { mutableStateOf(vpsConfig.apiToken) }
+    var vpsAgent by remember { mutableStateOf(vpsConfig.agentName) }
+    var vpsAutoSync by remember { mutableStateOf(vpsConfig.autoSyncOnWatchdog) }
+    var vpsDirty by remember { mutableStateOf(false) }
+    var lastVpsProfileId by remember { mutableStateOf(activeProfileId) }
+    LaunchedEffect(vpsConfig, activeProfileId) {
+        if (activeProfileId != lastVpsProfileId || !vpsDirty) {
+            vpsUrl = vpsConfig.baseUrl.ifBlank { VpsSyncConfig.DEFAULT_VPS_URL }
+            vpsToken = vpsConfig.apiToken
+            vpsAgent = vpsConfig.agentName
+            vpsAutoSync = vpsConfig.autoSyncOnWatchdog
+            vpsDirty = false
+            lastVpsProfileId = activeProfileId
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1180,8 +1417,11 @@ fun AiSettingsAndVaultTab(
                 Spacer(Modifier.height(10.dp))
 
                 OutlinedTextField(
-                    value = baseUrl,
-                    onValueChange = { baseUrl = it },
+                    value = providerDraft.baseUrl,
+                    onValueChange = {
+                        providerDraft = providerDraft.copy(baseUrl = it)
+                        providerDirty = true
+                    },
                     label = { Text("API Base URL (HTTPS)") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
@@ -1191,21 +1431,27 @@ fun AiSettingsAndVaultTab(
                 Spacer(Modifier.height(8.dp))
 
                 OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it },
+                    value = providerDraft.apiKey,
+                    onValueChange = {
+                        providerDraft = providerDraft.copy(apiKey = it)
+                        providerDirty = true
+                    },
                     label = { Text("Bearer API Key") },
                     placeholder = { Text("sk-...") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
-                        IconButton(onClick = {
-                            if (!revealKey && bioLock) {
-                                onRequestBiometricGate("Xác thực để hiển thị API Key") { revealKey = true }
-                            } else {
-                                revealKey = !revealKey
+                        IconButton(
+                            modifier = Modifier.size(48.dp),
+                            onClick = {
+                                if (!revealKey && bioLock) {
+                                    onRequestBiometricGate("Xác thực để hiển thị API Key") { revealKey = true }
+                                } else {
+                                    revealKey = !revealKey
+                                }
                             }
-                        }) {
+                        ) {
                             Icon(if (revealKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, "Hiện/ẩn key")
                         }
                     },
@@ -1214,8 +1460,11 @@ fun AiSettingsAndVaultTab(
                 Spacer(Modifier.height(8.dp))
 
                 OutlinedTextField(
-                    value = selectedModel,
-                    onValueChange = { selectedModel = it },
+                    value = providerDraft.selectedModel,
+                    onValueChange = {
+                        providerDraft = providerDraft.copy(selectedModel = it)
+                        providerDirty = true
+                    },
                     label = { Text("Model AI đang chọn") },
                     placeholder = { Text("Bấm 'Quét Model' bên dưới để lấy từ API") },
                     modifier = Modifier.fillMaxWidth(),
@@ -1241,10 +1490,18 @@ fun AiSettingsAndVaultTab(
                     ) {
                         distinctSettingsModels.forEach { m ->
                             FilterChip(
-                                selected = selectedModel == m,
+                                selected = providerDraft.selectedModel == m,
                                 onClick = {
-                                    selectedModel = m
-                                    vm.saveAiProviderSettings(baseUrl, apiKey, m)
+                                    val updated = providerDraft.copy(selectedModel = m)
+                                    val saved = vm.saveAiProviderSettings(updated.baseUrl, updated.apiKey, m)
+                                    if (saved) {
+                                        val (clean, dirty) = AiDraftGuard.markSavedProviderDraft(updated)
+                                        providerDraft = clean
+                                        providerDirty = dirty
+                                    } else {
+                                        providerDraft = updated
+                                        providerDirty = true
+                                    }
                                 },
                                 label = { Text(m, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
                             )
@@ -1262,7 +1519,7 @@ fun AiSettingsAndVaultTab(
                         icon = Icons.Rounded.Refresh,
                         enabled = !aiBusy,
                         modifier = Modifier.weight(1f),
-                        onClick = { vm.scanAiModelsFromApi(baseUrl, apiKey) }
+                        onClick = { vm.scanAiModelsFromApi(providerDraft.baseUrl, providerDraft.apiKey) }
                     )
                     HyperTonalButton(
                         text = "Test AI API",
@@ -1270,7 +1527,7 @@ fun AiSettingsAndVaultTab(
                         accentColor = HyperColors.HyperEmerald,
                         enabled = !aiBusy,
                         modifier = Modifier.weight(1f),
-                        onClick = { vm.testAiProvider(baseUrl, apiKey, selectedModel) }
+                        onClick = { vm.testAiProvider(providerDraft.baseUrl, providerDraft.apiKey, providerDraft.selectedModel) }
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1279,7 +1536,14 @@ fun AiSettingsAndVaultTab(
                     icon = Icons.Rounded.Save,
                     enabled = !aiBusy,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { vm.saveAiProviderSettings(baseUrl, apiKey, selectedModel) }
+                    onClick = {
+                        val saved = vm.saveAiProviderSettings(providerDraft.baseUrl, providerDraft.apiKey, providerDraft.selectedModel)
+                        if (saved) {
+                            val (clean, dirty) = AiDraftGuard.markSavedProviderDraft(providerDraft)
+                            providerDraft = clean
+                            providerDirty = dirty
+                        }
+                    }
                 )
 
                 Spacer(Modifier.height(8.dp))
@@ -1292,6 +1556,193 @@ fun AiSettingsAndVaultTab(
                 if (statusNote.isNotBlank()) {
                     Text(statusNote, color = p.textSecondary, fontSize = 11.5.sp, modifier = Modifier.padding(top = 3.dp))
                 }
+            }
+        }
+
+        // 1A-2. Multi-Provider AI Hub (Gemini / Claude / OpenAI-Compat / OpenRouter Failover)
+        item {
+            val activeSlot = remember(hubDraft.slots, selectedHubSlotId) {
+                hubDraft.slots.firstOrNull { it.id == selectedHubSlotId } ?: hubDraft.slots.firstOrNull()
+            }
+            HyperCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Multi-Provider AI Hub (${hubDraft.slots.size} slot)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text(
+                            "Cấu hình Gemini Native, Anthropic Claude Native, OpenRouter hoặc gateway riêng với failover tự động.",
+                            color = p.textSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    if (hubDirty) HyperBadge("Chưa lưu", HyperColors.HyperAmber)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Tự động chuyển sang nhà cung cấp dự phòng (Auto Failover)", color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = hubDraft.autoFailoverEnabled,
+                        onCheckedChange = {
+                            hubDraft = hubDraft.copy(autoFailoverEnabled = it)
+                            hubDirty = true
+                        }
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Thêm nhanh mẫu Nhà cung cấp AI:", color = p.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        Triple("NobiHome", AiDialect.OPENAI_COMPAT, AiProviderSlot(id = "", displayName = "NobiHome Gateway", dialect = AiDialect.OPENAI_COMPAT, baseUrl = AiProviderConfig.DEFAULT_AI_BASE_URL, model = "gemini-2.5-flash")),
+                        Triple("Google Gemini", AiDialect.GEMINI_NATIVE, AiProviderSlot(id = "", displayName = "Google Gemini", dialect = AiDialect.GEMINI_NATIVE, baseUrl = "https://generativelanguage.googleapis.com", model = "gemini-2.5-flash")),
+                        Triple("Anthropic Claude", AiDialect.ANTHROPIC_NATIVE, AiProviderSlot(id = "", displayName = "Anthropic Claude", dialect = AiDialect.ANTHROPIC_NATIVE, baseUrl = "https://api.anthropic.com/v1", model = "claude-sonnet-4-5")),
+                        Triple("OpenRouter", AiDialect.OPENAI_COMPAT, AiProviderSlot(id = "", displayName = "OpenRouter", dialect = AiDialect.OPENAI_COMPAT, baseUrl = "https://openrouter.ai/api/v1", model = "openai/gpt-4o-mini")),
+                        Triple("Custom", AiDialect.OPENAI_COMPAT, AiProviderSlot(id = "", displayName = "Custom LLM", dialect = AiDialect.OPENAI_COMPAT, baseUrl = "https://", model = ""))
+                    ).forEach { (chipLabel, _, template) ->
+                        AssistChip(
+                            onClick = {
+                                val newId = "slot-${UUID.randomUUID().toString().take(8)}"
+                                val created = template.copy(id = newId, priority = hubDraft.slots.size)
+                                hubDraft = hubDraft.copy(
+                                    slots = hubDraft.slots + created,
+                                    activeSlotId = hubDraft.activeSlotId.ifBlank { newId }
+                                )
+                                selectedHubSlotId = newId
+                                hubDirty = true
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(14.dp)) },
+                            label = { Text(chipLabel, fontSize = 11.sp) }
+                        )
+                    }
+                }
+                if (hubDraft.slots.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        hubDraft.slots.forEach { slot ->
+                            val isPrimary = slot.id == hubDraft.activeSlotId
+                            FilterChip(
+                                selected = selectedHubSlotId == slot.id,
+                                onClick = { selectedHubSlotId = slot.id },
+                                label = {
+                                    Text(
+                                        "${slot.displayName.ifBlank { slot.dialect.name }}${if (isPrimary) " ★" else ""}",
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+                activeSlot?.let { slot ->
+                    fun updateSlot(transform: (AiProviderSlot) -> AiProviderSlot) {
+                        hubDraft = hubDraft.copy(
+                            slots = hubDraft.slots.map { if (it.id == slot.id) transform(it) else it }
+                        )
+                        hubDirty = true
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AiDialect.entries.forEach { dialect ->
+                            FilterChip(
+                                selected = slot.dialect == dialect,
+                                onClick = { updateSlot { it.copy(dialect = dialect) } },
+                                label = { Text(dialect.name, fontSize = 10.5.sp) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = slot.displayName,
+                        onValueChange = { v -> updateSlot { it.copy(displayName = v) } },
+                        label = { Text("Tên Slot hiển thị") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = slot.baseUrl,
+                        onValueChange = { v -> updateSlot { it.copy(baseUrl = v) } },
+                        label = { Text("Endpoint URL (${slot.dialect.name})") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = slot.apiKey,
+                        onValueChange = { v -> updateSlot { it.copy(apiKey = v) } },
+                        label = { Text("API Key Slot này") },
+                        visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = slot.model,
+                        onValueChange = { v -> updateSlot { it.copy(model = v) } },
+                        label = { Text("Model Slot này") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Bật Slot này tham gia Failover", color = p.textSecondary, fontSize = 12.sp)
+                        Switch(checked = slot.enabled, onCheckedChange = { en -> updateSlot { it.copy(enabled = en) } })
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HyperTonalButton(
+                            text = if (hubDraft.activeSlotId == slot.id) "Đang là Slot Chính" else "Đặt làm Slot Chính",
+                            compact = true,
+                            enabled = hubDraft.activeSlotId != slot.id,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                hubDraft = hubDraft.copy(activeSlotId = slot.id)
+                                hubDirty = true
+                            }
+                        )
+                        if (hubDraft.slots.size > 1) {
+                            HyperOutlineButton(
+                                text = "Xóa Slot",
+                                compact = true,
+                                accentColor = HyperColors.HyperCrimson,
+                                onClick = {
+                                    val remaining = hubDraft.slots.filterNot { it.id == slot.id }
+                                    val nextActive = if (hubDraft.activeSlotId == slot.id) remaining.firstOrNull()?.id.orEmpty() else hubDraft.activeSlotId
+                                    hubDraft = hubDraft.copy(slots = remaining, activeSlotId = nextActive)
+                                    selectedHubSlotId = nextActive
+                                    hubDirty = true
+                                }
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                HyperPrimaryButton(
+                    text = "Lưu Multi-Provider AI Hub",
+                    icon = Icons.Rounded.Save,
+                    accentColor = HyperColors.HyperIndigo,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        if (vm.saveAiHubConfig(hubDraft)) {
+                            val (clean, dirty) = AiDraftGuard.markSavedHubDraft(hubDraft)
+                            hubDraft = clean
+                            hubDirty = dirty
+                            vm.postToast("Đã lưu Multi-Provider AI Hub vào Keystore")
+                        }
+                    }
+                )
             }
         }
 
@@ -1338,7 +1789,7 @@ fun AiSettingsAndVaultTab(
                     var roundsSlider by remember(advSettings.maxToolRounds) { mutableFloatStateOf(advSettings.maxToolRounds.toFloat()) }
                     val snappedRounds = roundsSlider.roundToInt().coerceIn(1, 8)
                     Text(
-                        "Số vòng gọi công cụ tối đa (38 công cụ Command OS): $snappedRounds vòng",
+                        "Số vòng gọi công cụ tối đa (${AiCommandOsEngine.AI_COMMAND_TOOLS.size} công cụ Command OS): $snappedRounds vòng",
                         color = p.textSecondary,
                         fontSize = 11.5.sp,
                         modifier = Modifier.padding(top = 4.dp)
@@ -1551,7 +2002,7 @@ fun AiSettingsAndVaultTab(
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = vpsUrl,
-                    onValueChange = { vpsUrl = it },
+                    onValueChange = { vpsUrl = it; vpsDirty = true },
                     label = { Text("VPS HTTPS URL") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
@@ -1562,7 +2013,7 @@ fun AiSettingsAndVaultTab(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = vpsToken,
-                        onValueChange = { vpsToken = it },
+                        onValueChange = { vpsToken = it; vpsDirty = true },
                         label = { Text("VPS Bearer Token") },
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.weight(1f),
@@ -1571,7 +2022,7 @@ fun AiSettingsAndVaultTab(
                     )
                     OutlinedTextField(
                         value = vpsAgent,
-                        onValueChange = { vpsAgent = it },
+                        onValueChange = { vpsAgent = it; vpsDirty = true },
                         label = { Text("Tên máy IT") },
                         modifier = Modifier.width(126.dp),
                         singleLine = true,
@@ -1590,6 +2041,7 @@ fun AiSettingsAndVaultTab(
                     Switch(checked = vpsAutoSync, onCheckedChange = { next ->
                         if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, next)) {
                             vpsAutoSync = next
+                            vpsDirty = false
                         }
                     })
                 }
@@ -1612,20 +2064,98 @@ fun AiSettingsAndVaultTab(
                         enabled = !vpsBusy,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, vpsAutoSync)) vm.pullFirewallPolicyFromVps()
+                            if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, vpsAutoSync)) {
+                                vpsDirty = false
+                                vm.pullFirewallPolicyFromVps()
+                            }
                         }
                     )
                 }
                 Spacer(Modifier.height(8.dp))
-                HyperPrimaryButton(
-                    text = "Đẩy Snapshot lên VPS ngay",
-                    icon = Icons.Rounded.CloudUpload,
-                    enabled = !vpsBusy,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, vpsAutoSync)) vm.syncTelemetryToVpsNow()
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HyperPrimaryButton(
+                        text = "Đẩy Snapshot VPS",
+                        icon = Icons.Rounded.CloudUpload,
+                        enabled = !vpsBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, vpsAutoSync)) {
+                                vpsDirty = false
+                                vm.syncTelemetryToVpsNow()
+                            }
+                        }
+                    )
+                    HyperTonalButton(
+                        text = "Kéo Fleet Bundle",
+                        icon = Icons.Rounded.Hub,
+                        accentColor = HyperColors.HyperIndigo,
+                        enabled = !vpsBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            if (vm.saveVpsSettings(vpsUrl, vpsToken, vpsAgent, vpsAutoSync)) {
+                                vpsDirty = false
+                                vm.pullSyncBundleFromVps()
+                            }
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Tự chặn Fleet IOC đồng thuận cao (opt-in)",
+                        color = p.textSecondary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = autoBlockFleetIocs,
+                        onCheckedChange = { vm.setAutoBlockFleetIocs(it) }
+                    )
+                }
+                if (fleetIocs.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Khuyến nghị IOC toàn đội (${fleetIocs.size}):", color = HyperColors.HyperAmber, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Spacer(Modifier.height(4.dp))
+                    fleetIocs.take(5).forEach { ioc ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = p.surfaceSubtle,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("${ioc.type.labelVi}: ${ioc.value}", style = HyperType.codeMono, color = p.textPrimary, fontWeight = FontWeight.Bold)
+                                    Text("${ioc.siteCount} chi nhánh ghi nhận • ${ioc.severity.labelVi}", color = p.textSecondary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                if (ioc.blockedLocally) {
+                                    HyperBadge("ĐÃ CHẶN", HyperColors.HyperEmerald)
+                                } else {
+                                    HyperTonalButton(
+                                        text = "Chặn",
+                                        compact = true,
+                                        accentColor = HyperColors.HyperCrimson,
+                                        onClick = { vm.approveFleetIocBlock(ioc.id) }
+                                    )
+                                }
+                            }
+                        }
                     }
-                )
+                }
                 if (vpsNote.isNotBlank() || vpsConfig.lastSyncStatus.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
                     Text(vpsNote.ifBlank { vpsConfig.lastSyncStatus }, color = HyperColors.HyperCyan, fontSize = 11.5.sp)
@@ -1759,9 +2289,12 @@ fun AiSettingsAndVaultTab(
                                 confirmWipeVault = false
                                 val doWipe = {
                                     vm.wipeAllEncryptedCredentials()
-                                    apiKey = ""
-                                    selectedModel = ""
+                                    providerDraft = AiProviderDraft()
+                                    providerDirty = false
+                                    hubDraft = vm.aiHubConfig.value
+                                    hubDirty = false
                                     vpsToken = ""
+                                    vpsDirty = false
                                 }
                                 if (bioLock) {
                                     onRequestBiometricGate("Xác thực để xóa toàn bộ Credential mã hóa", doWipe)

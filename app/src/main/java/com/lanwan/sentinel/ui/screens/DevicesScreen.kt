@@ -5,7 +5,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -14,6 +13,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,32 +24,78 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 
-object RouterProfileFormHelper {
-    fun defaultPortForConnector(connector: RouterConnectorType): Int = when (connector) {
+object RouterInputValidator {
+    fun defaultPort(connector: RouterConnectorType): Int = when (connector) {
         RouterConnectorType.SSH_CLI, RouterConnectorType.OPENWRT_SSH -> 22
         RouterConnectorType.MIKROTIK_BINARY_API -> 8728
         RouterConnectorType.WEB_ADMIN -> 80
-        RouterConnectorType.MIKROTIK_REST_HTTPS, RouterConnectorType.UNIFI_REST_HTTPS -> 443
+        RouterConnectorType.MIKROTIK_REST_HTTPS -> 443
+        RouterConnectorType.UNIFI_REST_HTTPS -> 8443
     }
 
-    fun parseValidatedPort(portText: String, connector: RouterConnectorType): Int? {
-        val trimmed = portText.trim()
-        if (trimmed.isEmpty()) return defaultPortForConnector(connector)
-        val parsed = trimmed.toIntOrNull() ?: return null
+    fun isValidPort(portText: String): Boolean = parseStrictlyValidatedPort(portText) != null
+
+    fun parseStrictlyValidatedPort(portText: String): Int? {
+        val parsed = portText.trim().toIntOrNull() ?: return null
         return parsed.takeIf { it in 1..65535 }
     }
 
-    fun isValidTcpUdpPort(portText: String): Boolean {
-        val parsed = portText.trim().toIntOrNull() ?: return false
-        return parsed in 1..65535
+    fun parsePortOrDefault(portText: String, connector: RouterConnectorType): Int? {
+        val trimmed = portText.trim()
+        if (trimmed.isEmpty()) return defaultPort(connector)
+        return parseStrictlyValidatedPort(trimmed)
     }
+
+    fun isValidIpv4(raw: String): Boolean {
+        val parts = raw.trim().split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+                (part.toIntOrNull()?.let { it in 0..255 } == true)
+        }
+    }
+
+    fun isValidIpv4OrCidr(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return false
+        val slashCount = trimmed.count { it == '/' }
+        if (slashCount > 1) return false
+        val ipPart: String
+        val prefix: Int?
+        if (slashCount == 1) {
+            val split = trimmed.split('/')
+            ipPart = split[0]
+            val p = split[1].toIntOrNull() ?: return false
+            if (p !in 8..32) return false
+            prefix = p
+        } else {
+            ipPart = trimmed
+            prefix = null
+        }
+        if (!isValidIpv4(ipPart)) return false
+        if (ipPart == "0.0.0.0") return false
+        return prefix == null || prefix in 8..32
+    }
+}
+
+object RouterProfileFormHelper {
+    fun defaultPortForConnector(connector: RouterConnectorType): Int =
+        RouterInputValidator.defaultPort(connector)
+
+    fun parseValidatedPort(portText: String, connector: RouterConnectorType): Int? =
+        RouterInputValidator.parsePortOrDefault(portText, connector)
+
+    fun isValidTcpUdpPort(portText: String): Boolean =
+        RouterInputValidator.isValidPort(portText)
 }
 
 private enum class DeviceFilter(val label: String) {
@@ -69,11 +115,11 @@ fun DevicesScreen(
     vm: MainViewModel,
     onSelectDevice: (String) -> Unit
 ) {
-    var subTab by remember { mutableIntStateOf(0) }
+    var subTab by rememberSaveable { mutableIntStateOf(0) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-            HyperSegmentedTabs(
+            HyperSinglePillTabs(
                 tabs = listOf("Tài sản LAN", "Router & Site", "Mesh & Wi-Fi"),
                 selectedIndex = subTab,
                 onSelect = { subTab = it }
@@ -94,11 +140,11 @@ private fun LanAssetsTab(
     onSelectDevice: (String) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val devices by vm.repo.devices.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val isScanning by vm.isScanningLan.collectAsState()
-    val scanProgress by vm.scanProgress.collectAsState()
-    val scanStatus by vm.scanStatus.collectAsState()
+    val devices by vm.repo.devices.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val isScanning by vm.isScanningLan.collectAsStateWithLifecycle()
+    val scanProgress by vm.scanProgress.collectAsStateWithLifecycle()
+    val scanStatus by vm.scanStatus.collectAsStateWithLifecycle()
 
     var selectedFilter by remember(activeProfileId) { mutableStateOf(DeviceFilter.ALL) }
     var searchQuery by remember(activeProfileId) { mutableStateOf("") }
@@ -151,19 +197,24 @@ private fun LanAssetsTab(
                 FilledTonalIconButton(
                     onClick = { vm.startLanDiscovery() },
                     enabled = !isScanning,
-                    modifier = Modifier.size(46.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
-                    Icon(Icons.Rounded.Radar, contentDescription = "Quét LAN", tint = HyperColors.HyperBlue)
+                    HyperAnimatedScanIcon(
+                        scanning = isScanning,
+                        icon = Icons.Rounded.Radar,
+                        tint = HyperColors.HyperBlue,
+                        contentDescription = "Quét LAN"
+                    )
                 }
                 FilledTonalIconButton(
                     onClick = { showAddDialog = true },
-                    modifier = Modifier.size(46.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = "Thêm IP LAN/WAN", tint = HyperColors.HyperEmerald)
                 }
                 FilledTonalIconButton(
                     onClick = { confirmResetWorkspace = true },
-                    modifier = Modifier.size(46.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(Icons.Rounded.CleaningServices, contentDescription = "Xóa dữ liệu mạng cũ", tint = HyperColors.HyperAmber)
                 }
@@ -278,19 +329,25 @@ private fun RoutersAndSitesTab(
     onOpenDevice: (String) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val routers by vm.repo.routers.collectAsState()
-    val sites by vm.repo.sites.collectAsState()
-    val activeSiteId by vm.repo.activeSiteId.collectAsState()
-    val networkProfiles by vm.repo.networkProfiles.collectAsState()
-    val activeProfileId by vm.repo.activeProfileId.collectAsState()
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val mtRest by vm.mikrotikRestState.collectAsState()
-    val mtRestBusy by vm.mikrotikRestBusy.collectAsState()
-    val entSnap by vm.enterpriseConnectorState.collectAsState()
+    val routers by vm.repo.routers.collectAsStateWithLifecycle()
+    val sites by vm.repo.sites.collectAsStateWithLifecycle()
+    val activeSiteId by vm.repo.activeSiteId.collectAsStateWithLifecycle()
+    val networkProfiles by vm.repo.networkProfiles.collectAsStateWithLifecycle()
+    val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val mtRest by vm.mikrotikRestState.collectAsStateWithLifecycle()
+    val mtRestBusy by vm.mikrotikRestBusy.collectAsStateWithLifecycle()
+    val entSnap by vm.enterpriseConnectorState.collectAsStateWithLifecycle()
 
     val sortedRouters = remember(routers, activeProfileId) {
         routers.sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
     }
+
+    var pinRefreshTick by remember { mutableIntStateOf(0) }
+    val routerPins = remember(activeProfileId, routers, pinRefreshTick) {
+        vm.listRouterPinsForActiveProfile()
+    }
+    var retrustTarget by remember { mutableStateOf<Pair<Boolean, String>?>(null) } // isSsh to targetKey
 
     var showAddRouter by remember { mutableStateOf(false) }
     var showAddSite by remember { mutableStateOf(false) }
@@ -417,13 +474,19 @@ private fun RoutersAndSitesTab(
                             )
                         }
                         if (!isCurrentProfileRouter && activeProfileId.isNotBlank()) {
-                            IconButton(onClick = {
-                                vm.saveRouterProfileValidated(rtr.copy(networkProfileId = activeProfileId))
-                            }) {
+                            IconButton(
+                                modifier = Modifier.size(48.dp),
+                                onClick = {
+                                    vm.saveRouterProfileValidated(rtr.copy(networkProfileId = activeProfileId))
+                                }
+                            ) {
                                 Icon(Icons.Rounded.Link, "Gắn vào Profile này", tint = HyperColors.HyperBlue)
                             }
                         }
-                        IconButton(onClick = { routerPendingDelete = rtr }) {
+                        IconButton(
+                            modifier = Modifier.size(48.dp),
+                            onClick = { routerPendingDelete = rtr }
+                        ) {
                             Icon(Icons.Rounded.DeleteOutline, "Xóa router", tint = p.textMuted)
                         }
                     }
@@ -541,6 +604,164 @@ private fun RoutersAndSitesTab(
                 }
             }
         }
+
+        // Router TLS / SSH TOFU Pin Manager
+        item {
+            val (sshPins, tlsPins) = routerPins
+            HyperCard(padding = 14.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Pin Bảo mật Router (TLS & SSH TOFU)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text(
+                            "Quản lý dấu vân tay chứng chỉ TLS & khóa SSH đã ghim theo Profile mạng này.",
+                            color = p.textSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    HyperBadge("${sshPins.size + tlsPins.size} pin", p.blueInk)
+                }
+                if (sshPins.isEmpty() && tlsPins.isEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Chưa có TLS/SSH fingerprint nào được ghim trong hồ sơ hiện tại.",
+                        color = p.textMuted,
+                        fontSize = 11.5.sp
+                    )
+                } else {
+                    Spacer(Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        tlsPins.forEach { pin ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = p.surfaceSubtle,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text("TLS • ${pin.targetKey}", style = HyperType.codeMono, color = p.textPrimary, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                        HyperBadge("SHA-256", HyperColors.HyperBlue)
+                                    }
+                                    Text(pin.sha256Fingerprint, style = HyperType.codeMono, fontSize = 10.sp, color = p.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        HyperOutlineButton(
+                                            text = "Tin cậy lại",
+                                            compact = true,
+                                            accentColor = HyperColors.HyperAmber,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { retrustTarget = false to pin.targetKey }
+                                        )
+                                        HyperOutlineButton(
+                                            text = "Xóa pin",
+                                            compact = true,
+                                            accentColor = HyperColors.HyperCrimson,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                vm.clearRouterPin(pin.targetKey, isSsh = false)
+                                                pinRefreshTick++
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        sshPins.forEach { pin ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = p.surfaceSubtle,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text("SSH • ${pin.targetKey}", style = HyperType.codeMono, color = p.textPrimary, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                        HyperBadge(pin.keyType.ifBlank { "ED25519/RSA" }, HyperColors.HyperIndigo)
+                                    }
+                                    Text(pin.sha256Fingerprint, style = HyperType.codeMono, fontSize = 10.sp, color = p.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        HyperOutlineButton(
+                                            text = "Tin cậy lại",
+                                            compact = true,
+                                            accentColor = HyperColors.HyperAmber,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { retrustTarget = true to pin.targetKey }
+                                        )
+                                        HyperOutlineButton(
+                                            text = "Xóa pin",
+                                            compact = true,
+                                            accentColor = HyperColors.HyperCrimson,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                vm.clearRouterPin(pin.targetKey, isSsh = true)
+                                                pinRefreshTick++
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    retrustTarget?.let { (isSsh, targetKey) ->
+        val matchingRouters = remember(routers, targetKey) {
+            val targetHost = targetKey.substringBeforeLast(":").lowercase()
+            val filtered = routers.filter { NetworkContextManager.extractHost(it.urlOrHost).lowercase() == targetHost }
+            filtered.ifEmpty { routers }
+        }
+        var selectedRouterId by remember(matchingRouters) { mutableStateOf(matchingRouters.firstOrNull()?.id.orEmpty()) }
+        var newFp by remember(targetKey) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { retrustTarget = null },
+            title = { Text("Tin cậy lại ${if (isSsh) "SSH" else "TLS"} Pin", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Đích: $targetKey", style = HyperType.codeMono, color = p.blueInk)
+                    if (matchingRouters.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            matchingRouters.forEach { rtr ->
+                                FilterChip(
+                                    selected = selectedRouterId == rtr.id,
+                                    onClick = { selectedRouterId = rtr.id },
+                                    label = { Text(rtr.name, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = newFp,
+                        onValueChange = { newFp = it },
+                        label = { Text("SHA-256 Fingerprint mới (>=16 ký tự)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Lưu Pin mới",
+                    compact = true,
+                    enabled = selectedRouterId.isNotBlank() && newFp.trim().length >= 16,
+                    onClick = {
+                        if (vm.retrustRouterPin(selectedRouterId, newFp, isSsh = isSsh)) {
+                            pinRefreshTick++
+                            retrustTarget = null
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { retrustTarget = null }) { Text("Hủy") }
+            }
+        )
     }
 
     if (showAddRouter) {
@@ -656,12 +877,16 @@ private fun WifiSpectrumTab(
     onSelectDevice: (String) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val scan by vm.repo.wifiScan.collectAsState()
-    val scanning by vm.wifiScanning.collectAsState()
-    val meshReport by vm.repo.lastMeshReport.collectAsState()
-    val meshBusy by vm.meshBusy.collectAsState()
-    val localNet by vm.repo.localNetwork.collectAsState()
-    val roamingHistory by vm.repo.roamingHistory.collectAsState()
+    val scan by vm.repo.wifiScan.collectAsStateWithLifecycle()
+    val scanning by vm.wifiScanning.collectAsStateWithLifecycle()
+    val meshReport by vm.repo.lastMeshReport.collectAsStateWithLifecycle()
+    val meshBusy by vm.meshBusy.collectAsStateWithLifecycle()
+    val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
+    val roamingHistory by vm.repo.roamingHistory.collectAsStateWithLifecycle()
+    var selectedBand by rememberSaveable { mutableStateOf("2.4 GHz") }
+    val uniqueAps = remember(scan.accessPoints) {
+        scan.accessPoints.distinctBy { "${it.bssid}_${it.frequencyMhz}" }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -818,6 +1043,14 @@ private fun WifiSpectrumTab(
             }
         }
 
+        item {
+            WifiSpectrumCanvas(
+                snapshot = scan,
+                selectedBand = selectedBand,
+                onBandChange = { selectedBand = it }
+            )
+        }
+
         if (scan.congestion.isNotEmpty()) {
             item {
                 HyperCard(padding = 14.dp) {
@@ -878,7 +1111,7 @@ private fun WifiSpectrumTab(
             }
         }
 
-        itemsIndexed(scan.accessPoints, key = { idx, ap -> "${idx}_${ap.bssid}_${ap.frequencyMhz}" }) { _, ap ->
+        items(uniqueAps, key = { "${it.bssid}_${it.frequencyMhz}" }) { ap ->
             val rssiColor = when {
                 ap.rssiDbm >= -60 -> HyperColors.HyperEmerald
                 ap.rssiDbm >= -75 -> HyperColors.HyperBlue
@@ -954,27 +1187,24 @@ private fun AddRouterProfileDialog(
                             onClick = {
                                 connector = t
                                 val currentHost = NetworkContextManager.extractHost(urlOrHost).ifBlank { defaultGateway }
+                                val defaultPort = RouterInputValidator.defaultPort(t)
+                                portText = defaultPort.toString()
                                 when (t) {
                                     RouterConnectorType.MIKROTIK_REST_HTTPS -> {
                                         urlOrHost = "https://$currentHost"
-                                        portText = "443"
                                     }
                                     RouterConnectorType.UNIFI_REST_HTTPS -> {
-                                        urlOrHost = "https://$currentHost:8443"
-                                        portText = "8443"
+                                        urlOrHost = "https://$currentHost:$defaultPort"
                                     }
                                     RouterConnectorType.MIKROTIK_BINARY_API -> {
                                         urlOrHost = currentHost
-                                        portText = "8728"
                                     }
                                     RouterConnectorType.SSH_CLI, RouterConnectorType.OPENWRT_SSH -> {
                                         urlOrHost = currentHost
-                                        portText = "22"
                                         if (t == RouterConnectorType.OPENWRT_SSH && username == "admin") username = "root"
                                     }
                                     else -> {
                                         urlOrHost = "http://$currentHost"
-                                        portText = "80"
                                     }
                                 }
                             },
