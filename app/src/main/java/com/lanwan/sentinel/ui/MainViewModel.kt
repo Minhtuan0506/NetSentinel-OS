@@ -30,6 +30,7 @@ import com.lanwan.sentinel.engine.lan.PrivilegedKernelBridge
 import com.lanwan.sentinel.engine.lan.UpnpIgdAuditor
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.mgmt.*
+import com.lanwan.sentinel.engine.soc.AutomationPlaybookEngine
 import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
 import com.lanwan.sentinel.engine.vps.OtaUpdater
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
@@ -1849,7 +1850,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         correlation = corr,
                         forensics = forensicsReport,
                         meshReport = meshReport,
-                        deepAudit = deepAuditReport
+                        deepAudit = deepAuditReport,
+                        alerts = repo.alerts.value,
+                        activePacks = repo.activeShieldPacks.value
                     )
                     repo.updateFinalUserReport(fallback, expectedEpoch = epoch)
                     _fullSweepStatus.value = "Đã hoàn tất điều tra sâu trên máy (nhập Khóa AI trong Cài đặt để AI suy luận 3 vòng)"
@@ -2418,7 +2421,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         meshReport = meshReport,
                         deepAudit = deepAuditReport,
                         aiConfigured = true,
-                        aiErrorNote = aiRes.error.orEmpty()
+                        aiErrorNote = aiRes.error.orEmpty(),
+                        alerts = repo.alerts.value,
+                        activePacks = repo.activeShieldPacks.value
                     ).copy(
                         plainSummary = "Đã hoàn tất điều tra sâu trên máy, nhưng không gọi được máy chủ AI (${aiRes.error}). Dưới đây là kết quả đo đạc trực tiếp:"
                     )
@@ -4440,6 +4445,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             AiAppCommandTarget.SITE_MANAGE -> {
                 manageSiteByAi(cmd.payload.ifBlank { cmd.action }, canMutate = true)
             }
+            AiAppCommandTarget.PLAYBOOK_LIST -> {
+                true to formatPlaybookListSummary()
+            }
+            AiAppCommandTarget.PLAYBOOK_MANAGE -> {
+                managePlaybookByAi(cmd.action, cmd.payload, epoch, canMutate = true)
+                    .let { (pOk, pMsg, pUndo) -> undoToken = pUndo; pOk to pMsg }
+            }
             else -> false to "Thao tác không thuộc nhóm tự động"
         }
 
@@ -4772,6 +4784,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else -> repo.setFlagSecure(true)
                 }
                 undoMsg = "Đã khôi phục lá chắn bảo mật ($arg)"
+            }
+            "PLAYBOOK_MANAGE" -> {
+                val subOp = arg.substringBefore(':').trim()
+                val subArg = arg.substringAfter(':', "").trim()
+                val (pOk, pMsg, _) = managePlaybookByAi(subOp, subArg, repo.currentProfileEpoch(), canMutate = true)
+                undoOk = pOk
+                undoMsg = pMsg
             }
             else -> {
                 undoOk = false
@@ -5942,6 +5961,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     false to "Không thể thêm luật chặn ${rType.labelVi} = $rVal (sai định dạng hoặc đã tồn tại)"
                 }
             }
+            "PLAYBOOK_LIST" -> true to formatPlaybookListSummary()
+            "PLAYBOOK_MANAGE" -> {
+                val (ok, msg, undo) = managePlaybookByAi(call.arg1, call.arg2, epoch, canMutate = canMutate)
+                recordAiAudit(
+                    subsystem = AiCommandSubsystem.SECURITY_VPN,
+                    commandName = "PLAYBOOK_MANAGE",
+                    targetLabel = "${call.arg1}:${call.arg2}".take(60),
+                    summary = msg,
+                    success = ok,
+                    riskLevel = CommandRiskLevel.SAFE,
+                    autoExecuted = true,
+                    undoToken = undo,
+                    epoch = epoch
+                )
+                ok to msg
+            }
             "FULL_NETWORK_SIEGE", "DEEP_HOST_AUDIT" -> {
                 false to "Công cụ kiểm toán tấn công đã bị vô hiệu hóa — chỉ hỗ trợ chẩn đoán phòng thủ hợp lệ"
             }
@@ -6722,7 +6757,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "SNMP_ARP_HARVEST",
             "UPSTREAM_MODEM_PROBE",
             "KERNEL_SYS_PROBE",
-            "ROUTER_READ"
+            "ROUTER_READ",
+            "PLAYBOOK_LIST"
         )
 
         /**
@@ -6982,6 +7018,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val action = arg1.trim().ifBlank { "BLOCK_IP" }
                     val payload = "${action}::${arg2.trim()}"
                     enforceClassification(AiAppCommandTarget.APP_FIREWALL_RULE, action, payload, "Áp dụng luật DPI ($payload)")
+                }
+                "PLAYBOOK_MANAGE" -> {
+                    val action = arg1.trim().ifBlank { "ENABLE" }
+                    val payload = arg2.trim()
+                    enforceClassification(AiAppCommandTarget.PLAYBOOK_MANAGE, action, payload, "Cập nhật Playbook tự động ($action:$payload)")
                 }
                 "RENAME_DEVICE" -> when {
                     effectiveAuthority == AiAuthorityLevel.ADVISORY_ONLY -> LiveToolGateResult(
@@ -7495,5 +7536,97 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
          */
         fun isSafeReadOnlyRouterCommand(rawCmd: String): Boolean =
             RouterAutomationEngine.isSafeReadOnlyDiagnosticCommand(rawCmd)
+    }
+
+    private fun formatPlaybookListSummary(): String {
+        val list = repo.playbooks.value
+        val runs = repo.playbookRuns.value
+        return buildString {
+            appendLine("Playbook tự động (${list.size}):")
+            list.forEach { pb ->
+                appendLine("- ${pb.id} [${if (pb.enabled) "BẬT" else "TẮT"}] | ${pb.name} (${pb.triggerType.name} -> ${pb.actionType.name})")
+            }
+            if (runs.isNotEmpty()) {
+                appendLine("Lần chạy gần nhất (${runs.size}):")
+                runs.take(5).forEach { r ->
+                    appendLine("- ${r.id} | pb=${r.playbookId} | undone=${r.undone} | ${r.actionTaken}")
+                }
+            }
+        }.trim()
+    }
+
+    private fun managePlaybookByAi(
+        action: String,
+        payload: String,
+        epoch: Long,
+        canMutate: Boolean
+    ): Triple<Boolean, String, String> {
+        val cls = AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.PLAYBOOK_MANAGE, action, payload)
+        if (cls.riskLevel == CommandRiskLevel.BLOCKED) {
+            return Triple(false, cls.safetyReason, "")
+        }
+        if (!canMutate) {
+            return Triple(false, "Chế độ Chỉ tư vấn: không tự thay đổi Playbook", "")
+        }
+        if (epoch != repo.currentProfileEpoch()) {
+            return Triple(false, "Profile mạng đã thay đổi — hủy thao tác Playbook", "")
+        }
+        val (op, arg) = AiCommandOsEngine.parseSafePlaybookOpArg(action, payload)
+
+        return when (op) {
+            "ENABLE", "ON", "DISABLE", "OFF", "TOGGLE" -> {
+                val pb = repo.playbooks.value.firstOrNull {
+                    it.id.equals(arg, ignoreCase = true) || it.triggerType.name.equals(arg, ignoreCase = true)
+                } ?: return Triple(false, "Không tìm thấy Playbook '$arg'", "")
+                val nextEnabled = when (op) {
+                    "ENABLE", "ON" -> true
+                    "DISABLE", "OFF" -> false
+                    else -> !pb.enabled
+                }
+                val updated = repo.setPlaybookEnabled(pb.id, nextEnabled, expectedEpoch = epoch)
+                val undo = if (updated) "PLAYBOOK_MANAGE:${if (nextEnabled) "DISABLE" else "ENABLE"}:${pb.id}" else ""
+                Triple(updated, "Đã ${if (nextEnabled) "bật" else "tắt"} Playbook '${pb.name}'", undo)
+            }
+            "UNDO" -> {
+                val run = repo.playbookRuns.value.firstOrNull { it.id == arg }
+                    ?: return Triple(false, "Không tìm thấy lịch sử Playbook '$arg'", "")
+                val plan = AutomationPlaybookEngine.buildUndoPlan(run, repo.activeProfileId.value)
+                    ?: return Triple(false, "Không thể hoàn tác lần chạy '$arg' (đã hoàn tác hoặc thuộc Profile khác)", "")
+                plan.removeRuleId?.let { repo.deleteFirewallRule(it) }
+                plan.disablePackId?.let { repo.setShieldPackEnabled(it, false, expectedEpoch = epoch) }
+                if (plan.stopPcap && repo.vpnRunning.value && repo.pcapRecording.value) {
+                    togglePcapRecording()
+                }
+                repo.markPlaybookRunUndone(run.id, expectedEpoch = epoch)
+                Triple(true, "Đã hoàn tác Playbook '${run.playbookId}' (${run.id})", "")
+            }
+            "ENABLE_PACK", "DISABLE_PACK", "SHIELD_PACK" -> {
+                val packId = ShieldPackId.entries.firstOrNull { it.name.equals(arg, ignoreCase = true) }
+                    ?: return Triple(false, "Không tìm thấy Shield Pack '$arg'", "")
+                val enable = op != "DISABLE_PACK"
+                val wasOn = packId in repo.activeShieldPacks.value
+                repo.setShieldPackEnabled(packId, enable, expectedEpoch = epoch)
+                val undo = if (wasOn != enable) "PLAYBOOK_MANAGE:${if (enable) "DISABLE_PACK" else "ENABLE_PACK"}:${packId.name}" else ""
+                Triple(true, "Đã ${if (enable) "bật" else "tắt"} ${packId.labelVi}", undo)
+            }
+            "CREATE_RULE" -> {
+                val rTypeStr = arg.substringBefore("::", "").trim().uppercase()
+                val rVal = arg.substringAfter("::", "").trim()
+                val rType = when (rTypeStr) {
+                    "BLOCK_IP" -> RuleType.BLOCK_IP
+                    "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
+                    "BLOCK_PORT" -> RuleType.BLOCK_PORT
+                    else -> null
+                } ?: return Triple(false, "Loại luật Playbook không hợp lệ: '$rTypeStr'", "")
+                val added = repo.addFirewallRule(rType, rVal, "[Playbook AI] Chặn $rVal", expectedEpoch = epoch, origin = "PLAYBOOK")
+                if (added) {
+                    val createdId = repo.rules.value.firstOrNull { it.type == rType && it.value.equals(rVal, true) }?.id.orEmpty()
+                    Triple(true, "Đã tạo luật Playbook ${rType.labelVi} = $rVal", if (createdId.isNotBlank()) "APP_FIREWALL_RULE_ID:$createdId" else "")
+                } else {
+                    Triple(false, "Luật '$rVal' đã tồn tại hoặc không hợp lệ", "")
+                }
+            }
+            else -> Triple(false, cls.safetyReason, "")
+        }
     }
 }

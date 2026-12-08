@@ -38,12 +38,12 @@ class AiCommandOsTest {
         coerceInputValues = true
     }
 
-    // ==================== 1. UNIFIED 38-TOOL REGISTRY ====================
+    // ==================== 1. UNIFIED 40-TOOL REGISTRY ====================
 
     @Test
     fun test_01_unified_38_tool_registry_counts_uniqueness_and_prompt() {
         val tools = AiCommandOsEngine.AI_COMMAND_TOOLS
-        assertEquals("Unified registry must contain exactly 38 tools", 38, tools.size)
+        assertEquals("Unified registry must contain exactly 40 tools", 40, tools.size)
 
         val bySubsystem = tools.groupingBy { it.subsystem }.eachCount()
         assertEquals(6, bySubsystem.size)
@@ -52,12 +52,14 @@ class AiCommandOsTest {
         assertEquals(2, bySubsystem[AiCommandSubsystem.PROFILE_SITE])
         assertEquals(7, bySubsystem[AiCommandSubsystem.MODEM_ROUTER])
         assertEquals(12, bySubsystem[AiCommandSubsystem.NETWORK_AUDIT])
-        assertEquals(4, bySubsystem[AiCommandSubsystem.SECURITY_VPN])
+        assertEquals(6, bySubsystem[AiCommandSubsystem.SECURITY_VPN])
 
         val names = tools.map { it.name }
-        assertEquals("All 38 tool names must be unique", 38, names.distinct().size)
+        assertEquals("All 40 tool names must be unique", 40, names.distinct().size)
         assertTrue("Catalog must contain DEFENSIVE_POSTURE_AUDIT", names.contains("DEFENSIVE_POSTURE_AUDIT"))
         assertTrue("Catalog must contain HOST_SERVICE_DIAGNOSTIC", names.contains("HOST_SERVICE_DIAGNOSTIC"))
+        assertTrue("Catalog must contain PLAYBOOK_LIST", names.contains("PLAYBOOK_LIST"))
+        assertTrue("Catalog must contain PLAYBOOK_MANAGE", names.contains("PLAYBOOK_MANAGE"))
         assertFalse("Catalog must NOT contain FULL_NETWORK_SIEGE", names.contains("FULL_NETWORK_SIEGE"))
         assertFalse("Catalog must NOT contain DEEP_HOST_AUDIT", names.contains("DEEP_HOST_AUDIT"))
 
@@ -77,7 +79,7 @@ class AiCommandOsTest {
         }
 
         val catalogPrompt = AiCommandOsEngine.buildToolCatalogPrompt()
-        assertTrue(catalogPrompt.contains("38"))
+        assertTrue(catalogPrompt.contains("40"))
         assertTrue(catalogPrompt.contains("[READY_FOR_SYNTHESIS]"))
         assertTrue(catalogPrompt.contains("DEFENSIVE_POSTURE_AUDIT"))
         assertTrue(catalogPrompt.contains("HOST_SERVICE_DIAGNOSTIC"))

@@ -1216,6 +1216,8 @@ enum class AiAppCommandTarget(val labelVi: String, val subsystem: AiCommandSubsy
     APP_FIREWALL_RULE("Thêm/Bật/Tắt luật DPI Firewall", AiCommandSubsystem.SECURITY_VPN),
     APP_SLA_TARGET("Thêm/Xóa mục tiêu đo SLA", AiCommandSubsystem.APP_CONTROL),
     APP_VPS_SYNC("Đồng bộ / Kiểm tra VPS SOC & OTA", AiCommandSubsystem.APP_CONTROL),
+    PLAYBOOK_LIST("Xem danh sách Playbook tự động", AiCommandSubsystem.SECURITY_VPN),
+    PLAYBOOK_MANAGE("Bật/Tắt Playbook phòng thủ an toàn", AiCommandSubsystem.SECURITY_VPN),
 
     // Network Profile & Company Site Control
     PROFILE_SWITCH("Chuyển Network Profile", AiCommandSubsystem.PROFILE_SITE),

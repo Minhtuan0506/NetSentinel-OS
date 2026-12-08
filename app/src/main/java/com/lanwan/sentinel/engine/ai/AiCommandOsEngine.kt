@@ -4,17 +4,17 @@ import com.lanwan.sentinel.model.*
 import java.util.UUID
 
 /**
- * NetSentinel OS v2.6.0 — AI Command OS Master Orchestrator Engine.
+ * NetSentinel OS v3.0.0 — AI Command OS Master Orchestrator Engine.
  *
  * Centralizes:
- * 1. Unified 38-tool ReAct catalog across all 6 subsystems (`AI_COMMAND_TOOLS`).
+ * 1. Unified 40-tool ReAct catalog across all 6 subsystems (`AI_COMMAND_TOOLS`).
  * 2. `[APP_CMD:TARGET|ACTION|PAYLOAD|DESCRIPTION|ROLLBACK]` directive parser (with nested bracket support).
  * 3. Strict safety & autonomy classifier (`classifyAppCommand`, `splitAppCommandsByAuthority`):
- *    - Rejects raw shell-injection payloads as `BLOCKED`.
+ *    - Rejects raw shell-injection payloads and destructive playbook mutations as `BLOCKED`.
  *    - Enforces `requiresExplicitConfirm = true` + `HIGH_IMPACT` on destructive/high-risk operations
  *      even under `FULL_AUTOPILOT`.
  *    - Allows autonomous execution of all safe/moderate inspection, model management, app service,
- *      profile/site, firewall, and modem browser navigation commands.
+ *      profile/site, firewall, safe playbook, and modem browser navigation commands.
  * 4. Plain-Vietnamese user-friendly command labels for Consumer & IT Pro UIs.
  */
 object AiCommandOsEngine {
@@ -34,13 +34,13 @@ object AiCommandOsEngine {
     )
 
     /**
-     * Exact 38 unified tools across 6 subsystems:
+     * Exact 40 unified tools across 6 subsystems:
      * - AI_MODEL (6)
      * - APP_CONTROL (7)
      * - PROFILE_SITE (2)
      * - MODEM_ROUTER (7)
      * - NETWORK_AUDIT (12)
-     * - SECURITY_VPN (4)
+     * - SECURITY_VPN (6: RENAME_DEVICE, TRUST_DEVICE, WAKE_LAN, BLOCK_FIREWALL, PLAYBOOK_LIST, PLAYBOOK_MANAGE)
      */
     val AI_COMMAND_TOOLS: List<AiCommandToolSpec> = listOf(
         // 1. AI_MODEL (6 tools)
@@ -281,6 +281,18 @@ object AiCommandOsEngine {
             subsystem = AiCommandSubsystem.SECURITY_VPN,
             signature = "[AI_TOOL:BLOCK_FIREWALL|<BLOCK_IP|BLOCK_DOMAIN|BLOCK_PORT>|<gia_tri>|<ly_do>]",
             descriptionVi = "Áp dụng ngay luật chặn trên DPI Firewall cục bộ."
+        ),
+        AiCommandToolSpec(
+            name = "PLAYBOOK_LIST",
+            subsystem = AiCommandSubsystem.SECURITY_VPN,
+            signature = "[AI_TOOL:PLAYBOOK_LIST|all]",
+            descriptionVi = "Liệt kê danh sách Playbook phản ứng tự động của Profile hiện tại (trạng thái BẬT/TẮT, ngưỡng, lịch sử chạy)."
+        ),
+        AiCommandToolSpec(
+            name = "PLAYBOOK_MANAGE",
+            subsystem = AiCommandSubsystem.SECURITY_VPN,
+            signature = "[AI_TOOL:PLAYBOOK_MANAGE|<ENABLE|DISABLE|TOGGLE|UNDO|ENABLE_PACK|CREATE_RULE>|<id_hoac_gia_tri>]",
+            descriptionVi = "Bật/tắt Playbook phòng thủ an toàn có sẵn, bật Shield Pack, tạo luật chặn tạm thời hoặc hoàn tác 1 lần chạy Playbook (từ chối mọi lệnh phá hoại)."
         )
     )
 
@@ -355,6 +367,14 @@ object AiCommandOsEngine {
     private val monitorDisableTokens = setOf("OFF", "FALSE", "0", "STOP", "DISABLE")
     private val firewallDegradeVerbs = setOf("DISABLE", "TOGGLE", "DELETE", "REMOVE", "OFF")
     private val dlpDisableTokens = setOf("OFF", "DISABLE", "FALSE", "NONE", "UNLIMITED")
+    private val PLAYBOOK_SAFE_ID_REGEX = Regex("^[A-Za-z0-9_.:-]{1,64}$")
+    private val PLAYBOOK_FORBIDDEN_TOKENS = setOf(
+        "DELETE", "WIPE", "DROP", "CLEAR", "PURGE", "RESET", "EXEC", "SHELL",
+        "ROUTER_REBOOT", "ROUTER_FACTORY_RESET", "FACTORY_RESET", "ROUTER_WIFI_PASSWORD_CHANGE",
+        "WIPE_CREDENTIALS", "DISABLE_SECURITY_SHIELD", "SSH_CLI", "MIKROTIK_REST",
+        "HIGH_IMPACT", "DESTRUCTIVE", "DISABLE_ALL", "REMOVE_ALL", "PROFILE_DELETE", "PROFILE_RESET_DATA"
+    )
+    private val PLAYBOOK_TOKEN_SPLIT_REGEX = Regex("[^A-Za-z0-9_]+")
 
     fun buildToolCatalogPrompt(): String = buildString {
         appendLine()
@@ -375,7 +395,7 @@ object AiCommandOsEngine {
           [APP_CMD:TARGET|ACTION|PAYLOAD|MÔ_TẢ_NGẮN|LỆNH_HOÀN_TÁC]
         Trong đó TARGET hợp lệ gồm:
           - Model AI: AI_MODEL_SCAN, AI_MODEL_SELECT, AI_MODEL_TEST, AI_MODEL_CONFIGURE, AI_MODEL_AUTO_FALLBACK
-          - Điều khiển App: APP_SET_EXPERIENCE_MODE (SIMPLE|IT_PRO), APP_NAVIGATE (HOME|AI_SOC|BROWSER|DEVICES|DASHBOARD|WAN_TOOLS|SETTINGS), APP_OPEN_MODEM_BROWSER (<url>), APP_VPN_CONTROL (START|STOP|MODE:FULL_DPI|MODE:DNS_GUARD|PCAP:ON|PCAP:OFF), APP_WATCHDOG_CONTROL (ON|OFF), APP_COLLECTOR_CONTROL (ON|OFF), APP_AI_OBSERVER_CONTROL (ON|OFF), APP_SLA_MONITOR_CONTROL (ON|OFF), APP_THEME_CONTROL (DARK|LIGHT), APP_AUTO_PROFILE_SWITCH (ON|OFF), APP_DLP_THRESHOLD (<MB>), APP_FIREWALL_RULE (<BLOCK_IP|BLOCK_DOMAIN|BLOCK_PORT>::<val>), APP_SLA_TARGET (<ADD:label:host|REMOVE:host>), APP_VPS_SYNC (TEST_HEALTH|PUSH_SNAPSHOT|PULL_POLICY|CHECK_OTA)
+          - Điều khiển App: APP_SET_EXPERIENCE_MODE (SIMPLE|IT_PRO), APP_NAVIGATE (HOME|AI_SOC|BROWSER|DEVICES|DASHBOARD|WAN_TOOLS|SETTINGS), APP_OPEN_MODEM_BROWSER (<url>), APP_VPN_CONTROL (START|STOP|MODE:FULL_DPI|MODE:DNS_GUARD|PCAP:ON|PCAP:OFF), APP_WATCHDOG_CONTROL (ON|OFF), APP_COLLECTOR_CONTROL (ON|OFF), APP_AI_OBSERVER_CONTROL (ON|OFF), APP_SLA_MONITOR_CONTROL (ON|OFF), APP_THEME_CONTROL (DARK|LIGHT), APP_AUTO_PROFILE_SWITCH (ON|OFF), APP_DLP_THRESHOLD (<MB>), APP_FIREWALL_RULE (<BLOCK_IP|BLOCK_DOMAIN|BLOCK_PORT>::<val>), APP_SLA_TARGET (<ADD:label:host|REMOVE:host>), APP_VPS_SYNC (TEST_HEALTH|PUSH_SNAPSHOT|PULL_POLICY|CHECK_OTA), PLAYBOOK_LIST (all), PLAYBOOK_MANAGE (<ENABLE|DISABLE|TOGGLE|UNDO|ENABLE_PACK|CREATE_RULE>:<id_or_spec>)
           - Profile & Site: PROFILE_SWITCH (<id_or_name>), PROFILE_CREATE (<name>), PROFILE_RENAME (<name>), SITE_MANAGE (<CREATE:name::ssid::gw|SELECT:id_or_name>)
           - Rủi ro cao (LUÔN chờ người dùng bấm Xác nhận — chỉ xuất khi thật sự cần hoặc người dùng yêu cầu): ROUTER_REBOOT, ROUTER_FACTORY_RESET, ROUTER_WIFI_PASSWORD_CHANGE, PROFILE_DELETE, PROFILE_RESET_DATA, WIPE_CREDENTIALS, DISABLE_SECURITY_SHIELD
     """.trimIndent()
@@ -529,6 +549,17 @@ object AiCommandOsEngine {
             }
         }
 
+        if (target == AiAppCommandTarget.PLAYBOOK_MANAGE) {
+            if (!isAllowedSafePlaybookMutation(action, payload)) {
+                return AppCommandClassification(
+                    riskLevel = CommandRiskLevel.BLOCKED,
+                    requiresExplicitConfirm = false,
+                    safetyReason = "Từ chối thao tác Playbook ngoài danh sách an toàn (chỉ cho phép ENABLE/DISABLE/TOGGLE/UNDO/ENABLE_PACK/CREATE_RULE hợp lệ, cấm mọi lệnh phá hoại/Router).",
+                    defaultRollbackHint = "Không có (lệnh Playbook không hợp lệ đã bị chặn)"
+                )
+            }
+        }
+
         if (target == AiAppCommandTarget.AI_MODEL_CONFIGURE) {
             if (isApiKeyWipeAttempt(action, payload)) {
                 return AppCommandClassification(
@@ -657,6 +688,8 @@ object AiCommandOsEngine {
         AiAppCommandTarget.APP_FIREWALL_RULE -> "Áp dụng luật tường lửa DPI (${cmd.payload})"
         AiAppCommandTarget.APP_SLA_TARGET -> "Cập nhật mục tiêu đo SLA (${cmd.payload})"
         AiAppCommandTarget.APP_VPS_SYNC -> "Đồng bộ / Kiểm tra VPS SOC & OTA (${cmd.payload.ifBlank { cmd.action }})"
+        AiAppCommandTarget.PLAYBOOK_LIST -> "Xem danh sách Playbook phản ứng tự động"
+        AiAppCommandTarget.PLAYBOOK_MANAGE -> "Cập nhật Playbook tự động (${cmd.payload.ifBlank { cmd.action }})"
         AiAppCommandTarget.PROFILE_SWITCH -> "Chuyển sang Hồ sơ mạng '${cmd.payload}'"
         AiAppCommandTarget.PROFILE_CREATE -> "Tạo Hồ sơ mạng mới '${cmd.payload}'"
         AiAppCommandTarget.PROFILE_RENAME -> "Đổi tên Hồ sơ mạng thành '${cmd.payload}'"
@@ -668,6 +701,48 @@ object AiCommandOsEngine {
         AiAppCommandTarget.PROFILE_RESET_DATA -> "⚠️ Xóa sạch dữ liệu quét & log của Hồ sơ mạng"
         AiAppCommandTarget.WIPE_CREDENTIALS -> "⚠️ Xóa sạch toàn bộ API Key & Mật khẩu Keystore"
         AiAppCommandTarget.DISABLE_SECURITY_SHIELD -> "⚠️ Tắt lá chắn bảo mật (${cmd.payload.ifBlank { "FLAG_SECURE/Biometric" }})"
+    }
+
+    internal fun parseSafePlaybookOpArg(action: String, payload: String): Pair<String, String> {
+        val actUp = action.trim().uppercase()
+        val rawPay = payload.trim()
+        return if (actUp in setOf("SET", "MANAGE", "EXEC") && rawPay.contains(':')) {
+            rawPay.substringBefore(':').trim().uppercase() to rawPay.substringAfter(':').trim()
+        } else {
+            val arg = if (rawPay.uppercase().startsWith("$actUp:")) {
+                rawPay.substringAfter(':').trim()
+            } else {
+                rawPay
+            }
+            actUp to arg
+        }
+    }
+
+    private fun isAllowedSafePlaybookMutation(action: String, payload: String): Boolean {
+        val actUp = action.trim().uppercase()
+        val rawPay = payload.trim()
+        val combinedTokens = "$actUp $rawPay".uppercase().split(PLAYBOOK_TOKEN_SPLIT_REGEX).filter { it.isNotBlank() }
+        if (combinedTokens.any { it in PLAYBOOK_FORBIDDEN_TOKENS }) return false
+
+        val (normalizedOp, normalizedArg) = parseSafePlaybookOpArg(action, payload)
+        return when (normalizedOp) {
+            "ENABLE", "DISABLE", "TOGGLE", "ON", "OFF", "UNDO" ->
+                PLAYBOOK_SAFE_ID_REGEX.matches(normalizedArg)
+            "ENABLE_PACK", "DISABLE_PACK", "SHIELD_PACK" ->
+                ShieldPackId.entries.any { it.name.equals(normalizedArg.trim(), ignoreCase = true) }
+            "CREATE_RULE" -> {
+                val rTypeStr = normalizedArg.substringBefore("::", "").trim().uppercase()
+                val rVal = normalizedArg.substringAfter("::", "").trim()
+                val rType = when (rTypeStr) {
+                    "BLOCK_IP" -> RuleType.BLOCK_IP
+                    "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
+                    "BLOCK_PORT" -> RuleType.BLOCK_PORT
+                    else -> null
+                }
+                rType != null && com.lanwan.sentinel.data.SentinelRepository.isValidFirewallRuleValue(rType, rVal)
+            }
+            else -> false
+        }
     }
 
     private fun isApiKeyWipeAttempt(action: String, payload: String): Boolean {
@@ -752,6 +827,15 @@ object AiCommandOsEngine {
                     upper == "PCAP:OFF" -> "PCAP:ON"
                     else -> ""
                 }
+            AiAppCommandTarget.PLAYBOOK_MANAGE -> {
+                val (op, arg) = parseSafePlaybookOpArg(action, payload)
+                when (op) {
+                    "ENABLE", "ON" -> "PLAYBOOK_MANAGE:DISABLE:$arg"
+                    "DISABLE", "OFF" -> "PLAYBOOK_MANAGE:ENABLE:$arg"
+                    "ENABLE_PACK" -> "PLAYBOOK_MANAGE:DISABLE_PACK:$arg"
+                    else -> ""
+                }
+            }
             else -> ""
         }
     }
@@ -768,6 +852,8 @@ object AiCommandOsEngine {
         AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH -> "Chuyển công tắc về trạng thái trước đó"
         AiAppCommandTarget.APP_THEME_CONTROL -> "Đổi lại giao diện Sáng/Tối"
         AiAppCommandTarget.APP_FIREWALL_RULE -> "Tắt hoặc xóa luật '${payload.substringAfter("::")}' trong Firewall & DLP"
+        AiAppCommandTarget.PLAYBOOK_LIST -> "Không có (thao tác chỉ đọc)"
+        AiAppCommandTarget.PLAYBOOK_MANAGE -> "Hoàn tác trạng thái Playbook / Shield Pack trong mục Bảo vệ"
         AiAppCommandTarget.PROFILE_SWITCH -> "Chuyển lại Hồ sơ mạng trước đó"
         AiAppCommandTarget.ROUTER_REBOOT -> "Chờ 1–3 phút để Router khởi động xong và tự kết nối lại"
         AiAppCommandTarget.ROUTER_FACTORY_RESET -> "Khôi phục file Backup cấu hình Router đã lưu trước khi reset"

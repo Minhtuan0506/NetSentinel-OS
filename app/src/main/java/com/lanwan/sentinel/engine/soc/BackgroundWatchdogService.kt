@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -14,23 +15,33 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
+import com.lanwan.sentinel.data.OuiDatabase
+import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
+import com.lanwan.sentinel.engine.lan.PrivilegedKernelBridge
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
+import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.WanMonitorEngine
-import com.lanwan.sentinel.model.AiAnalysisMode
-import com.lanwan.sentinel.model.AiCommandSubsystem
-import com.lanwan.sentinel.model.AlertCategory
-import com.lanwan.sentinel.model.AlertSeverity
-import com.lanwan.sentinel.model.PacketAction
-import com.lanwan.sentinel.model.PacketProtocol
-import com.lanwan.sentinel.model.RiskLevel
-import com.lanwan.sentinel.model.WanTelemetry
+import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -155,6 +166,9 @@ class BackgroundWatchdogService : Service() {
 
         loopJob = scope.launch {
             var tick = 0
+            var syncBundleEtag = ""
+            var timedPcapStopJob: Job? = null
+            val seenBlockedPacketIds = HashSet<Long>()
             val wanOutageTracker = WanOutageTracker(requiredConsecutiveFailures = 2)
             while (isActive) {
                 try {
@@ -162,11 +176,15 @@ class BackgroundWatchdogService : Service() {
                     val switched = repo.updateLocalNetwork(snap)
                     if (switched) {
                         wanOutageTracker.reset()
+                        syncBundleEtag = ""
+                        seenBlockedPacketIds.clear()
+                        timedPcapStopJob?.cancel()
                         cancelAllAlertNotifications(this@BackgroundWatchdogService)
                         notifyVpnResetIfRunning(repo)
                     }
                     var epoch = repo.currentProfileEpoch()
                     val inDoze = isDeviceInDozeIdleMode()
+                    val pendingPlaybookEvents = mutableListOf<AutomationPlaybookEngine.PlaybookEvent>()
 
                     // Probe physical router/modem hardware signature + WAN IP on switch or every 5 ticks (~5m).
                     // Preserve existing DNS integrity & speed test results when staying on the same profile!
@@ -178,6 +196,13 @@ class BackgroundWatchdogService : Service() {
                             DeepNetworkForensicsEngine.probeGatewayHardwareSignature(snap.gatewayIp)
                         } else null
                         if (epoch == repo.currentProfileEpoch()) {
+                            val activeProfBefore = repo.activeProfile()
+                            val prevPinnedCert = if (activeProfBefore != null && snap.gatewayIp.isNotBlank()) {
+                                LanTlsPinning.lastObservedCertSha256(snap.gatewayIp, 443, activeProfBefore.id)
+                                    ?: LanTlsPinning.lastObservedCertSha256(snap.gatewayIp, 8443, activeProfBefore.id)
+                                    ?: activeProfBefore.gatewayCertThumbprint
+                            } else ""
+
                             hwSwitched = repo.reconcileActiveProfileWithHardwareAndWan(
                                 gatewaySig = gwSig,
                                 wan = freshWan,
@@ -186,9 +211,40 @@ class BackgroundWatchdogService : Service() {
                             )
                             if (hwSwitched) {
                                 wanOutageTracker.reset()
+                                syncBundleEtag = ""
+                                seenBlockedPacketIds.clear()
+                                timedPcapStopJob?.cancel()
                                 cancelAllAlertNotifications(this@BackgroundWatchdogService)
                                 notifyVpnResetIfRunning(repo)
                                 epoch = repo.currentProfileEpoch()
+                            } else if (gwSig != null && gwSig.tlsCertThumbprint.isNotBlank() &&
+                                isCertThumbprintDrift(prevPinnedCert, gwSig.tlsCertThumbprint) &&
+                                epoch == repo.currentProfileEpoch()
+                            ) {
+                                val title = "KHẨN CẤP: Chứng chỉ TLS Gateway ${snap.gatewayIp} thay đổi bất thường!"
+                                val detail = "Chứng chỉ TLS Router không khớp dấu vân tay đã ghim trước đó (nguy cơ MITM / thiết bị giả mạo)."
+                                repo.addAlert(
+                                    severity = AlertSeverity.CRITICAL,
+                                    category = AlertCategory.ATTACK_INTRUSION,
+                                    title = title,
+                                    detail = detail,
+                                    targetIp = snap.gatewayIp,
+                                    expectedEpoch = epoch
+                                )
+                                postAlertNotification(
+                                    this@BackgroundWatchdogService,
+                                    title,
+                                    detail,
+                                    NOTIF_TLS_DRIFT,
+                                    expectedEpoch = epoch,
+                                    notifKey = "TLS_DRIFT"
+                                )
+                                pendingPlaybookEvents += AutomationPlaybookEngine.PlaybookEvent(
+                                    profileId = repo.activeProfileId.value,
+                                    triggerType = PlaybookTriggerType.DNS_OR_PROXY_HIJACK,
+                                    targetIp = snap.gatewayIp,
+                                    summary = detail
+                                )
                             }
                             if (gwSig != null && 23 in gwSig.openMgmtPorts && epoch == repo.currentProfileEpoch()) {
                                 postAlertNotification(
@@ -203,10 +259,114 @@ class BackgroundWatchdogService : Service() {
                         }
                     }
 
-                    // Check WAN reachability (skip during Doze; require 2 consecutive failures across 1.1.1.1 & 8.8.8.8)
+                    // Check unexpected OS / JVM HTTP proxy injection
+                    if (snap.isConnected && epoch == repo.currentProfileEpoch()) {
+                        val cmProxy = runCatching {
+                            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                            val p = cm?.defaultProxy
+                            if (p != null && !p.host.isNullOrBlank()) "${p.host}:${p.port}" else ""
+                        }.getOrDefault("")
+                        val detectedProxy = detectUnexpectedSystemProxy(
+                            proxyHost = System.getProperty("http.proxyHost"),
+                            proxyPort = System.getProperty("http.proxyPort"),
+                            linkProxy = cmProxy
+                        )
+                        if (detectedProxy != null) {
+                            val title = "Cảnh báo: Phát hiện HTTP Proxy hệ thống ($detectedProxy)"
+                            val detail = "Lưu lượng web trên thiết bị đang đi qua Proxy $detectedProxy. Nếu bạn không tự cài đặt Proxy, có thể bị chuyển hướng MITM."
+                            repo.addAlert(
+                                severity = AlertSeverity.HIGH,
+                                category = AlertCategory.ATTACK_INTRUSION,
+                                title = title,
+                                detail = detail,
+                                targetIp = detectedProxy.substringBefore(':'),
+                                expectedEpoch = epoch
+                            )
+                            postAlertNotification(
+                                this@BackgroundWatchdogService,
+                                title,
+                                detail,
+                                NOTIF_SYSTEM_PROXY,
+                                expectedEpoch = epoch,
+                                notifKey = "SYS_PROXY"
+                            )
+                            pendingPlaybookEvents += AutomationPlaybookEngine.PlaybookEvent(
+                                profileId = repo.activeProfileId.value,
+                                triggerType = PlaybookTriggerType.DNS_OR_PROXY_HIJACK,
+                                targetIp = detectedProxy.substringBefore(':'),
+                                summary = detail
+                            )
+                        }
+                    }
+
+                    // Passive ARP / neighbor delta check (non-root procfs + ip neigh)
+                    if (snap.isConnected && !inDoze && !snap.transportType.equals("CELLULAR", ignoreCase = true) && epoch == repo.currentProfileEpoch()) {
+                        val arpNeighbors = PrivilegedKernelBridge.readKernelArpNeighbors(allowRootProbe = false)
+                        if (arpNeighbors.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
+                            val gwIp = snap.gatewayIp.trim()
+                            val knownGwMac = (repo.activeProfile()?.knownGatewayMac.orEmpty().ifBlank { snap.gatewayMac }).trim().uppercase()
+                            val observedGwMac = arpNeighbors[gwIp]?.trim()?.uppercase().orEmpty()
+                            if (gwIp.isNotBlank() && knownGwMac.isNotBlank() && observedGwMac.isNotBlank() &&
+                                observedGwMac != "00:00:00:00:00:00" && knownGwMac != observedGwMac
+                            ) {
+                                val title = "KHẨN CẤP: Phát hiện giả mạo ARP Gateway ($gwIp)"
+                                val detail = "MAC Gateway đổi bất thường từ $knownGwMac -> $observedGwMac trong bảng ARP kernel."
+                                repo.addAlert(
+                                    severity = AlertSeverity.CRITICAL,
+                                    category = AlertCategory.ARP_SPOOF,
+                                    title = title,
+                                    detail = detail,
+                                    sourceIp = gwIp,
+                                    targetIp = snap.localIp,
+                                    expectedEpoch = epoch
+                                )
+                                postAlertNotification(
+                                    this@BackgroundWatchdogService,
+                                    title,
+                                    detail,
+                                    NOTIF_ARP_SPOOF,
+                                    expectedEpoch = epoch,
+                                    notifKey = "ARP_SPOOF"
+                                )
+                                pendingPlaybookEvents += AutomationPlaybookEngine.PlaybookEvent(
+                                    profileId = repo.activeProfileId.value,
+                                    triggerType = PlaybookTriggerType.DNS_OR_PROXY_HIJACK,
+                                    targetIp = gwIp,
+                                    summary = detail
+                                )
+                            }
+
+                            val existingByIp = repo.devices.value.associateBy { it.ip }
+                            val newArpDevices = arpNeighbors.entries.mapNotNull { (ip, mac) ->
+                                if (!PacketCodec.isLanNonLoopbackIp(ip) || ip == snap.localIp) return@mapNotNull null
+                                val prev = existingByIp[ip]
+                                if (prev == null || (prev.mac.isBlank() && mac.isNotBlank())) {
+                                    val (vendor, cat) = OuiDatabase.lookup(mac)
+                                    NetworkDevice(
+                                        ip = ip,
+                                        mac = mac,
+                                        vendor = vendor,
+                                        category = cat,
+                                        isOnline = true,
+                                        isTrusted = ip == gwIp,
+                                        isGateway = ip == gwIp,
+                                        fingerprintSource = "Kernel ARP"
+                                    )
+                                } else null
+                            }
+                            if (newArpDevices.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
+                                repo.upsertDevices(newArpDevices, markMissingOffline = false, expectedEpoch = epoch)
+                            }
+                        }
+                    }
+
+                    // Check WAN reachability + feed BehavioralBaselineEngine (skip during Doze; require 2 consecutive failures across 1.1.1.1 & 8.8.8.8)
                     if (!snap.isConnected || inDoze) {
                         wanOutageTracker.reset()
                     } else if (epoch == repo.currentProfileEpoch()) {
+                        val gwRtt = if (!snap.transportType.equals("CELLULAR", ignoreCase = true) && snap.gatewayIp.isNotBlank()) {
+                            WanMonitorEngine.pingOnce(snap.gatewayIp, timeoutSec = 1).toDouble()
+                        } else -1.0
                         val rttPrimary = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1)
                         val rttSecondary = if (rttPrimary < 0L) WanMonitorEngine.pingOnce("8.8.8.8", timeoutSec = 1) else 0L
                         val confirmedOutage = wanOutageTracker.recordProbe(rttPrimary, rttSecondary)
@@ -227,6 +387,78 @@ class BackgroundWatchdogService : Service() {
                                 expectedEpoch = epoch,
                                 notifKey = "WAN_OUTAGE"
                             )
+                        }
+
+                        if (epoch == repo.currentProfileEpoch()) {
+                            val lossPct = when {
+                                rttPrimary < 0L && rttSecondary < 0L -> 100.0
+                                rttPrimary < 0L -> 50.0
+                                else -> 0.0
+                            }
+                            val wifiUtil = repo.wifiScan.value.accessPoints
+                                .firstOrNull { it.isCurrentAp }
+                                ?.qbssUtilizationPct?.toDouble() ?: -1.0
+                            val devicesSnapshot = repo.devices.value
+                            val currentBlockedIds = repo.packets.value
+                                .asSequence()
+                                .filter { it.action == PacketAction.BLOCKED }
+                                .map { it.id }
+                                .toSet()
+                            val blockedDelta = currentBlockedIds.count { it !in seenBlockedPacketIds }.toLong()
+                            seenBlockedPacketIds.addAll(currentBlockedIds)
+                            if (seenBlockedPacketIds.size > 1000) {
+                                seenBlockedPacketIds.clear()
+                                seenBlockedPacketIds.addAll(currentBlockedIds)
+                            }
+                            val activePid = repo.activeProfileId.value
+                            val baselineRes = BehavioralBaselineEngine.recordSample(
+                                baseline = repo.profileBaseline.value,
+                                profileId = activePid,
+                                wanGatewayRttMs = gwRtt,
+                                internetRttMs = rttPrimary.toDouble(),
+                                lossPct = lossPct,
+                                onlineCount = devicesSnapshot.count { it.isOnline },
+                                wifiUtilPct = wifiUtil,
+                                devices = devicesSnapshot,
+                                healthScore = repo.correlationReport.value.healthScore,
+                                blockedDelta = blockedDelta,
+                                nowMs = System.currentTimeMillis()
+                            )
+                            repo.updateProfileBaseline(baselineRes.updatedBaseline, expectedEpoch = epoch)
+                            for (anomaly in baselineRes.anomalies) {
+                                repo.addAlert(
+                                    severity = anomaly.severity,
+                                    category = if (anomaly.triggerType == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS) {
+                                        AlertCategory.ROGUE_DEVICE
+                                    } else {
+                                        AlertCategory.WAN_OUTAGE
+                                    },
+                                    title = anomaly.title,
+                                    detail = anomaly.detail,
+                                    expectedEpoch = epoch
+                                )
+                                postAlertNotification(
+                                    this@BackgroundWatchdogService,
+                                    anomaly.title,
+                                    anomaly.detail,
+                                    NOTIF_BASELINE_ANOMALY,
+                                    expectedEpoch = epoch,
+                                    notifKey = "BL_${anomaly.metricKey}"
+                                )
+                                val rogueKey = anomaly.metricKey.removePrefix("rogue_off_hours_")
+                                val targetRogueIp = if (anomaly.triggerType == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS) {
+                                    devicesSnapshot.firstOrNull {
+                                        it.uniqueKey == rogueKey && it.isOnline && !it.isTrusted && !it.isGateway && !it.isLocalDevice
+                                    }?.ip
+                                        ?: devicesSnapshot.firstOrNull { it.isOnline && !it.isTrusted && !it.isGateway && !it.isLocalDevice }?.ip.orEmpty()
+                                } else ""
+                                pendingPlaybookEvents += AutomationPlaybookEngine.PlaybookEvent(
+                                    profileId = activePid,
+                                    triggerType = anomaly.triggerType,
+                                    targetIp = targetRogueIp,
+                                    summary = anomaly.detail
+                                )
+                            }
                         }
                     }
 
@@ -255,7 +487,131 @@ class BackgroundWatchdogService : Service() {
                             )
                         }
 
-                        // Autonomous AI Guardian Whole-Network Observer
+                        val meshReport = repo.lastMeshReport.value
+                        val deepAudit = repo.lastDeepAuditReport.value
+                        val activePid = repo.activeProfileId.value
+                        if (!repo.wanTelemetry.value.dnsIntegrityOk) {
+                            pendingPlaybookEvents += AutomationPlaybookEngine.PlaybookEvent(
+                                profileId = activePid,
+                                triggerType = PlaybookTriggerType.DNS_OR_PROXY_HIJACK,
+                                summary = repo.wanTelemetry.value.dnsIntegrityNote
+                            )
+                        }
+                        if (corr.evilTwinCount > 0 || (deepAudit != null && deepAudit.criticalCount > 0) || (meshReport != null && meshReport.rogueMeshCount > 0)) {
+                            pendingPlaybookEvents += AutomationPlaybookEngine.PlaybookEvent(
+                                profileId = activePid,
+                                triggerType = PlaybookTriggerType.MESH_OR_AUDIT_CRITICAL,
+                                summary = "Phát hiện sự cố nghiêm trọng từ Mesh/Deep Audit (${corr.evilTwinCount} Evil Twin, ${deepAudit?.criticalCount ?: 0} Critical)"
+                            )
+                        }
+                        val recentIntrusion = repo.alerts.value.firstOrNull {
+                            !it.acknowledged &&
+                                (it.category == AlertCategory.ATTACK_INTRUSION || it.category == AlertCategory.DNS_TUNNEL) &&
+                                (System.currentTimeMillis() - it.timestampMs) <= 5L * 60_000L
+                        }
+                        if (recentIntrusion != null) {
+                            pendingPlaybookEvents += AutomationPlaybookEngine.PlaybookEvent(
+                                profileId = activePid,
+                                triggerType = PlaybookTriggerType.C2_OR_SCAN_BURST,
+                                targetIp = recentIntrusion.targetIp.ifBlank { recentIntrusion.sourceIp },
+                                summary = recentIntrusion.title
+                            )
+                        }
+
+                        // Evaluate proactive Playbooks (NEVER silently start/restart VPN when OFF!)
+                        if (!inDoze && pendingPlaybookEvents.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
+                            val vpnActive = repo.vpnRunning.value
+                            val vpnMode = repo.vpnMode.value
+                            val nowMs = System.currentTimeMillis()
+                            for (ev in pendingPlaybookEvents.distinctBy { it.triggerType to it.targetIp }) {
+                                val decisions = AutomationPlaybookEngine.evaluate(
+                                    playbooks = repo.playbooks.value,
+                                    event = ev,
+                                    vpnActive = vpnActive,
+                                    vpnMode = vpnMode,
+                                    nowMs = nowMs
+                                )
+                                for (dec in decisions) {
+                                    if (epoch != repo.currentProfileEpoch()) break
+                                    var persistedRuleId: String? = null
+                                    if (dec.suggestedRule != null) {
+                                        val r = dec.suggestedRule
+                                        val added = repo.addFirewallRule(
+                                            type = r.type,
+                                            value = r.value,
+                                            description = r.description,
+                                            expectedEpoch = epoch,
+                                            origin = "PLAYBOOK",
+                                            expiresAtEpochMs = r.expiresAtEpochMs
+                                        )
+                                        if (added) {
+                                            persistedRuleId = repo.rules.value.firstOrNull {
+                                                it.type == r.type && it.value.equals(r.value, ignoreCase = true)
+                                            }?.id
+                                        }
+                                    }
+                                    var packWasOn = false
+                                    if (dec.enablePack != null) {
+                                        packWasOn = dec.enablePack in repo.activeShieldPacks.value
+                                        if (!packWasOn) {
+                                            repo.setShieldPackEnabled(dec.enablePack, true, expectedEpoch = epoch)
+                                        }
+                                    }
+                                    var pcapStarted = false
+                                    if (dec.actionType == PlaybookActionType.TIMED_PCAP_60S &&
+                                        vpnActive &&
+                                        vpnMode == VpnInspectionMode.FULL_DPI &&
+                                        !repo.pcapRecording.value
+                                    ) {
+                                        pcapStarted = runCatching {
+                                            val pcapIntent = Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
+                                                action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
+                                            }
+                                            startService(pcapIntent)
+                                            true
+                                        }.getOrDefault(false)
+                                        if (pcapStarted) {
+                                            val captureEpoch = epoch
+                                            timedPcapStopJob?.cancel()
+                                            timedPcapStopJob = scope.launch {
+                                                delay(60_000L)
+                                                if (repo.vpnRunning.value && repo.pcapRecording.value && captureEpoch == repo.currentProfileEpoch()) {
+                                                    runCatching {
+                                                        startService(
+                                                            Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
+                                                                action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    repo.updatePlaybook(dec.playbook.copy(lastTriggeredMs = nowMs), expectedEpoch = epoch)
+                                    val runRec = AutomationPlaybookEngine.buildRunRecord(
+                                        decision = dec,
+                                        event = ev,
+                                        persistedRuleId = persistedRuleId,
+                                        packWasAlreadyEnabled = packWasOn,
+                                        pcapStarted = pcapStarted,
+                                        nowMs = nowMs
+                                    )
+                                    repo.recordPlaybookRun(runRec, expectedEpoch = epoch)
+                                    postAlertNotification(
+                                        this@BackgroundWatchdogService,
+                                        dec.notificationTitle,
+                                        dec.notificationBody,
+                                        NOTIF_PLAYBOOK_ACTION,
+                                        expectedEpoch = epoch,
+                                        notifKey = "PB_${dec.playbook.id}",
+                                        targetTab = if (dec.needsVpnPrompt) "PROTECTION" else ""
+                                    )
+                                }
+                            }
+                        }
+
+                        // Autonomous AI Guardian Whole-Network Observer (Important #9: includes meshReport & deepAudit)
                         val observerCfg = repo.aiAutoObserver.value
                         val aiCfg = repo.aiConfig.value
                         val latestForensics = repo.lastForensicsReport.value
@@ -266,7 +622,9 @@ class BackgroundWatchdogService : Service() {
                             correlation = corr,
                             dlpStats = repo.dlpStats.value,
                             wan = repo.wanTelemetry.value,
-                            forensics = latestForensics
+                            forensics = latestForensics,
+                            meshReport = meshReport,
+                            deepAudit = deepAudit
                         )
                         if (!inDoze && AiAutoSentinelEngine.shouldTriggerAutoAnalysis(
                                 observerCfg = observerCfg,
@@ -399,7 +757,7 @@ class BackgroundWatchdogService : Service() {
                             }
                         }
 
-                        // Auto-sync redacted telemetry to VPS if enabled (re-verify epoch right before push!)
+                        // Auto-sync redacted telemetry to VPS + pull /sync-bundle if enabled (re-verify epoch right before push/reconcile!)
                         val vpsCfg = repo.vpsConfig.value
                         if (!inDoze &&
                             vpsCfg.isConfigured &&
@@ -419,6 +777,15 @@ class BackgroundWatchdogService : Service() {
                                 networkProfileId = repo.activeProfileId.value,
                                 networkKey = repo.currentNetworkKey.value
                             )
+                            val nextEtag = pullVpsSyncBundleForWatchdog(
+                                repo = repo,
+                                vpsCfg = vpsCfg,
+                                currentEtag = syncBundleEtag,
+                                expectedEpoch = epoch
+                            )
+                            if (nextEtag != null) {
+                                syncBundleEtag = nextEtag
+                            }
                             val latestVps = repo.vpsConfig.value
                             if (latestVps.apiToken.isNotBlank() && epoch == repo.currentProfileEpoch()) {
                                 repo.updateVpsConfig(
@@ -481,10 +848,189 @@ class BackgroundWatchdogService : Service() {
         const val NOTIF_EVIL_TWIN = 5203
         const val NOTIF_AI_GUARDIAN = 5204
         const val NOTIF_AUTOPILOT_ALERT = 5205
+        const val NOTIF_TLS_DRIFT = 5206
+        const val NOTIF_SYSTEM_PROXY = 5207
+        const val NOTIF_ARP_SPOOF = 5208
+        const val NOTIF_BASELINE_ANOMALY = 5209
+        const val NOTIF_PLAYBOOK_ACTION = 5210
         const val ALERT_COOLDOWN_MS = 15L * 60_000L
         private val sharedNotifSeq = AtomicInteger(5600)
         private val alertNotifLock = Any()
         private val alertCooldownTracker = AlertCooldownTracker(ALERT_COOLDOWN_MS)
+
+        fun detectUnexpectedSystemProxy(
+            proxyHost: String? = System.getProperty("http.proxyHost"),
+            proxyPort: String? = System.getProperty("http.proxyPort"),
+            linkProxy: String = ""
+        ): String? {
+            val cleanLink = linkProxy.trim()
+            if (cleanLink.isNotBlank()) return cleanLink
+            val cleanHost = proxyHost?.trim().orEmpty()
+            if (cleanHost.isBlank()) return null
+            val cleanPort = proxyPort?.trim().orEmpty()
+            return if (cleanPort.isNotBlank()) "$cleanHost:$cleanPort" else cleanHost
+        }
+
+        fun isCertThumbprintDrift(pinned: String, observed: String): Boolean {
+            val cleanPin = LanTlsPinning.normalizeSha256(pinned)
+            val cleanObs = LanTlsPinning.normalizeSha256(observed)
+            if (cleanPin.isBlank() || cleanObs.isBlank()) return false
+            val cmpLen = minOf(cleanPin.length, cleanObs.length)
+            if (cmpLen < 16) return false
+            return cleanPin.take(cmpLen) != cleanObs.take(cmpLen)
+        }
+
+        internal suspend fun pullVpsSyncBundleForWatchdog(
+            repo: SentinelRepository,
+            vpsCfg: VpsSyncConfig,
+            currentEtag: String,
+            expectedEpoch: Long
+        ): String? = withContext(Dispatchers.IO) {
+            if (!SecurityConfigValidator.validateHttpsUrl(vpsCfg.baseUrl, "URL VPS Sync").ok) return@withContext null
+            if (!SecurityConfigValidator.validateVpsToken(vpsCfg.apiToken).ok || vpsCfg.apiToken.isBlank()) {
+                return@withContext null
+            }
+            val base = SecurityConfigValidator.normalizeBaseUrl(vpsCfg.baseUrl)
+            val sinceRev = repo.currentVpsSyncRevision()
+            val urlStr = "$base/api/v1/sentinel/sync-bundle?since_revision=$sinceRev"
+            runCatching {
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    connectTimeout = 8_000
+                    readTimeout = 15_000
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Authorization", "Bearer ${vpsCfg.apiToken.trim()}")
+                    setRequestProperty("User-Agent", "NetSentinelOS/3.0")
+                    if (currentEtag.isNotBlank()) {
+                        setRequestProperty("If-None-Match", currentEtag)
+                    }
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code == 304) return@withContext currentEtag
+                    if (code == 404) {
+                        val legacy = VpsSyncClient.pullFirewallPolicy(vpsCfg)
+                        if (legacy.ok && expectedEpoch == repo.currentProfileEpoch()) {
+                            legacy.pulledRules.forEach { r ->
+                                repo.addFirewallRule(r.type, r.value, r.reason, expectedEpoch = expectedEpoch, origin = "VPS")
+                            }
+                        }
+                        return@withContext null
+                    }
+                    if (code !in 200..299) return@withContext null
+
+                    val newEtag = conn.getHeaderField("ETag").orEmpty().trim()
+                    val body = conn.inputStream.use { inp ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(4096)
+                        var total = 0
+                        while (true) {
+                            val r = inp.read(buf)
+                            if (r <= 0) break
+                            total += r
+                            if (total > 256 * 1024) throw IllegalStateException("Sync bundle > 256KB")
+                            out.write(buf, 0, r)
+                        }
+                        out.toString("UTF-8")
+                    }
+                    if (expectedEpoch != repo.currentProfileEpoch()) return@withContext null
+
+                    val root = Json.parseToJsonElement(body) as? JsonObject ?: return@withContext null
+                    val nextRev = root["revision"]?.jsonPrimitive?.longOrNull ?: sinceRev
+
+                    val remoteRules = mutableListOf<FirewallRule>()
+                    val policiesArr = root["policies"] as? JsonArray ?: root["rules"] as? JsonArray
+                    policiesArr?.forEach { el ->
+                        val obj = el as? JsonObject ?: return@forEach
+                        val typeStr = obj["type"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: return@forEach
+                        val rType = when (typeStr) {
+                            "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
+                            "BLOCK_IP", "IP", "CIDR" -> RuleType.BLOCK_IP
+                            "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
+                            "ALLOW_DOMAIN" -> RuleType.ALLOW_DOMAIN
+                            "ALLOW_IP" -> RuleType.ALLOW_IP
+                            else -> return@forEach
+                        }
+                        val value = obj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        if (value.isBlank()) return@forEach
+                        val remoteId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
+                        val reason = obj["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        remoteRules += FirewallRule(
+                            id = remoteId.ifBlank { "vps-${rType.name}-${value.hashCode()}" },
+                            type = rType,
+                            value = value,
+                            enabled = enabled,
+                            description = reason.ifBlank { "Chính sách VPS SOC" },
+                            origin = "VPS",
+                            remotePolicyId = remoteId.ifBlank { "$typeStr:$value" }
+                        )
+                    }
+                    if (policiesArr != null) {
+                        repo.reconcileVpsRules(remoteRules, expectedEpoch = expectedEpoch)
+                    }
+
+                    val iocsArr = root["fleet_iocs"] as? JsonArray
+                    if (iocsArr != null) {
+                        val prevIds = repo.fleetIocs.value.map { it.id }.toSet()
+                        val parsedIocs = iocsArr.mapNotNull { el ->
+                            val obj = el as? JsonObject ?: return@mapNotNull null
+                            val iocVal = obj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                            if (iocVal.isBlank()) return@mapNotNull null
+                            val iocTypeStr = obj["type"]?.jsonPrimitive?.contentOrNull?.uppercase().orEmpty()
+                            val iocType = when (iocTypeStr) {
+                                "BLOCK_IP", "IP", "CIDR" -> RuleType.BLOCK_IP
+                                else -> RuleType.BLOCK_DOMAIN
+                            }
+                            if (!SentinelRepository.isValidFirewallRuleValue(iocType, iocVal)) return@mapNotNull null
+                            val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                .ifBlank { "ioc-${iocType.name}-${iocVal.lowercase()}" }
+                            val siteCount = obj["site_count"]?.jsonPrimitive?.intOrNull
+                                ?: obj["siteCount"]?.jsonPrimitive?.intOrNull ?: 2
+                            val sev = obj["severity"]?.jsonPrimitive?.contentOrNull?.let { s ->
+                                runCatching { AlertSeverity.valueOf(s.uppercase()) }.getOrNull()
+                            } ?: AlertSeverity.HIGH
+                            FleetIocNotice(
+                                id = id,
+                                type = iocType,
+                                value = iocVal,
+                                siteCount = siteCount,
+                                severity = sev,
+                                lastSeenMs = obj["last_seen_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis(),
+                                blockedLocally = repo.autoBlockFleetIocs.value
+                            )
+                        }
+                        repo.updateFleetIocs(parsedIocs, syncRevision = nextRev)
+                        for (ioc in parsedIocs) {
+                            if (repo.autoBlockFleetIocs.value) {
+                                repo.addFirewallRule(
+                                    type = ioc.type,
+                                    value = ioc.value,
+                                    description = "[Fleet IOC] Chặn chéo chi nhánh (${ioc.siteCount} site)",
+                                    expectedEpoch = expectedEpoch,
+                                    origin = "VPS_IOC"
+                                )
+                            } else if (ioc.id !in prevIds) {
+                                repo.addAlert(
+                                    severity = ioc.severity,
+                                    category = AlertCategory.ATTACK_INTRUSION,
+                                    title = "Fleet IOC chéo chi nhánh (${ioc.siteCount} site): ${ioc.value}",
+                                    detail = "VPS phát hiện mối nguy ${ioc.value} trên nhiều site — bấm Chặn ngay nếu muốn áp dụng cục bộ.",
+                                    targetIp = if (ioc.type == RuleType.BLOCK_IP) ioc.value else "",
+                                    expectedEpoch = expectedEpoch
+                                )
+                            }
+                        }
+                    } else if (nextRev > sinceRev) {
+                        repo.updateFleetIocs(repo.fleetIocs.value, syncRevision = nextRev)
+                    }
+                    newEtag.ifBlank { currentEtag }
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+        }
 
         /**
          * Clears ALL profile-scoped alert notifications from the Android notification bar
@@ -496,7 +1042,11 @@ class BackgroundWatchdogService : Service() {
                 alertCooldownTracker.clear()
                 runCatching {
                     val nm = context.getSystemService(NotificationManager::class.java) ?: return
-                    for (id in listOf(NOTIF_WAN_OUTAGE, NOTIF_ROUTER_TELNET, NOTIF_EVIL_TWIN, NOTIF_AI_GUARDIAN, NOTIF_AUTOPILOT_ALERT)) {
+                    for (id in listOf(
+                        NOTIF_WAN_OUTAGE, NOTIF_ROUTER_TELNET, NOTIF_EVIL_TWIN, NOTIF_AI_GUARDIAN,
+                        NOTIF_AUTOPILOT_ALERT, NOTIF_TLS_DRIFT, NOTIF_SYSTEM_PROXY,
+                        NOTIF_ARP_SPOOF, NOTIF_BASELINE_ANOMALY, NOTIF_PLAYBOOK_ACTION
+                    )) {
                         nm.cancel(NOTIF_TAG_PROFILE_ALERT, id)
                         nm.cancel(id)
                     }
@@ -520,7 +1070,8 @@ class BackgroundWatchdogService : Service() {
             notifId: Int = sharedNotifSeq.getAndIncrement(),
             expectedEpoch: Long? = null,
             notifKey: String = notifId.toString(),
-            cooldownMs: Long = ALERT_COOLDOWN_MS
+            cooldownMs: Long = ALERT_COOLDOWN_MS,
+            targetTab: String = ""
         ) {
             synchronized(alertNotifLock) {
                 runCatching {
@@ -539,9 +1090,12 @@ class BackgroundWatchdogService : Service() {
                     val nm = context.getSystemService(NotificationManager::class.java) ?: return
                     val openIntent = PendingIntent.getActivity(
                         context,
-                        2,
+                        if (targetTab.isNotBlank()) 4 else 2,
                         Intent(context, MainActivity::class.java).apply {
                             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            if (targetTab.isNotBlank()) {
+                                putExtra("sentinel_target_tab", targetTab)
+                            }
                         },
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                     )

@@ -3091,66 +3091,8 @@ class SentinelRepository internal constructor(
             "^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)+(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{1,59})$"
         )
 
-        fun defaultPlaybooksForProfile(profileId: String): List<AutomationPlaybook> = listOf(
-            AutomationPlaybook(
-                id = "pb-dns-proxy-hijack",
-                profileId = profileId,
-                name = "Chống chiếm quyền DNS / Proxy MITM",
-                description = "Tự động kiểm tra sâu và cảnh báo khẩn cấp khi phát hiện DNS hijack hoặc proxy MITM bất thường.",
-                enabled = true,
-                triggerType = PlaybookTriggerType.DNS_OR_PROXY_HIJACK,
-                actionType = PlaybookActionType.TARGETED_DEEP_AUDIT,
-                ttlMinutes = 60,
-                cooldownMinutes = 15
-            ),
-            AutomationPlaybook(
-                id = "pb-wan-latency-drift",
-                profileId = profileId,
-                name = "Cảnh báo suy hao mạng WAN kéo dài",
-                description = "Tự động chẩn đoán nguyên nhân khi độ trễ WAN tăng vượt 2.5σ trong 3 chu kỳ liên tiếp.",
-                enabled = true,
-                triggerType = PlaybookTriggerType.WAN_LATENCY_DRIFT,
-                thresholdParams = mapOf("sigma" to "2.5", "consecutiveTicks" to "3"),
-                actionType = PlaybookActionType.TARGETED_DEEP_AUDIT,
-                ttlMinutes = 60,
-                cooldownMinutes = 30
-            ),
-            AutomationPlaybook(
-                id = "pb-rogue-off-hours",
-                profileId = profileId,
-                name = "Cách ly thiết bị lạ giờ khuya",
-                description = "Tạm cách ly trên DPI Firewall trong 60 phút nếu thiết bị lạ xuất hiện từ 00:00–05:30.",
-                enabled = false,
-                triggerType = PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS,
-                thresholdParams = mapOf("startHour" to "0", "endHour" to "5", "endMinute" to "30"),
-                actionType = PlaybookActionType.TEMP_DPI_QUARANTINE_TTL,
-                ttlMinutes = 60,
-                cooldownMinutes = 30
-            ),
-            AutomationPlaybook(
-                id = "pb-c2-scan-pcap",
-                profileId = profileId,
-                name = "Tự quay PCAP chứng cứ khi có quét cổng / C2",
-                description = "Tự động ghi gói tin .pcap trong 60 giây khi phát hiện quét ngang hoặc dấu hiệu C2.",
-                enabled = false,
-                triggerType = PlaybookTriggerType.C2_OR_SCAN_BURST,
-                actionType = PlaybookActionType.TIMED_PCAP_60S,
-                ttlMinutes = 1,
-                cooldownMinutes = 15
-            ),
-            AutomationPlaybook(
-                id = "pb-audit-critical-shield",
-                profileId = profileId,
-                name = "Tự bật Khiên Mã độc khi phát hiện lỗ hổng Critical",
-                description = "Tự động bật gói Khiên Mã độc & C2 khi kiểm toán phát hiện lỗ hổng nghiêm trọng.",
-                enabled = false,
-                triggerType = PlaybookTriggerType.MESH_OR_AUDIT_CRITICAL,
-                actionType = PlaybookActionType.SHIELD_PACK_ENABLE,
-                actionParams = mapOf("packId" to ShieldPackId.MALWARE_C2.name),
-                ttlMinutes = 60,
-                cooldownMinutes = 30
-            )
-        )
+        fun defaultPlaybooksForProfile(profileId: String): List<AutomationPlaybook> =
+            com.lanwan.sentinel.engine.soc.AutomationPlaybookEngine.defaultPresets(profileId)
 
         /**
          * D6: Unified firewall rule validator aligned across Android DPI (`FirewallDlpEngine`),
