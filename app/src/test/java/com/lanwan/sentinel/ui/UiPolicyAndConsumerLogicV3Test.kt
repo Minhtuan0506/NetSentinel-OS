@@ -487,4 +487,45 @@ class UiPolicyAndConsumerLogicV3Test {
         holder.syncPersistedPins(listOf(LanTlsCertPin("prof-1", "192.168.1.1:443", fp443)), tlsShieldEnabled = true)
         assertEquals(fp443, holder.approvedSslFingerprints["192.168.1.1:443"])
     }
+
+    @Test
+    fun webViewSessionHolderResetsPreviousProfileSynchronouslyBeforeAttachAndKeepsLaunchedEffectIdempotent() {
+        val holder = WebViewSessionHolder()
+        val lifecycleEvents = mutableListOf<String>()
+        val fpA = WebViewSecurityPolicy.sha256FingerprintHex("router-a".toByteArray())
+        val fpB = WebViewSecurityPolicy.sha256FingerprintHex("router-b".toByteArray())
+
+        // 1. Initial attach under prof-A
+        val switchedInitial = holder.prepareSessionForProfileAttach("prof-A") {
+            lifecycleEvents += "destroy"
+            holder.destroySession()
+        }
+        assertFalse("Initial blank -> prof-A attach must not trigger destroySession", switchedInitial)
+        assertEquals("prof-A", holder.boundProfileId)
+        holder.seedPersistedPins(listOf(LanTlsCertPin("prof-A", "192.168.1.1:443", fpA)))
+        holder.markInitialUrlConsumed("https://192.168.1.1", 1L)
+        assertTrue(lifecycleEvents.isEmpty())
+
+        // 2. Profile switch prof-A -> prof-B: AndroidView(factory) synchronously resets BEFORE new WebView creation
+        val switchedB = holder.prepareSessionForProfileAttach("prof-B") {
+            lifecycleEvents += "destroy-prev-sync"
+            holder.destroySession()
+        }
+        assertTrue("Profile switch inside attach MUST synchronously destroy previous profile session", switchedB)
+        assertEquals(listOf("destroy-prev-sync"), lifecycleEvents)
+        assertEquals("prof-B", holder.boundProfileId)
+        assertEquals("", holder.lastConsumedInitialUrl)
+        assertEquals(-1L, holder.lastConsumedOpenSeq)
+        assertTrue("Previous profile TLS pins must be cleared on synchronous reset", holder.approvedSslFingerprints.isEmpty())
+
+        // 3. Newly created prof-B session consumes URL & seeds pins
+        holder.markInitialUrlConsumed("https://192.168.88.1", 2L)
+        holder.seedPersistedPins(listOf(LanTlsCertPin("prof-B", "192.168.88.1:443", fpB)))
+
+        // 4. Post-composition LaunchedEffect calls onProfileChanged("prof-B") -> MUST be idempotent & keep prof-B alive!
+        holder.onProfileChanged("prof-B")
+        assertEquals("https://192.168.88.1", holder.lastConsumedInitialUrl)
+        assertEquals(2L, holder.lastConsumedOpenSeq)
+        assertEquals(fpB, holder.approvedSslFingerprints["192.168.88.1:443"])
+    }
 }

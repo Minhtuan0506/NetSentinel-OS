@@ -60,6 +60,41 @@ object WcagContrast {
 
     fun contrastRatio(fg: Color, bg: Color): Double =
         contrastRatio(fg.toArgb().toLong() and 0xFFFFFFFFL, bg.toArgb().toLong() and 0xFFFFFFFFL)
+
+    /**
+     * Resolves an AA-compliant `(containerColor, contentColor)` pair (>= 4.5:1) for [HyperPrimaryButton].
+     * Uses rich high-contrast fills for bright brand accents with crisp white text, preserves warning
+     * amber/orange fills with deep ink `#0A0F1A`, and guarantees >= 4.5:1 for any custom accent color.
+     */
+    fun resolvePrimaryButtonColors(accent: Color): Pair<Color, Color> {
+        val deepInk = Color(0xFF0A0F1A)
+        val initialFill = when (accent) {
+            HyperColors.HyperBlue -> HyperColors.HyperBlueDeep
+            HyperColors.HyperEmerald -> Color(0xFF047857)
+            HyperColors.HyperCrimson -> HyperColors.HyperCrimsonDeep
+            HyperColors.HyperCyan -> Color(0xFF0E7490)
+            else -> accent
+        }
+        val whiteRatio = contrastRatio(Color.White, initialFill)
+        val darkRatio = contrastRatio(deepInk, initialFill)
+        if (whiteRatio >= 4.5 || darkRatio >= 4.5) {
+            val fg = if (whiteRatio >= darkRatio) Color.White else deepInk
+            return initialFill to fg
+        }
+        var adjusted = initialFill
+        repeat(16) {
+            adjusted = Color(
+                red = (adjusted.red * 0.84f).coerceIn(0f, 1f),
+                green = (adjusted.green * 0.84f).coerceIn(0f, 1f),
+                blue = (adjusted.blue * 0.84f).coerceIn(0f, 1f),
+                alpha = 1f
+            )
+            if (contrastRatio(Color.White, adjusted) >= 4.5) {
+                return adjusted to Color.White
+            }
+        }
+        return adjusted to deepInk
+    }
 }
 
 /**
@@ -117,12 +152,23 @@ data class HyperPalette(
     }
 
     fun accessibleInk(accent: Color): Color = when (accent) {
-        HyperColors.HyperEmerald -> emeraldInk
-        HyperColors.HyperAmber -> amberInk
-        HyperColors.HyperCyan -> cyanInk
-        HyperColors.HyperCrimson -> crimsonInk
-        HyperColors.HyperBlue, HyperColors.HyperBlueDeep -> blueInk
-        else -> if (WcagContrast.contrastRatio(accent, surface) >= 4.5) accent else textPrimary
+        HyperColors.HyperEmerald, emeraldInk -> emeraldInk
+        HyperColors.HyperAmber, amberInk -> amberInk
+        HyperColors.HyperCyan, cyanInk -> cyanInk
+        HyperColors.HyperCrimson, HyperColors.HyperCrimsonDeep, crimsonInk -> crimsonInk
+        HyperColors.HyperBlue, HyperColors.HyperBlueDeep, blueInk -> blueInk
+        else -> {
+            val container = containerForInk(accent)
+            val effBg = Color(
+                WcagContrast.compositeOver(
+                    container.toArgb().toLong() and 0xFFFFFFFFL,
+                    surface.toArgb().toLong() and 0xFFFFFFFFL
+                )
+            )
+            if (WcagContrast.contrastRatio(accent, effBg) >= 4.5 &&
+                WcagContrast.contrastRatio(accent, surface) >= 4.5
+            ) accent else textPrimary
+        }
     }
 }
 

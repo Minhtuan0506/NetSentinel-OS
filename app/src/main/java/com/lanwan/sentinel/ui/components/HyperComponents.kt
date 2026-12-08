@@ -97,6 +97,7 @@ import com.lanwan.sentinel.model.TrafficSample
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import com.lanwan.sentinel.ui.theme.WcagContrast
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -182,7 +183,9 @@ fun HyperPrimaryButton(
     val interaction = remember { MutableInteractionSource() }
     val baseHeight = if (compact) 48.dp else 50.dp
     val multiLine = maxLines > 1
-    val contentFg = if (accentColor == HyperColors.HyperAmber) Color(0xFF0B1324) else Color.White
+    val (containerBg, contentFg) = remember(accentColor) {
+        WcagContrast.resolvePrimaryButtonColors(accentColor)
+    }
 
     Button(
         onClick = {
@@ -196,9 +199,9 @@ fun HyperPrimaryButton(
             .hyperSpringPress(interactionSource = interaction, enabled = enabled),
         shape = RoundedCornerShape(if (compact) 14.dp else 16.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = accentColor,
+            containerColor = containerBg,
             contentColor = contentFg,
-            disabledContainerColor = accentColor.copy(alpha = 0.35f),
+            disabledContainerColor = containerBg.copy(alpha = 0.35f),
             disabledContentColor = contentFg.copy(alpha = 0.7f)
         ),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = if (multiLine) 8.dp else 4.dp),

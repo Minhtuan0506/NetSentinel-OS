@@ -1037,4 +1037,156 @@ class CompiledFirewallAndQuicIdsTest {
 
         return out.toByteArray()
     }
+
+    @Test
+    fun tlsClientHelloSplitUnderFiveBytesHoldsForFullSniInsteadOfBypassingDpi() {
+        assertFalse(DpiInspector.isTcpInitialPayloadComplete(byteArrayOf(0x16)))
+        assertFalse(DpiInspector.isTcpInitialPayloadComplete(byteArrayOf(0x16, 0x03)))
+        assertFalse(DpiInspector.isTcpInitialPayloadComplete(byteArrayOf(0x16, 0x03, 0x01)))
+        assertFalse(DpiInspector.isTcpInitialPayloadComplete(byteArrayOf(0x16, 0x03, 0x01, 0x00)))
+
+        val hs = buildTlsHandshakeClientHello(
+            sni = "blocked-split.example",
+            alpn = "h2",
+            ciphers = listOf(0x1301, 0x1302),
+            sigAlgs = listOf(0x0403)
+        )
+        val record = byteArrayOf(
+            0x16, 0x03, 0x01,
+            ((hs.size ushr 8) and 0xFF).toByte(),
+            (hs.size and 0xFF).toByte()
+        ) + hs
+
+        val sm = TcpSessionStateMachine(
+            isIpv6 = false,
+            srcIpBytes = byteArrayOf(10, 215.toByte(), 0, 1),
+            srcPort = 54321,
+            dstIpBytes = byteArrayOf(93, 184.toByte(), 216.toByte(), 34),
+            dstPort = 443,
+            initialClientSeq = 1000L,
+            initialServerSeq = 5000L,
+            createdAtMs = 10_000L
+        )
+        sm.onUpstreamConnected(10_005L)
+        sm.onClientAck(5001L, 65535, 10_010L)
+
+        // Segment 1: only 2 bytes (0x16, 0x03) -> MUST be held, NOT inspected or flushed
+        val seg1 = record.copyOfRange(0, 2)
+        val res1 = sm.onClientSegment(
+            seqNum = 1000L,
+            ackNum = 5001L,
+            flags = PacketCodec.TCP_PSH or PacketCodec.TCP_ACK,
+            windowSize = 65535,
+            payload = seg1,
+            nowMs = 10_015L
+        )
+        assertFalse("2-byte TLS header fragment must keep waiting for SNI", sm.dpiInspected)
+        assertNull("2-byte TLS header fragment must NOT release completedInitialDpiPayload yet", res1.completedInitialDpiPayload)
+        assertEquals(0, sm.outboundQueueSize())
+
+        // Segment 2: rest of TLS ClientHello -> triggers full inspection with extracted SNI
+        val seg2 = record.copyOfRange(2, record.size)
+        val res2 = sm.onClientSegment(
+            seqNum = 1002L,
+            ackNum = 5001L,
+            flags = PacketCodec.TCP_PSH or PacketCodec.TCP_ACK,
+            windowSize = 65535,
+            payload = seg2,
+            nowMs = 10_025L
+        )
+        assertTrue(sm.dpiInspected)
+        assertNotNull(res2.completedInitialDpiPayload)
+        val verdict = DpiInspector.inspect(
+            ipProto = PacketCodec.PROTO_TCP,
+            srcIp = "10.215.0.1",
+            srcPort = 54321,
+            dstIp = "93.184.216.34",
+            dstPort = 443,
+            payload = res2.completedInitialDpiPayload!!
+        )
+        assertEquals("blocked-split.example", verdict.hostOrSni)
+    }
+
+    @Test
+    fun scrubbedShieldPacksNeverBlockSmartDeviceControlPlanesCryptoOrSharedCdnInfra() {
+        val manager = createRealAssetShieldPackManager()
+        var totalBytes = 0L
+        for (packId in ShieldPackId.entries) {
+            val f = resolveShieldPackFile(packId.assetFileName)
+            assertTrue("Missing pack ${f.path}", f.exists())
+            totalBytes += f.length()
+            assertTrue("Pack $packId must remain non-empty after scrubbing", manager.loadPackDomains(packId).isNotEmpty())
+        }
+        assertTrue("All 5 scrubbed packs must stay < 120 KB total (was $totalBytes B)", totalBytes < 120L * 1024L)
+
+        val fullIndex = manager.rebuildIndex(emptyList(), ShieldPackId.entries.toSet())
+        val protectedFunctionalDomains = listOf(
+            // Crypto exchanges, wallets & Microsoft infra scrubbed from malware_c2
+            "binance.com",
+            "api.binance.com",
+            "binance.cloud",
+            "binancechain.io",
+            "bitfinex.com",
+            "bitkub.com",
+            "blockchain.com",
+            "bitstamp.net",
+            "bithumb.com",
+            "bitpay.com",
+            "bittrex.com",
+            "atomicwallet.io",
+            "1inch.io",
+            "antpool.com",
+            "bitcoin.com",
+            "coinbase.com",
+            "crypto.com",
+            "0.r.msn.com",
+            // Smart TV, IP Camera, MQTT, OTA, NTP & UniFi control-plane domains scrubbed from iot_telemetry
+            "alarm.cloud.xmeye.net",
+            "p2p.cloud.xmeye.net",
+            "alarm.ezvizlife.com",
+            "cloudservices.roku.com",
+            "eu-auth2.samsungosp.com",
+            "gld.push.samsungosp.com",
+            "time.samsungcloudsolution.com",
+            "samsungcloudsolution.com",
+            "samsungcloudsolution.net",
+            "samsungotn.net",
+            "ocfconnect-shard-eu02-euwest1.samsungiotcloud.com",
+            "uimetadata.samsungiotcloud.com",
+            "lgtvonline.lge.com",
+            "smartshare.lgtvsdp.com",
+            "rdx2.lgtvsdp.com",
+            "us.lgtvsdp.com",
+            "us.rdx2.lgtvsdp.com",
+            "us.ibs.lgappstv.com",
+            "ping.ubnt.com",
+            "az43064.vo.msecnd.net",
+            "m1.tuyaus.com",
+            // Developer error-reporting, push & shared CDN roots scrubbed from ads_trackers
+            "sentry-cdn.com",
+            "browser.sentry-cdn.com",
+            "onesignal.com",
+            "cdn.onesignal.com",
+            "b-cdn.net",
+            "my-app.b-cdn.net",
+            "azureedge.net",
+            "static.azureedge.net",
+            "cdn77.org",
+            "assets.cdn77.org"
+        )
+        for (host in protectedFunctionalDomains) {
+            val res = fullIndex.evaluate("1.1.1.1", 443, host)
+            assertEquals(
+                "Protected functional domain '$host' MUST NOT match ${res.matchedPackId}",
+                FirewallVerdict.ALLOW_DEFAULT,
+                res.verdict
+            )
+        }
+
+        // True threats, trackers & IoT ad-telemetry must still be blocked
+        assertEquals(FirewallVerdict.BLOCK_SHIELD_PACK, fullIndex.evaluate("1.1.1.1", 443, "coinhive.com").verdict)
+        assertEquals(FirewallVerdict.BLOCK_SHIELD_PACK, fullIndex.evaluate("1.1.1.1", 443, "doubleclick.net").verdict)
+        assertEquals(FirewallVerdict.BLOCK_SHIELD_PACK, fullIndex.evaluate("1.1.1.1", 443, "samsungads.com").verdict)
+        assertEquals(FirewallVerdict.BLOCK_SHIELD_PACK, fullIndex.evaluate("1.1.1.1", 443, "analytics.hikvision.com").verdict)
+    }
 }

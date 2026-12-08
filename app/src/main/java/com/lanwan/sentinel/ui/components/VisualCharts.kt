@@ -398,6 +398,14 @@ data class OptimalChannelHighlight(
     val sinrDb: Double
 )
 
+data class SpectrumEnvelopeRect(
+    val id: String,
+    val startX: Float,
+    val centerX: Float,
+    val endX: Float,
+    val peakY: Float
+)
+
 object SpectrumGeometry {
 
     fun normalizeBand(rawBand: String): String {
@@ -511,6 +519,38 @@ object SpectrumGeometry {
             endNormX = maxOf(sX, eX),
             sinrDb = plan.estimatedSinrDb
         )
+    }
+
+    fun hitTestEnvelope(
+        tapX: Float,
+        tapY: Float,
+        envelopes: List<SpectrumEnvelopeRect>,
+        baselineY: Float,
+        hitPadPx: Float
+    ): SpectrumEnvelopeRect? {
+        var best: SpectrumEnvelopeRect? = null
+        var bestWidth = Float.MAX_VALUE
+        var bestDist = Float.MAX_VALUE
+        for (rect in envelopes) {
+            val halfSpan = maxOf((rect.endX - rect.startX) * 0.5f, hitPadPx * 0.5f)
+            val minX = minOf(rect.startX, rect.centerX - halfSpan) - 4f
+            val maxX = maxOf(rect.endX, rect.centerX + halfSpan) + 4f
+            val minY = rect.peakY - hitPadPx
+            val maxY = baselineY + 8f
+            if (tapX in minX..maxX && tapY in minY..maxY) {
+                val width = (rect.endX - rect.startX).coerceAtLeast(0f)
+                val dist = kotlin.math.hypot(rect.centerX - tapX, rect.peakY - tapY)
+                val isBetter = best == null ||
+                    width < bestWidth - 12f ||
+                    (kotlin.math.abs(width - bestWidth) <= 12f && dist < bestDist)
+                if (isBetter) {
+                    best = rect
+                    bestWidth = width
+                    bestDist = dist
+                }
+            }
+        }
+        return best
     }
 }
 
@@ -732,24 +772,32 @@ fun WifiSpectrumCanvas(
                 .background(p.surfaceSubtle)
                 .border(1.dp, p.border, RoundedCornerShape(16.dp))
         ) {
-            val tapRadiusPx = with(density) { 28.dp.toPx() }
+            val hitPadPx = with(density) { 28.dp.toPx() }
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(horizontal = 10.dp, vertical = 8.dp)
                     .onSizeChanged { canvasSize = it }
-                    .pointerInput(visuals) {
+                    .pointerInput(visuals, canvasSize.height) {
+                        val baselineY = (canvasSize.height - 26f).coerceAtLeast(hitPadPx)
+                        val rects = visuals.map { v ->
+                            SpectrumEnvelopeRect(
+                                id = v.envelope.ap.bssid,
+                                startX = v.startX,
+                                centerX = v.centerX,
+                                endX = v.endX,
+                                peakY = v.peakY
+                            )
+                        }
                         detectTapGestures { offset ->
-                            var best: PrecomputedEnvelopeVisual? = null
-                            var bestDist = Float.MAX_VALUE
-                            for (v in visuals) {
-                                val d = kotlin.math.hypot(v.centerX - offset.x, v.peakY - offset.y)
-                                if (d <= tapRadiusPx && d < bestDist) {
-                                    bestDist = d
-                                    best = v
-                                }
-                            }
-                            selectedApBssid = best?.envelope?.ap?.bssid
+                            val hit = SpectrumGeometry.hitTestEnvelope(
+                                tapX = offset.x,
+                                tapY = offset.y,
+                                envelopes = rects,
+                                baselineY = baselineY,
+                                hitPadPx = hitPadPx
+                            )
+                            selectedApBssid = hit?.id
                         }
                     }
             ) {
@@ -948,6 +996,8 @@ object DiffLineParser {
         val descIndices = backups.indices.sortedByDescending { backups[it].createdAtMs }
         return descIndices[1] to descIndices[0]
     }
+
+    fun backupIdsKey(backups: List<ConfigBackupRecord>): List<String> = backups.map { it.id }
 }
 
 /**
@@ -975,13 +1025,14 @@ fun ConfigDiffViewer(
         return
     }
 
-    val defaultPair = remember(backups) { DiffLineParser.resolveDefaultPairIndices(backups) }
-    var baseIdx by remember(backups, initialBaseIdx) {
+    val backupIdsKey = remember(backups) { DiffLineParser.backupIdsKey(backups) }
+    val defaultPair = remember(backupIdsKey) { DiffLineParser.resolveDefaultPairIndices(backups) }
+    var baseIdx by remember(backupIdsKey, initialBaseIdx) {
         mutableIntStateOf(
             if (initialBaseIdx in backups.indices) initialBaseIdx else defaultPair.first.coerceIn(0, backups.lastIndex)
         )
     }
-    var targetIdx by remember(backups, initialTargetIdx) {
+    var targetIdx by remember(backupIdsKey, initialTargetIdx) {
         mutableIntStateOf(
             if (initialTargetIdx in backups.indices) initialTargetIdx else defaultPair.second.coerceIn(0, backups.lastIndex)
         )

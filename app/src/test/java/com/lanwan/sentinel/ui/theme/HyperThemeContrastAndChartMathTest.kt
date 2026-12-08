@@ -11,6 +11,7 @@ import com.lanwan.sentinel.model.RiskLevel
 import com.lanwan.sentinel.model.TrafficSample
 import com.lanwan.sentinel.model.WifiApRecord
 import com.lanwan.sentinel.ui.components.DiffLineParser
+import com.lanwan.sentinel.ui.components.SpectrumEnvelopeRect
 import com.lanwan.sentinel.ui.components.SpectrumGeometry
 import com.lanwan.sentinel.ui.components.StructuredDiffKind
 import com.lanwan.sentinel.ui.components.TopologyLayoutEngine
@@ -435,5 +436,72 @@ class HyperThemeContrastAndChartMathTest {
         assertEquals(1, TrafficChartMath.scrubIndexForX(150f, 300f, 3))
         assertEquals(2, TrafficChartMath.scrubIndexForX(400f, 300f, 3))
         assertEquals(-1, TrafficChartMath.scrubIndexForX(100f, 300f, 0))
+    }
+
+    @Test
+    fun accessibleInkPrimaryButtonContrastSpectrumHitRectAndBackupIdKeyHold() {
+        val palettes = listOf(LightHyperPalette, DarkHyperPalette)
+        val highImpactOrange = Color(0xFFFF6B00)
+        val accentsToCheck = listOf(
+            HyperColors.HyperBlue,
+            HyperColors.HyperBlueDeep,
+            HyperColors.HyperIndigo,
+            HyperColors.HyperEmerald,
+            HyperColors.HyperCyan,
+            HyperColors.HyperAmber,
+            HyperColors.HyperCrimson,
+            HyperColors.HyperCrimsonDeep,
+            highImpactOrange
+        )
+
+        // 1. HyperPalette.accessibleInk checks contrast against containerForInk composited over surface & maps HyperCrimsonDeep
+        for (pal in palettes) {
+            assertEquals(pal.crimsonInk, pal.accessibleInk(HyperColors.HyperCrimsonDeep))
+            for (acc in accentsToCheck) {
+                val ink = pal.accessibleInk(acc)
+                val container = pal.containerForInk(acc)
+                val compositedContainer = Color(
+                    WcagContrast.compositeOver(
+                        container.toArgb().toLong() and 0xFFFFFFFFL,
+                        pal.surface.toArgb().toLong() and 0xFFFFFFFFL
+                    )
+                )
+                val ratioContainer = WcagContrast.contrastRatio(ink, compositedContainer)
+                val ratioSurface = WcagContrast.contrastRatio(ink, pal.surface)
+                assertTrue("accessibleInk($acc) vs composited container was $ratioContainer (< 4.5)", ratioContainer >= 4.5)
+                assertTrue("accessibleInk($acc) vs surface was $ratioSurface (< 4.5)", ratioSurface >= 4.5)
+            }
+        }
+
+        // 2. HyperPrimaryButton AA fill + foreground resolver guarantees >= 4.5:1 across all brand accents + midtones
+        for (acc in accentsToCheck + listOf(Color(0xFF808080))) {
+            val (bg, fg) = WcagContrast.resolvePrimaryButtonColors(acc)
+            val ratio = WcagContrast.contrastRatio(fg, bg)
+            assertTrue("PrimaryButton($acc -> bg=$bg, fg=$fg) contrast was $ratio (< 4.5:1)", ratio >= 4.5)
+        }
+
+        // 3. WifiSpectrumCanvas full plateau rect hit-test supports 80/160/320 MHz shoulders & prefers nested narrow channel
+        val wide320 = SpectrumEnvelopeRect(id = "wide-320", startX = 100f, centerX = 300f, endX = 500f, peakY = 40f)
+        val nested20 = SpectrumEnvelopeRect(id = "narrow-20", startX = 240f, centerX = 260f, endX = 280f, peakY = 80f)
+        val rects = listOf(wide320, nested20)
+
+        // Tap left shoulder of 320 MHz channel (far from center 300f and outside nested 20 MHz) -> hits wide-320!
+        val shoulderHit = SpectrumGeometry.hitTestEnvelope(tapX = 125f, tapY = 120f, envelopes = rects, baselineY = 170f, hitPadPx = 40f)
+        assertEquals("wide-320", shoulderHit?.id)
+
+        // Tap inside overlapping nested 20 MHz plateau -> prefers nested narrow-20!
+        val nestedHit = SpectrumGeometry.hitTestEnvelope(tapX = 260f, tapY = 95f, envelopes = rects, baselineY = 170f, hitPadPx = 40f)
+        assertEquals("narrow-20", nestedHit?.id)
+
+        // 4. ConfigDiffViewer backupIdsKey remains equal when snapshot list is re-emitted with identical IDs
+        val list1 = listOf(
+            ConfigBackupRecord(id = "b1", deviceIp = "192.168.1.1", deviceName = "Core", source = "SSH /export", createdAtMs = 1L, content = "a"),
+            ConfigBackupRecord(id = "b2", deviceIp = "192.168.1.1", deviceName = "Core", source = "SSH /export", createdAtMs = 2L, content = "b")
+        )
+        val list2NewCopy = listOf(
+            ConfigBackupRecord(id = "b1", deviceIp = "192.168.1.1", deviceName = "Core", source = "SSH /export", createdAtMs = 1L, content = "a"),
+            ConfigBackupRecord(id = "b2", deviceIp = "192.168.1.1", deviceName = "Core", source = "SSH /export", createdAtMs = 2L, content = "b-refreshed")
+        )
+        assertEquals(DiffLineParser.backupIdsKey(list1), DiffLineParser.backupIdsKey(list2NewCopy))
     }
 }

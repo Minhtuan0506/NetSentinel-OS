@@ -337,6 +337,8 @@ object WebViewSecurityPolicy {
 class WebViewSessionHolder {
     var activeProfileId by mutableStateOf("")
         private set
+    val boundProfileId: String
+        get() = activeProfileId
     var webView: WebView? by mutableStateOf(null)
         private set
     var urlInput by mutableStateOf("")
@@ -379,19 +381,31 @@ class WebViewSessionHolder {
         lastConsumedOpenSeq = openSeq
     }
 
-    fun onProfileChanged(newProfileId: String) {
-        if (activeProfileId.isNotEmpty() && activeProfileId != newProfileId) {
-            destroySession()
+    internal fun prepareSessionForProfileAttach(
+        targetProfileId: String,
+        onDestroyPrevious: () -> Unit = { destroySession() }
+    ): Boolean {
+        val cleanTarget = targetProfileId.trim()
+        val switched = activeProfileId.isNotEmpty() && activeProfileId != cleanTarget
+        if (switched) {
+            onDestroyPrevious()
         }
-        activeProfileId = newProfileId
+        activeProfileId = cleanTarget
+        return switched
+    }
+
+    fun onProfileChanged(newProfileId: String) {
+        prepareSessionForProfileAttach(newProfileId)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     fun obtainOrAttachWebView(
         context: Context,
+        profileId: String,
         initialUrlToLoad: String,
         openSeq: Long = 0L
     ): WebView {
+        prepareSessionForProfileAttach(profileId)
         val existing = webView
         if (existing != null) {
             (existing.parent as? ViewGroup)?.removeView(existing)
@@ -1260,6 +1274,7 @@ fun AdminBrowserScreen(
                     factory = { factoryCtx ->
                         holder.obtainOrAttachWebView(
                             context = factoryCtx,
+                            profileId = activeProfileId,
                             initialUrlToLoad = holder.urlInput.ifBlank { initialUrl },
                             openSeq = openSeq
                         )
