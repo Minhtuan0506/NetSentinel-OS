@@ -1109,6 +1109,103 @@ class VpsSocServerTestSuite(unittest.TestCase):
         cross_v6 = [x for x in inc_v6.json()["incidents"] if x["iocValue"] == "2001:db8::1"]
         self.assertEqual(len(cross_v6), 1)
 
+    def test_ipv6_prose_redos_and_bounded_scan_and_iocs_severity_gate(self):
+        import time
+
+        # 1. ReDoS guard: 10 KB colon-hex non-IPv6 string across two profiles must finish < 0.5s with 0 IOCs
+        adversarial = "a:" * 5000 + "z"
+        for pid, sname in (("prof-redos-a", "ReDoS-Site-A"), ("prof-redos-b", "ReDoS-Site-B")):
+            t0 = time.perf_counter()
+            r_redos = self.client.post(
+                "/api/v1/sentinel/snapshots",
+                json={
+                    "agentName": "ReDoS-Agent",
+                    "siteName": sname,
+                    "networkProfileId": pid,
+                    "healthScore": 80,
+                    "alerts": [
+                        {
+                            "severity": "HIGH",
+                            "title": "Adversarial colon-hex payload",
+                            "detail": adversarial,
+                        }
+                    ],
+                },
+                headers=self.auth,
+            )
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(r_redos.status_code, 200)
+            self.assertLess(elapsed, 0.5, f"Prose IOC scan took too long ({elapsed:.3f}s) — ReDoS risk!")
+        sb_pre = self.client.get("/api/v1/sentinel/sync-bundle", headers=self.auth)
+        self.assertEqual(sb_pre.status_code, 200)
+        self.assertEqual(sb_pre.json()["fleetIocs"], [])
+
+        # 2. Top-level iocs / threatIocs with INFO or LOW severity must NOT promote fleet_iocs
+        for pid, sname in (("prof-top-a", "Top-A"), ("prof-top-b", "Top-B")):
+            r_top = self.client.post(
+                "/api/v1/sentinel/snapshots",
+                json={
+                    "agentName": "TopIoc-Agent",
+                    "siteName": sname,
+                    "networkProfileId": pid,
+                    "healthScore": 90,
+                    "iocs": [{"value": "198.51.100.201", "severity": "INFO"}],
+                    "threatIocs": [{"value": "low-top.evil.example", "severity": "LOW"}],
+                },
+                headers=self.auth,
+            )
+            self.assertEqual(r_top.status_code, 200)
+
+        # 3. Bracketed IPv6:port ([2001:db8::3]:443) and IPv4-mapped IPv6 (::ffff:198.51.100.1.) extract & canonicalize
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/sentinel/snapshots",
+                json={
+                    "agentName": "V6-Edge-A",
+                    "siteName": "V6-Edge-A",
+                    "networkProfileId": "prof-edge-a",
+                    "healthScore": 75,
+                    "alerts": [
+                        {
+                            "severity": "HIGH",
+                            "title": "Bracketed IPv6 & mapped IPv6",
+                            "detail": "Hit [2001:db8::3]:443 and ::ffff:198.51.100.1.",
+                        }
+                    ],
+                },
+                headers=self.auth,
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/sentinel/snapshots",
+                json={
+                    "agentName": "V6-Edge-B",
+                    "siteName": "V6-Edge-B",
+                    "networkProfileId": "prof-edge-b",
+                    "healthScore": 74,
+                    "alerts": [
+                        {
+                            "severity": "WARNING",
+                            "title": "Matching IPv6 & IPv4",
+                            "detail": "Saw 2001:0DB8:0000::0003 and 198.51.100.1.",
+                        }
+                    ],
+                },
+                headers=self.auth,
+            ).status_code,
+            200,
+        )
+
+        sb = self.client.get("/api/v1/sentinel/sync-bundle", headers=self.auth)
+        self.assertEqual(sb.status_code, 200)
+        vals = {x["value"] for x in sb.json()["fleetIocs"]}
+        self.assertIn("2001:db8::3", vals)
+        self.assertIn("198.51.100.1", vals)
+        self.assertNotIn("198.51.100.201", vals)
+        self.assertNotIn("low-top.evil.example", vals)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

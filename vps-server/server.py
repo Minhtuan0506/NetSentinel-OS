@@ -91,7 +91,7 @@ _SAFE_VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 _TEXT_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 _TEXT_IPV6_RE = re.compile(
-    r"(?<![A-Za-z0-9:.])([0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*[0-9A-Fa-f:])(?![A-Za-z0-9:])"
+    r"(?<![A-Za-z0-9:.])([0-9A-Fa-f:.]{2,45})(?<![.])(?![A-Za-z0-9:])"
 )
 _TEXT_DOMAIN_RE = re.compile(
     r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})\b"
@@ -922,11 +922,12 @@ def _extract_iocs_from_payload(data: Dict[str, Any]) -> Dict[Tuple[str, str], st
             elif _is_ioc_domain(explicit_ioc):
                 record("BLOCK_DOMAIN", explicit_ioc, sev)
 
-        text_blob = f"{raw_alert.get('title') or ''} {raw_alert.get('detail') or ''}"
+        text_blob = f"{str(raw_alert.get('title') or '')[:256]} {str(raw_alert.get('detail') or '')[:1024]}"
         for ip_match in _TEXT_IPV4_RE.findall(text_blob):
             record("BLOCK_IP", ip_match, sev)
         for ip6_match in _TEXT_IPV6_RE.findall(text_blob):
-            record("BLOCK_IP", ip6_match, sev)
+            if ip6_match.count(":") >= 2:
+                record("BLOCK_IP", ip6_match, sev)
         for dom_match in _TEXT_DOMAIN_RE.findall(text_blob):
             record("BLOCK_DOMAIN", dom_match, sev)
 
