@@ -1269,4 +1269,379 @@ class ProactiveBrainAndAiHubV3Test {
             }
         )
     }
+
+    @Test
+    fun offlineRemediationDoesNotBlockLocalPhoneHttpPortsForUpnpMappingsAndFixesEmptySummary() {
+        val localNet = LocalNetworkSnapshot(
+            isConnected = true,
+            localIp = "192.168.1.10",
+            gatewayIp = "192.168.1.1",
+            subnetCidr = "192.168.1.0/24",
+            wifiSsid = "Home_WiFi",
+            transportType = "WI-FI"
+        )
+        val wan = WanTelemetry(publicIp = "113.161.10.20", isp = "VNPT", dnsIntegrityOk = true)
+        val upnpWithHttp = UpnpIgdAuditReport(
+            gatewayIp = "192.168.1.1",
+            externalIp = "113.161.10.20",
+            portMappings = listOf(
+                UpnpPortMapping(externalPort = 80, protocol = "TCP", internalClient = "192.168.1.50", internalPort = 80, description = "Cam HTTP"),
+                UpnpPortMapping(externalPort = 8080, protocol = "TCP", internalClient = "192.168.1.51", internalPort = 8080, description = "Admin 8080"),
+                UpnpPortMapping(externalPort = 3389, protocol = "TCP", internalClient = "192.168.1.52", internalPort = 3389, description = "RDP")
+            ),
+            riskyMappingsCount = 3,
+            auditedAtMs = 1_765_000_000_000L
+        )
+        val upnpReport = OfflineRemediationEngine.buildReport(
+            localNet = localNet,
+            wan = wan,
+            devices = emptyList(),
+            alerts = emptyList(),
+            wifi = WifiScanSnapshot(),
+            upnp = upnpWithHttp,
+            activePacks = setOf(ShieldPackId.MALWARE_C2)
+        )
+        assertTrue(
+            "UPnP WAN->LAN mappings MUST NOT create local phone VPN BLOCK_PORT rules (would break HTTP/8080/captive portals): ${upnpReport.pendingRules}",
+            upnpReport.pendingRules.none { it.type == RuleType.BLOCK_PORT && it.value in setOf("80", "8080", "3389") }
+        )
+        assertTrue(
+            "UPnP remediation MUST stay on router firewall control path",
+            upnpReport.pendingActions.any { it.target == RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT && it.payload == "tcp:80:forward" }
+        )
+        assertTrue(
+            upnpReport.pendingActions.any { it.target == RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT && it.payload == "tcp:8080:forward" }
+        )
+
+        // When issues exist but pendingRules and pendingActions are both empty, summary must NOT say "0 luật chặn và 0 thao tác"
+        val doubleNatReport = OfflineRemediationEngine.buildDetailedReport(
+            userRequest = "Kiểm tra mạng",
+            localNet = localNet,
+            wan = wan,
+            devices = emptyList(),
+            alerts = emptyList(),
+            wifiScan = WifiScanSnapshot(),
+            correlation = CorrelationReport(healthScore = 82),
+            forensics = DeepForensicsReport(capturedAtMs = 1_765_000_000_000L, doubleNatDetected = true, natPathSummary = "192.168.1.1 -> 192.168.0.1"),
+            activePacks = setOf(ShieldPackId.MALWARE_C2)
+        )
+        assertTrue(doubleNatReport.foundIssues.isNotEmpty())
+        assertTrue(doubleNatReport.pendingRules.isEmpty())
+        assertTrue(doubleNatReport.pendingActions.isEmpty())
+        assertFalse(
+            "Summary must not output '0 luật chặn và 0 thao tác': ${doubleNatReport.plainSummary}",
+            doubleNatReport.plainSummary.contains("0 luật chặn")
+        )
+    }
+
+    @Test
+    fun geminiNativeNormalizesModelsPrefixCountsUtf8SseBytesAndRunsNonStreamingHubFailover() = runTest {
+        val prevFactory = HttpsURLConnection.getDefaultSSLSocketFactory()
+        val prevVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+        HttpsURLConnection.setDefaultSSLSocketFactory(testSslContext.socketFactory)
+        HttpsURLConnection.setDefaultHostnameVerifier(HostnameVerifier { host, _ ->
+            host == "127.0.0.1" || host == "localhost"
+        })
+        AiNetworkAnalyzer.resetSlotCircuitBreaker()
+
+        val seenPaths = Collections.synchronizedList(mutableListOf<String>())
+        val slot1Calls = AtomicInteger(0)
+        val slot2Calls = AtomicInteger(0)
+        val geminiStreamCalls = AtomicInteger(0)
+        val geminiGenCalls = AtomicInteger(0)
+
+        val serverSocket = testSslContext.serverSocketFactory.createServerSocket(
+            0,
+            16,
+            InetAddress.getByName("127.0.0.1")
+        ) as SSLServerSocket
+        val executor = Executors.newCachedThreadPool()
+        val running = AtomicBoolean(true)
+        val acceptThread = Thread {
+            while (running.get()) {
+                val sock = try {
+                    serverSocket.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                executor.execute {
+                    sock.use { client ->
+                        try {
+                            client.soTimeout = 5_000
+                            val inp = BufferedInputStream(client.inputStream)
+                            val hdrBuf = ByteArrayOutputStream()
+                            var state = 0
+                            while (true) {
+                                val b = inp.read()
+                                if (b == -1) return@execute
+                                hdrBuf.write(b)
+                                state = when (state) {
+                                    0 -> if (b == '\r'.code) 1 else 0
+                                    1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
+                                    2 -> if (b == '\r'.code) 3 else 0
+                                    3 -> if (b == '\n'.code) 4 else if (b == '\r'.code) 1 else 0
+                                    else -> 0
+                                }
+                                if (state == 4) break
+                            }
+                            val rawHeaders = hdrBuf.toString("ISO-8859-1")
+                            val lines = rawHeaders.split("\r\n").filter { it.isNotEmpty() }
+                            val reqTarget = lines.firstOrNull()?.split(" ")?.getOrNull(1).orEmpty()
+                            val path = reqTarget.substringBefore('?')
+                            seenPaths += reqTarget
+                            val headers = HashMap<String, String>()
+                            for (i in 1 until lines.size) {
+                                val idx = lines[i].indexOf(':')
+                                if (idx > 0) {
+                                    headers[lines[i].substring(0, idx).trim().lowercase()] =
+                                        lines[i].substring(idx + 1).trim()
+                                }
+                            }
+                            val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+                            if (contentLen > 0) {
+                                val drain = ByteArray(contentLen)
+                                var off = 0
+                                while (off < contentLen) {
+                                    val r = inp.read(drain, off, contentLen - off)
+                                    if (r <= 0) break
+                                    off += r
+                                }
+                            }
+                            val out = client.outputStream
+                            when {
+                                path == "/oai/v1/chat/completions" -> {
+                                    slot1Calls.incrementAndGet()
+                                    val body = """{"error":{"message":"rate limit"}}""".toByteArray(Charsets.UTF_8)
+                                    val resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                    out.write(body)
+                                    out.flush()
+                                }
+                                path == "/ant/v1/messages" -> {
+                                    slot2Calls.incrementAndGet()
+                                    val body = """{"content":[{"type":"text","text":"Anthropic non-stream OK\n[RULE:BLOCK_IP|203.0.113.88|Failover C2]\n[WEB_ACTION:CLICK|#save||Lưu cấu hình]"}]}""".toByteArray(Charsets.UTF_8)
+                                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                    out.write(body)
+                                    out.flush()
+                                }
+                                path == "/gem/v1beta/models/gemini-2.5-flash:streamGenerateContent" -> {
+                                    geminiStreamCalls.incrementAndGet()
+                                    val ssePayload = """data: {"candidates":[{"content":{"parts":[{"text":"Gemini stream clean"}]}}]}""" + "\n\n"
+                                    val bytes = ssePayload.toByteArray(Charsets.UTF_8)
+                                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                    out.write(bytes)
+                                    out.flush()
+                                }
+                                path == "/gem-utf8/v1beta/models/gemini-2.5-flash:streamGenerateContent" -> {
+                                    // 200,000 repeats of 3-byte UTF-8 char 'ệ' => 200,000 UTF-16 chars (< 512KB),
+                                    // but > 600,000 UTF-8 bytes (> 512 KB cap)! Must reject on UTF-8 byte count.
+                                    val largeUtf8 = "ệ".repeat(200_000)
+                                    val ssePayload = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"$largeUtf8\"}]}}]}\n\n"
+                                    val bytes = ssePayload.toByteArray(Charsets.UTF_8)
+                                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                    out.write(bytes)
+                                    out.flush()
+                                }
+                                path == "/gem/v1beta/models/gemini-2.5-flash:generateContent" -> {
+                                    geminiGenCalls.incrementAndGet()
+                                    val body = """{"candidates":[{"content":{"parts":[{"text":"[STATUS:AN_TOAN]\n[CONFIDENCE:95]\n[HEADLINE:Gemini NonStream OK]\n[SUMMARY:Hệ thống ổn định qua Gemini.]\n[ISSUE:SAFE|NONE|LOW|Không có|none|none|0]\n[ADVICE:Tiếp tục theo dõi.]"}]}}]}""".toByteArray(Charsets.UTF_8)
+                                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                    out.write(body)
+                                    out.flush()
+                                }
+                                else -> {
+                                    val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                    out.flush()
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val port = serverSocket.localPort
+            val slotOai = AiProviderSlot(
+                id = "s-oai",
+                displayName = "OAI Failing",
+                dialect = AiDialect.OPENAI_COMPAT,
+                baseUrl = "https://127.0.0.1:$port/oai/v1",
+                apiKey = "sk-oai-123",
+                model = "gpt-4o",
+                enabled = true,
+                priority = 0
+            )
+            val slotAnt = AiProviderSlot(
+                id = "s-ant",
+                displayName = "Anthropic Backup",
+                dialect = AiDialect.ANTHROPIC_NATIVE,
+                baseUrl = "https://127.0.0.1:$port/ant/v1",
+                apiKey = "sk-ant-123",
+                model = "claude-sonnet-4-20250514",
+                enabled = true,
+                priority = 1
+            )
+            val slotGemModelsPrefix = AiProviderSlot(
+                id = "s-gem",
+                displayName = "Gemini Models Prefix",
+                dialect = AiDialect.GEMINI_NATIVE,
+                baseUrl = "https://127.0.0.1:$port/gem/v1beta",
+                apiKey = "AIza-gem-123",
+                model = "models/gemini-2.5-flash",
+                enabled = true,
+                priority = 2
+            )
+
+            // 1. I7: Streaming Gemini with "models/gemini-2.5-flash" strips "models/" instead of sending models%2F -> 404
+            val gemStreamRes = AiNetworkAnalyzer.streamAnalyzeWithFailover(
+                hubConfig = AiHubConfig(slots = listOf(slotGemModelsPrefix), activeSlotId = "s-gem"),
+                systemPrompt = "Sys",
+                userPrompt = "Ping",
+                onToken = {}
+            )
+            assertTrue("Gemini slot with models/ prefix must NOT 404: ${gemStreamRes.error}", gemStreamRes.success)
+            assertEquals(1, geminiStreamCalls.get())
+            assertFalse("URL must never contain models%2F", seenPaths.any { it.contains("models%2F", ignoreCase = true) })
+
+            // 2. I7: Multi-byte UTF-8 SSE byte cap rejects >512KB UTF-8 payload even when UTF-16 char length < 524,288
+            val utf8CapSlot = slotGemModelsPrefix.copy(
+                id = "s-gem-utf8",
+                baseUrl = "https://127.0.0.1:$port/gem-utf8/v1beta"
+            )
+            val utf8CapRes = AiNetworkAnalyzer.streamAnalyzeWithFailover(
+                hubConfig = AiHubConfig(slots = listOf(utf8CapSlot), activeSlotId = "s-gem-utf8", autoFailoverEnabled = false),
+                systemPrompt = "Sys",
+                userPrompt = "HugeUTF8",
+                onToken = {}
+            )
+            assertFalse("UTF-8 SSE stream > 512KB bytes must be rejected even if UTF-16 length < 512KB", utf8CapRes.success)
+            assertTrue("Error must mention 512 KB cap, got: ${utf8CapRes.error}", utf8CapRes.error.orEmpty().contains("512"))
+
+            // 3. C1: Non-streaming Hub failover OpenAI -> Anthropic (analyzeWebAdminPage + circuit breaker)
+            val hubWithFailover = AiHubConfig(
+                slots = listOf(slotOai, slotAnt, slotGemModelsPrefix),
+                activeSlotId = "s-oai",
+                autoFailoverEnabled = true
+            )
+            var nowClock = 50_000L
+            val webRes = AiNetworkAnalyzer.analyzeWebAdminPage(
+                hubConfig = hubWithFailover,
+                page = WebPageSnapshot(url = "http://192.168.1.1/login", title = "Router"),
+                networkContext = "LAN ok",
+                userGoal = "Save settings"
+            )
+            assertTrue("analyzeWebAdminPage(hubConfig) must fail over OpenAI->Anthropic: ${webRes.error}", webRes.success)
+            assertTrue(webRes.suggestedRules.any { it.value == "203.0.113.88" })
+            assertTrue(webRes.suggestedWebActions.any { it.selectorOrTarget == "#save" })
+
+            // Trip circuit breaker (2 more failures on s-oai) -> 4th call skips s-oai!
+            AiNetworkAnalyzer.executeHubCompletionWithFailover(hubWithFailover, "S", emptyList(), "U1", nowMs = { nowClock + 1_000L })
+            AiNetworkAnalyzer.executeHubCompletionWithFailover(hubWithFailover, "S", emptyList(), "U2", nowMs = { nowClock + 2_000L })
+            assertEquals(3, slot1Calls.get())
+            val cbSkippedRes = AiNetworkAnalyzer.executeHubCompletionWithFailover(hubWithFailover, "S", emptyList(), "U3", nowMs = { nowClock + 30_000L })
+            assertTrue(cbSkippedRes.success)
+            assertEquals("Circuit breaker on s-oai must skip HTTP call on 4th attempt", 3, slot1Calls.get())
+
+            // 4. C1 + I7: Non-streaming analyzeSnapshot(hubConfig) & runTwoPassDeepInvestigation(hubConfig) on GEMINI_NATIVE with "models/" prefix
+            val gemOnlyHub = AiHubConfig(
+                slots = listOf(slotOai.copy(enabled = false), slotAnt.copy(enabled = false), slotGemModelsPrefix),
+                activeSlotId = "s-gem"
+            )
+            val snapRes = AiNetworkAnalyzer.analyzeSnapshot(
+                hubConfig = gemOnlyHub,
+                mode = AiAnalysisMode.SOC_DIAGNOSIS,
+                snapshotText = "GW 192.168.1.1"
+            )
+            assertTrue("analyzeSnapshot(hubConfig) must execute Gemini Native cleanly: ${snapRes.error}", snapRes.success)
+            assertTrue(snapRes.content.contains("Gemini NonStream OK"))
+
+            val deepRes = AiNetworkAnalyzer.runTwoPassDeepInvestigation(
+                hubConfig = gemOnlyHub,
+                snapshotText = "GW 192.168.1.1",
+                userRequest = "Check network",
+                autoFixEnabled = false,
+                advanced = AiAdvancedSettings(reasoningDepth = AiReasoningDepth.FAST)
+            )
+            assertTrue("runTwoPassDeepInvestigation(hubConfig) must execute Gemini Native cleanly: ${deepRes.error}", deepRes.success)
+            assertTrue(geminiGenCalls.get() >= 2)
+        } finally {
+            AiNetworkAnalyzer.resetSlotCircuitBreaker()
+            HttpsURLConnection.setDefaultSSLSocketFactory(prevFactory)
+            HttpsURLConnection.setDefaultHostnameVerifier(prevVerifier)
+            running.set(false)
+            runCatching { serverSocket.close() }
+            executor.shutdownNow()
+            acceptThread.join(500)
+        }
+    }
+
+    @Test
+    fun playbookManageCreateRuleAllowsValidDomainsContainingDropOrResetWhileBlockingForbiddenOps() {
+        val resetPhishCls = AiCommandOsEngine.classifyAppCommand(
+            AiAppCommandTarget.PLAYBOOK_MANAGE,
+            "CREATE_RULE",
+            "BLOCK_DOMAIN::password-reset.phish.com"
+        )
+        assertEquals(
+            "Valid domain containing 'reset' must NOT be blocked by PLAYBOOK_FORBIDDEN_TOKENS",
+            CommandRiskLevel.SAFE,
+            resetPhishCls.riskLevel
+        )
+
+        val dropDomainCls = AiCommandOsEngine.classifyAppCommand(
+            AiAppCommandTarget.PLAYBOOK_MANAGE,
+            "SET",
+            "CREATE_RULE:BLOCK_DOMAIN::sub.drop.com"
+        )
+        assertEquals(
+            "Valid domain containing 'drop' must NOT be blocked by PLAYBOOK_FORBIDDEN_TOKENS",
+            CommandRiskLevel.SAFE,
+            dropDomainCls.riskLevel
+        )
+
+        val hyphenDropCls = AiCommandOsEngine.classifyAppCommand(
+            AiAppCommandTarget.PLAYBOOK_MANAGE,
+            "CREATE_RULE",
+            "BLOCK_DOMAIN::drop-box.evil.org"
+        )
+        assertEquals(CommandRiskLevel.SAFE, hyphenDropCls.riskLevel)
+
+        // Forbidden / destructive / injection attempts MUST stay BLOCKED
+        assertEquals(
+            CommandRiskLevel.BLOCKED,
+            AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.PLAYBOOK_MANAGE, "DELETE", "all").riskLevel
+        )
+        assertEquals(
+            CommandRiskLevel.BLOCKED,
+            AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.PLAYBOOK_MANAGE, "EXEC", "ROUTER_FACTORY_RESET").riskLevel
+        )
+        assertEquals(
+            CommandRiskLevel.BLOCKED,
+            AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.PLAYBOOK_MANAGE, "EXEC", "CREATE_RULE:BLOCK_DOMAIN::evil.com").riskLevel
+        )
+        assertEquals(
+            CommandRiskLevel.BLOCKED,
+            AiCommandOsEngine.classifyAppCommand(AiAppCommandTarget.PLAYBOOK_MANAGE, "CREATE_RULE", "BLOCK_DOMAIN::evil.com; id").riskLevel
+        )
+    }
+
+    @Test
+    fun watchdogProxyHelperIgnoresAndroidPacSentinelNegativePort() {
+        assertEquals("", BackgroundWatchdogService.formatValidLinkProxy("localhost", -1))
+        assertEquals("", BackgroundWatchdogService.formatValidLinkProxy("localhost", 0))
+        assertEquals("", BackgroundWatchdogService.formatValidLinkProxy("localhost", 70000))
+        assertEquals("", BackgroundWatchdogService.formatValidLinkProxy(null, 8080))
+        assertEquals("192.168.1.5:8888", BackgroundWatchdogService.formatValidLinkProxy("192.168.1.5", 8888))
+
+        assertNull(BackgroundWatchdogService.detectUnexpectedSystemProxy(null, null, "localhost:-1"))
+        assertNull(BackgroundWatchdogService.detectUnexpectedSystemProxy("localhost", "-1", ""))
+        assertEquals("10.0.0.5:3128", BackgroundWatchdogService.detectUnexpectedSystemProxy(null, null, "10.0.0.5:3128"))
+    }
 }

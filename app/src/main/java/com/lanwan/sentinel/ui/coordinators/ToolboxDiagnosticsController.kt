@@ -428,7 +428,7 @@ class ToolboxDiagnosticsController(
                 else collectorToggleAction(t).let { r -> if (!t && r.isSuccess) repo.setCollectorRunning(false, "Collector (Tắt)"); if (r.isSuccess) Triple(true, "Đã đổi Collector=$t", "APP_COLLECTOR_CONTROL:${if (t) "OFF" else "ON"}") else Triple(false, "Lỗi: ${r.exceptionOrNull()?.message}", "") }
             }
             "AI_OBSERVER" -> (wantOn ?: return Triple(false, "AI_OBSERVER cần ON/OFF", "")).let { t ->
-                if (t && !repo.aiConfig.value.isConfigured) Triple(false, "Cần API Key AI trước khi bật AI Observer.", "")
+                if (t && !repo.isAiConfigured()) Triple(false, "Cần API Key AI trước khi bật AI Observer.", "")
                 else if (repo.aiAutoObserver.value.enabled == t) Triple(true, "AI Observer đã ${if (t) "BẬT" else "TẮT"}.", "")
                 else { repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(enabled = t)); if (t && !repo.watchdogRunning.value) watchdogToggleAction(true); Triple(true, "Đã đổi AI Observer=$t", "APP_AI_OBSERVER_CONTROL:${if (t) "OFF" else "ON"}") }
             }

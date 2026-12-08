@@ -111,11 +111,14 @@ internal class AiLiveToolExecutor(
             }
             "AI_MODEL_SCAN" -> {
                 val cfg = repo.aiConfig.value
-                if (!cfg.isConfigured) return@withContext false to "Chưa nhập API Key AI"
-                AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey).fold(
+                val slot = repo.resolveEffectiveAiHubConfig().effectiveActiveSlot()
+                if (!repo.isAiConfigured()) return@withContext false to "Chưa nhập API Key AI"
+                val scanRes = if (slot != null) AiNetworkAnalyzer.fetchAvailableModels(slot)
+                else AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey)
+                scanRes.fold(
                     onSuccess = { models ->
                         val latest = repo.aiConfig.value
-                        if (!MainViewModel.canCommitPostAwaitAiConfig(latest)) {
+                        if (!MainViewModel.canCommitPostAwaitAiConfig(latest) && !repo.aiHubConfig.value.isConfigured) {
                             false to "API Key đã bị xóa trong lúc quét /models — hủy cập nhật"
                         } else {
                             val chosen = if (latest.selectedModel in models) latest.selectedModel else models.firstOrNull().orEmpty()
@@ -157,11 +160,16 @@ internal class AiLiveToolExecutor(
             }
             "AI_MODEL_TEST" -> {
                 val cfg = repo.aiConfig.value
-                if (!cfg.isConfigured) return@withContext false to "Chưa nhập API Key AI"
+                val hub = repo.resolveEffectiveAiHubConfig()
+                if (!repo.isAiConfigured()) return@withContext false to "Chưa nhập API Key AI"
                 val targetModel = call.arg1.trim().takeIf { it.isNotBlank() && !it.equals("current", true) } ?: cfg.selectedModel
-                val res = AiNetworkAnalyzer.testProviderConnection(cfg.copy(selectedModel = targetModel))
+                val res = if (hub.isConfigured && hub.effectiveActiveSlot()?.dialect != AiDialect.OPENAI_COMPAT) {
+                    AiNetworkAnalyzer.testProviderConnection(hub)
+                } else {
+                    AiNetworkAnalyzer.testProviderConnection(cfg.copy(selectedModel = targetModel))
+                }
                 val latest = repo.aiConfig.value
-                if (canMutate && MainViewModel.canCommitPostAwaitAiConfig(latest)) {
+                if (canMutate && (MainViewModel.canCommitPostAwaitAiConfig(latest) || repo.aiHubConfig.value.isConfigured)) {
                     repo.updateAiConfig(
                         latest.copy(
                             lastTestedMs = System.currentTimeMillis(),
@@ -174,13 +182,18 @@ internal class AiLiveToolExecutor(
             }
             "AI_MODEL_AUTO_FALLBACK" -> {
                 val cfg = repo.aiConfig.value
-                if (!cfg.isConfigured) return@withContext false to "Chưa nhập API Key AI"
+                val slot = repo.resolveEffectiveAiHubConfig().effectiveActiveSlot()
+                if (!repo.isAiConfigured()) return@withContext false to "Chưa nhập API Key AI"
                 val preferred = listOf(call.arg1, call.arg2, call.arg3).map { it.trim() }.filter { it.isNotBlank() && !it.equals("probe", true) }
-                val fb = AiNetworkAnalyzer.probeAndSelectWorkingModel(cfg, preferred)
+                val fb = if (slot != null && slot.dialect != AiDialect.OPENAI_COMPAT) {
+                    AiNetworkAnalyzer.probeAndSelectWorkingModel(slot, preferred)
+                } else {
+                    AiNetworkAnalyzer.probeAndSelectWorkingModel(cfg, preferred)
+                }
                 val testedDesc = fb.testedCandidates.joinToString(", ") { "${it.modelId}:${if (it.ok) "OK(${it.latencyMs}ms)" else "FAIL"}" }
                 if (fb.success) {
                     val latest = repo.aiConfig.value
-                    if (canMutate && MainViewModel.canCommitPostAwaitAiConfig(latest) && fb.selectedModel != latest.selectedModel) {
+                    if (canMutate && (MainViewModel.canCommitPostAwaitAiConfig(latest) || repo.aiHubConfig.value.isConfigured) && fb.selectedModel != latest.selectedModel) {
                         val prev = latest.selectedModel
                         repo.updateAiConfig(
                             latest.copy(

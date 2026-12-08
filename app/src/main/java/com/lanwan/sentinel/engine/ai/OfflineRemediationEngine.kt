@@ -411,11 +411,6 @@ object OfflineRemediationEngine {
                     description = "Chặn chuyển tiếp cổng UPnP rủi ro $proto/${m.externalPort} -> ${m.internalClient}",
                     rollbackHint = "Gỡ luật drop cổng ${m.externalPort} trên Router"
                 )
-                addRuleSafe(
-                    RuleType.BLOCK_PORT,
-                    m.externalPort.toString(),
-                    "Chặn cổng UPnP IGD mở ra ngoài (${m.externalPort})"
-                )
             }
         }
 
@@ -516,8 +511,12 @@ object OfflineRemediationEngine {
                 }
                 if (issues.isEmpty()) {
                     append("Chưa phát hiện thiết bị lạ hay lỗi ẩn nào.")
-                } else {
+                } else if (pendingRules.isNotEmpty() || pendingActions.isNotEmpty()) {
                     append("Đã tạo sẵn ${pendingRules.size} luật chặn và ${pendingActions.size} thao tác đề xuất 1 chạm bên dưới.")
+                } else if (pendingAppCommands.isNotEmpty()) {
+                    append("Chưa cần luật chặn trực tiếp; đã gợi ý ${pendingAppCommands.size} bước tăng cường bảo vệ bên dưới.")
+                } else {
+                    append("Hãy làm theo hướng dẫn từng mục bên dưới để khắc phục.")
                 }
             }
         }

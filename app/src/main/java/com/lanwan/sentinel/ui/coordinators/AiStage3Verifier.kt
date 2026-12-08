@@ -206,7 +206,7 @@ internal class AiStage3Verifier(
         }
 
         // 4. AI Model verification + AUTO_ROLLBACK_AI_MODEL
-        if (ranAiModelMutation && repo.aiConfig.value.isConfigured) {
+        if (ranAiModelMutation && repo.isAiConfigured()) {
             val postAiCfg = repo.aiConfig.value
             val modelTest = aiProviderTester(postAiCfg)
             if (modelTest.success) {

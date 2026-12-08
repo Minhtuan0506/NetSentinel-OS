@@ -106,6 +106,8 @@ private fun SimpleAiAutopilotContent(
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
+    val aiReady = aiHubConfig.isConfigured || aiConfig.isConfigured
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
     val advSettings by vm.repo.aiAdvancedSettings.collectAsStateWithLifecycle()
     val finalReport by vm.repo.lastFinalUserReport.collectAsStateWithLifecycle()
@@ -388,7 +390,7 @@ private fun SimpleAiAutopilotContent(
                         HyperBadge("$onlineCount thiết bị", Color.White, onDarkSurface = true)
                         HyperBadge("${wifiScan.accessPoints.size} Wi-Fi", Color.White, onDarkSurface = true)
                         HyperBadge(
-                            if (aiConfig.isConfigured) advSettings.authorityLevel.labelVi else "Chưa cài Key",
+                            if (aiReady) advSettings.authorityLevel.labelVi else "Chưa cài Key",
                             Color.White,
                             onDarkSurface = true
                         )
@@ -537,7 +539,7 @@ private fun SimpleAiAutopilotContent(
                     AssistChip(
                         enabled = !aiBusy && !appCommandBusy,
                         onClick = {
-                            if (!aiConfig.isConfigured) onOpenSettingsTab()
+                            if (!aiReady) onOpenSettingsTab()
                             else vm.runAiModelDiagnosticsAndFallback()
                         },
                         leadingIcon = { Icon(Icons.Rounded.Psychology, null, Modifier.size(15.dp)) },
@@ -561,7 +563,7 @@ private fun SimpleAiAutopilotContent(
                         onClick = onOpenBrowserTab
                     )
                     HyperOutlineButton(
-                        text = if (aiConfig.isConfigured) "Tùy chỉnh AI" else "Cài API Key",
+                        text = if (aiReady) "Tùy chỉnh AI" else "Cài API Key",
                         icon = Icons.Rounded.Tune,
                         accentColor = HyperColors.HyperIndigo,
                         compact = true,

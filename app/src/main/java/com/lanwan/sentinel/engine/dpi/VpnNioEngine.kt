@@ -195,7 +195,7 @@ class VpnNioEngine(
                 }
                 val selectWaitMs = if (hasTightTimers) SELECT_ACTIVE_TIMEOUT_MS else SELECT_IDLE_TIMEOUT_MS
                 val readyCount = try {
-                    sel.select(selectWaitMs)
+                    if (inboundTunQueue.isNotEmpty()) sel.selectNow() else sel.select(selectWaitMs)
                 } catch (_: Exception) {
                     break
                 }
@@ -1264,6 +1264,8 @@ class VpnNioEngine(
     private fun handleOutboundIcmpV4(raw: ByteArray, ip: PacketCodec.Ipv4Packet) {
         val epoch = epochProvider()
         val icmp = PacketCodec.parseIcmp(raw, ip)
+        val match = compiledIndexProvider().evaluate(ip.dstIp, 0, null)
+        val blocked = match.isBlocked
         onPacketRecorded(
             PacketRecord(
                 id = packetIdSeq.getAndIncrement(),
@@ -1276,13 +1278,21 @@ class VpnNioEngine(
                 sizeBytes = ip.totalLength,
                 ttl = ip.ttl,
                 l7Summary = if (icmp?.type == PacketCodec.ICMPV4_ECHO_REQUEST) "ICMPv4 Echo Request -> ${ip.dstIp}" else "ICMPv4 Control",
+                action = if (blocked) PacketAction.BLOCKED else PacketAction.ALLOWED,
+                risk = if (blocked) RiskLevel.HIGH else RiskLevel.SAFE,
+                threatReason = if (blocked) match.reason else "",
                 sourceEngine = "VPN-NIO",
                 hexPreview = PacketCodec.formatHexDump(raw, 0, min(raw.size, ip.totalLength), 48)
             ),
             epoch
         )
+        if (blocked) {
+            if (match.matchedRuleId.isNotEmpty()) {
+                onRuleHit(match.matchedRuleId, epoch)
+            }
+            return
+        }
         if (icmp == null || icmp.type != PacketCodec.ICMPV4_ECHO_REQUEST) return
-        if (compiledIndexProvider().evaluate(ip.dstIp, 0, null).isBlocked) return
 
         val echoData = if (icmp.payloadLength > 0) {
             raw.copyOfRange(icmp.payloadOffset, icmp.payloadOffset + icmp.payloadLength)
@@ -1324,6 +1334,8 @@ class VpnNioEngine(
     private fun handleOutboundIcmpV6(raw: ByteArray, ip: PacketCodec.Ipv6Packet) {
         val epoch = epochProvider()
         val icmp = PacketCodec.parseIcmpv6(raw, ip)
+        val match = compiledIndexProvider().evaluate(ip.dstIp, 0, null)
+        val blocked = match.isBlocked
         onPacketRecorded(
             PacketRecord(
                 id = packetIdSeq.getAndIncrement(),
@@ -1336,13 +1348,21 @@ class VpnNioEngine(
                 sizeBytes = ip.totalLength,
                 ttl = ip.hopLimit,
                 l7Summary = if (icmp?.type == PacketCodec.ICMPV6_ECHO_REQUEST) "ICMPv6 Echo Request -> ${ip.dstIp}" else "ICMPv6 Control",
+                action = if (blocked) PacketAction.BLOCKED else PacketAction.ALLOWED,
+                risk = if (blocked) RiskLevel.HIGH else RiskLevel.SAFE,
+                threatReason = if (blocked) match.reason else "",
                 sourceEngine = "VPN-NIO",
                 hexPreview = PacketCodec.formatHexDump(raw, 0, min(raw.size, ip.totalLength), 48)
             ),
             epoch
         )
+        if (blocked) {
+            if (match.matchedRuleId.isNotEmpty()) {
+                onRuleHit(match.matchedRuleId, epoch)
+            }
+            return
+        }
         if (icmp == null || icmp.type != PacketCodec.ICMPV6_ECHO_REQUEST) return
-        if (compiledIndexProvider().evaluate(ip.dstIp, 0, null).isBlocked) return
 
         val echoData = if (icmp.payloadLength > 0) {
             raw.copyOfRange(icmp.payloadOffset, icmp.payloadOffset + icmp.payloadLength)

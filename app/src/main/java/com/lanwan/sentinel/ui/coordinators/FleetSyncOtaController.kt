@@ -102,9 +102,12 @@ class FleetSyncOtaController(
             _vpsStatusNote.value = tokCheck.error; postToast(tokCheck.error); return false
         }
         val curr = repo.vpsConfig.value
+        val nextBaseUrl = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
+        val prevBaseUrl = SecurityConfigValidator.normalizeBaseUrl(curr.baseUrl)
+        val urlChanged = !nextBaseUrl.equals(prevBaseUrl, ignoreCase = true)
         val saved = repo.updateVpsConfig(
             curr.copy(
-                baseUrl = SecurityConfigValidator.normalizeBaseUrl(baseUrl),
+                baseUrl = nextBaseUrl,
                 apiToken = token.trim(),
                 agentName = agentName.trim().ifBlank { "Android-SOC-Admin" },
                 autoSyncOnWatchdog = autoSync
@@ -113,6 +116,10 @@ class FleetSyncOtaController(
         if (!saved) {
             val err = "Lỗi lưu VPS vào Keystore: ${repo.vault.lastVaultError ?: "không thể mã hóa"}"
             _vpsStatusNote.value = err; postToast(err); return false
+        }
+        if (urlChanged) {
+            _lastSyncEtag.value = ""
+            repo.updateFleetIocs(repo.fleetIocs.value, syncRevision = 0L)
         }
         _vpsStatusNote.value = "Đã lưu cấu hình VPS vào Android Keystore (vps-sync.enc)"
         postToast("Đã lưu cấu hình đồng bộ VPS an toàn")
@@ -210,50 +217,77 @@ class FleetSyncOtaController(
 
         if (res.etag.isNotBlank()) {
             _lastSyncEtag.value = res.etag
+        } else if (res.notModified.not()) {
+            _lastSyncEtag.value = ""
         }
-        // Authoritatively reconcile VPS policies while preserving all origin=="LOCAL" rules
-        repo.reconcileVpsRules(res.policies, expectedEpoch = expectedEpoch)
-
-        val autoBlock = repo.autoBlockFleetIocs.value
-        val prevIds = repo.fleetIocs.value.map { it.id }.toSet()
-        val currentRules = repo.rules.value
-        val updatedIocs = res.fleetIocs.map { ioc ->
-            val alreadyBlocked = currentRules.any {
-                it.enabled && it.type == ioc.type && it.value.equals(ioc.value, ignoreCase = true)
-            }
-            ioc.copy(blockedLocally = autoBlock || alreadyBlocked)
-        }
-        repo.updateFleetIocs(updatedIocs, syncRevision = res.revision.toLong())
-
-        for (ioc in updatedIocs) {
-            if (autoBlock) {
-                repo.addFirewallRule(
-                    type = ioc.type,
-                    value = ioc.value,
-                    description = "[Fleet IOC] Chặn chéo chi nhánh (${ioc.siteCount} site)",
-                    expectedEpoch = expectedEpoch,
-                    origin = "VPS_IOC",
-                    remotePolicyId = "ioc-${ioc.id}"
-                )
-            } else if (ioc.id !in prevIds) {
-                repo.addAlert(
-                    severity = ioc.severity,
-                    category = AlertCategory.ATTACK_INTRUSION,
-                    title = "Fleet IOC chéo chi nhánh (${ioc.siteCount} site): ${ioc.value}",
-                    detail = "VPS phát hiện mối nguy ${ioc.value} trên ${ioc.sites.joinToString(", ").ifBlank { "${ioc.siteCount} site" }} — bấm Chặn ngay nếu muốn áp dụng cục bộ.",
-                    targetIp = if (ioc.type == RuleType.BLOCK_IP) ioc.value else "",
-                    expectedEpoch = expectedEpoch
-                )
-            }
-        }
-
-        res.otaUpdateInfo?.let { info ->
-            if (info.versionCode > currentVersionCodeProvider()) {
+        reconcileSyncBundle(
+            repo = repo,
+            res = res,
+            expectedEpoch = expectedEpoch,
+            currentVersionCode = currentVersionCodeProvider(),
+            onOtaUpdate = { info ->
                 _otaUpdateInfo.value = info
                 _otaStatus.value = "Có bản cập nhật mới: v${info.versionName} (build ${info.versionCode})"
             }
-        }
+        )
         return res
+    }
+
+    companion object {
+        internal fun reconcileSyncBundle(
+            repo: SentinelRepository,
+            res: VpsSyncClient.SyncBundleResult,
+            expectedEpoch: Long,
+            currentVersionCode: Int = BuildConfig.VERSION_CODE,
+            onOtaUpdate: (OtaUpdateInfo) -> Unit = {}
+        ) {
+            if (!res.ok || res.notModified || expectedEpoch != repo.currentProfileEpoch()) return
+            repo.reconcileVpsRules(res.policies, expectedEpoch = expectedEpoch)
+
+            val prevRev = repo.currentVpsSyncRevision()
+            if (res.hasFleetIocs || res.fleetIocs.isNotEmpty()) {
+                val autoBlock = repo.autoBlockFleetIocs.value
+                val prevIds = repo.fleetIocs.value.map { it.id }.toSet()
+                val currentRules = repo.rules.value
+                val updatedIocs = res.fleetIocs.map { ioc ->
+                    val alreadyBlocked = currentRules.any {
+                        it.enabled && it.type == ioc.type && it.value.equals(ioc.value, ignoreCase = true)
+                    }
+                    ioc.copy(blockedLocally = autoBlock || alreadyBlocked)
+                }
+                repo.updateFleetIocs(updatedIocs, syncRevision = res.revision.toLong())
+
+                for (ioc in updatedIocs) {
+                    if (autoBlock) {
+                        repo.addFirewallRule(
+                            type = ioc.type,
+                            value = ioc.value,
+                            description = "[Fleet IOC] Chặn chéo chi nhánh (${ioc.siteCount} site)",
+                            expectedEpoch = expectedEpoch,
+                            origin = "VPS_IOC",
+                            remotePolicyId = "ioc-${ioc.id}"
+                        )
+                    } else if (ioc.id !in prevIds) {
+                        repo.addAlert(
+                            severity = ioc.severity,
+                            category = AlertCategory.ATTACK_INTRUSION,
+                            title = "Fleet IOC chéo chi nhánh (${ioc.siteCount} site): ${ioc.value}",
+                            detail = "VPS phát hiện mối nguy ${ioc.value} trên ${ioc.sites.joinToString(", ").ifBlank { "${ioc.siteCount} site" }} — bấm Chặn ngay nếu muốn áp dụng cục bộ.",
+                            targetIp = if (ioc.type == RuleType.BLOCK_IP) ioc.value else "",
+                            expectedEpoch = expectedEpoch
+                        )
+                    }
+                }
+            } else if (res.revision.toLong() > prevRev) {
+                repo.updateFleetIocs(repo.fleetIocs.value, syncRevision = res.revision.toLong())
+            }
+
+            res.otaUpdateInfo?.let { info ->
+                if (info.versionCode > currentVersionCode) {
+                    onOtaUpdate(info)
+                }
+            }
+        }
     }
 
     fun approveFleetIocBlock(iocId: String) {

@@ -254,7 +254,7 @@ object DpiInspector {
 
         // TLS ClientHello record: 0x16 0x03 0x00..0x04 with sane recordLen in 1..16384
         if (buf[0] == 0x16.toByte()) {
-            if (len < 5) return true
+            if (len < 5) return false
             if (buf[1] != 0x03.toByte()) return true
             val minor = buf[2].toInt() and 0xFF
             if (minor !in 0..4) return true

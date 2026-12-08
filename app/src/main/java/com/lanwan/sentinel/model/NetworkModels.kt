@@ -1447,6 +1447,9 @@ data class AiProviderSlot(
     val enabled: Boolean = true,
     val priority: Int = 0
 ) {
+    val isConfigured: Boolean
+        get() = enabled && baseUrl.isNotBlank() && apiKey.isNotBlank()
+
     override fun toString(): String =
         "AiProviderSlot(id=$id, displayName=$displayName, dialect=$dialect, baseUrl=$baseUrl, apiKey=${if (apiKey.isNotBlank()) "***REDACTED***" else ""}, model=$model, enabled=$enabled, priority=$priority)"
 }
@@ -1457,6 +1460,18 @@ data class AiHubConfig(
     val activeSlotId: String = "",
     val autoFailoverEnabled: Boolean = true
 ) {
+    val enabledConfiguredSlots: List<AiProviderSlot>
+        get() = slots.filter { it.isConfigured }
+
+    val isConfigured: Boolean
+        get() = enabledConfiguredSlots.isNotEmpty()
+
+    fun effectiveActiveSlot(): AiProviderSlot? {
+        val configured = enabledConfiguredSlots
+        return configured.firstOrNull { it.id == activeSlotId }
+            ?: configured.minByOrNull { it.priority }
+    }
+
     override fun toString(): String =
         "AiHubConfig(slotsCount=${slots.size}, activeSlotId=$activeSlotId, autoFailoverEnabled=$autoFailoverEnabled, slots=$slots)"
 }

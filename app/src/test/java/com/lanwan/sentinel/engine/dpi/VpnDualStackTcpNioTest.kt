@@ -1390,4 +1390,150 @@ class VpnDualStackTcpNioTest {
         }
         return out.toByteArray().copyOf(len)
     }
+
+    // ==================== 8. FINAL FIX WAVE I6 REGRESSION TESTS ====================
+
+    @Test(timeout = 15_000)
+    fun blockedIcmpV4AndV6RecordBlockedActionIncrementHitsAndDropEchoReply() {
+        val rules = listOf(
+            FirewallRule(id = "blk-icmp-v4", type = RuleType.BLOCK_IP, value = "198.51.100.99", enabled = true),
+            FirewallRule(id = "blk-icmp-v6", type = RuleType.BLOCK_IP, value = "2001:db8:bad::99", enabled = true)
+        )
+        val compiled = CompiledFirewallIndex.compile(rules, emptyMap())
+        val recordedPackets = CopyOnWriteArrayList<PacketRecord>()
+        val ruleHitIds = CopyOnWriteArrayList<String>()
+        val tunInbound = CopyOnWriteArrayList<ByteArray>()
+        val allowedLatch = CountDownLatch(1)
+
+        val engine = VpnNioEngine(
+            protectTcpSocket = { true },
+            protectUdpSocket = { true },
+            writeToTun = { pkt ->
+                tunInbound += pkt
+                val ver = (pkt[0].toInt() ushr 4) and 0x0F
+                if (ver == 4) {
+                    val ip = PacketCodec.parseIpv4(pkt)
+                    if (ip?.srcIp == "1.1.1.1") allowedLatch.countDown()
+                }
+            },
+            compiledIndexProvider = { compiled },
+            firewallEngine = FirewallDlpEngine(),
+            domainAggregator = DomainTrafficAggregator(),
+            profileIdProvider = { "prof-icmp-blk" },
+            epochProvider = { 1L },
+            upstreamDnsV4Provider = { "127.0.0.1" },
+            onPacketRecorded = { pkt, _ -> recordedPackets += pkt },
+            onRuleHit = { ruleId, _ -> ruleHitIds += ruleId },
+            icmpReachabilityChecker = { true }
+        )
+
+        try {
+            engine.start()
+            val srcV4 = byteArrayOf(10, 215.toByte(), 0, 1)
+            val blkV4 = byteArrayOf(198.toByte(), 51, 100, 99)
+            val allowV4 = byteArrayOf(1, 1, 1, 1)
+            val srcV6 = PacketCodec.parseIpv6Bytes("fd00:215::1")!!
+            val blkV6 = PacketCodec.parseIpv6Bytes("2001:db8:bad::99")!!
+
+            val pktBlkV4 = buildIcmpv4EchoRequest(srcV4, blkV4, 0x1010, 1, "B4".toByteArray())
+            val pktBlkV6 = buildIcmpv6EchoRequest(srcV6, blkV6, 0x2020, 2, "B6".toByteArray())
+            val pktAllowV4 = buildIcmpv4EchoRequest(srcV4, allowV4, 0x3030, 3, "OK".toByteArray())
+
+            engine.enqueueTunPacket(pktBlkV4, pktBlkV4.size)
+            engine.enqueueTunPacket(pktBlkV6, pktBlkV6.size)
+            engine.enqueueTunPacket(pktAllowV4, pktAllowV4.size)
+
+            assertTrue("Allowed ICMPv4 must still receive reply", allowedLatch.await(4, TimeUnit.SECONDS))
+            val waitRecordedDeadline = System.currentTimeMillis() + 2_000L
+            while (recordedPackets.size < 3 && System.currentTimeMillis() < waitRecordedDeadline) {
+                Thread.sleep(15L)
+            }
+
+            val recBlkV4 = recordedPackets.firstOrNull { it.dstIp == "198.51.100.99" }
+            val recBlkV6 = recordedPackets.firstOrNull { it.dstIp == "2001:db8:bad::99" }
+            val recAllowV4 = recordedPackets.firstOrNull { it.dstIp == "1.1.1.1" }
+            assertNotNull(recBlkV4)
+            assertNotNull(recBlkV6)
+            assertNotNull(recAllowV4)
+            assertEquals("Blocked ICMPv4 must record PacketAction.BLOCKED", PacketAction.BLOCKED, recBlkV4!!.action)
+            assertEquals("Blocked ICMPv6 must record PacketAction.BLOCKED", PacketAction.BLOCKED, recBlkV6!!.action)
+            assertEquals(PacketAction.ALLOWED, recAllowV4!!.action)
+            assertTrue("Blocked ICMPv4 rule hit must increment", "blk-icmp-v4" in ruleHitIds)
+            assertTrue("Blocked ICMPv6 rule hit must increment", "blk-icmp-v6" in ruleHitIds)
+            assertTrue(
+                "Blocked ICMP targets must never produce replies",
+                tunInbound.none { raw ->
+                    val ver = (raw[0].toInt() ushr 4) and 0x0F
+                    (ver == 4 && PacketCodec.parseIpv4(raw)?.srcIp == "198.51.100.99") ||
+                        (ver == 6 && PacketCodec.parseIpv6Packet(raw)?.srcIp == "2001:db8:bad::99")
+                }
+            )
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test(timeout = 15_000)
+    fun burstOver256InboundPacketsDrainsWithoutReactorSleep() {
+        val totalPackets = 2_048 // 8 turns at 256 cap -> 7 * 50ms = >=350ms if buggy select() sleeps
+        val repliesLatch = CountDownLatch(totalPackets)
+        val engine = VpnNioEngine(
+            protectTcpSocket = { true },
+            protectUdpSocket = { true },
+            writeToTun = { repliesLatch.countDown() },
+            compiledIndexProvider = { CompiledFirewallIndex.EMPTY },
+            firewallEngine = FirewallDlpEngine(),
+            domainAggregator = DomainTrafficAggregator(),
+            profileIdProvider = { "prof-burst" },
+            epochProvider = { 1L },
+            upstreamDnsV4Provider = { "127.0.0.1" }
+        )
+
+        try {
+            val clientIp = byteArrayOf(10, 215.toByte(), 0, 1)
+            val localTunIp = byteArrayOf(10, 215.toByte(), 0, 1)
+            val prebuilt = Array(totalPackets) { i ->
+                buildIcmpv4EchoRequest(clientIp, localTunIp, 0x4444, i and 0xFFFF, "P".toByteArray())
+            }
+            engine.start()
+            Thread.sleep(30L) // let reactor thread enter initial select()
+
+            val t0 = System.nanoTime()
+            for (pkt in prebuilt) {
+                assertTrue(engine.enqueueTunPacket(pkt, pkt.size))
+            }
+            assertTrue("All $totalPackets burst packets must drain", repliesLatch.await(4, TimeUnit.SECONDS))
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue(
+                "Burst of $totalPackets packets should drain with selectNow() well under 220ms (took ${elapsedMs}ms)",
+                elapsedMs < 220L
+            )
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
+    fun selectUpstreamDnsIpv6StripsZoneAndAllowsRouterUlaAndLinkLocal() {
+        // Excludes virtual DNS, loopback, unspecified
+        assertEquals(
+            "",
+            NetSentinelVpnService.selectUpstreamDnsIpv6(listOf("fd00:215::53", "fd00:215::1", "fd00:0215:0000::53", "::1", "::"))
+        )
+        // Allows router/ISP ULA outside fd00:215::/32
+        assertEquals(
+            "fd12:3456:789a::1",
+            NetSentinelVpnService.selectUpstreamDnsIpv6(listOf("fd00:215::53", "fd12:3456:789a::1"))
+        )
+        // Allows link-local fe80::/10 and strips %zone interface suffix
+        assertEquals(
+            "fe80::1",
+            NetSentinelVpnService.selectUpstreamDnsIpv6(listOf("fe80::1%wlan0"))
+        )
+        // Strips %zone on global IPv6 too
+        assertEquals(
+            "2001:4860:4860::8888",
+            NetSentinelVpnService.selectUpstreamDnsIpv6(listOf("::1", "2001:4860:4860::8888%eth0"))
+        )
+    }
 }

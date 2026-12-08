@@ -372,6 +372,8 @@ private fun DashboardHeroCard(
     val fullSweepBusy by vm.fullSweepBusy.collectAsStateWithLifecycle()
     val fullSweepStatus by vm.fullSweepStatus.collectAsStateWithLifecycle()
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
+    val aiReady = aiHubConfig.isConfigured || aiConfig.isConfigured
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
     val p = LocalHyperPalette.current
 
@@ -487,7 +489,7 @@ private fun DashboardHeroCard(
 
                 OutlinedButton(
                     onClick = {
-                        if (!aiConfig.isConfigured) onOpenAiHubSettings()
+                        if (!aiReady) onOpenAiHubSettings()
                         else vm.toggleAiAutoObserver(!aiAutoObserver.enabled)
                     },
                     modifier = Modifier
@@ -551,6 +553,8 @@ private fun DashboardAiGuardianSection(
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
+    val aiReady = aiHubConfig.isConfigured || aiConfig.isConfigured
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
     val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsStateWithLifecycle()
     val sensorCoverage by vm.repo.sensorCoverage.collectAsStateWithLifecycle()
@@ -612,12 +616,12 @@ private fun DashboardAiGuardianSection(
             }
             HyperBadge(
                 text = when {
-                    !aiConfig.isConfigured -> "Chưa có Key"
+                    !aiReady -> "Chưa có Key"
                     aiAutoObserver.enabled -> "AUTO LIVE"
                     else -> "Sẵn sàng"
                 },
                 color = when {
-                    !aiConfig.isConfigured -> HyperColors.HyperAmber
+                    !aiReady -> HyperColors.HyperAmber
                     aiAutoObserver.enabled -> HyperColors.HyperEmerald
                     else -> HyperColors.HyperIndigo
                 }
@@ -781,7 +785,7 @@ private fun DashboardAiGuardianSection(
             }
         } else {
             Text(
-                text = if (aiConfig.isConfigured) {
+                text = if (aiReady) {
                     "Bấm 'Quét 360° + AI' để gom toàn bộ dữ liệu LAN, Wi-Fi RF, DPI, Router & WAN cho AI kết luận tức thì và bật cảnh báo tự động."
                 } else {
                     "Điền API Key cho URL sẵn có (${aiConfig.baseUrl.ifBlank { "https://9r.nobihome.vn/v1" }}) để kích hoạt AI Guardian tự động quan sát toàn mạng."
@@ -792,14 +796,14 @@ private fun DashboardAiGuardianSection(
             )
             Spacer(Modifier.height(10.dp))
             HyperPrimaryButton(
-                text = if (aiConfig.isConfigured) "Chạy AI Quan sát Toàn mạng ngay" else "Cài API Key & Bật AI Guardian",
-                icon = if (aiConfig.isConfigured) Icons.Rounded.AutoAwesome else Icons.Rounded.Key,
+                text = if (aiReady) "Chạy AI Quan sát Toàn mạng ngay" else "Cài API Key & Bật AI Guardian",
+                icon = if (aiReady) Icons.Rounded.AutoAwesome else Icons.Rounded.Key,
                 accentColor = HyperColors.HyperIndigo,
                 compact = true,
                 enabled = !fullSweepBusy,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
-                    if (aiConfig.isConfigured) vm.runFull360SweepAndAiObserve(triggerAi = true)
+                    if (aiReady) vm.runFull360SweepAndAiObserve(triggerAi = true)
                     else onOpenAiHubSettings()
                 }
             )

@@ -721,26 +721,28 @@ object AiCommandOsEngine {
     private fun isAllowedSafePlaybookMutation(action: String, payload: String): Boolean {
         val actUp = action.trim().uppercase()
         val rawPay = payload.trim()
+        val (normalizedOp, normalizedArg) = parseSafePlaybookOpArg(action, payload)
+        if (normalizedOp == "CREATE_RULE") {
+            if (actUp !in setOf("CREATE_RULE", "SET", "MANAGE", "ADD")) return false
+            val rTypeStr = normalizedArg.substringBefore("::", "").trim().uppercase()
+            val rVal = normalizedArg.substringAfter("::", "").trim()
+            val rType = when (rTypeStr) {
+                "BLOCK_IP" -> RuleType.BLOCK_IP
+                "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
+                "BLOCK_PORT" -> RuleType.BLOCK_PORT
+                else -> null
+            }
+            return rType != null && com.lanwan.sentinel.data.SentinelRepository.isValidFirewallRuleValue(rType, rVal)
+        }
+
         val combinedTokens = "$actUp $rawPay".uppercase().split(PLAYBOOK_TOKEN_SPLIT_REGEX).filter { it.isNotBlank() }
         if (combinedTokens.any { it in PLAYBOOK_FORBIDDEN_TOKENS }) return false
 
-        val (normalizedOp, normalizedArg) = parseSafePlaybookOpArg(action, payload)
         return when (normalizedOp) {
             "ENABLE", "DISABLE", "TOGGLE", "ON", "OFF", "UNDO" ->
                 PLAYBOOK_SAFE_ID_REGEX.matches(normalizedArg)
             "ENABLE_PACK", "DISABLE_PACK", "SHIELD_PACK" ->
                 ShieldPackId.entries.any { it.name.equals(normalizedArg.trim(), ignoreCase = true) }
-            "CREATE_RULE" -> {
-                val rTypeStr = normalizedArg.substringBefore("::", "").trim().uppercase()
-                val rVal = normalizedArg.substringAfter("::", "").trim()
-                val rType = when (rTypeStr) {
-                    "BLOCK_IP" -> RuleType.BLOCK_IP
-                    "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
-                    "BLOCK_PORT" -> RuleType.BLOCK_PORT
-                    else -> null
-                }
-                rType != null && com.lanwan.sentinel.data.SentinelRepository.isValidFirewallRuleValue(rType, rVal)
-            }
             else -> false
         }
     }

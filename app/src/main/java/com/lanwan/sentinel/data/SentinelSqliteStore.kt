@@ -517,7 +517,7 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
                 }
 
                 snapshot.baselinesByProfile[prof.id]?.let { bl ->
-                    insertBaselineRow(db, bl)
+                    insertBaselineRow(db, prof.id, bl)
                 }
                 snapshot.playbooksByProfile[prof.id].orEmpty().distinctBy { it.id }.forEach { pb ->
                     insertPlaybookRow(db, prof.id, pb)
@@ -566,11 +566,12 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
         db.insertWithOnConflict("firewall_rules", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    private fun insertBaselineRow(db: SQLiteDatabase, baseline: ProfileBaseline) {
+    private fun insertBaselineRow(db: SQLiteDatabase, profileId: String, baseline: ProfileBaseline) {
+        val record = buildBaselineRowRecord(profileId, baseline)
         val cv = ContentValues().apply {
-            put("profile_id", baseline.profileId)
-            put("updated_at_ms", baseline.updatedAtMs)
-            put("payload_json", json.encodeToString(baseline))
+            put("profile_id", record.profileId)
+            put("updated_at_ms", record.updatedAtMs)
+            put("payload_json", record.payloadJson)
         }
         db.insertWithOnConflict("baselines", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -639,7 +640,7 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
         db.beginTransaction()
         try {
             if (!profileExists(db, baseline.profileId)) return
-            insertBaselineRow(db, baseline)
+            insertBaselineRow(db, baseline.profileId, baseline)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -698,5 +699,27 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
 
     companion object {
         private const val META_GLOBAL_PREFS = "__global_prefs_json__"
+
+        private val sharedJson = Json {
+            prettyPrint = false
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+            coerceInputValues = true
+        }
+
+        internal data class BaselineRowRecord(
+            val profileId: String,
+            val updatedAtMs: Long,
+            val payloadJson: String
+        )
+
+        internal fun buildBaselineRowRecord(profileId: String, baseline: ProfileBaseline): BaselineRowRecord {
+            val normalized = if (baseline.profileId == profileId) baseline else baseline.copy(profileId = profileId)
+            return BaselineRowRecord(
+                profileId = profileId,
+                updatedAtMs = normalized.updatedAtMs,
+                payloadJson = sharedJson.encodeToString(normalized)
+            )
+        }
     }
 }

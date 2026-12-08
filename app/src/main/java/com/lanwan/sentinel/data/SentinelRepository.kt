@@ -123,6 +123,9 @@ class SentinelRepository internal constructor(
     }
     private val pendingPersistState = AtomicReference<PersistedState?>(null)
     private val pendingPersistSnapshot = AtomicReference<SentinelStateSnapshot?>(null)
+    private val pendingDomainStatsPersist = AtomicReference<Pair<String, List<DomainTrafficStat>>?>(null)
+    @Volatile
+    private var lastDomainStatsPersistMs: Long = 0L
 
     // Dedicated packet-only ring buffer & lock-free rule-hit accumulator (never contend with repo lock!)
     private val packetRingLock = Any()
@@ -455,8 +458,18 @@ class SentinelRepository internal constructor(
         val snapshot = runCatching { store.loadSnapshot() }.getOrElse { SentinelStateSnapshot() }
 
         synchronized(this) {
-            _aiHubConfig.value = loadedHub
-            _aiConfig.value = loadedAiLegacy
+            val reconciledHub = if (!loadedHub.isConfigured && loadedAiLegacy.isConfigured) {
+                AiHubMigrationHelper.migrateFromLegacy(loadedAiLegacy)
+            } else {
+                loadedHub
+            }
+            val reconciledLegacy = if (reconciledHub.isConfigured && !loadedAiLegacy.isConfigured) {
+                AiHubMigrationHelper.toLegacyConfig(reconciledHub, loadedAiLegacy)
+            } else {
+                loadedAiLegacy
+            }
+            _aiHubConfig.value = reconciledHub
+            _aiConfig.value = reconciledLegacy
             _routers.value = loadedRouters
             _credentials.value = loadedCreds
             _vpsConfig.value = loadedVps
@@ -630,8 +643,20 @@ class SentinelRepository internal constructor(
     @Synchronized
     private fun loadPersistedState() {
         // Load encrypted credentials from Android Keystore AES-256-GCM vault
-        _aiHubConfig.value = vault.loadAiHubConfig()
-        _aiConfig.value = vault.loadAiProvider()
+        val loadedHub = vault.loadAiHubConfig()
+        val loadedLegacy = vault.loadAiProvider()
+        val reconciledHub = if (!loadedHub.isConfigured && loadedLegacy.isConfigured) {
+            AiHubMigrationHelper.migrateFromLegacy(loadedLegacy)
+        } else {
+            loadedHub
+        }
+        val reconciledLegacy = if (reconciledHub.isConfigured && !loadedLegacy.isConfigured) {
+            AiHubMigrationHelper.toLegacyConfig(reconciledHub, loadedLegacy)
+        } else {
+            loadedLegacy
+        }
+        _aiHubConfig.value = reconciledHub
+        _aiConfig.value = reconciledLegacy
         _routers.value = vault.loadRouters()
         _credentials.value = vault.loadDeviceCredentials()
         _vpsConfig.value = vault.loadVpsConfig()
@@ -988,6 +1013,7 @@ class SentinelRepository internal constructor(
         if (stateStore != null && !hydrationStateLoaded.get()) return
         try {
             syncLiveStateIntoActiveProfileLocked()
+            pendingDomainStatsPersist.set(null)
             val orderedProfiles = _networkProfiles.value
                 .sortedWith(
                     compareByDescending<NetworkProfile> { it.id == _activeProfileId.value }
@@ -1081,6 +1107,15 @@ class SentinelRepository internal constructor(
 
     internal fun flushPersistenceSync() {
         awaitHydratedSync()
+        val store = stateStore
+        val pendingStats = pendingDomainStatsPersist.getAndSet(null)
+        if (store != null && pendingStats != null) {
+            persistExecutor.execute {
+                runCatching { store.saveDomainStats(pendingStats.first, pendingStats.second) }
+            }
+        } else if (store == null && pendingStats != null) {
+            savePersistedState()
+        }
         runCatching { persistExecutor.submit { flushPersistedStateQueue() }.get() }
     }
 
@@ -1277,6 +1312,16 @@ class SentinelRepository internal constructor(
         }
     }
 
+    fun resolveEffectiveAiHubConfig(): AiHubConfig {
+        val hub = _aiHubConfig.value
+        if (hub.isConfigured) return hub
+        val legacy = _aiConfig.value
+        if (legacy.isConfigured) return AiHubMigrationHelper.migrateFromLegacy(legacy)
+        return hub
+    }
+
+    fun isAiConfigured(): Boolean = _aiHubConfig.value.isConfigured || _aiConfig.value.isConfigured
+
     fun setActiveShieldPacks(packs: Set<ShieldPackId>, expectedEpoch: Long = -1L) {
         awaitHydratedSync()
         synchronized(this) {
@@ -1308,6 +1353,23 @@ class SentinelRepository internal constructor(
             val pid = _activeProfileId.value
             if (pid.isNotBlank()) {
                 domainStatsByProfile[pid] = bounded
+                val now = System.currentTimeMillis()
+                val store = stateStore
+                pendingDomainStatsPersist.set(pid to bounded)
+                if (now - lastDomainStatsPersistMs >= DOMAIN_STATS_PERSIST_INTERVAL_MS) {
+                    lastDomainStatsPersistMs = now
+                    if (store != null) {
+                        val toPersist = pendingDomainStatsPersist.getAndSet(null)
+                        if (toPersist != null) {
+                            persistExecutor.execute {
+                                awaitHydratedSync()
+                                runCatching { store.saveDomainStats(toPersist.first, toPersist.second) }
+                            }
+                        }
+                    } else {
+                        savePersistedState()
+                    }
+                }
             }
         }
     }
@@ -1316,11 +1378,16 @@ class SentinelRepository internal constructor(
         awaitHydratedSync()
         synchronized(this) {
             if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
-            _profileBaseline.value = baseline
             val pid = _activeProfileId.value
+            val normalized = if (baseline != null && pid.isNotBlank() && baseline.profileId != pid) {
+                baseline.copy(profileId = pid)
+            } else {
+                baseline
+            }
+            _profileBaseline.value = normalized
             if (pid.isNotBlank()) {
-                if (baseline != null) {
-                    baselinesByProfile[pid] = baseline
+                if (normalized != null) {
+                    baselinesByProfile[pid] = normalized
                 } else {
                     baselinesByProfile.remove(pid)
                 }
@@ -2013,6 +2080,7 @@ class SentinelRepository internal constructor(
             playbooksByProfile.remove(profileId)
             playbookRunsByProfile.remove(profileId)
             domainStatsByProfile.remove(profileId)
+            clearPinsForProfileLocked(profileId)
 
             // Unbind routers that pointed to the deleted profile (never destroy encrypted credentials silently)
             val updatedRouters = _routers.value.map { r ->
@@ -2053,12 +2121,22 @@ class SentinelRepository internal constructor(
     fun resetCurrentNetworkData() {
         awaitHydratedSync()
         synchronized(this) {
+            val activeId = _activeProfileId.value.ifBlank { "default" }
+            clearPinsForProfileLocked(activeId)
             clearLivePerProfileStateLocked(bumpEpoch = true)
             _lastNetworkSwitch.value = null
             syncLiveStateIntoActiveProfileLocked()
             recomputeCorrelation()
             savePersistedState()
         }
+    }
+
+    private fun clearPinsForProfileLocked(profileId: String) {
+        val clean = profileId.trim()
+        if (clean.isBlank()) return
+        val (sshPins, tlsPins) = vault.listPinsForProfile(clean)
+        sshPins.forEach { vault.clearSshHostPin(clean, it.targetKey) }
+        tlsPins.forEach { vault.clearLanTlsPin(clean, it.targetKey) }
     }
 
     // --- Config Backups & Diff (Per-Profile) ---
@@ -2107,6 +2185,9 @@ class SentinelRepository internal constructor(
     fun setVpnRunning(running: Boolean) {
         _vpnRunning.value = running
         refreshSensorCoverage()
+        if (!running) {
+            savePersistedState()
+        }
     }
 
     fun setPcapRecording(recording: Boolean, filePath: String? = _lastPcapPath.value) {
@@ -2868,18 +2949,36 @@ class SentinelRepository internal constructor(
             val nonVpsCount = (localNonVpsProfile + localNonVpsGlobal).distinctBy { it.id }.size
             val vpsBudget = (MAX_CUSTOM_RULES - nonVpsCount).coerceAtLeast(0)
 
+            val usedIds = HashSet<String>(nonVpsIds)
+            val seenPolIds = HashSet<String>()
             val reconciledVps = remoteRules
                 .asSequence()
                 .filter { isValidFirewallRuleValue(it.type, it.value) }
-                .map { raw ->
-                    val polId = raw.remotePolicyId.ifBlank { raw.id }
-                    val cleanId = raw.id.ifBlank { "vps-$polId" }.let { candidate ->
-                        if (candidate in nonVpsIds) "vps-$candidate" else candidate
+                .mapNotNull { raw ->
+                    val trimmedVal = raw.value.trim()
+                    val polId = raw.remotePolicyId.trim().ifBlank {
+                        raw.id.trim().ifBlank { "${raw.type.name}:${trimmedVal.lowercase()}" }
                     }
-                    val prev = existingVpsByKey[polId] ?: existingVpsByKey[cleanId]
+                    if (!seenPolIds.add(polId)) return@mapNotNull null
+
+                    val rawId = raw.id.trim()
+                    val baseCandidate = rawId.ifBlank { "vps-$polId" }
+                    val prev = existingVpsByKey[polId] ?: existingVpsByKey[baseCandidate]
+                    var finalId = prev?.id?.takeIf { it.isNotBlank() && it !in usedIds } ?: baseCandidate
+                    if (finalId in usedIds) {
+                        var attempt = "vps-$finalId"
+                        var suffix = 2
+                        while (attempt in usedIds) {
+                            attempt = "vps-$polId-$suffix"
+                            suffix++
+                        }
+                        finalId = attempt
+                    }
+                    usedIds.add(finalId)
+
                     raw.copy(
-                        id = prev?.id ?: cleanId,
-                        value = raw.value.trim(),
+                        id = finalId,
+                        value = trimmedVal,
                         origin = "VPS",
                         remotePolicyId = polId,
                         hitCount = prev?.hitCount ?: raw.hitCount,
@@ -2887,7 +2986,6 @@ class SentinelRepository internal constructor(
                         profileId = ""
                     )
                 }
-                .distinctBy { it.remotePolicyId.ifBlank { it.id } }
                 .take(vpsBudget)
                 .toList()
 
@@ -3086,6 +3184,7 @@ class SentinelRepository internal constructor(
         private const val PACKET_EMIT_INTERVAL_MS = 250L
         private const val PACKET_EMIT_INTERVAL_NS = PACKET_EMIT_INTERVAL_MS * 1_000_000L
         private const val RULE_HIT_FLUSH_INTERVAL_MS = 1000L
+        private const val DOMAIN_STATS_PERSIST_INTERVAL_MS = 10_000L
 
         private val PORT_TOKEN_REGEX = Regex("^\\d{1,5}(-\\d{1,5})?$")
         private val STRICT_RFC_DOMAIN_REGEX = Regex(

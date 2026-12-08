@@ -704,6 +704,8 @@ fun ConsumerHomeScreen(
     val forensics by vm.repo.lastForensicsReport.collectAsStateWithLifecycle()
     val finalReport by vm.repo.lastFinalUserReport.collectAsStateWithLifecycle()
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
+    val aiReady = aiHubConfig.isConfigured || aiConfig.isConfigured
     val networkSwitchNotice by vm.repo.lastNetworkSwitch.collectAsStateWithLifecycle()
     val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
     val pendingHighRiskCommands by vm.repo.pendingHighRiskCommands.collectAsStateWithLifecycle()
@@ -1184,7 +1186,7 @@ fun ConsumerHomeScreen(
                     AssistChip(
                         enabled = !aiBusy && !appCommandBusy,
                         onClick = {
-                            if (!aiConfig.isConfigured) onOpenSettingsTab()
+                            if (!aiReady) onOpenSettingsTab()
                             else vm.runAiModelDiagnosticsAndFallback()
                         },
                         leadingIcon = { Icon(Icons.Rounded.Psychology, null, Modifier.size(15.dp)) },
@@ -1222,7 +1224,7 @@ fun ConsumerHomeScreen(
                         }
                     )
                 }
-                if (!aiConfig.isConfigured) {
+                if (!aiReady) {
                     Spacer(Modifier.height(8.dp))
                     TextButton(
                         onClick = onOpenSettingsTab,
@@ -2651,6 +2653,9 @@ fun ConsumerSettingsScreen(
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
+    val aiReady = aiHubConfig.isConfigured || aiConfig.isConfigured
+    val activeHubSlot = remember(aiHubConfig) { aiHubConfig.effectiveActiveSlot() }
     val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
     val aiStatusNote by vm.aiStatusNote.collectAsStateWithLifecycle()
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
@@ -2806,8 +2811,8 @@ fun ConsumerSettingsScreen(
                 ) {
                     Text("Cài đặt Trợ lý AI", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     HyperBadge(
-                        if (aiConfig.isConfigured) "Đã sẵn sàng" else "Chưa nhập khóa",
-                        if (aiConfig.isConfigured) HyperColors.HyperEmerald else HyperColors.HyperAmber
+                        if (aiReady) "Đã sẵn sàng" else "Chưa nhập khóa",
+                        if (aiReady) HyperColors.HyperEmerald else HyperColors.HyperAmber
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -2858,7 +2863,7 @@ fun ConsumerSettingsScreen(
                         }
                     )
                 }
-                if (uniqueModels.isNotEmpty() || aiConfig.isConfigured) {
+                if (uniqueModels.isNotEmpty() || aiReady) {
                     Spacer(Modifier.height(8.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (uniqueModels.isNotEmpty()) {
@@ -2869,7 +2874,7 @@ fun ConsumerSettingsScreen(
                                 onClick = { showModelPicker = true }
                             )
                         }
-                        if (aiConfig.isConfigured) {
+                        if (aiReady) {
                             HyperOutlineButton(
                                 text = "Xóa khóa AI",
                                 icon = Icons.Rounded.DeleteOutline,
@@ -2882,7 +2887,8 @@ fun ConsumerSettingsScreen(
                         }
                     }
                 }
-                if (aiConfig.selectedModel.isNotBlank() || aiConfig.isConfigured) {
+                val displayModel = activeHubSlot?.model?.takeIf { it.isNotBlank() } ?: aiConfig.selectedModel
+                if (displayModel.isNotBlank() || aiReady) {
                     Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2891,7 +2897,7 @@ fun ConsumerSettingsScreen(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(
-                                "Model đang dùng: ${aiConfig.selectedModel.ifBlank { "Chưa chọn" }}",
+                                "Model đang dùng: ${displayModel.ifBlank { "Chưa chọn" }}",
                                 color = HyperColors.HyperBlue,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 12.sp

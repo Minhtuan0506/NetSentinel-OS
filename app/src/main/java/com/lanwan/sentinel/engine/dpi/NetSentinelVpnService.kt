@@ -910,14 +910,24 @@ class NetSentinelVpnService : VpnService() {
             }?.trim() ?: UPSTREAM_DNS_IP
 
         fun selectUpstreamDnsIpv6(dnsServers: List<String>): String =
-            dnsServers.firstOrNull { raw ->
-                val ip = raw.trim()
-                val bytes = PacketCodec.parseIpv6Bytes(ip) ?: return@firstOrNull false
+            dnsServers.firstNotNullOfOrNull { raw ->
+                val clean = raw.trim().substringBefore('%').trim()
+                val bytes = PacketCodec.parseIpv6Bytes(clean) ?: return@firstNotNullOfOrNull null
                 val normalized = PacketCodec.formatIpv6(bytes, 0)
-                normalized != VIRTUAL_DNS_IPV6 &&
-                    normalized != VPN_LOCAL_IPV6 &&
-                    !PacketCodec.isPrivateOrLanIp(normalized)
-            }?.trim().orEmpty()
+                val isNetSentinelVirtualPrefix =
+                    bytes[0] == 0xFD.toByte() &&
+                        bytes[1] == 0x00.toByte() &&
+                        bytes[2] == 0x02.toByte() &&
+                        bytes[3] == 0x15.toByte()
+                val isLoopbackOrUnspecified =
+                    (0..14).all { bytes[it] == 0.toByte() } &&
+                        (bytes[15] == 0.toByte() || bytes[15] == 1.toByte())
+                if (isNetSentinelVirtualPrefix || isLoopbackOrUnspecified || normalized == VIRTUAL_DNS_IPV6 || normalized == VPN_LOCAL_IPV6) {
+                    null
+                } else {
+                    normalized
+                }
+            }.orEmpty()
 
         fun resolveTargetIp(dstIp: String, dstPort: Int, upstreamDnsIp: String): String =
             if (dstPort == 53 && (dstIp == VIRTUAL_DNS_IP || dstIp == LEGACY_VIRTUAL_DNS_IP || dstIp.equals(VIRTUAL_DNS_IPV6, ignoreCase = true))) {

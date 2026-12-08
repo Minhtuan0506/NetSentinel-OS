@@ -1075,4 +1075,211 @@ class SentinelV3StorageVaultTest {
             vaultDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun domainStatsPersistThroughStateStoreAndVpnStopWithoutOtherMutations() {
+        val stateDir = Files.createTempDirectory("ns_v3_dom_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v3_dom_vault_").toFile()
+        try {
+            val backingStore = InMemorySentinelStateStore()
+            val saveDomainStatsCalls = AtomicInteger(0)
+            val trackingStore = object : SentinelStateStore by backingStore {
+                override fun saveDomainStats(profileId: String, stats: List<DomainTrafficStat>) {
+                    saveDomainStatsCalls.incrementAndGet()
+                    backingStore.saveDomainStats(profileId, stats)
+                }
+            }
+            val kp = FakeVaultKeyProvider()
+            val repo1 = SentinelRepository(
+                stateDir = stateDir,
+                vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = kp),
+                stateStore = trackingStore,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repo1.awaitHydratedSync()
+            val prof = repo1.createNewProfile("Domain Persist Net", bindCurrentNetwork = false)
+            repo1.flushPersistenceSync()
+            repo1.setVpnRunning(true)
+
+            // First call should schedule saveDomainStats() directly through stateStore without needing updateProfileBaseline()
+            repo1.updateDomainStats(
+                listOf(DomainTrafficStat(domain = "first.example.com", queryCount = 3L, bytesOut = 512L, bytesIn = 1024L))
+            )
+            val waitDeadline = System.currentTimeMillis() + 2_000L
+            while (saveDomainStatsCalls.get() == 0 && System.currentTimeMillis() < waitDeadline) {
+                Thread.sleep(15L)
+            }
+            assertTrue("updateDomainStats must persist via stateStore.saveDomainStats", saveDomainStatsCalls.get() >= 1)
+
+            // Rapid second call within throttle window followed by setVpnRunning(false) MUST persist updated stats
+            repo1.updateDomainStats(
+                listOf(
+                    DomainTrafficStat(domain = "first.example.com", queryCount = 3L, bytesOut = 512L, bytesIn = 1024L),
+                    DomainTrafficStat(domain = "second.example.com", queryCount = 9L, bytesOut = 4096L, bytesIn = 8192L)
+                )
+            )
+            repo1.setVpnRunning(false)
+            // Poll briefly for async persistExecutor triggered by setVpnRunning(false)
+            val stopDeadline = System.currentTimeMillis() + 2_000L
+            while (
+                backingStore.loadSnapshot().domainStatsByProfile[prof.id].orEmpty().none { it.domain == "second.example.com" } &&
+                System.currentTimeMillis() < stopDeadline
+            ) {
+                Thread.sleep(15L)
+            }
+
+            val repo2 = SentinelRepository(
+                stateDir = stateDir,
+                vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = kp),
+                stateStore = trackingStore,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repo2.awaitHydratedSync()
+            assertEquals(prof.id, repo2.activeProfileId.value)
+            assertEquals(2, repo2.domainStats.value.size)
+            assertTrue(repo2.domainStats.value.any { it.domain == "second.example.com" && it.queryCount == 9L })
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deleteProfileAndResetCurrentNetworkDataClearScopedSshAndTlsPins() {
+        val stateDir = Files.createTempDirectory("ns_v3_pin_clean_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v3_pin_clean_vault_").toFile()
+        try {
+            val kp = FakeVaultKeyProvider()
+            val vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = kp)
+            val repo = SentinelRepository(
+                stateDir = stateDir,
+                vault = vault,
+                stateStore = InMemorySentinelStateStore(),
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repo.awaitHydratedSync()
+            val profA = repo.createNewProfile("Site A", bindCurrentNetwork = false)
+            val profB = repo.createNewProfile("Site B", bindCurrentNetwork = false)
+
+            vault.saveSshHostPin(SshKnownHostPin(profA.id, "192.168.1.1:22", "ssh-ed25519", "SHA256:AAA", 100L, 100L))
+            vault.saveLanTlsPin(LanTlsCertPin(profA.id, "192.168.1.1:443", "a".repeat(64), "gw-a", "gw-a", 100L))
+            vault.saveSshHostPin(SshKnownHostPin(profB.id, "192.168.1.1:22", "ssh-ed25519", "SHA256:BBB", 200L, 200L))
+            vault.saveLanTlsPin(LanTlsCertPin(profB.id, "192.168.1.1:443", "b".repeat(64), "gw-b", "gw-b", 200L))
+
+            // 1. Deleting profA clears ALL SSH & TLS pins for profA while keeping profB untouched
+            assertTrue(repo.deleteProfile(profA.id))
+            val (sshAAfterDel, tlsAAfterDel) = vault.listPinsForProfile(profA.id)
+            assertTrue("deleteProfile must clear SSH pins for deleted profile", sshAAfterDel.isEmpty())
+            assertTrue("deleteProfile must clear TLS pins for deleted profile", tlsAAfterDel.isEmpty())
+            val (sshBAfterDel, tlsBAfterDel) = vault.listPinsForProfile(profB.id)
+            assertEquals(1, sshBAfterDel.size)
+            assertEquals(1, tlsBAfterDel.size)
+
+            // 2. resetCurrentNetworkData clears ALL SSH & TLS pins for active profB
+            assertNotNull(repo.switchToProfile(profB.id))
+            repo.resetCurrentNetworkData()
+            val (sshBAfterReset, tlsBAfterReset) = vault.listPinsForProfile(profB.id)
+            assertTrue("resetCurrentNetworkData must clear SSH pins for active profile", sshBAfterReset.isEmpty())
+            assertTrue("resetCurrentNetworkData must clear TLS pins for active profile", tlsBAfterReset.isEmpty())
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun reconcileVpsRulesHandlesMultipleBlankIdRulesAndLocalIdCollisions() {
+        val stateDir = Files.createTempDirectory("ns_v3_vps_blank_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v3_vps_blank_vault_").toFile()
+        try {
+            val repo = SentinelRepository(
+                stateDir = stateDir,
+                vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = FakeVaultKeyProvider()),
+                stateStore = InMemorySentinelStateStore(),
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repo.awaitHydratedSync()
+            repo.createNewProfile("VPS Blank ID", bindCurrentNetwork = false)
+
+            // Pre-seed a LOCAL rule whose ID intentionally collides with the naive "vps-..." candidate
+            assertTrue(
+                repo.addFirewallRule(
+                    RuleType.BLOCK_IP,
+                    "10.10.10.10",
+                    "Local colliding ID"
+                )
+            )
+            // Also verify multiple blank-id / blank-remotePolicyId remote rules don't collapse to "vps-"
+            val blankRules = listOf(
+                FirewallRule(id = "", remotePolicyId = "", type = RuleType.BLOCK_IP, value = "198.51.100.10", enabled = true),
+                FirewallRule(id = "", remotePolicyId = "", type = RuleType.BLOCK_DOMAIN, value = "c2-one.evil.example", enabled = true),
+                FirewallRule(id = "", remotePolicyId = "", type = RuleType.BLOCK_PORT, value = "4444", enabled = true),
+                FirewallRule(id = "rule-telnet-23", remotePolicyId = "pol-clash", type = RuleType.BLOCK_IP, value = "203.0.113.77", enabled = true)
+            )
+            repo.reconcileVpsRules(blankRules)
+
+            val vpsRules = repo.rules.value.filter { it.origin == "VPS" }
+            assertEquals("All 4 distinct blank-ID/colliding VPS rules must survive", 4, vpsRules.size)
+            assertEquals("All VPS rules must have unique IDs", 4, vpsRules.map { it.id }.distinct().size)
+            assertEquals("All VPS rules must have unique remotePolicyIds", 4, vpsRules.map { it.remotePolicyId }.distinct().size)
+            assertTrue(vpsRules.none { it.id == "vps-" || it.id == "rule-telnet-23" })
+            assertTrue(vpsRules.any { it.value == "198.51.100.10" })
+            assertTrue(vpsRules.any { it.value == "c2-one.evil.example" })
+            assertTrue(vpsRules.any { it.value == "4444" })
+            assertTrue(vpsRules.any { it.value == "203.0.113.77" })
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun baselineSaveWithMismatchedProfileIdEnforcesOwningProfileKey() {
+        val stateDir = Files.createTempDirectory("ns_v3_bl_fk_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v3_bl_fk_vault_").toFile()
+        try {
+            val backingStore = InMemorySentinelStateStore()
+            val fkCheckingStore = object : SentinelStateStore by backingStore {
+                override fun saveSnapshot(snapshot: SentinelStateSnapshot): StoreRowCounts {
+                    val profIds = snapshot.profiles.map { it.id }.toSet()
+                    for ((profKey, bl) in snapshot.baselinesByProfile) {
+                        assertTrue("FK violation: baselinesByProfile key $profKey missing from profiles", profKey in profIds)
+                        assertEquals("FK violation: baseline.profileId (${bl.profileId}) must match owning prof.id ($profKey)", profKey, bl.profileId)
+                    }
+                    return backingStore.saveSnapshot(snapshot)
+                }
+            }
+            val repo = SentinelRepository(
+                stateDir = stateDir,
+                vault = CredentialVault(vaultDirProvider = { vaultDir }, keyProvider = FakeVaultKeyProvider()),
+                stateStore = fkCheckingStore,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            repo.awaitHydratedSync()
+            val prof = repo.createNewProfile("FK Baseline Net", bindCurrentNetwork = false)
+
+            repo.updateProfileBaseline(
+                ProfileBaseline(
+                    profileId = "wrong-stale-profile-id",
+                    wanGatewayRtt = RunningStat(count = 15L, mean = 4.0),
+                    updatedAtMs = 1_760_000_099_000L
+                )
+            )
+            repo.flushPersistenceSync()
+            val reloaded = backingStore.loadSnapshot().baselinesByProfile[prof.id]
+            assertNotNull(reloaded)
+            assertEquals(prof.id, reloaded!!.profileId)
+
+            // Verify SentinelSqliteStore row builder binds prof.id (never mismatched baseline.profileId)
+            val rowRec = SentinelSqliteStore.buildBaselineRowRecord(
+                profileId = "prof-actual-fk",
+                baseline = ProfileBaseline(profileId = "stale-mismatch", updatedAtMs = 1_760_000_123_000L)
+            )
+            assertEquals("prof-actual-fk", rowRec.profileId)
+            assertTrue(rowRec.payloadJson.contains("\"profileId\":\"prof-actual-fk\""))
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
+    }
 }

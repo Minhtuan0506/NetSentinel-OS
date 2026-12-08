@@ -5,9 +5,11 @@ import com.lanwan.sentinel.data.FastPrefsSnapshot
 import com.lanwan.sentinel.data.SentinelFastPrefs
 import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.data.VaultKeyProvider
+import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.dpi.ShieldPackManager
 import com.lanwan.sentinel.engine.lan.ActiveServiceExploitAuditor
+import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
 import com.lanwan.sentinel.engine.soc.BehavioralBaselineEngine
 import com.lanwan.sentinel.engine.vps.OtaUpdater
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
@@ -36,6 +38,7 @@ import java.net.InetAddress
 import java.nio.file.Files
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -1502,6 +1505,327 @@ class CoordinatorsAndViewModelV3Test {
             assertTrue(dispatcher.undoPlaybookRun("pbrun-pack-undo"))
             assertFalse("Undone shield pack MUST be disabled", ShieldPackId.MALWARE_C2 in repo.activeShieldPacks.value)
             assertTrue("Undoing pack must notify VPN rules changed after index rebuild", vpnNotifyCount.get() > notifyBeforeUndo)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // ==================== 8. C1 & I9 REGRESSIONS (ALL AI HUB PATHS + UNIFIED VPS SYNC) ====================
+
+    @Test
+    fun allAiExecutionPathsAndIsConfiguredHonorGeminiAndAnthropicHubSlots() = withTestRepo { repo, _ ->
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            AiNetworkAnalyzer.resetSlotCircuitBreaker()
+            val hitEndpoints = Collections.synchronizedList(mutableListOf<String>())
+            withLocalHttpsServer(
+                handler = { req ->
+                    hitEndpoints += req.pathWithQuery
+                    when {
+                        req.pathWithQuery.startsWith("/gem/v1beta/models/gemini-2.5-flash:streamGenerateContent") -> {
+                            HttpResp(
+                                status = 200,
+                                contentType = "text/event-stream; charset=utf-8",
+                                body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini Stream Chat OK\"}]}}]}\n\n"
+                            )
+                        }
+                        req.pathWithQuery == "/gem/v1beta/models/gemini-2.5-flash:generateContent" -> {
+                            // Fail primary Gemini generateContent once when testing failover or succeed depending on header
+                            val apiKeyHdr = req.headers["x-goog-api-key"].orEmpty()
+                            if (apiKeyHdr == "AIza-fail-to-anthropic") {
+                                HttpResp(503, """{"error":{"message":"gemini busy"}}""")
+                            } else {
+                                HttpResp(
+                                    status = 200,
+                                    body = """{"candidates":[{"content":{"parts":[{"text":"[STATUS:AN_TOAN]\n[CONFIDENCE:94]\n[HEADLINE:Gemini Hub All Paths OK]\n[SUMMARY:Đã chạy qua Gemini Native thành công.]\n[ISSUE:SAFE|NONE|LOW|Không có|none|none|0]\n[ADVICE:Ổn định.]"}]}}]}"""
+                                )
+                            }
+                        }
+                        req.pathWithQuery == "/ant/v1/messages" -> {
+                            HttpResp(
+                                status = 200,
+                                body = """{"content":[{"type":"text","text":"Anthropic Failover OK — đã kiểm tra trang quản trị thành công.\n[STATUS:AN_TOAN]\n[CONFIDENCE:92]\n[HEADLINE:Anthropic Failover OK]\n[SUMMARY:Đã chuyển dự phòng sang Anthropic Claude Native.]\n[ISSUE:SAFE|NONE|LOW|Không có|none|none|0]\n[ADVICE:Theo dõi.]\n[WEB_ACTION:CLICK|#apply||Áp dụng]"}]}"""
+                            )
+                        }
+                        else -> HttpResp(404, """{"error":"unexpected ${req.pathWithQuery}"}""")
+                    }
+                }
+            ) { baseUrl ->
+                // Blank inactive primary slot + configured Gemini Native secondary slot (with "models/" prefix!)
+                val blankDefaultSlot = AiProviderSlot(
+                    id = "preset-nobihome",
+                    displayName = "Empty Default",
+                    dialect = AiDialect.OPENAI_COMPAT,
+                    baseUrl = "https://9r.nobihome.vn/v1",
+                    apiKey = "",
+                    model = "",
+                    enabled = true,
+                    priority = 0
+                )
+                val geminiSlot = AiProviderSlot(
+                    id = "preset-gemini",
+                    displayName = "Gemini 2.5 Flash",
+                    dialect = AiDialect.GEMINI_NATIVE,
+                    baseUrl = "$baseUrl/gem/v1beta",
+                    apiKey = "AIza-gem-live-key",
+                    model = "models/gemini-2.5-flash",
+                    enabled = true,
+                    priority = 1
+                )
+                val anthropicSlot = AiProviderSlot(
+                    id = "preset-anthropic",
+                    displayName = "Claude Native",
+                    dialect = AiDialect.ANTHROPIC_NATIVE,
+                    baseUrl = "$baseUrl/ant/v1",
+                    apiKey = "sk-ant-live-key",
+                    model = "claude-sonnet-4-20250514",
+                    enabled = true,
+                    priority = 2
+                )
+                val hub = AiHubConfig(
+                    slots = listOf(blankDefaultSlot, geminiSlot, anthropicSlot),
+                    activeSlotId = "preset-nobihome",
+                    autoFailoverEnabled = true
+                )
+                assertTrue(hub.isConfigured)
+                assertEquals("preset-gemini", hub.effectiveActiveSlot()?.id)
+                assertTrue(repo.updateAiHubConfig(hub))
+                assertTrue("repo.isAiConfigured() must be true for Gemini Hub slot", repo.isAiConfigured())
+                assertTrue(
+                    "AutoSentinel trigger gate must recognize configured AiHubConfig even if legacy AiProviderConfig passed is empty",
+                    AiAutoSentinelEngine.shouldTriggerAutoAnalysis(
+                        observerCfg = AiAutoObserverConfig(enabled = true),
+                        aiCfg = AiProviderConfig(apiKey = ""),
+                        currentFingerprint = "fp-1",
+                        correlation = CorrelationReport(),
+                        aiHub = hub
+                    )
+                )
+
+                val profileCoord = ProfileLifecycleCoordinator(repo = repo, scope = scope)
+                val networkSweep = NetworkSweepOrchestrator(
+                    repo = repo, scope = scope, profileCoordinator = profileCoord,
+                    networkSnapshotProvider = { LocalNetworkSnapshot(isConnected = true, gatewayIp = "192.168.1.1", localIp = "192.168.1.10", subnetCidr = "192.168.1.0/24") },
+                    discoverLan = { _, _ -> emptyList() },
+                    scanWifi = { WifiScanSnapshot() },
+                    kernelProbe = { PrivilegedKernelReport() },
+                    upnpAuditor = { UpnpIgdAuditReport(gatewayIp = it) },
+                    gatewayHostAuditor = { GatewayHardwareSignature(gatewayIp = it) },
+                    hostPortScanner = { _, _ -> emptyList() },
+                    snmpHarvester = { ActiveServiceExploitAuditor.SnmpHarvestResult(hostIp = it) },
+                    upstreamModemProber = { _, _ -> emptyList() }
+                )
+                val routerOps = RouterOpsController(repo = repo, scope = scope)
+                val toolbox = ToolboxDiagnosticsController(repo = repo, scope = scope, profileCoordinator = profileCoord)
+                val fleetSync = FleetSyncOtaController(repo = repo, scope = scope, profileCoordinator = profileCoord)
+                val browserDone = CompletableDeferred<Unit>()
+                val dispatcher = AiCommandOsDispatcher(
+                    repo = repo,
+                    scope = scope,
+                    profileCoordinator = profileCoord,
+                    networkSweep = networkSweep,
+                    routerOps = routerOps,
+                    toolbox = toolbox,
+                    fleetSync = fleetSync,
+                    onBrowserAssistFinished = { browserDone.complete(Unit) }
+                )
+
+                // 1) runAiNetworkAnalysis -> streaming Gemini
+                dispatcher.runAiNetworkAnalysis(AiAnalysisMode.SOC_DIAGNOSIS, "Check hub")
+                withTimeout(5_000L) {
+                    while (dispatcher.aiBusy.value || repo.aiMessages.value.none { it.role == "assistant" }) {
+                        kotlinx.coroutines.delay(25L)
+                    }
+                }
+                assertTrue(repo.aiMessages.value.any { it.role == "assistant" && it.content.contains("Gemini Stream Chat OK") })
+
+                // 2) runBrowserAiAssist -> non-streaming Gemini Native (with failover to Anthropic if Gemini fails!)
+                repo.updateAiHubConfig(
+                    hub.copy(
+                        activeSlotId = "preset-gemini",
+                        slots = listOf(
+                            geminiSlot.copy(apiKey = "AIza-fail-to-anthropic"),
+                            anthropicSlot
+                        )
+                    )
+                )
+                dispatcher.runBrowserAiAssist(WebPageSnapshot(url = "http://192.168.1.1/wan", title = "WAN"), "Apply")
+                withTimeout(5_000L) { browserDone.await() }
+                assertTrue(
+                    "Browser AI assist must use Hub failover Gemini->Anthropic: ${dispatcher.browserAiReply.value}",
+                    dispatcher.browserAiReply.value.contains("Anthropic Failover OK")
+                )
+                assertTrue(dispatcher.browserWebActions.value.any { it.selectorOrTarget == "#apply" })
+
+                // 3) runAiAutopilotRequest -> Gemini Native (FAST depth over Hub)
+                repo.updateAiAdvancedSettings(repo.aiAdvancedSettings.value.copy(reasoningDepth = AiReasoningDepth.FAST))
+                repo.updateAiHubConfig(
+                    hub.copy(
+                        activeSlotId = "preset-gemini",
+                        slots = listOf(geminiSlot, anthropicSlot)
+                    )
+                )
+                dispatcher.runAiAutopilotRequest("Check whole home network")
+                withTimeout(8_000L) {
+                    while (networkSweep.fullSweepBusy.value || dispatcher.aiBusy.value || repo.lastFinalUserReport.value == null) {
+                        kotlinx.coroutines.delay(25L)
+                    }
+                }
+                assertTrue(
+                    "Autopilot must succeed via Gemini Hub: ${repo.lastFinalUserReport.value?.headline}",
+                    repo.lastFinalUserReport.value!!.headline.contains("Gemini Hub All Paths OK")
+                )
+
+                // 4) runFull360SweepAndAiObserve -> Gemini Native
+                repo.updateAiExecutiveVerdict(AiExecutiveVerdict())
+                dispatcher.runFull360SweepAndAiObserve(triggerAi = true)
+                withTimeout(8_000L) {
+                    while (networkSweep.fullSweepBusy.value || dispatcher.aiBusy.value || repo.aiExecutiveVerdict.value?.headline.orEmpty().isBlank()) {
+                        kotlinx.coroutines.delay(25L)
+                    }
+                }
+                assertTrue(
+                    "360° AI Observe must succeed via Gemini Hub: ${repo.aiExecutiveVerdict.value?.headline}",
+                    repo.aiExecutiveVerdict.value!!.headline.contains("Gemini Hub All Paths OK")
+                )
+
+                // 5) BackgroundWatchdogService AI path -> analyzeSnapshot(hubConfig = repo.resolveEffectiveAiHubConfig())
+                val wdRes = AiNetworkAnalyzer.analyzeSnapshot(
+                    hubConfig = repo.resolveEffectiveAiHubConfig(),
+                    mode = AiAnalysisMode.SOC_DIAGNOSIS,
+                    snapshotText = "LAN=192.168.1.0/24",
+                    history = emptyList(),
+                    customQuestion = AiAutoSentinelEngine.buildAutonomousObserverPrompt("Watchdog check")
+                )
+                assertTrue("Watchdog analyzeSnapshot(hubConfig) must succeed: ${wdRes.error}", wdRes.success)
+                assertTrue(wdRes.content.contains("Gemini Hub All Paths OK"))
+            }
+        } finally {
+            AiNetworkAnalyzer.resetSlotCircuitBreaker()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun vpsSyncClearsEtagOnUrlChangeFallsBackToLegacyPolicyAllowRulesAndUnifiesWatchdog() = withTestRepo { repo, _ ->
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val srv2SeenEtags = Collections.synchronizedList(mutableListOf<String>())
+            withLocalHttpsServer(
+                handler = { req ->
+                    when (req.pathWithQuery.substringBefore('?')) {
+                        "/s1/api/v1/sentinel/sync-bundle" -> HttpResp(
+                            status = 200,
+                            headers = mapOf("ETag" to "etag-srv1-rev5"),
+                            body = """
+                                {
+                                  "revision": 5,
+                                  "etag": "etag-srv1-rev5",
+                                  "policies": [
+                                    {"id":"p-allow-1","type":"ALLOW_DOMAIN","value":"corp.safe.example","reason":"Trusted","enabled":true}
+                                  ],
+                                  "fleetIocs": []
+                                }
+                            """.trimIndent()
+                        )
+                        "/s2/api/v1/sentinel/sync-bundle" -> {
+                            req.headers["if-none-match"]?.let { srv2SeenEtags += it }
+                            HttpResp(404, """{"detail":"legacy server"}""")
+                        }
+                        "/s2/api/v1/sentinel/policy" -> HttpResp(
+                            status = 200,
+                            body = """
+                                {
+                                  "rules": [
+                                    {"type":"ALLOW_DOMAIN","value":"partner.allow.example","reason":"Allow partner"},
+                                    {"type":"ALLOW_IP","value":"198.51.100.2","reason":"Allow VPN peer"},
+                                    {"type":"BLOCK_PORT","value":"23","reason":"Drop Telnet"}
+                                  ]
+                                }
+                            """.trimIndent()
+                        )
+                        "/s3/api/v1/sentinel/sync-bundle" -> HttpResp(
+                            status = 200,
+                            headers = mapOf("ETag" to "etag-srv3-rev9"),
+                            body = """
+                                {
+                                  "revision": 9,
+                                  "etag": "etag-srv3-rev9",
+                                  "policies": [
+                                    {"id":"p-s3-1","type":"ALLOW_DOMAIN","value":"allow.s3.example","reason":"Allow S3","enabled":true}
+                                  ],
+                                  "fleetIocs": [
+                                    {"id":"ioc-already","type":"BLOCK_DOMAIN","value":"existing-blocked.example","siteCount":2,"sites":["HN","HCM"],"severity":"HIGH"},
+                                    {"id":"ioc-new","type":"BLOCK_DOMAIN","value":"unblocked-ioc.example","siteCount":3,"sites":["HN","HCM","DN"],"severity":"CRITICAL"}
+                                  ],
+                                  "updateMeta": {
+                                    "versionCode": 999,
+                                    "versionName": "3.2.0",
+                                    "apkUrl": "https://127.0.0.1:8443/ota.apk",
+                                    "sha256": "${"a".repeat(64)}",
+                                    "apkAvailable": true
+                                  }
+                                }
+                            """.trimIndent()
+                        )
+                        else -> HttpResp(404, "{}")
+                    }
+                }
+            ) { baseUrl ->
+                val profileCoord = ProfileLifecycleCoordinator(repo = repo, scope = scope)
+                val fleetSync = FleetSyncOtaController(repo = repo, scope = scope, profileCoordinator = profileCoord)
+
+                // 1) Sync with Server 1 -> acquires ETag + rev 5
+                assertTrue(fleetSync.saveVpsSettings("$baseUrl/s1", "tok-valid-1234567890", "Agent1", true))
+                val r1 = fleetSync.pullSyncBundleInternal(repo.currentProfileEpoch())
+                assertTrue(r1.ok)
+                assertEquals("etag-srv1-rev5", fleetSync.lastSyncEtag.value)
+                assertEquals(5L, repo.currentVpsSyncRevision())
+
+                // 2) Changing baseUrl clears _lastSyncEtag AND cached revision!
+                assertTrue(fleetSync.saveVpsSettings("$baseUrl/s2", "tok-valid-1234567890", "Agent1", true))
+                assertEquals("Changing VPS baseUrl MUST clear cached ETag", "", fleetSync.lastSyncEtag.value)
+                assertEquals("Changing VPS baseUrl MUST reset sync revision to 0", 0L, repo.currentVpsSyncRevision())
+
+                // Server 2 returns 404 for /sync-bundle -> graceful fallback to /policy supporting ALLOW_DOMAIN + ALLOW_IP
+                val r2 = fleetSync.pullSyncBundleInternal(repo.currentProfileEpoch())
+                assertTrue("404 /sync-bundle must fall back gracefully to legacy /policy: ${r2.message}", r2.ok)
+                assertTrue("Old ETag MUST NOT be sent to new VPS server", srv2SeenEtags.isEmpty())
+                assertTrue(repo.rules.value.any { it.origin == "VPS" && it.type == RuleType.ALLOW_DOMAIN && it.value == "partner.allow.example" })
+                assertTrue(repo.rules.value.any { it.origin == "VPS" && it.type == RuleType.ALLOW_IP && it.value == "198.51.100.2" })
+                assertTrue(repo.rules.value.any { it.origin == "VPS" && it.type == RuleType.BLOCK_PORT && it.value == "23" })
+
+                // 3) Unified BackgroundWatchdogService.pullVpsSyncBundleForWatchdog matches FleetSyncOtaController behavior
+                assertTrue(repo.addFirewallRule(RuleType.BLOCK_DOMAIN, "existing-blocked.example", "Local manual block"))
+                repo.setAutoBlockFleetIocs(false)
+                var observedOta: OtaUpdateInfo? = null
+                val nextEtag = BackgroundWatchdogService.pullVpsSyncBundleForWatchdog(
+                    repo = repo,
+                    vpsCfg = VpsSyncConfig(baseUrl = "$baseUrl/s3", apiToken = "tok-valid-1234567890"),
+                    currentEtag = "",
+                    expectedEpoch = repo.currentProfileEpoch(),
+                    onOtaUpdate = { observedOta = it }
+                )
+                assertEquals("etag-srv3-rev9", nextEtag)
+                val alreadyIoc = repo.fleetIocs.value.first { it.id == "ioc-already" }
+                val newIoc = repo.fleetIocs.value.first { it.id == "ioc-new" }
+                assertTrue("Watchdog must mark IOC already blocked locally as blockedLocally=true", alreadyIoc.blockedLocally)
+                assertFalse("Watchdog must mark unblocked advisory IOC as blockedLocally=false", newIoc.blockedLocally)
+                assertNotNull("Watchdog must surface updateMeta OTA info consistently", observedOta)
+                assertEquals(999, observedOta!!.versionCode)
+
+                // When autoBlockFleetIocs == true, Watchdog stamps remotePolicyId = "ioc-${ioc.id}"
+                repo.setAutoBlockFleetIocs(true)
+                BackgroundWatchdogService.pullVpsSyncBundleForWatchdog(
+                    repo = repo,
+                    vpsCfg = VpsSyncConfig(baseUrl = "$baseUrl/s3", apiToken = "tok-valid-1234567890"),
+                    currentEtag = "",
+                    expectedEpoch = repo.currentProfileEpoch()
+                )
+                val autoRule = repo.rules.value.firstOrNull { it.origin == "VPS_IOC" && it.value == "unblocked-ioc.example" }
+                assertNotNull("Watchdog autoBlockFleetIocs must create VPS_IOC rule", autoRule)
+                assertEquals("Watchdog auto-blocked IOC must stamp remotePolicyId", "ioc-ioc-new", autoRule!!.remotePolicyId)
+            }
         } finally {
             scope.cancel()
         }

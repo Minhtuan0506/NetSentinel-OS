@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.data.OuiDatabase
@@ -33,18 +34,8 @@ import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
+import com.lanwan.sentinel.ui.coordinators.FleetSyncOtaController
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -170,6 +161,7 @@ class BackgroundWatchdogService : Service() {
         loopJob = scope.launch {
             var tick = 0
             var syncBundleEtag = ""
+            var syncBundleBaseUrl = ""
             var timedPcapStopJob: Job? = null
             val seenBlockedPacketIds = HashSet<Long>()
             val wanOutageTracker = WanOutageTracker(requiredConsecutiveFailures = 2)
@@ -267,7 +259,7 @@ class BackgroundWatchdogService : Service() {
                         val cmProxy = runCatching {
                             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                             val p = cm?.defaultProxy
-                            if (p != null && !p.host.isNullOrBlank()) "${p.host}:${p.port}" else ""
+                            formatValidLinkProxy(p?.host, p?.port ?: -1)
                         }.getOrDefault("")
                         val detectedProxy = detectUnexpectedSystemProxy(
                             proxyHost = System.getProperty("http.proxyHost"),
@@ -697,6 +689,7 @@ class BackgroundWatchdogService : Service() {
                         // Autonomous AI Guardian Whole-Network Observer (Important #9: includes meshReport & deepAudit)
                         val observerCfg = repo.aiAutoObserver.value
                         val aiCfg = repo.aiConfig.value
+                        val aiHub = repo.resolveEffectiveAiHubConfig()
                         val latestForensics = repo.lastForensicsReport.value
                         val fp = AiAutoSentinelEngine.computePostureFingerprint(
                             localNet = snap,
@@ -714,7 +707,8 @@ class BackgroundWatchdogService : Service() {
                                 aiCfg = aiCfg,
                                 currentFingerprint = fp,
                                 correlation = corr,
-                                isConnected = snap.isConnected
+                                isConnected = snap.isConnected,
+                                aiHub = aiHub
                             )
                         ) {
                             val riskyPkts = repo.packets.value.filter {
@@ -750,7 +744,7 @@ class BackgroundWatchdogService : Service() {
                                 "Thay đổi trạng thái an ninh LAN/WAN định kỳ"
                             }
                             val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
-                                config = aiCfg,
+                                hubConfig = aiHub,
                                 mode = AiAnalysisMode.SOC_DIAGNOSIS,
                                 snapshotText = redacted,
                                 history = emptyList(),
@@ -860,11 +854,27 @@ class BackgroundWatchdogService : Service() {
                                 networkProfileId = repo.activeProfileId.value,
                                 networkKey = repo.currentNetworkKey.value
                             )
+                            val normVpsBase = SecurityConfigValidator.normalizeBaseUrl(vpsCfg.baseUrl)
+                            if (!normVpsBase.equals(syncBundleBaseUrl, ignoreCase = true)) {
+                                syncBundleEtag = ""
+                                syncBundleBaseUrl = normVpsBase
+                            }
                             val nextEtag = pullVpsSyncBundleForWatchdog(
                                 repo = repo,
                                 vpsCfg = vpsCfg,
                                 currentEtag = syncBundleEtag,
-                                expectedEpoch = epoch
+                                expectedEpoch = epoch,
+                                onOtaUpdate = { info ->
+                                    postAlertNotification(
+                                        this@BackgroundWatchdogService,
+                                        "Có bản cập nhật NetSentinel OS v${info.versionName}",
+                                        "Phiên bản build ${info.versionCode} sẵn sàng từ VPS (${normVpsBase}).",
+                                        NOTIF_OTA_UPDATE,
+                                        expectedEpoch = epoch,
+                                        notifKey = "OTA_${info.versionCode}",
+                                        targetTab = "SETTINGS"
+                                    )
+                                }
                             )
                             if (nextEtag != null) {
                                 syncBundleEtag = nextEtag
@@ -936,6 +946,7 @@ class BackgroundWatchdogService : Service() {
         const val NOTIF_ARP_SPOOF = 5208
         const val NOTIF_BASELINE_ANOMALY = 5209
         const val NOTIF_PLAYBOOK_ACTION = 5210
+        const val NOTIF_OTA_UPDATE = 5500
         const val NOTIFICATION_TAB_EXTRA_KEY = MainActivity.EXTRA_OPEN_TAB
         const val ALERT_COOLDOWN_MS = 15L * 60_000L
         private val sharedNotifSeq = AtomicInteger(5600)
@@ -999,17 +1010,38 @@ class BackgroundWatchdogService : Service() {
             )
         }
 
+        internal fun formatValidLinkProxy(host: String?, port: Int): String {
+            val cleanHost = host?.trim().orEmpty()
+            if (cleanHost.isBlank() || port !in 1..65535) return ""
+            return "$cleanHost:$port"
+        }
+
+        private fun isPortSuffixInvalid(proxyStr: String): Boolean {
+            val bracketEnd = proxyStr.lastIndexOf(']')
+            val colonIdx = proxyStr.lastIndexOf(':')
+            if (colonIdx <= bracketEnd) return false
+            val portNum = proxyStr.substring(colonIdx + 1).trim().toIntOrNull() ?: return true
+            return portNum !in 1..65535
+        }
+
         fun detectUnexpectedSystemProxy(
             proxyHost: String? = System.getProperty("http.proxyHost"),
             proxyPort: String? = System.getProperty("http.proxyPort"),
             linkProxy: String = ""
         ): String? {
             val cleanLink = linkProxy.trim()
-            if (cleanLink.isNotBlank()) return cleanLink
+            if (cleanLink.isNotBlank()) {
+                return if (isPortSuffixInvalid(cleanLink)) null else cleanLink
+            }
             val cleanHost = proxyHost?.trim().orEmpty()
             if (cleanHost.isBlank()) return null
             val cleanPort = proxyPort?.trim().orEmpty()
-            return if (cleanPort.isNotBlank()) "$cleanHost:$cleanPort" else cleanHost
+            if (cleanPort.isNotBlank()) {
+                val parsedPort = cleanPort.toIntOrNull() ?: return null
+                if (parsedPort !in 1..65535) return null
+                return "$cleanHost:$parsedPort"
+            }
+            return cleanHost
         }
 
         fun isCertThumbprintDrift(pinned: String, observed: String): Boolean {
@@ -1025,159 +1057,22 @@ class BackgroundWatchdogService : Service() {
             repo: SentinelRepository,
             vpsCfg: VpsSyncConfig,
             currentEtag: String,
-            expectedEpoch: Long
+            expectedEpoch: Long,
+            onOtaUpdate: (OtaUpdateInfo) -> Unit = {}
         ): String? = withContext(Dispatchers.IO) {
-            if (!SecurityConfigValidator.validateHttpsUrl(vpsCfg.baseUrl, "URL VPS Sync").ok) return@withContext null
-            if (!SecurityConfigValidator.validateVpsToken(vpsCfg.apiToken).ok || vpsCfg.apiToken.isBlank()) {
-                return@withContext null
-            }
-            val base = SecurityConfigValidator.normalizeBaseUrl(vpsCfg.baseUrl)
-            val sinceRev = repo.currentVpsSyncRevision()
-            val urlStr = "$base/api/v1/sentinel/sync-bundle?since_revision=$sinceRev"
-            runCatching {
-                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = false
-                    connectTimeout = 8_000
-                    readTimeout = 15_000
-                    setRequestProperty("Accept", "application/json")
-                    setRequestProperty("Authorization", "Bearer ${vpsCfg.apiToken.trim()}")
-                    setRequestProperty("User-Agent", "NetSentinelOS/3.0")
-                    if (currentEtag.isNotBlank()) {
-                        setRequestProperty("If-None-Match", currentEtag)
-                    }
-                }
-                try {
-                    val code = conn.responseCode
-                    if (code == 304) return@withContext currentEtag
-                    if (code == 404) {
-                        val legacy = VpsSyncClient.pullFirewallPolicy(vpsCfg)
-                        if (legacy.ok && expectedEpoch == repo.currentProfileEpoch()) {
-                            legacy.pulledRules.forEach { r ->
-                                repo.addFirewallRule(r.type, r.value, r.reason, expectedEpoch = expectedEpoch, origin = "VPS")
-                            }
-                        }
-                        return@withContext null
-                    }
-                    if (code !in 200..299) return@withContext null
-
-                    val newEtag = conn.getHeaderField("ETag").orEmpty().trim()
-                    val body = conn.inputStream.use { inp ->
-                        val out = ByteArrayOutputStream()
-                        val buf = ByteArray(4096)
-                        var total = 0
-                        while (true) {
-                            val r = inp.read(buf)
-                            if (r <= 0) break
-                            total += r
-                            if (total > 256 * 1024) throw IllegalStateException("Sync bundle > 256KB")
-                            out.write(buf, 0, r)
-                        }
-                        out.toString("UTF-8")
-                    }
-                    if (expectedEpoch != repo.currentProfileEpoch()) return@withContext null
-
-                    val root = Json.parseToJsonElement(body) as? JsonObject ?: return@withContext null
-                    val nextRev = root["revision"]?.jsonPrimitive?.longOrNull ?: sinceRev
-
-                    val remoteRules = mutableListOf<FirewallRule>()
-                    val policiesArr = root["policies"] as? JsonArray ?: root["rules"] as? JsonArray
-                    policiesArr?.forEach { el ->
-                        val obj = el as? JsonObject ?: return@forEach
-                        val typeStr = obj["type"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: return@forEach
-                        val rType = when (typeStr) {
-                            "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
-                            "BLOCK_IP", "IP", "CIDR" -> RuleType.BLOCK_IP
-                            "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
-                            "ALLOW_DOMAIN" -> RuleType.ALLOW_DOMAIN
-                            "ALLOW_IP" -> RuleType.ALLOW_IP
-                            else -> return@forEach
-                        }
-                        val value = obj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                        if (value.isBlank()) return@forEach
-                        val remoteId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                        val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
-                        val reason = obj["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                        remoteRules += FirewallRule(
-                            id = remoteId.ifBlank { "vps-${rType.name}-${value.hashCode()}" },
-                            type = rType,
-                            value = value,
-                            enabled = enabled,
-                            description = reason.ifBlank { "Chính sách VPS SOC" },
-                            origin = "VPS",
-                            remotePolicyId = remoteId.ifBlank { "$typeStr:$value" }
-                        )
-                    }
-                    if (policiesArr != null) {
-                        repo.reconcileVpsRules(remoteRules, expectedEpoch = expectedEpoch)
-                    }
-
-                    val iocsArr = (root["fleetIocs"] as? JsonArray) ?: (root["fleet_iocs"] as? JsonArray)
-                    if (iocsArr != null) {
-                        val prevIds = repo.fleetIocs.value.map { it.id }.toSet()
-                        val parsedIocs = iocsArr.mapNotNull { el ->
-                            val obj = el as? JsonObject ?: return@mapNotNull null
-                            val iocVal = obj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                            if (iocVal.isBlank()) return@mapNotNull null
-                            val iocTypeStr = obj["type"]?.jsonPrimitive?.contentOrNull?.uppercase().orEmpty()
-                            val iocType = when (iocTypeStr) {
-                                "BLOCK_IP", "IP", "CIDR" -> RuleType.BLOCK_IP
-                                else -> RuleType.BLOCK_DOMAIN
-                            }
-                            if (!SentinelRepository.isValidFirewallRuleValue(iocType, iocVal)) return@mapNotNull null
-                            val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                .ifBlank { "ioc-${iocType.name}-${iocVal.lowercase()}" }
-                            val sites = (obj["sites"] as? JsonArray)
-                                ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
-                                ?.take(20)
-                                .orEmpty()
-                            val siteCount = obj["siteCount"]?.jsonPrimitive?.intOrNull
-                                ?: obj["site_count"]?.jsonPrimitive?.intOrNull
-                                ?: sites.size.coerceAtLeast(2)
-                            val sev = obj["severity"]?.jsonPrimitive?.contentOrNull?.let { s ->
-                                runCatching { AlertSeverity.valueOf(s.uppercase()) }.getOrNull()
-                            } ?: AlertSeverity.HIGH
-                            FleetIocNotice(
-                                id = id,
-                                type = iocType,
-                                value = iocVal,
-                                siteCount = siteCount,
-                                sites = sites,
-                                severity = sev,
-                                lastSeenMs = (obj["lastSeenMs"] ?: obj["last_seen_ms"])?.jsonPrimitive?.longOrNull
-                                    ?: System.currentTimeMillis(),
-                                blockedLocally = repo.autoBlockFleetIocs.value
-                            )
-                        }
-                        repo.updateFleetIocs(parsedIocs, syncRevision = nextRev)
-                        for (ioc in parsedIocs) {
-                            if (repo.autoBlockFleetIocs.value) {
-                                repo.addFirewallRule(
-                                    type = ioc.type,
-                                    value = ioc.value,
-                                    description = "[Fleet IOC] Chặn chéo chi nhánh (${ioc.siteCount} site)",
-                                    expectedEpoch = expectedEpoch,
-                                    origin = "VPS_IOC"
-                                )
-                            } else if (ioc.id !in prevIds) {
-                                repo.addAlert(
-                                    severity = ioc.severity,
-                                    category = AlertCategory.ATTACK_INTRUSION,
-                                    title = "Fleet IOC chéo chi nhánh (${ioc.siteCount} site): ${ioc.value}",
-                                    detail = "VPS phát hiện mối nguy ${ioc.value} trên nhiều site — bấm Chặn ngay nếu muốn áp dụng cục bộ.",
-                                    targetIp = if (ioc.type == RuleType.BLOCK_IP) ioc.value else "",
-                                    expectedEpoch = expectedEpoch
-                                )
-                            }
-                        }
-                    } else if (nextRev > sinceRev) {
-                        repo.updateFleetIocs(repo.fleetIocs.value, syncRevision = nextRev)
-                    }
-                    newEtag.ifBlank { currentEtag }
-                } finally {
-                    conn.disconnect()
-                }
-            }.getOrNull()
+            val sinceRev = repo.currentVpsSyncRevision().toInt().coerceAtLeast(0)
+            val res = VpsSyncClient.pullSyncBundle(vpsCfg, sinceRevision = sinceRev, etag = currentEtag)
+            if (!res.ok) return@withContext null
+            if (res.notModified) return@withContext res.etag.ifBlank { currentEtag }
+            if (expectedEpoch != repo.currentProfileEpoch()) return@withContext null
+            FleetSyncOtaController.reconcileSyncBundle(
+                repo = repo,
+                res = res,
+                expectedEpoch = expectedEpoch,
+                currentVersionCode = BuildConfig.VERSION_CODE,
+                onOtaUpdate = onOtaUpdate
+            )
+            res.etag.ifBlank { currentEtag }
         }
 
         /**

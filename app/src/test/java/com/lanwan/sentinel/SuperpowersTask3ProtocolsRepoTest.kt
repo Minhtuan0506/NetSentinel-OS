@@ -758,7 +758,7 @@ class SuperpowersTask3ProtocolsRepoTest {
             assertTrue("testHealth should succeed: ${health.message}", health.ok)
             val healthReq = seenRequests.first { it.path == "/api/v1/sentinel/health" }
             assertNull("testHealth must NOT send Authorization header!", healthReq.headers["authorization"])
-            assertTrue("User-Agent must contain 2.6.1, got ${healthReq.headers["user-agent"]}", healthReq.headers["user-agent"].orEmpty().contains("2.6.1"))
+            assertTrue("User-Agent must contain 3.0.0, got ${healthReq.headers["user-agent"]}", healthReq.headers["user-agent"].orEmpty().contains("3.0.0"))
 
             // 2. pullFirewallPolicy retries 5xx up to 2 times and succeeds on 3rd attempt
             val policy = VpsSyncClient.pullFirewallPolicy(cfg)

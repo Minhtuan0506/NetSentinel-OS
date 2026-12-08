@@ -321,8 +321,8 @@ object AiHubMigrationHelper {
     }
 
     fun toLegacyConfig(cfg: AiHubConfig, previous: AiProviderConfig? = null): AiProviderConfig {
-        val activeSlot = cfg.slots.firstOrNull { it.id == cfg.activeSlotId }
-            ?: cfg.slots.firstOrNull { it.enabled && it.apiKey.isNotBlank() }
+        val activeSlot = cfg.effectiveActiveSlot()
+            ?: cfg.slots.firstOrNull { it.id == cfg.activeSlotId }
             ?: cfg.slots.firstOrNull()
             ?: return previous ?: AiProviderConfig()
 

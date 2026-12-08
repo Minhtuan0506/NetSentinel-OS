@@ -153,6 +153,11 @@ private fun AiAnalysisChatTab(
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
+    val aiReady = aiHubConfig.isConfigured || aiConfig.isConfigured
+    val activeHubSlot = remember(aiHubConfig) { aiHubConfig.effectiveActiveSlot() }
+    val displayEndpoint = activeHubSlot?.baseUrl?.takeIf { it.isNotBlank() } ?: aiConfig.baseUrl
+    val displayModel = activeHubSlot?.model?.takeIf { it.isNotBlank() } ?: aiConfig.selectedModel
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
     val aiVerdict by vm.repo.aiExecutiveVerdict.collectAsStateWithLifecycle()
     val sensorCoverage by vm.repo.sensorCoverage.collectAsStateWithLifecycle()
@@ -217,10 +222,10 @@ private fun AiAnalysisChatTab(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (aiConfig.isConfigured) {
-                                "${aiConfig.baseUrl} • ${aiConfig.selectedModel.ifBlank { "Chưa chọn model" }}"
+                            text = if (aiReady) {
+                                "$displayEndpoint • ${displayModel.ifBlank { "Chưa chọn model" }}"
                             } else {
-                                "URL sẵn: ${aiConfig.baseUrl} — nhập API Key để bật"
+                                "URL sẵn: $displayEndpoint — nhập API Key để bật"
                             },
                             color = p.textSecondary,
                             fontFamily = FontFamily.Monospace,
@@ -232,12 +237,12 @@ private fun AiAnalysisChatTab(
                     Spacer(Modifier.width(8.dp))
                     HyperBadge(
                         text = when {
-                            !aiConfig.isConfigured -> "Chưa có Key"
+                            !aiReady -> "Chưa có Key"
                             aiAutoObserver.enabled -> "AUTO ON"
                             else -> "Sẵn sàng"
                         },
                         color = when {
-                            !aiConfig.isConfigured -> HyperColors.HyperAmber
+                            !aiReady -> HyperColors.HyperAmber
                             aiAutoObserver.enabled -> HyperColors.HyperEmerald
                             else -> HyperColors.HyperIndigo
                         }
@@ -253,13 +258,13 @@ private fun AiAnalysisChatTab(
                     AssistChip(
                         onClick = {
                             if (aiConfig.availableModels.isNotEmpty()) showModelQuickPicker = true
-                            else if (!aiConfig.isConfigured) onGoSettings()
+                            else if (!aiReady) onGoSettings()
                             else vm.runAiModelDiagnosticsAndFallback()
                         },
                         leadingIcon = { Icon(Icons.Rounded.Psychology, null, Modifier.size(15.dp)) },
                         label = {
                             Text(
-                                text = "Model: ${aiConfig.selectedModel.ifBlank { "Chưa chọn" }}",
+                                text = "Model: ${displayModel.ifBlank { "Chưa chọn" }}",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -338,7 +343,7 @@ private fun AiAnalysisChatTab(
 
                 Spacer(Modifier.height(10.dp))
 
-                if (!aiConfig.isConfigured) {
+                if (!aiReady) {
                     HyperPrimaryButton(
                         text = "Nhập API Key & Quét Model (9r.nobihome.vn)",
                         icon = Icons.Rounded.Key,
@@ -537,7 +542,7 @@ private fun AiAnalysisChatTab(
                     HyperPrimaryButton(
                         text = if (aiBusy) "AI đang phân tích..." else "Phân tích Snapshot ngay",
                         icon = Icons.Rounded.AutoAwesome,
-                        enabled = !aiBusy && !fullSweepBusy && aiConfig.isConfigured,
+                        enabled = !aiBusy && !fullSweepBusy && aiReady,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             vm.runAiNetworkAnalysis(selectedMode, customQuestion)

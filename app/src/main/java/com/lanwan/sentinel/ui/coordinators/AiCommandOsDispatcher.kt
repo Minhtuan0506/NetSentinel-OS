@@ -37,11 +37,11 @@ class AiCommandOsDispatcher(
     private val scanWifi: suspend (String) -> WifiScanSnapshot = { WifiScanSnapshot() },
     private val kernelProbe: suspend () -> PrivilegedKernelReport = { PrivilegedKernelReport() },
     private val onNotifyVpnRulesChanged: () -> Unit = {},
-    private val webAdminAnalyzer: suspend (AiProviderConfig, WebPageSnapshot, String, String, AiAdvancedSettings, (String, String, String) -> Unit) -> AiNetworkAnalyzer.AiCallResult = AiNetworkAnalyzer::analyzeWebAdminPage,
+    private val webAdminAnalyzer: suspend (AiProviderConfig, WebPageSnapshot, String, String, AiAdvancedSettings, (String, String, String) -> Unit) -> AiNetworkAnalyzer.AiCallResult = DEFAULT_WEB_ADMIN_ANALYZER,
     private val streamAnalyzer: suspend (AiHubConfig, String, String, List<Pair<String, String>>, Double, Int, (String) -> Unit, () -> Unit) -> AiNetworkAnalyzer.AiStreamOutcome = { hub, sys, usr, hist, temp, maxTok, onTok, onReset ->
         AiNetworkAnalyzer.streamAnalyzeWithFailover(hubConfig = hub, systemPrompt = sys, userPrompt = usr, onToken = onTok, history = hist, temperature = temp, maxTokens = maxTok, onFailoverReset = onReset)
     },
-    private val aiProviderTester: suspend (AiProviderConfig) -> AiNetworkAnalyzer.AiCallResult = { AiNetworkAnalyzer.testProviderConnection(it) },
+    private val aiProviderTester: suspend (AiProviderConfig) -> AiNetworkAnalyzer.AiCallResult = DEFAULT_AI_PROVIDER_TESTER,
     private val onBrowserAssistFinished: () -> Unit = {}
 ) {
     private data class AiConfigSnapshot(val profileId: String, val sessionId: String, val aiConfig: AiProviderConfig, val advancedSettings: AiAdvancedSettings)
@@ -66,7 +66,8 @@ class AiCommandOsDispatcher(
 
     private val stage3Verifier = AiStage3Verifier(
         repo = repo, routerOps = routerOps, toolbox = toolbox,
-        recordAiAudit = ::recordAiAudit, performRollbackByUndoToken = ::performRollbackByUndoToken, aiProviderTester = aiProviderTester
+        recordAiAudit = ::recordAiAudit, performRollbackByUndoToken = ::performRollbackByUndoToken,
+        aiProviderTester = { cfg -> if (aiProviderTester !== DEFAULT_AI_PROVIDER_TESTER) aiProviderTester(cfg) else AiNetworkAnalyzer.testProviderConnection(repo.resolveEffectiveAiHubConfig()) }
     )
 
     private val liveToolExecutor = AiLiveToolExecutor(
@@ -87,17 +88,11 @@ class AiCommandOsDispatcher(
         if (!appCommandJob.isOrContainsJob(callerJob)) { appCommandJob?.cancel(); appCommandJob = null; appCommandAiJob = null; _appCommandBusy.value = false }
         val sweepJob = networkSweep.getFullSweepJobRef()
         if (sweepJob?.isActive != true && aiAnalysisJob?.isActive != true && appCommandAiJob?.isActive != true) _aiBusy.value = false
-        _aiStatusNote.value = ""
-        if (cancelFullSweep && !sweepJob.isOrContainsJob(callerJob)) _liveAiToolEvents.value = emptyList()
-        _browserAiReply.value = ""; _browserWebActions.value = emptyList(); _browserRouterActions.value = emptyList()
-        _browserLastSnapshot.value = null; _streamingAiText.value = ""
+        _aiStatusNote.value = ""; if (cancelFullSweep && !sweepJob.isOrContainsJob(callerJob)) _liveAiToolEvents.value = emptyList()
+        _browserAiReply.value = ""; _browserWebActions.value = emptyList(); _browserRouterActions.value = emptyList(); _browserLastSnapshot.value = null; _streamingAiText.value = ""
     }
-
     fun onCleared() { aiAnalysisJob?.cancel(); browserAiJob?.cancel(); appCommandJob?.cancel() }
-
-    fun saveAiHubConfig(config: AiHubConfig): Boolean = repo.updateAiHubConfig(config).also { saved ->
-        postToast(if (saved) "Đã lưu cấu hình AI Hub (${config.slots.size} provider)" else "Lỗi lưu AI Hub vào Keystore")
-    }
+    fun saveAiHubConfig(config: AiHubConfig): Boolean = repo.updateAiHubConfig(config).also { postToast(if (it) "Đã lưu cấu hình AI Hub (${config.slots.size} provider)" else "Lỗi lưu AI Hub vào Keystore") }
 
     fun saveAiProviderSettings(baseUrl: String, apiKey: String, selectedModel: String): Boolean {
         val check = SecurityConfigValidator.validateAiProvider(baseUrl, apiKey, selectedModel)
@@ -152,12 +147,13 @@ class AiCommandOsDispatcher(
 
     suspend fun streamAiAnalysis(
         userPrompt: String, systemPrompt: String = "Bạn là chuyên gia an ninh mạng NetSentinel OS.",
-        history: List<Pair<String, String>> = emptyList(), temperature: Double = 0.15, maxTokens: Int = 4096
+        history: List<Pair<String, String>> = emptyList(), temperature: Double = 0.15, maxTokens: Int = 4096,
+        hubConfig: AiHubConfig = repo.resolveEffectiveAiHubConfig()
     ): AiNetworkAnalyzer.AiStreamOutcome {
         _streamingAiText.value = ""; val sb = StringBuilder()
         return try {
             val res = streamAnalyzer(
-                repo.aiHubConfig.value, systemPrompt, userPrompt, history, temperature, maxTokens,
+                hubConfig, systemPrompt, userPrompt, history, temperature, maxTokens,
                 { tok -> sb.append(tok); _streamingAiText.value = sb.toString() }, { sb.clear(); _streamingAiText.value = "" }
             )
             if (!res.success) _streamingAiText.value = ""
@@ -168,9 +164,8 @@ class AiCommandOsDispatcher(
 
     fun runAiNetworkAnalysis(mode: AiAnalysisMode, customQuestion: String = "") {
         if (_aiBusy.value) return
-        val cfg = repo.aiConfig.value; val hub = repo.aiHubConfig.value
-        val hasHubSlot = hub.slots.any { it.enabled && it.apiKey.isNotBlank() && it.baseUrl.isNotBlank() }
-        if (!cfg.isConfigured && !hasHubSlot) { postToast("Chưa cấu hình API Key trong Cài đặt"); return }
+        val cfg = repo.aiConfig.value; val hub = repo.resolveEffectiveAiHubConfig(); val hasHubSlot = hub.isConfigured
+        if (!repo.isAiConfigured()) { postToast("Chưa cấu hình API Key trong Cài đặt"); return }
         val newJob = profileCoordinator.launchProfileJob(CoroutineStart.LAZY) { epoch ->
             _aiBusy.value = true; _streamingAiText.value = ""
             try {
@@ -182,7 +177,7 @@ class AiCommandOsDispatcher(
                 repo.appendAiMessage("user", userLabel, mode.labelVi, expectedEpoch = epoch)
                 val res = if (hasHubSlot) {
                     val prepared = AiNetworkAnalyzer.prepareAnalysisPrompt(mode, snapshot, historyBeforeUser, customQuestion, adv, buildRedactedAppStateSummary())
-                    val sr = streamAiAnalysis(prepared.userPrompt, prepared.systemPrompt, prepared.historyTurns, adv.temperature.toDouble().coerceIn(0.0, 1.0), adv.maxTokens.coerceIn(512, 16384))
+                    val sr = streamAiAnalysis(prepared.userPrompt, prepared.systemPrompt, prepared.historyTurns, adv.temperature.toDouble().coerceIn(0.0, 1.0), adv.maxTokens.coerceIn(512, 16384), hub)
                     if (sr.success) AiNetworkAnalyzer.AiCallResult(
                         success = true, content = sr.content, modelUsed = sr.usedModel, latencyMs = sr.latencyMs,
                         suggestedRules = AiNetworkAnalyzer.extractSuggestedRules(sr.content),
@@ -218,8 +213,8 @@ class AiCommandOsDispatcher(
     /** Important #10: Strictly enforces `aiAutoFixSafeEnabled` before allowing ANY auto-execution. */
     fun runBrowserAiAssist(snapshot: WebPageSnapshot, userGoal: String, @Suppress("UNUSED_PARAMETER") onAutoDriveWebActions: (List<WebDomAction>) -> Unit = {}) {
         if (_browserAiBusy.value) return
-        val cfg = repo.aiConfig.value
-        if (!cfg.isConfigured) { postToast("Hãy nhập API Key AI trước!"); return }
+        val cfg = repo.aiConfig.value; val hub = repo.resolveEffectiveAiHubConfig()
+        if (!repo.isAiConfigured()) { postToast("Hãy nhập API Key AI trước!"); return }
         val newJob = profileCoordinator.launchProfileJob(CoroutineStart.LAZY) { epoch ->
             _browserAiBusy.value = true; _browserLastSnapshot.value = snapshot
             try {
@@ -228,12 +223,13 @@ class AiCommandOsDispatcher(
                 val adv = repo.aiAdvancedSettings.value
                 val autoFixOn = repo.aiAutoObserver.value.aiAutoFixSafeEnabled
                 val effectiveAuthority = if (!autoFixOn) AiAuthorityLevel.ADVISORY_ONLY else adv.authorityLevel
-                val res = webAdminAnalyzer(cfg, snapshot, netCtx, userGoal, adv) { o, n, r -> handleAiModelAutoSwitched(o, n, r, epoch) }
+                val res = if (webAdminAnalyzer !== DEFAULT_WEB_ADMIN_ANALYZER) webAdminAnalyzer(cfg, snapshot, netCtx, userGoal, adv) { o, n, r -> handleAiModelAutoSwitched(o, n, r, epoch) }
+                else AiNetworkAnalyzer.analyzeWebAdminPage(hub, snapshot, netCtx, userGoal, adv, { o, n, r -> handleAiModelAutoSwitched(o, n, r, epoch) }, cfg)
                 if (epoch != repo.currentProfileEpoch()) return@launchProfileJob
                 if (res.success) {
                     val rid = repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
                     val allowWeb = res.suggestedWebActions.filter { WebViewAiBridge.isAllowlistedWebAction(it, snapshot.url) }
-                    _browserAiReply.value = AiUserReportParser.stripAllControlTags(res.content)
+                    _browserAiReply.value = AiUserReportParser.stripAllControlTags(res.content).ifBlank { res.content }
                     _browserWebActions.value = allowWeb
                     _browserRouterActions.value = res.suggestedRouterActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED }.map { stampRouterActionIdentity(it, epoch) }
                     if (res.suggestedAppCommands.isNotEmpty() || AiCommandOsEngine.extractAppCommands(res.content).isNotEmpty()) {
@@ -260,8 +256,8 @@ class AiCommandOsDispatcher(
             networkSweep.setFullSweepBusyForExternal(true); networkSweep.setAutopilotProgressForExternal(0.08f)
             try {
                 val sweep = networkSweep.performUnified360Sweep(myJob, syncLatencyTargets = true, isAutopilot = true) ?: return@launch
-                val epoch = sweep.epoch; val aiCfg = repo.aiConfig.value; val autoFixOn = repo.aiAutoObserver.value.aiAutoFixSafeEnabled
-                if (!aiCfg.isConfigured) {
+                val epoch = sweep.epoch; val aiCfg = repo.aiConfig.value; val aiHub = repo.resolveEffectiveAiHubConfig(); val autoFixOn = repo.aiAutoObserver.value.aiAutoFixSafeEnabled
+                if (!repo.isAiConfigured()) {
                     networkSweep.setAutopilotProgressForExternal(1f)
                     repo.updateFinalUserReport(stampUserReportIdentity(AiUserReportParser.buildLocalFallbackUserReport(cleanReq, repo.localNetwork.value, repo.wanTelemetry.value, repo.devices.value, repo.wifiScan.value, sweep.correlation, sweep.forensicsReport, sweep.meshReport, sweep.deepAuditReport, alerts = repo.alerts.value, activePacks = repo.activeShieldPacks.value), epoch), expectedEpoch = epoch)
                     networkSweep.setFullSweepStatusForExternal("Đã hoàn tất điều tra sâu trên máy"); postToast("Đã kiểm tra sâu toàn bộ mạng!"); return@launch
@@ -269,10 +265,12 @@ class AiCommandOsDispatcher(
                 _aiBusy.value = true; _liveAiToolEvents.value = emptyList(); networkSweep.setAutopilotProgressForExternal(0.80f)
                 val redacted = buildRedactedSnapshotAsync(epoch); val adv = repo.aiAdvancedSettings.value; val toolsLog = mutableListOf<AiToolExecutionRecord>()
                 val aiRes = AiNetworkAnalyzer.runTwoPassDeepInvestigation(
-                    aiCfg, redacted, cleanReq, autoFixOn, adv, { o, n, r -> handleAiModelAutoSwitched(o, n, r, epoch) },
+                    aiHub, redacted, cleanReq, autoFixOn, adv, { o, n, r -> handleAiModelAutoSwitched(o, n, r, epoch) },
                     buildRedactedAppStateSummary(), { liveToolExecutor.execute(it, epoch) }, { rec -> toolsLog += rec; _liveAiToolEvents.update { (it + rec).takeLast(64) } },
-                    { repo.aiConfig.value to repo.aiAdvancedSettings.value }
-                ) { st -> networkSweep.setFullSweepStatusForExternal(st); if (st.contains("Vòng 2")) networkSweep.setAutopilotProgressForExternal(0.89f) }
+                    { repo.resolveEffectiveAiHubConfig() to repo.aiAdvancedSettings.value },
+                    { st -> networkSweep.setFullSweepStatusForExternal(st); if (st.contains("Vòng 2")) networkSweep.setAutopilotProgressForExternal(0.89f) },
+                    aiCfg
+                )
                 if (epoch != repo.currentProfileEpoch()) return@launch
                 if (aiRes.success) finalizeAutopilotInvestigation(cleanReq, aiRes, sweep, adv, autoFixOn, toolsLog, startedAtMs)
                 else {
@@ -372,10 +370,10 @@ class AiCommandOsDispatcher(
             val myJob = currentCoroutineContext()[Job]; networkSweep.setFullSweepBusyForExternal(true)
             try {
                 val sweep = networkSweep.performUnified360Sweep(myJob, syncLatencyTargets = false, isAutopilot = false) ?: return@launch
-                val epoch = sweep.epoch; val aiCfg = repo.aiConfig.value
-                if (triggerAi && aiCfg.isConfigured) {
+                val epoch = sweep.epoch; val aiCfg = repo.aiConfig.value; val aiHub = repo.resolveEffectiveAiHubConfig()
+                if (triggerAi && repo.isAiConfigured()) {
                     _aiBusy.value = true; networkSweep.setFullSweepStatusForExternal("5/5 • AI Guardian tổng hợp 10 tầng cảm biến...")
-                    val aiRes = AiNetworkAnalyzer.analyzeSnapshot(aiCfg, AiAnalysisMode.DEEP_ROOT_CAUSE_FIX, buildRedactedSnapshotAsync(epoch), emptyList(), AiAutoSentinelEngine.buildAutonomousObserverPrompt("Quét 360°"), repo.aiAdvancedSettings.value, { o, n, r -> handleAiModelAutoSwitched(o, n, r, epoch) }, buildRedactedAppStateSummary())
+                    val aiRes = AiNetworkAnalyzer.analyzeSnapshot(aiHub, AiAnalysisMode.DEEP_ROOT_CAUSE_FIX, buildRedactedSnapshotAsync(epoch), emptyList(), AiAutoSentinelEngine.buildAutonomousObserverPrompt("Quét 360°"), repo.aiAdvancedSettings.value, { o, n, r -> handleAiModelAutoSwitched(o, n, r, epoch) }, buildRedactedAppStateSummary(), aiCfg)
                     if (epoch != repo.currentProfileEpoch()) return@launch
                     if (aiRes.success) {
                         val fbSev = when { sweep.correlation.findings.any { it.severity == AlertSeverity.CRITICAL } -> AlertSeverity.CRITICAL; sweep.correlation.findings.any { it.severity == AlertSeverity.HIGH } -> AlertSeverity.HIGH; sweep.correlation.findings.isNotEmpty() -> AlertSeverity.WARNING; else -> AlertSeverity.INFO }
@@ -394,7 +392,7 @@ class AiCommandOsDispatcher(
                     _aiBusy.value = false
                 } else {
                     networkSweep.setFullSweepStatusForExternal("Quét 360° hoàn tất (${repo.devices.value.count { it.isOnline }} máy)")
-                    postToast(if (triggerAi && !aiCfg.isConfigured) "Đã quét 360°! Nhập API Key để AI đánh giá." else "Hoàn tất quét 360°")
+                    postToast(if (triggerAi && !repo.isAiConfigured()) "Đã quét 360°! Nhập API Key để AI đánh giá." else "Hoàn tất quét 360°")
                 }
             } finally { if (networkSweep.getFullSweepJobRef() === currentCoroutineContext()[Job]) { networkSweep.clearLanScanningFlag(); _aiBusy.value = false; networkSweep.setFullSweepBusyForExternal(false) } }
         }
@@ -405,7 +403,7 @@ class AiCommandOsDispatcher(
     fun diagnoseSpecificDeviceWithAi(device: NetworkDevice) = runAiNetworkAnalysis(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX, "Phân tích ${device.displayName} (${device.ip}, ${device.vendor}, ports=${device.openPorts.joinToString { "${it.port}/${it.service}" }})")
 
     fun toggleAiAutoObserver(enabled: Boolean) {
-        if (enabled && !repo.aiConfig.value.isConfigured) { postToast("Hãy nhập API Key trong Cài đặt trước!"); return }
+        if (enabled && !repo.isAiConfigured()) { postToast("Hãy nhập API Key trong Cài đặt trước!"); return }
         val curr = repo.aiAutoObserver.value; repo.updateAiAutoObserver(curr.copy(enabled = enabled))
         if (enabled) {
             if (!repo.watchdogRunning.value) toolbox.toggleWatchdogService()
@@ -453,8 +451,11 @@ class AiCommandOsDispatcher(
         )
     }
 
-    fun buildRedactedAppStateSummary(): String =
-        "- Mode=${repo.appMode.value.name} | AI=${repo.aiConfig.value.selectedModel}(${repo.aiAdvancedSettings.value.authorityLevel.name}) | VPN=${repo.vpnRunning.value} | Watchdog=${repo.watchdogRunning.value} | Profile=${repo.activeProfile()?.name ?: "-"} | Rules=${repo.rules.value.count { it.enabled }}/${repo.rules.value.size}"
+    fun buildRedactedAppStateSummary(): String {
+        val activeSlot = repo.resolveEffectiveAiHubConfig().effectiveActiveSlot()
+        val aiSummary = activeSlot?.let { "${it.model.ifBlank { it.dialect.name }}[${it.dialect.name}]" } ?: repo.aiConfig.value.selectedModel
+        return "- Mode=${repo.appMode.value.name} | AI=$aiSummary(${repo.aiAdvancedSettings.value.authorityLevel.name}) | VPN=${repo.vpnRunning.value} | Watchdog=${repo.watchdogRunning.value} | Profile=${repo.activeProfile()?.name ?: "-"} | Rules=${repo.rules.value.count { it.enabled }}/${repo.rules.value.size}"
+    }
 
     fun isValidCurrentExecutionIdentity(sessionId: String, profileId: String, profileEpoch: Long): Boolean =
         MainViewModel.isValidExecutionIdentity(sessionId, profileId, profileEpoch, repo.sessionId, repo.activeProfileId.value, repo.currentProfileEpoch())
@@ -479,23 +480,20 @@ class AiCommandOsDispatcher(
 
     fun runAiModelDiagnosticsAndFallback() {
         if (_aiBusy.value || _appCommandBusy.value) return
-        val cfg = repo.aiConfig.value
-        if (!cfg.isConfigured) { postToast("Chưa nhập API Key AI!"); emitUiEvent(AiUiEvent(tabName = if (repo.appMode.value == AppExperienceMode.SIMPLE) "SETTINGS" else "WAN_TOOLS", subTab = if (repo.appMode.value == AppExperienceMode.IT_PRO) 0 else null)); return }
+        val cfg = repo.aiConfig.value; val hub = repo.resolveEffectiveAiHubConfig(); val slot = hub.effectiveActiveSlot()
+        if (!repo.isAiConfigured()) { postToast("Chưa nhập API Key AI!"); emitUiEvent(AiUiEvent(tabName = if (repo.appMode.value == AppExperienceMode.SIMPLE) "SETTINGS" else "WAN_TOOLS", subTab = if (repo.appMode.value == AppExperienceMode.IT_PRO) 0 else null)); return }
         val newJob = scope.launch(start = CoroutineStart.LAZY) {
             _aiBusy.value = true; _appCommandBusy.value = true; val epoch = repo.currentProfileEpoch()
             try {
-                val disc = AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey).getOrDefault(cfg.availableModels)
-                val fb = AiNetworkAnalyzer.probeAndSelectWorkingModel(cfg.copy(availableModels = disc)); val lat = repo.aiConfig.value
-                if (fb.success && MainViewModel.canCommitPostAwaitAiConfig(lat)) {
-                    val prev = lat.selectedModel
-                    repo.updateAiConfig(lat.copy(availableModels = disc.ifEmpty { lat.availableModels }, selectedModel = fb.selectedModel, lastTestedMs = System.currentTimeMillis(), lastTestStatus = "Auto-Probe OK (${fb.latencyMs}ms)"))
+                val disc = if (slot != null) AiNetworkAnalyzer.fetchAvailableModels(slot).getOrDefault(cfg.availableModels) else AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey).getOrDefault(cfg.availableModels)
+                val fb = if (slot != null && slot.dialect != AiDialect.OPENAI_COMPAT) AiNetworkAnalyzer.probeAndSelectWorkingModel(slot, disc) else AiNetworkAnalyzer.probeAndSelectWorkingModel(cfg.copy(availableModels = disc))
+                val lat = repo.aiConfig.value
+                if (fb.success && (MainViewModel.canCommitPostAwaitAiConfig(lat) || repo.aiHubConfig.value.isConfigured)) {
+                    val prev = lat.selectedModel; repo.updateAiConfig(lat.copy(availableModels = disc.ifEmpty { lat.availableModels }, selectedModel = fb.selectedModel, lastTestedMs = System.currentTimeMillis(), lastTestStatus = "Auto-Probe OK (${fb.latencyMs}ms)"))
                     recordAiAudit(AiCommandSubsystem.AI_MODEL, "AI_MODEL_AUTO_FALLBACK", fb.selectedModel, "Auto-Probe -> ${fb.selectedModel}", true, undoToken = if (prev.isNotBlank() && prev != fb.selectedModel) "AI_MODEL_SELECT:$prev" else "", epoch = epoch)
                     postToast("Model '${fb.selectedModel}' sẵn sàng (${fb.latencyMs}ms)!")
                 } else postToast("Lỗi dò Model: ${fb.error}")
-            } finally {
-                val me = currentCoroutineContext()[Job]
-                if (appCommandJob === me) { val clr = MainViewModel.shouldClearAiBusyOnAppCommandFinally(me, appCommandJob, aiAnalysisJob, networkSweep.getFullSweepJobRef()); appCommandJob = null; if (appCommandAiJob === me) appCommandAiJob = null; _appCommandBusy.value = false; if (clr) _aiBusy.value = false }
-            }
+            } finally { val me = currentCoroutineContext()[Job]; if (appCommandJob === me) { val clr = MainViewModel.shouldClearAiBusyOnAppCommandFinally(me, appCommandJob, aiAnalysisJob, networkSweep.getFullSweepJobRef()); appCommandJob = null; if (appCommandAiJob === me) appCommandAiJob = null; _appCommandBusy.value = false; if (clr) _aiBusy.value = false } }
         }
         appCommandJob?.cancel(); appCommandJob = newJob; appCommandAiJob = newJob; newJob.start()
     }
@@ -553,8 +551,8 @@ class AiCommandOsDispatcher(
     }
 
     private suspend fun executeAiModelControl(cmd: AiAppCommand): Triple<Boolean, String, String> {
-        val cfg = repo.aiConfig.value
-        if (cmd.target != AiAppCommandTarget.AI_MODEL_SELECT && !cfg.isConfigured) return Triple(false, "Chưa nhập API Key AI", "")
+        val cfg = repo.aiConfig.value; val hub = repo.resolveEffectiveAiHubConfig(); val slot = hub.effectiveActiveSlot()
+        if (cmd.target != AiAppCommandTarget.AI_MODEL_SELECT && !repo.isAiConfigured()) return Triple(false, "Chưa nhập API Key AI", "")
         return when (cmd.target) {
             AiAppCommandTarget.AI_MODEL_SELECT -> {
                 val m = cmd.payload.trim().ifBlank { cmd.action.trim() }; val prev = cfg.selectedModel
@@ -567,30 +565,20 @@ class AiCommandOsDispatcher(
                     }
                 }
             }
-            AiAppCommandTarget.AI_MODEL_SCAN -> AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey).fold(
-                onSuccess = { models ->
-                    val lat = repo.aiConfig.value
-                    if (!MainViewModel.canCommitPostAwaitAiConfig(lat)) Triple(false, "API Key đã bị xóa — hủy cập nhật", "")
-                    else {
-                        val ch = if (lat.selectedModel in models) lat.selectedModel else models.firstOrNull().orEmpty()
-                        repo.updateAiConfig(lat.copy(availableModels = models, selectedModel = ch, lastTestedMs = System.currentTimeMillis(), lastTestStatus = "Quét được ${models.size} model"))
-                        Triple(true, "Đã quét ${models.size} Model AI (đang chọn: ${ch.ifBlank { "—" }})", "")
-                    }
-                },
+            AiAppCommandTarget.AI_MODEL_SCAN -> (if (slot != null) AiNetworkAnalyzer.fetchAvailableModels(slot) else AiNetworkAnalyzer.fetchAvailableModels(cfg.baseUrl, cfg.apiKey)).fold(
+                onSuccess = { models -> val lat = repo.aiConfig.value; if (!MainViewModel.canCommitPostAwaitAiConfig(lat) && !repo.aiHubConfig.value.isConfigured) Triple(false, "API Key đã bị xóa — hủy cập nhật", "") else { val ch = if (lat.selectedModel in models) lat.selectedModel else models.firstOrNull().orEmpty(); repo.updateAiConfig(lat.copy(availableModels = models, selectedModel = ch, lastTestedMs = System.currentTimeMillis(), lastTestStatus = "Quét được ${models.size} model")); Triple(true, "Đã quét ${models.size} Model AI (đang chọn: ${ch.ifBlank { "—" }})", "") } },
                 onFailure = { e -> Triple(false, "Lỗi quét Model AI: ${e.message}", "") }
             )
             AiAppCommandTarget.AI_MODEL_TEST -> {
                 val m = cmd.payload.trim().takeIf { it.isNotBlank() && !it.equals("current", true) } ?: cfg.selectedModel
-                val res = aiProviderTester(cfg.copy(selectedModel = m)); val lat = repo.aiConfig.value
-                if (MainViewModel.canCommitPostAwaitAiConfig(lat)) repo.updateAiConfig(lat.copy(lastTestedMs = System.currentTimeMillis(), lastTestStatus = if (res.success) "OK (${res.latencyMs}ms • ${res.modelUsed})" else "Lỗi: ${res.error}"))
+                val res = if (aiProviderTester !== DEFAULT_AI_PROVIDER_TESTER) aiProviderTester(cfg.copy(selectedModel = m)) else AiNetworkAnalyzer.testProviderConnection(hub)
+                val lat = repo.aiConfig.value
+                if (MainViewModel.canCommitPostAwaitAiConfig(lat) || repo.aiHubConfig.value.isConfigured) repo.updateAiConfig(lat.copy(lastTestedMs = System.currentTimeMillis(), lastTestStatus = if (res.success) "OK (${res.latencyMs}ms • ${res.modelUsed})" else "Lỗi: ${res.error}"))
                 Triple(res.success, if (res.success) "Model ${res.modelUsed} phản hồi tốt (${res.latencyMs}ms)" else (res.error ?: "Kiểm tra AI thất bại"), "")
             }
             AiAppCommandTarget.AI_MODEL_AUTO_FALLBACK -> {
-                val prev = cfg.selectedModel; val fb = AiNetworkAnalyzer.probeAndSelectWorkingModel(cfg); val lat = repo.aiConfig.value
-                if (fb.success && MainViewModel.canCommitPostAwaitAiConfig(lat)) {
-                    repo.updateAiConfig(lat.copy(selectedModel = fb.selectedModel, availableModels = (listOf(fb.selectedModel) + lat.availableModels).distinct(), lastTestedMs = System.currentTimeMillis(), lastTestStatus = "Auto-Fallback OK (${fb.latencyMs}ms • ${fb.selectedModel})"))
-                    Triple(true, "Đã dò & chọn Model khỏe nhất: ${fb.selectedModel} (${fb.latencyMs}ms)", if (prev.isNotBlank() && prev != fb.selectedModel) "AI_MODEL_SELECT:$prev" else "")
-                } else Triple(false, if (fb.success) "API Key đã bị xóa — hủy cập nhật" else fb.error, "")
+                val prev = cfg.selectedModel; val fb = if (slot != null && slot.dialect != AiDialect.OPENAI_COMPAT) AiNetworkAnalyzer.probeAndSelectWorkingModel(slot) else AiNetworkAnalyzer.probeAndSelectWorkingModel(cfg); val lat = repo.aiConfig.value
+                if (fb.success && (MainViewModel.canCommitPostAwaitAiConfig(lat) || repo.aiHubConfig.value.isConfigured)) { repo.updateAiConfig(lat.copy(selectedModel = fb.selectedModel, availableModels = (listOf(fb.selectedModel) + lat.availableModels).distinct(), lastTestedMs = System.currentTimeMillis(), lastTestStatus = "Auto-Fallback OK (${fb.latencyMs}ms • ${fb.selectedModel})")); Triple(true, "Đã dò & chọn Model khỏe nhất: ${fb.selectedModel} (${fb.latencyMs}ms)", if (prev.isNotBlank() && prev != fb.selectedModel) "AI_MODEL_SELECT:$prev" else "") } else Triple(false, if (fb.success) "API Key đã bị xóa — hủy cập nhật" else fb.error, "")
             }
             else -> Triple(false, "Lệnh AI Model không hợp lệ", "")
         }
@@ -767,6 +755,10 @@ class AiCommandOsDispatcher(
     }
 
     companion object {
+        private val DEFAULT_WEB_ADMIN_ANALYZER: suspend (AiProviderConfig, WebPageSnapshot, String, String, AiAdvancedSettings, (String, String, String) -> Unit) -> AiNetworkAnalyzer.AiCallResult =
+            { cfg, page, netCtx, goal, adv, onSw -> AiNetworkAnalyzer.analyzeWebAdminPage(cfg, page, netCtx, goal, adv, onSw) }
+        private val DEFAULT_AI_PROVIDER_TESTER: suspend (AiProviderConfig) -> AiNetworkAnalyzer.AiCallResult =
+            { AiNetworkAnalyzer.testProviderConnection(it) }
         private val ROUTER_HIGH_RISK_TARGETS = setOf(AiAppCommandTarget.ROUTER_REBOOT, AiAppCommandTarget.ROUTER_FACTORY_RESET, AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE)
         private val NAV_IT_PRO_ROUTES = mapOf(
             "AI_CONSOLE" to ("AI_SOC" to 1), "CONSOLE" to ("AI_SOC" to 1),

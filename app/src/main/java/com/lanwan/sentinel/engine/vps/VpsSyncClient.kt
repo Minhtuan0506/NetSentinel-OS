@@ -24,7 +24,7 @@ import java.time.Instant
  */
 object VpsSyncClient {
 
-    private const val CLIENT_VERSION = "2.6.1"
+    private const val CLIENT_VERSION = "3.0.0"
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 15_000
     private const val MAX_RESPONSE_BYTES = 256 * 1024
@@ -80,6 +80,7 @@ object VpsSyncClient {
         val etag: String = "",
         val policies: List<FirewallRule> = emptyList(),
         val fleetIocs: List<FleetIocNotice> = emptyList(),
+        val hasFleetIocs: Boolean = false,
         val updateMeta: SyncUpdateMeta? = null,
         val otaUpdateInfo: OtaUpdateInfo? = null,
         val latencyMs: Long = 0L
@@ -230,6 +231,50 @@ object VpsSyncClient {
                     latencyMs = rtt
                 )
             }
+            if (resp.code == 404) {
+                val legacy = pullFirewallPolicy(config)
+                val totalRtt = (System.nanoTime() - t0) / 1_000_000L
+                if (legacy.ok) {
+                    val usedIds = HashSet<String>()
+                    val mapped = legacy.pulledRules
+                        .filter { SentinelRepository.isValidFirewallRuleValue(it.type, it.value) }
+                        .map { r ->
+                            val cleanVal = r.value.trim()
+                            val baseId = "vps-${r.type.name}-${cleanVal.lowercase()}"
+                            var uniq = baseId
+                            var c = 2
+                            while (!usedIds.add(uniq)) {
+                                uniq = "$baseId-$c"
+                                c++
+                            }
+                            FirewallRule(
+                                id = uniq,
+                                type = r.type,
+                                value = cleanVal,
+                                enabled = true,
+                                description = r.reason,
+                                origin = "VPS",
+                                remotePolicyId = "${r.type.name}:${cleanVal.lowercase()}"
+                            )
+                        }
+                    return@withContext SyncBundleResult(
+                        ok = true,
+                        message = "Đồng bộ /policy legacy (${mapped.size} luật • ${totalRtt}ms)",
+                        notModified = false,
+                        revision = safeRev,
+                        etag = "",
+                        policies = mapped,
+                        fleetIocs = emptyList(),
+                        hasFleetIocs = false,
+                        latencyMs = totalRtt
+                    )
+                }
+                return@withContext SyncBundleResult(
+                    ok = false,
+                    message = legacy.message,
+                    latencyMs = totalRtt
+                )
+            }
             if (resp.code !in 200..299) {
                 return@withContext SyncBundleResult(
                     ok = false,
@@ -368,6 +413,7 @@ object VpsSyncClient {
             etag = resolvedEtag,
             policies = policies,
             fleetIocs = fleetIocs,
+            hasFleetIocs = iocsArr != null,
             updateMeta = updateMeta,
             otaUpdateInfo = otaInfo
         )
@@ -509,7 +555,7 @@ object VpsSyncClient {
 
     fun parsePolicyRules(jsonBody: String): List<AiSuggestedRule> {
         val root = Json.parseToJsonElement(jsonBody).jsonObject
-        val arr = root["rules"]?.jsonArray ?: return emptyList()
+        val arr = (root["rules"] as? JsonArray) ?: (root["policies"] as? JsonArray) ?: return emptyList()
         val out = mutableListOf<AiSuggestedRule>()
         for (el in arr) {
             val o = el.jsonObject
@@ -521,6 +567,8 @@ object VpsSyncClient {
                 "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
                 "BLOCK_IP", "IP", "CIDR" -> RuleType.BLOCK_IP
                 "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
+                "ALLOW_DOMAIN" -> RuleType.ALLOW_DOMAIN
+                "ALLOW_IP" -> RuleType.ALLOW_IP
                 else -> continue
             }
             out += AiSuggestedRule(type, value, reason.ifBlank { "Chính sách từ VPS tuannguyenminh.com" })

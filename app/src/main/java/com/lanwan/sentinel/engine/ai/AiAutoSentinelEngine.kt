@@ -202,9 +202,11 @@ object AiAutoSentinelEngine {
         currentFingerprint: String,
         correlation: CorrelationReport,
         nowMs: Long = System.currentTimeMillis(),
-        isConnected: Boolean = true
+        isConnected: Boolean = true,
+        aiHub: AiHubConfig? = null
     ): Boolean {
-        if (!isConnected || !observerCfg.enabled || !aiCfg.isConfigured) return false
+        val aiReady = (aiHub?.isConfigured == true) || aiCfg.isConfigured
+        if (!isConnected || !observerCfg.enabled || !aiReady) return false
         val normalCooldownMs = observerCfg.cooldownMinutes.coerceIn(2, 120) * 60_000L
         val criticalCooldownMs = 90_000L
 

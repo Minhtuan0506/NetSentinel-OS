@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.engine.ai
 
+import com.lanwan.sentinel.data.AiHubMigrationHelper
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
@@ -348,6 +349,65 @@ object AiNetworkAnalyzer {
             "VAI TRÒ AI: Người gác cổng Gia đình Thông minh — ưu tiên giải thích siêu dễ hiểu không thuật ngữ rối mắt, bảo vệ Wi-Fi/Smart TV/Camera/điện thoại người nhà, tối ưu độ mượt cho xem phim 4K/gọi video/game."
     }
 
+    internal fun normalizeGeminiModelId(model: String): String {
+        var clean = model.trim().removePrefix("/")
+        if (clean.startsWith("models/", ignoreCase = true)) {
+            clean = clean.substring(7)
+        }
+        return clean.trim()
+    }
+
+    suspend fun fetchAvailableModels(slot: AiProviderSlot): Result<List<String>> = withContext(Dispatchers.IO) {
+        val validation = SecurityConfigValidator.validateAiProvider(slot.baseUrl, slot.apiKey, slot.model)
+        if (!validation.ok) return@withContext Result.failure(IllegalArgumentException(validation.error))
+        if (slot.apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Vui lòng nhập API Key trước khi quét danh sách model"))
+        }
+        if (slot.dialect == AiDialect.OPENAI_COMPAT) {
+            return@withContext fetchAvailableModels(slot.baseUrl, slot.apiKey)
+        }
+        val base = SecurityConfigValidator.normalizeBaseUrl(slot.baseUrl)
+        val path = runCatching { URI(base).path.orEmpty() }.getOrDefault("")
+        val endpoint = when {
+            slot.dialect == AiDialect.GEMINI_NATIVE && (path.isBlank() || path == "/") -> "$base/v1beta/models"
+            slot.dialect == AiDialect.ANTHROPIC_NATIVE && (path.isBlank() || path == "/") -> "$base/v1/models"
+            else -> "$base/models"
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 20_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "NetSentinelOS/3.0")
+                applyDialectAuthHeaders(this, slot.dialect, slot.apiKey)
+            }
+            try {
+                val code = conn.responseCode
+                val body = readBoundedStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+                if (code !in 200..299) {
+                    val errDetail = extractApiError(body).ifBlank { "HTTP $code" }
+                    throw IllegalStateException("Lỗi quét /models: $errDetail")
+                }
+                val parsed = parseModelsResponse(body)
+                val normalized = if (slot.dialect == AiDialect.GEMINI_NATIVE) {
+                    parsed.map { normalizeGeminiModelId(it) }.filter { it.isNotBlank() }.distinct()
+                } else {
+                    parsed
+                }
+                Result.success(normalized)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun fetchAvailableModels(baseUrl: String, apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
         val validation = SecurityConfigValidator.validateAiProvider(baseUrl, apiKey, "")
         if (!validation.ok) return@withContext Result.failure(IllegalArgumentException(validation.error))
@@ -471,6 +531,105 @@ object AiNetworkAnalyzer {
         }
     }
 
+    suspend fun testProviderConnection(
+        hubConfig: AiHubConfig,
+        circuitBreaker: SlotCircuitBreaker = slotCircuitBreaker
+    ): AiCallResult = withContext(Dispatchers.IO) {
+        val primary = hubConfig.effectiveActiveSlot()
+            ?: return@withContext AiCallResult(false, "", error = "Vui lòng nhập API Key trước khi kiểm tra kết nối")
+        if (primary.dialect == AiDialect.OPENAI_COMPAT && !hubConfig.autoFailoverEnabled) {
+            return@withContext testProviderConnection(
+                AiProviderConfig(
+                    baseUrl = primary.baseUrl,
+                    apiKey = primary.apiKey,
+                    selectedModel = primary.model
+                )
+            )
+        }
+        val t0 = System.nanoTime()
+        val probeRes = executeHubCompletionWithFailover(
+            hubConfig = hubConfig,
+            systemPrompt = "You are a network diagnostics verifier. Reply in 1 short Vietnamese sentence confirming ready.",
+            history = emptyList(),
+            userPrompt = "Ping kiểm tra kết nối NetSentinel OS v3.0.",
+            temperature = 0.0,
+            maxTokens = 32,
+            autoFallbackEnabled = true,
+            circuitBreaker = circuitBreaker
+        )
+        val elapsed = (System.nanoTime() - t0) / 1_000_000L
+        if (probeRes.success) {
+            probeRes.copy(
+                content = "Kết nối AI Hub thành công (${elapsed}ms) • Model test: ${probeRes.modelUsed}\nPhản hồi AI: ${probeRes.content}",
+                latencyMs = elapsed
+            )
+        } else {
+            probeRes.copy(latencyMs = elapsed)
+        }
+    }
+
+    suspend fun probeAndSelectWorkingModel(
+        slot: AiProviderSlot,
+        preferredCandidates: List<String> = emptyList()
+    ): AiModelFallbackResult = withContext(Dispatchers.IO) {
+        if (slot.dialect == AiDialect.OPENAI_COMPAT) {
+            return@withContext probeAndSelectWorkingModel(
+                config = AiProviderConfig(
+                    baseUrl = slot.baseUrl,
+                    apiKey = slot.apiKey,
+                    selectedModel = slot.model,
+                    availableModels = preferredCandidates
+                ),
+                preferredCandidates = preferredCandidates
+            )
+        }
+        val validation = SecurityConfigValidator.validateAiProvider(slot.baseUrl, slot.apiKey, slot.model)
+        if (!validation.ok) return@withContext AiModelFallbackResult(false, error = validation.error)
+        if (slot.apiKey.isBlank()) return@withContext AiModelFallbackResult(false, error = "Chưa nhập API Key AI")
+        val t0 = System.nanoTime()
+        val discovered = fetchAvailableModels(slot).getOrDefault(emptyList())
+        val candidates = (listOf(slot.model.trim()) + preferredCandidates + discovered + listOf(defaultModelForDialect(slot.dialect)))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(4)
+        val tested = mutableListOf<AiModelProbeCandidate>()
+        var winner = ""
+        var lastErr = ""
+        for ((idx, candidate) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val attempt = sendDialectCompletionDetailed(
+                slot = slot,
+                model = candidate,
+                systemPrompt = "Reply OK in 3 words.",
+                history = emptyList(),
+                userPrompt = "Ping NetSentinel OS v3.0.",
+                temperature = 0.0,
+                maxTokens = 32
+            )
+            val probe = attempt.result
+            tested += AiModelProbeCandidate(candidate, probe.success, probe.latencyMs, probe.error.orEmpty())
+            if (probe.success) {
+                winner = probe.modelUsed.ifBlank { candidate }
+                break
+            } else {
+                lastErr = probe.error.orEmpty()
+                if (idx < candidates.lastIndex && attempt.httpStatus in setOf(429, 503, 504, 529)) {
+                    val waitMs = (attempt.retryAfterMs ?: (200L * (idx + 1))).coerceIn(0L, MAX_RETRY_BACKOFF_MS)
+                    if (waitMs > 0L) delay(waitMs)
+                }
+            }
+        }
+        val totalMs = (System.nanoTime() - t0) / 1_000_000L
+        AiModelFallbackResult(
+            success = winner.isNotBlank(),
+            selectedModel = winner,
+            testedCandidates = tested,
+            latencyMs = totalMs,
+            error = if (winner.isNotBlank()) "" else lastErr.ifBlank { "Không có Model AI nào phản hồi thành công" }
+        )
+    }
+
     /**
      * Probes the active model and up to 3 fallback candidates (fetching /models whenever fallback list is empty)
      * and returns the first model that responds cleanly.
@@ -582,7 +741,8 @@ object AiNetworkAnalyzer {
         temperature: Double = 0.15,
         maxTokens: Int = 4096,
         autoFallbackEnabled: Boolean = true,
-        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> }
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> },
+        allowTransientSameModelRetry: Boolean = true
     ): AiCallResult {
         var discoveredModels = config.availableModels
         val hadBlankPrimary = config.selectedModel.isBlank()
@@ -637,7 +797,7 @@ object AiNetworkAnalyzer {
 
         val transientStatuses = setOf(429, 503, 504, 529)
         if (fallbacks.isEmpty()) {
-            if (firstAttempt.httpStatus in transientStatuses) {
+            if (allowTransientSameModelRetry && firstAttempt.httpStatus in transientStatuses) {
                 currentCoroutineContext().ensureActive()
                 val waitMs = (firstAttempt.retryAfterMs ?: 300L).coerceIn(0L, MAX_RETRY_BACKOFF_MS)
                 if (waitMs > 0L) delay(waitMs)
@@ -689,6 +849,147 @@ object AiNetworkAnalyzer {
         return firstRes
     }
 
+    private fun orderHubCandidates(hubConfig: AiHubConfig): Pair<List<AiProviderSlot>, List<AiProviderSlot>> {
+        val enabledSlots = hubConfig.enabledConfiguredSlots
+        val active = enabledSlots.firstOrNull { it.id == hubConfig.activeSlotId }
+        val ordered = if (hubConfig.autoFailoverEnabled) {
+            listOfNotNull(active) + enabledSlots.filter { it.id != active?.id }.sortedBy { it.priority }
+        } else {
+            listOfNotNull(active ?: enabledSlots.minByOrNull { it.priority })
+        }
+        return enabledSlots to ordered
+    }
+
+    /**
+     * Multi-Provider Non-Streaming Completion across all 3 dialects (`OPENAI_COMPAT`, `GEMINI_NATIVE`,
+     * `ANTHROPIC_NATIVE`) with per-slot 3-failure / 5-minute [SlotCircuitBreaker] failover and intra-slot
+     * fallback retries.
+     */
+    suspend fun executeHubCompletionWithFailover(
+        hubConfig: AiHubConfig,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        userPrompt: String,
+        temperature: Double = 0.15,
+        maxTokens: Int = 4096,
+        autoFallbackEnabled: Boolean = true,
+        circuitBreaker: SlotCircuitBreaker = slotCircuitBreaker,
+        nowMs: () -> Long = { System.currentTimeMillis() },
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> }
+    ): AiCallResult = withContext(Dispatchers.IO) {
+        val (enabledSlots, orderedCandidates) = orderHubCandidates(hubConfig)
+        if (enabledSlots.isEmpty() || orderedCandidates.isEmpty()) {
+            return@withContext AiCallResult(
+                success = false,
+                content = "",
+                error = "Chưa có AI Provider nào được bật và cấu hình API Key."
+            )
+        }
+
+        val primarySlot = orderedCandidates.first()
+        val primaryLabel = primarySlot.model.trim().ifBlank { defaultModelForDialect(primarySlot.dialect) }
+        val attempted = mutableListOf<String>()
+        val skippedOpen = mutableListOf<String>()
+        var lastError = ""
+        val tStart = System.nanoTime()
+
+        for (slot in orderedCandidates) {
+            currentCoroutineContext().ensureActive()
+            val tCheck = nowMs()
+            if (circuitBreaker.isOpen(slot.id, tCheck)) {
+                skippedOpen += slot.id
+                continue
+            }
+
+            attempted += slot.id
+            val urlCheck = validateSlotUrlForStream(slot.baseUrl)
+            if (!urlCheck.ok) {
+                lastError = urlCheck.error
+                circuitBreaker.recordFailure(slot.id, nowMs())
+                if (!hubConfig.autoFailoverEnabled) break
+                continue
+            }
+            val keyCheck = SecurityConfigValidator.validateAiProvider(slot.baseUrl, slot.apiKey, slot.model)
+            if (!keyCheck.ok) {
+                lastError = keyCheck.error
+                circuitBreaker.recordFailure(slot.id, nowMs())
+                if (!hubConfig.autoFailoverEnabled) break
+                continue
+            }
+
+            var intraSwitched = false
+            val allowSingleSlotTransientRetry = orderedCandidates.size <= 1
+            val slotRes = if (slot.dialect == AiDialect.OPENAI_COMPAT) {
+                sendChatCompletionWithAutoFallback(
+                    config = AiProviderConfig(
+                        baseUrl = slot.baseUrl,
+                        apiKey = slot.apiKey,
+                        selectedModel = slot.model
+                    ),
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    userPrompt = userPrompt,
+                    temperature = temperature,
+                    maxTokens = maxTokens,
+                    autoFallbackEnabled = autoFallbackEnabled,
+                    onModelSwitched = { oldM, newM, reason ->
+                        intraSwitched = true
+                        onModelSwitched(oldM, newM, reason)
+                    },
+                    allowTransientSameModelRetry = allowSingleSlotTransientRetry
+                )
+            } else {
+                val effectiveModel = slot.model.trim().ifBlank { defaultModelForDialect(slot.dialect) }
+                val first = sendDialectCompletionDetailed(
+                    slot = slot,
+                    model = effectiveModel,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    userPrompt = userPrompt,
+                    temperature = temperature,
+                    maxTokens = maxTokens
+                )
+                if (allowSingleSlotTransientRetry && !first.result.success && autoFallbackEnabled && first.httpStatus in setOf(429, 503, 504, 529)) {
+                    currentCoroutineContext().ensureActive()
+                    val waitMs = (first.retryAfterMs ?: 250L).coerceIn(0L, MAX_RETRY_BACKOFF_MS)
+                    if (waitMs > 0L) delay(waitMs)
+                    sendDialectCompletionDetailed(
+                        slot = slot,
+                        model = effectiveModel,
+                        systemPrompt = systemPrompt,
+                        history = history,
+                        userPrompt = userPrompt,
+                        temperature = temperature,
+                        maxTokens = maxTokens
+                    ).result
+                } else {
+                    first.result
+                }
+            }
+
+            if (slotRes.success && slotRes.content.isNotBlank()) {
+                circuitBreaker.recordSuccess(slot.id)
+                val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
+                if (attempted.size > 1 && !intraSwitched && slotRes.modelUsed.isNotBlank()) {
+                    onModelSwitched(primaryLabel, slotRes.modelUsed, lastError.ifBlank { "Failover sang ${slot.displayName}" })
+                }
+                return@withContext slotRes.copy(latencyMs = totalLatency)
+            } else {
+                lastError = slotRes.error ?: "Lỗi kết nối ${slot.displayName}"
+                circuitBreaker.recordFailure(slot.id, nowMs())
+                if (!hubConfig.autoFailoverEnabled) break
+            }
+        }
+
+        val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
+        val finalErr = when {
+            lastError.isNotBlank() -> lastError
+            skippedOpen.isNotEmpty() -> "Tất cả AI Provider đang tạm ngắt mạch (circuit breaker cooldown 5 phút)."
+            else -> "Không có AI Provider nào phản hồi thành công."
+        }
+        AiCallResult(false, "", latencyMs = totalLatency, error = finalErr)
+    }
+
     suspend fun analyzeSnapshot(
         config: AiProviderConfig,
         mode: AiAnalysisMode,
@@ -705,7 +1006,72 @@ object AiNetworkAnalyzer {
         if (!advanced.autoFallbackEnabled && config.selectedModel.isBlank() && config.availableModels.isEmpty()) {
             return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
         }
+        analyzeSnapshotWithRunner(
+            mode = mode,
+            snapshotText = snapshotText,
+            history = history,
+            customQuestion = customQuestion,
+            advanced = advanced,
+            appStateSummary = appStateSummary
+        ) { prepared, temp, maxTok ->
+            sendChatCompletionWithAutoFallback(
+                config = config,
+                systemPrompt = prepared.systemPrompt,
+                history = prepared.historyTurns,
+                userPrompt = prepared.userPrompt,
+                temperature = temp,
+                maxTokens = maxTok,
+                autoFallbackEnabled = advanced.autoFallbackEnabled,
+                onModelSwitched = onModelSwitched
+            )
+        }
+    }
 
+    suspend fun analyzeSnapshot(
+        hubConfig: AiHubConfig,
+        mode: AiAnalysisMode,
+        snapshotText: String,
+        history: List<AiMessage> = emptyList(),
+        customQuestion: String = "",
+        advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> },
+        appStateSummary: String = "",
+        legacyFallback: AiProviderConfig? = null
+    ): AiCallResult = withContext(Dispatchers.IO) {
+        val effectiveHub = if (hubConfig.isConfigured) hubConfig else AiHubMigrationHelper.migrateFromLegacy(legacyFallback)
+        if (!effectiveHub.isConfigured) {
+            return@withContext AiCallResult(false, "", error = "Chưa nhập API Key trong tab Cài đặt -> Tùy chỉnh AI")
+        }
+        analyzeSnapshotWithRunner(
+            mode = mode,
+            snapshotText = snapshotText,
+            history = history,
+            customQuestion = customQuestion,
+            advanced = advanced,
+            appStateSummary = appStateSummary
+        ) { prepared, temp, maxTok ->
+            executeHubCompletionWithFailover(
+                hubConfig = effectiveHub,
+                systemPrompt = prepared.systemPrompt,
+                history = prepared.historyTurns,
+                userPrompt = prepared.userPrompt,
+                temperature = temp,
+                maxTokens = maxTok,
+                autoFallbackEnabled = advanced.autoFallbackEnabled,
+                onModelSwitched = onModelSwitched
+            )
+        }
+    }
+
+    private suspend fun analyzeSnapshotWithRunner(
+        mode: AiAnalysisMode,
+        snapshotText: String,
+        history: List<AiMessage>,
+        customQuestion: String,
+        advanced: AiAdvancedSettings,
+        appStateSummary: String,
+        runner: suspend (PreparedAnalysisPrompt, Double, Int) -> AiCallResult
+    ): AiCallResult {
         val prepared = prepareAnalysisPrompt(
             mode = mode,
             snapshotText = snapshotText,
@@ -714,29 +1080,19 @@ object AiNetworkAnalyzer {
             advanced = advanced,
             appStateSummary = appStateSummary
         )
-
-        val res = sendChatCompletionWithAutoFallback(
-            config = config,
-            systemPrompt = prepared.systemPrompt,
-            history = prepared.historyTurns,
-            userPrompt = prepared.userPrompt,
-            temperature = advanced.temperature.toDouble().coerceIn(0.0, 1.0),
-            maxTokens = advanced.maxTokens.coerceIn(512, 16384),
-            autoFallbackEnabled = advanced.autoFallbackEnabled,
-            onModelSwitched = onModelSwitched
+        val res = runner(
+            prepared,
+            advanced.temperature.toDouble().coerceIn(0.0, 1.0),
+            advanced.maxTokens.coerceIn(512, 16384)
         )
-        if (res.success) {
-            val rules = extractSuggestedRules(res.content)
-            val routerActions = RouterAutomationEngine.extractRouterActions(res.content)
-                .filter { it.riskLevel != CommandRiskLevel.BLOCKED }
-            val webActions = WebViewAiBridge.extractWebActions(res.content)
-            val appCmds = AiCommandOsEngine.extractAppCommands(res.content)
-                .filter { it.riskLevel != CommandRiskLevel.BLOCKED }
+        return if (res.success) {
             res.copy(
-                suggestedRules = rules,
-                suggestedRouterActions = routerActions,
-                suggestedWebActions = webActions,
-                suggestedAppCommands = appCmds
+                suggestedRules = extractSuggestedRules(res.content),
+                suggestedRouterActions = RouterAutomationEngine.extractRouterActions(res.content)
+                    .filter { it.riskLevel != CommandRiskLevel.BLOCKED },
+                suggestedWebActions = WebViewAiBridge.extractWebActions(res.content),
+                suggestedAppCommands = AiCommandOsEngine.extractAppCommands(res.content)
+                    .filter { it.riskLevel != CommandRiskLevel.BLOCKED }
             )
         } else {
             res
@@ -745,8 +1101,6 @@ object AiNetworkAnalyzer {
 
     /**
      * Live AI Co-Pilot for the Built-in Enterprise Router/Modem/Camera Admin Browser.
-     * Inspects the password-redacted DOM of the open web page + network telemetry and returns
-     * clear instructions plus executable [WEB_ACTION:...], [ROUTER_CMD:...] & [APP_CMD:...] directives.
      */
     suspend fun analyzeWebAdminPage(
         config: AiProviderConfig,
@@ -762,9 +1116,56 @@ object AiNetworkAnalyzer {
         if (!advanced.autoFallbackEnabled && config.selectedModel.isBlank() && config.availableModels.isEmpty()) {
             return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
         }
+        analyzeWebAdminWithRunner(page, networkContext, userGoal, advanced) { sysPrompt, usrPrompt, temp, maxTok ->
+            sendChatCompletionWithAutoFallback(
+                config = config,
+                systemPrompt = sysPrompt,
+                history = emptyList(),
+                userPrompt = usrPrompt,
+                temperature = temp,
+                maxTokens = maxTok,
+                autoFallbackEnabled = advanced.autoFallbackEnabled,
+                onModelSwitched = onModelSwitched
+            )
+        }
+    }
 
+    suspend fun analyzeWebAdminPage(
+        hubConfig: AiHubConfig,
+        page: WebPageSnapshot,
+        networkContext: String,
+        userGoal: String,
+        advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> },
+        legacyFallback: AiProviderConfig? = null
+    ): AiCallResult = withContext(Dispatchers.IO) {
+        val effectiveHub = if (hubConfig.isConfigured) hubConfig else AiHubMigrationHelper.migrateFromLegacy(legacyFallback)
+        if (!effectiveHub.isConfigured) {
+            return@withContext AiCallResult(false, "", error = "Chưa nhập API Key AI trong tab Cài đặt")
+        }
+        analyzeWebAdminWithRunner(page, networkContext, userGoal, advanced) { sysPrompt, usrPrompt, temp, maxTok ->
+            executeHubCompletionWithFailover(
+                hubConfig = effectiveHub,
+                systemPrompt = sysPrompt,
+                history = emptyList(),
+                userPrompt = usrPrompt,
+                temperature = temp,
+                maxTokens = maxTok,
+                autoFallbackEnabled = advanced.autoFallbackEnabled,
+                onModelSwitched = onModelSwitched
+            )
+        }
+    }
+
+    private suspend fun analyzeWebAdminWithRunner(
+        page: WebPageSnapshot,
+        networkContext: String,
+        userGoal: String,
+        advanced: AiAdvancedSettings,
+        runner: suspend (sysPrompt: String, usrPrompt: String, temp: Double, maxTokens: Int) -> AiCallResult
+    ): AiCallResult {
         val sysPrompt = buildString {
-            appendLine("Bạn là Trợ lý AI Chuyên gia Cấu hình Giao diện Web Router / Modem / Switch / Camera / NAS (VNPT iGate, Viettel ZTE/Huawei, MikroTik WebFig, TP-Link, DrayTek, UniFi, OpenWrt LuCI, Hikvision, Dahua, Synology, Proxmox) tích hợp trực tiếp trong Trình duyệt nội bộ NetSentinel OS v2.6.")
+            appendLine("Bạn là Trợ lý AI Chuyên gia Cấu hình Giao diện Web Router / Modem / Switch / Camera / NAS (VNPT iGate, Viettel ZTE/Huawei, MikroTik WebFig, TP-Link, DrayTek, UniFi, OpenWrt LuCI, Hikvision, Dahua, Synology, Proxmox) tích hợp trực tiếp trong Trình duyệt nội bộ NetSentinel OS v3.0.")
             appendLine(ANTI_PROMPT_INJECTION_RULE)
             appendLine("Trả lời bằng tiếng Việt RÕ RÀNG, DỄ HIỂU, giải thích ngắn gọn trang hiện tại là thiết bị/mục nào, các thông số đang thấy có lỗi/rủi ro gì, và hướng dẫn cách chỉnh tốt nhất.")
             appendLine("ĐỂ TỰ ĐỘNG ĐIỀN / CHỌN / BẤM TRỰC TIẾP TRÊN TRANG WEB ĐANG MỞ, hãy xuất các thẻ ĐÚNG ĐỊNH DẠNG sau (dùng chính xác selector trong danh sách INPUTS/BUTTONS đã đọc được):")
@@ -805,17 +1206,13 @@ object AiNetworkAnalyzer {
             appendLine(userGoal.ifBlank { "Đọc trang quản trị hiện tại, nhận diện model thiết bị, chỉ ra các lỗi cấu hình kém an toàn/tối ưu và đề xuất thao tác chỉnh sửa trực tiếp." })
         }
 
-        val res = sendChatCompletionWithAutoFallback(
-            config = config,
-            systemPrompt = sysPrompt,
-            history = emptyList(),
-            userPrompt = usrPrompt,
-            temperature = advanced.temperature.toDouble().coerceIn(0.0, 1.0),
-            maxTokens = advanced.maxTokens.coerceIn(512, 16384),
-            autoFallbackEnabled = advanced.autoFallbackEnabled,
-            onModelSwitched = onModelSwitched
+        val res = runner(
+            sysPrompt,
+            usrPrompt,
+            advanced.temperature.toDouble().coerceIn(0.0, 1.0),
+            advanced.maxTokens.coerceIn(512, 16384)
         )
-        if (res.success) {
+        return if (res.success) {
             res.copy(
                 suggestedWebActions = WebViewAiBridge.extractWebActions(res.content, currentPageUrl = page.url),
                 suggestedRouterActions = RouterAutomationEngine.extractRouterActions(res.content)
@@ -828,13 +1225,7 @@ object AiNetworkAnalyzer {
     }
 
     /**
-     * AI Command OS Multi-Stage Agentic Deep Network Investigator & Live ReAct Tool-Calling Engine (v2.6):
-     *  - Pass 1 (Live ReAct Multi-Turn Investigation, up to `advanced.maxToolRounds` rounds):
-     *    AI inspects the full 10-sensor + App State + AI Model + Mesh + Smart TV snapshot and can actively invoke
-     *    ALL 38 unified tools across 6 subsystems via `[AI_TOOL:...]` — receiving genuine real-time telemetry back!
-     *  - Pass 2 (Cross-Audit & Synthesis): Audits the full dossier + live tool findings, emits safe
-     *    `[ROUTER_CMD:...]`, `[APP_CMD:...]`, & `[RULE:...]` directives, and renders a crystal-clear result
-     *    for both everyday users and IT engineers.
+     * AI Command OS Multi-Stage Agentic Deep Network Investigator & Live ReAct Tool-Calling Engine:
      */
     suspend fun runTwoPassDeepInvestigation(
         config: AiProviderConfig,
@@ -855,38 +1246,137 @@ object AiNetworkAnalyzer {
         if (!advanced.autoFallbackEnabled && config.selectedModel.isBlank() && config.availableModels.isEmpty()) {
             return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI — hãy quét danh sách model trước")
         }
-
-        var activeAdvanced = advanced
-        var temp = activeAdvanced.temperature.toDouble().coerceIn(0.0, 1.0)
-        var maxTok = activeAdvanced.maxTokens.coerceIn(512, 16384)
-        var autoFallbackEnabled = activeAdvanced.autoFallbackEnabled
-        val tStart = System.nanoTime()
-
         var activeConfig = config
-        val trackingModelSwitch: (String, String, String) -> Unit = { oldM, newM, reason ->
-            activeConfig = activeConfig.copy(selectedModel = newM)
-            onModelSwitched(oldM, newM, reason)
+        var activeAdvanced = advanced
+        val trackingSwitch: (String, String, String) -> Unit = { o, n, r ->
+            activeConfig = activeConfig.copy(selectedModel = n)
+            onModelSwitched(o, n, r)
         }
-
-        // FAST depth runs 1 compact forensic pass; DEEP & ARCHITECT run full APEX ReAct + Cross-Audit
-        if (advanced.reasoningDepth == AiReasoningDepth.FAST) {
+        if (activeAdvanced.reasoningDepth == AiReasoningDepth.FAST) {
             onStageUpdate("AI Command OS đang phân tích nhanh dữ liệu chuyên sâu...")
-            val single = analyzeSnapshot(
+            return@withContext analyzeSnapshot(
                 config = activeConfig,
                 mode = AiAnalysisMode.USER_FRIENDLY_AUTOPILOT,
                 snapshotText = snapshotText,
                 history = emptyList(),
                 customQuestion = AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled),
-                advanced = advanced,
-                onModelSwitched = trackingModelSwitch,
+                advanced = activeAdvanced,
+                onModelSwitched = trackingSwitch,
                 appStateSummary = appStateSummary
             )
-            return@withContext single
         }
+        runTwoPassDeepWithRunner(
+            snapshotText = snapshotText,
+            userRequest = userRequest,
+            autoFixEnabled = autoFixEnabled,
+            initialAdvanced = activeAdvanced,
+            appStateSummary = appStateSummary,
+            onExecuteTool = onExecuteTool,
+            onToolRecorded = onToolRecorded,
+            refreshAdvanced = {
+                currentConfigProvider?.invoke()?.let { (cfg, adv) ->
+                    activeConfig = cfg
+                    activeAdvanced = adv
+                    adv
+                } ?: activeAdvanced
+            },
+            onStageUpdate = onStageUpdate
+        ) { sys, hist, usr, t, maxTok, autoFb ->
+            sendChatCompletionWithAutoFallback(
+                config = activeConfig,
+                systemPrompt = sys,
+                history = hist,
+                userPrompt = usr,
+                temperature = t,
+                maxTokens = maxTok,
+                autoFallbackEnabled = autoFb,
+                onModelSwitched = trackingSwitch
+            )
+        }
+    }
 
-        val toolsEnabled = advanced.enableLiveToolCalling && onExecuteTool != null
-        val maxRounds = if (toolsEnabled) advanced.maxToolRounds.coerceIn(1, 8) else 1
-        val personaLine = personaDirective(advanced.persona)
+    suspend fun runTwoPassDeepInvestigation(
+        hubConfig: AiHubConfig,
+        snapshotText: String,
+        userRequest: String,
+        autoFixEnabled: Boolean,
+        advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> },
+        appStateSummary: String = "",
+        onExecuteTool: (suspend (AiToolCall) -> Pair<Boolean, String>)? = null,
+        onToolRecorded: (AiToolExecutionRecord) -> Unit = {},
+        currentHubProvider: (() -> Pair<AiHubConfig, AiAdvancedSettings>)? = null,
+        onStageUpdate: (String) -> Unit = {},
+        legacyFallback: AiProviderConfig? = null
+    ): AiCallResult = withContext(Dispatchers.IO) {
+        var activeHub = if (hubConfig.isConfigured) hubConfig else AiHubMigrationHelper.migrateFromLegacy(legacyFallback)
+        if (!activeHub.isConfigured) return@withContext AiCallResult(false, "", error = "Chưa nhập API Key AI")
+        var activeAdvanced = advanced
+        if (activeAdvanced.reasoningDepth == AiReasoningDepth.FAST) {
+            onStageUpdate("AI Command OS đang phân tích nhanh dữ liệu chuyên sâu...")
+            return@withContext analyzeSnapshot(
+                hubConfig = activeHub,
+                mode = AiAnalysisMode.USER_FRIENDLY_AUTOPILOT,
+                snapshotText = snapshotText,
+                history = emptyList(),
+                customQuestion = AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled),
+                advanced = activeAdvanced,
+                onModelSwitched = onModelSwitched,
+                appStateSummary = appStateSummary,
+                legacyFallback = legacyFallback
+            )
+        }
+        runTwoPassDeepWithRunner(
+            snapshotText = snapshotText,
+            userRequest = userRequest,
+            autoFixEnabled = autoFixEnabled,
+            initialAdvanced = activeAdvanced,
+            appStateSummary = appStateSummary,
+            onExecuteTool = onExecuteTool,
+            onToolRecorded = onToolRecorded,
+            refreshAdvanced = {
+                currentHubProvider?.invoke()?.let { (hub, adv) ->
+                    if (hub.isConfigured) activeHub = hub
+                    activeAdvanced = adv
+                    adv
+                } ?: activeAdvanced
+            },
+            onStageUpdate = onStageUpdate
+        ) { sys, hist, usr, t, maxTok, autoFb ->
+            executeHubCompletionWithFailover(
+                hubConfig = activeHub,
+                systemPrompt = sys,
+                history = hist,
+                userPrompt = usr,
+                temperature = t,
+                maxTokens = maxTok,
+                autoFallbackEnabled = autoFb,
+                onModelSwitched = onModelSwitched
+            )
+        }
+    }
+
+    private suspend fun runTwoPassDeepWithRunner(
+        snapshotText: String,
+        userRequest: String,
+        autoFixEnabled: Boolean,
+        initialAdvanced: AiAdvancedSettings,
+        appStateSummary: String,
+        onExecuteTool: (suspend (AiToolCall) -> Pair<Boolean, String>)?,
+        onToolRecorded: (AiToolExecutionRecord) -> Unit,
+        refreshAdvanced: () -> AiAdvancedSettings,
+        onStageUpdate: (String) -> Unit,
+        runner: suspend (sysPrompt: String, history: List<Pair<String, String>>, userPrompt: String, temperature: Double, maxTokens: Int, autoFallback: Boolean) -> AiCallResult
+    ): AiCallResult {
+        var activeAdvanced = initialAdvanced
+        var temp = activeAdvanced.temperature.toDouble().coerceIn(0.0, 1.0)
+        var maxTok = activeAdvanced.maxTokens.coerceIn(512, 16384)
+        var autoFallbackEnabled = activeAdvanced.autoFallbackEnabled
+        val tStart = System.nanoTime()
+
+        val toolsEnabled = activeAdvanced.enableLiveToolCalling && onExecuteTool != null
+        val maxRounds = if (toolsEnabled) activeAdvanced.maxToolRounds.coerceIn(1, 8) else 1
+        val personaLine = personaDirective(activeAdvanced.persona)
         val toolCatalog = if (toolsEnabled) AiCommandOsEngine.buildToolCatalogPrompt() else ""
 
         // PASS 1: Under-the-Surface 10-Layer Omniscient Forensic + App & AI Model Command OS + Live ReAct Tool Loop
@@ -939,15 +1429,13 @@ object AiNetworkAnalyzer {
             if (round > 1) {
                 onStageUpdate("Vòng 1/3 (Bước $round/$maxRounds) • AI đang đối chiếu kết quả đo sống vừa thu về...")
             }
-            pass1Res = sendChatCompletionWithAutoFallback(
-                config = activeConfig,
-                systemPrompt = pass1Sys,
-                history = reactHistory,
-                userPrompt = currentUserMsg,
-                temperature = (temp * 0.8).coerceIn(0.05, 0.5),
-                maxTokens = minOf(maxTok, 3072),
-                autoFallbackEnabled = autoFallbackEnabled,
-                onModelSwitched = trackingModelSwitch
+            pass1Res = runner(
+                pass1Sys,
+                reactHistory,
+                currentUserMsg,
+                (temp * 0.8).coerceIn(0.05, 0.5),
+                minOf(maxTok, 3072),
+                autoFallbackEnabled
             )
             if (!pass1Res.success) {
                 val totalMs = (System.nanoTime() - tStart) / 1_000_000L
@@ -962,13 +1450,13 @@ object AiNetworkAnalyzer {
                         }
                         appendLine("Lưu ý: Vòng $round gặp lỗi AI (${pass1Res.error ?: "không rõ"}), đã bảo toàn kết quả từ ${executedToolRecords.size} công cụ đã thực thi.")
                     }.trim()
-                    return@withContext pass1Res.copy(
+                    return pass1Res.copy(
                         latencyMs = totalMs,
                         deepDossier = partialDossier,
                         toolHistory = executedToolRecords
                     )
                 }
-                return@withContext pass1Res.copy(latencyMs = totalMs, toolHistory = executedToolRecords)
+                return pass1Res.copy(latencyMs = totalMs, toolHistory = executedToolRecords)
             }
             lastSuccessfulPass1 = pass1Res
 
@@ -1020,9 +1508,8 @@ object AiNetworkAnalyzer {
                     needConfigRefresh = true
                 }
             }
-            if (needConfigRefresh && currentConfigProvider != null) {
-                val (refreshedCfg, refreshedAdv) = currentConfigProvider.invoke()
-                activeConfig = refreshedCfg
+            if (needConfigRefresh) {
+                val refreshedAdv = refreshAdvanced()
                 activeAdvanced = refreshedAdv
                 temp = refreshedAdv.temperature.toDouble().coerceIn(0.0, 1.0)
                 maxTok = refreshedAdv.maxTokens.coerceIn(512, 16384)
@@ -1049,15 +1536,13 @@ object AiNetworkAnalyzer {
             if (round == maxRounds) {
                 currentCoroutineContext().ensureActive()
                 onStageUpdate("Vòng 1/3 (Tổng hợp cuối) • AI đang chốt hồ sơ điều tra 10 tầng từ kết quả đo sống...")
-                val finalConsolidate = sendChatCompletionWithAutoFallback(
-                    config = activeConfig,
-                    systemPrompt = pass1Sys,
-                    history = reactHistory,
-                    userPrompt = "$currentUserMsg\nKHÔNG gọi thêm [AI_TOOL:...] nữa. Hãy chốt Hồ sơ Điều tra 10 tầng đầy đủ nhất kèm [READY_FOR_SYNTHESIS].",
-                    temperature = (temp * 0.8).coerceIn(0.05, 0.5),
-                    maxTokens = minOf(maxTok, 3072),
-                    autoFallbackEnabled = autoFallbackEnabled,
-                    onModelSwitched = trackingModelSwitch
+                val finalConsolidate = runner(
+                    pass1Sys,
+                    reactHistory,
+                    "$currentUserMsg\nKHÔNG gọi thêm [AI_TOOL:...] nữa. Hãy chốt Hồ sơ Điều tra 10 tầng đầy đủ nhất kèm [READY_FOR_SYNTHESIS].",
+                    (temp * 0.8).coerceIn(0.05, 0.5),
+                    minOf(maxTok, 3072),
+                    autoFallbackEnabled
                 )
                 if (finalConsolidate.success) {
                     pass1Res = finalConsolidate
@@ -1110,19 +1595,17 @@ object AiNetworkAnalyzer {
             append("4. ${AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled)}")
         }
 
-        val pass2Res = sendChatCompletionWithAutoFallback(
-            config = activeConfig,
-            systemPrompt = pass2Sys,
-            history = emptyList(),
-            userPrompt = pass2User,
-            temperature = temp,
-            maxTokens = maxTok,
-            autoFallbackEnabled = autoFallbackEnabled,
-            onModelSwitched = trackingModelSwitch
+        val pass2Res = runner(
+            pass2Sys,
+            emptyList(),
+            pass2User,
+            temp,
+            maxTok,
+            autoFallbackEnabled
         )
 
         val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
-        if (pass2Res.success) {
+        return if (pass2Res.success) {
             pass2Res.copy(
                 latencyMs = totalLatency,
                 suggestedRules = extractSuggestedRules(pass2Res.content),
@@ -1177,49 +1660,57 @@ object AiNetworkAnalyzer {
         userPrompt: String,
         temperature: Double = 0.15,
         maxTokens: Int = 4096
+    ): ChatAttemptResult = sendDialectCompletionDetailed(
+        slot = AiProviderSlot(
+            id = "legacy-openai",
+            displayName = "OpenAI",
+            dialect = AiDialect.OPENAI_COMPAT,
+            baseUrl = baseUrl,
+            apiKey = apiKey,
+            model = model
+        ),
+        model = model,
+        systemPrompt = systemPrompt,
+        history = history,
+        userPrompt = userPrompt,
+        temperature = temperature,
+        maxTokens = maxTokens
+    )
+
+    private suspend fun sendDialectCompletionDetailed(
+        slot: AiProviderSlot,
+        model: String,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        userPrompt: String,
+        temperature: Double = 0.15,
+        maxTokens: Int = 4096
     ): ChatAttemptResult {
         currentCoroutineContext().ensureActive()
-        val endpoint = "${SecurityConfigValidator.normalizeBaseUrl(baseUrl)}/chat/completions"
+        val effectiveModel = model.trim().ifBlank { defaultModelForDialect(slot.dialect) }
+        val endpoint = buildDialectEndpoint(slot, effectiveModel, streaming = false)
         val t0 = System.nanoTime()
         return try {
-            val reasoningModel = isReasoningModel(model)
-            val roundedTemp = (temperature.coerceIn(0.0, 2.0) * 100.0).roundToInt() / 100.0
-            val payload = buildJsonObject {
-                put("model", model)
-                if (reasoningModel) {
-                    put("max_completion_tokens", maxTokens)
-                } else {
-                    put("temperature", roundedTemp)
-                    put("max_tokens", maxTokens)
-                }
-                putJsonArray("messages") {
-                    addJsonObject {
-                        put("role", "system")
-                        put("content", systemPrompt)
-                    }
-                    history.forEach { (role, text) ->
-                        addJsonObject {
-                            put("role", role)
-                            put("content", text)
-                        }
-                    }
-                    addJsonObject {
-                        put("role", "user")
-                        put("content", userPrompt)
-                    }
-                }
-            }.toString()
-
+            val payload = buildDialectPayload(
+                dialect = slot.dialect,
+                model = effectiveModel,
+                systemPrompt = systemPrompt,
+                history = history,
+                userPrompt = userPrompt,
+                temperature = temperature,
+                maxTokens = maxTokens,
+                stream = false
+            )
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 instanceFollowRedirects = false
                 doOutput = true
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "NetSentinelOS/2.6")
+                setRequestProperty("User-Agent", "NetSentinelOS/3.0")
+                applyDialectAuthHeaders(this, slot.dialect, slot.apiKey)
             }
             try {
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
@@ -1230,7 +1721,7 @@ object AiNetworkAnalyzer {
                 if (code !in 200..299) {
                     val errMsg = extractApiError(body).ifBlank { "HTTP $code" }
                     return ChatAttemptResult(
-                        result = AiCallResult(false, "", model, latency, error = "Lỗi AI API ($code): $errMsg"),
+                        result = AiCallResult(false, "", effectiveModel, latency, error = "Lỗi AI API ($code): $errMsg"),
                         httpStatus = code,
                         retryAfterMs = retryAfterMs
                     )
@@ -1238,20 +1729,20 @@ object AiNetworkAnalyzer {
                 val http200Err = extractHttp200ApiError(body)
                 if (http200Err != null) {
                     return ChatAttemptResult(
-                        result = AiCallResult(false, "", model, latency, error = "Lỗi AI API ($code): $http200Err"),
+                        result = AiCallResult(false, "", effectiveModel, latency, error = "Lỗi AI API ($code): $http200Err"),
                         httpStatus = code,
                         retryAfterMs = retryAfterMs
                     )
                 }
-                val content = extractCompletionContent(body)
+                val content = extractNonStreamingDialectContent(slot.dialect, body)
                 if (content.isBlank()) {
                     return ChatAttemptResult(
-                        result = AiCallResult(false, "", model, latency, error = "AI trả về phản hồi rỗng"),
+                        result = AiCallResult(false, "", effectiveModel, latency, error = "AI trả về phản hồi rỗng"),
                         httpStatus = code,
                         retryAfterMs = retryAfterMs
                     )
                 }
-                ChatAttemptResult(AiCallResult(true, content, model, latency), httpStatus = code)
+                ChatAttemptResult(AiCallResult(true, content, effectiveModel, latency), httpStatus = code)
             } finally {
                 conn.disconnect()
             }
@@ -1260,12 +1751,12 @@ object AiNetworkAnalyzer {
         } catch (ste: SocketTimeoutException) {
             val latency = (System.nanoTime() - t0) / 1_000_000L
             ChatAttemptResult(
-                AiCallResult(false, "", model, latency, error = "SocketTimeoutException: ${ste.message ?: "Request timed out"}")
+                AiCallResult(false, "", effectiveModel, latency, error = "SocketTimeoutException: ${ste.message ?: "Request timed out"}")
             )
         } catch (e: Exception) {
             val latency = (System.nanoTime() - t0) / 1_000_000L
             ChatAttemptResult(
-                AiCallResult(false, "", model, latency, error = e.message ?: "Lỗi kết nối HTTPS tới AI API")
+                AiCallResult(false, "", effectiveModel, latency, error = e.message ?: "Lỗi kết nối HTTPS tới AI API")
             )
         }
     }
@@ -1937,24 +2428,13 @@ object AiNetworkAnalyzer {
         circuitBreaker: SlotCircuitBreaker = slotCircuitBreaker,
         onFailoverReset: () -> Unit = {}
     ): AiStreamOutcome = withContext(Dispatchers.IO) {
-        val enabledSlots = hubConfig.slots.filter {
-            it.enabled && it.apiKey.isNotBlank() && it.baseUrl.isNotBlank()
-        }
+        val (enabledSlots, orderedCandidates) = orderHubCandidates(hubConfig)
         if (enabledSlots.isEmpty()) {
             return@withContext AiStreamOutcome(
                 success = false,
                 content = "",
                 error = "Chưa có AI Provider nào được bật và cấu hình API Key."
             )
-        }
-
-        val active = enabledSlots.firstOrNull { it.id == hubConfig.activeSlotId }
-        val orderedCandidates = if (hubConfig.autoFailoverEnabled) {
-            listOfNotNull(active) + enabledSlots
-                .filter { it.id != active?.id }
-                .sortedBy { it.priority }
-        } else {
-            listOf(active ?: enabledSlots.minBy { it.priority })
         }
 
         val attempted = mutableListOf<String>()
@@ -2057,7 +2537,27 @@ object AiNetworkAnalyzer {
         AiDialect.ANTHROPIC_NATIVE -> "claude-sonnet-4-20250514"
     }
 
-    private fun buildStreamingEndpoint(slot: AiProviderSlot, effectiveModel: String): String {
+    private fun applyDialectAuthHeaders(
+        conn: HttpURLConnection,
+        dialect: AiDialect,
+        apiKey: String
+    ) {
+        val cleanKey = apiKey.trim()
+        when (dialect) {
+            AiDialect.OPENAI_COMPAT -> conn.setRequestProperty("Authorization", "Bearer $cleanKey")
+            AiDialect.ANTHROPIC_NATIVE -> {
+                conn.setRequestProperty("x-api-key", cleanKey)
+                conn.setRequestProperty("anthropic-version", "2023-06-01")
+            }
+            AiDialect.GEMINI_NATIVE -> conn.setRequestProperty("x-goog-api-key", cleanKey)
+        }
+    }
+
+    private fun buildDialectEndpoint(
+        slot: AiProviderSlot,
+        effectiveModel: String,
+        streaming: Boolean
+    ): String {
         val base = SecurityConfigValidator.normalizeBaseUrl(slot.baseUrl)
         val path = runCatching { URI(base).path.orEmpty() }.getOrDefault("")
         return when (slot.dialect) {
@@ -2072,31 +2572,38 @@ object AiNetworkAnalyzer {
                 }
             }
             AiDialect.GEMINI_NATIVE -> {
-                val encodedModel = URLEncoder.encode(effectiveModel, "UTF-8")
+                val cleanModel = normalizeGeminiModelId(effectiveModel)
+                val encodedModel = URLEncoder.encode(cleanModel, "UTF-8")
+                val suffix = if (streaming) ":streamGenerateContent?alt=sse" else ":generateContent"
                 when {
-                    base.contains(":streamGenerateContent") -> base
-                    path.isBlank() || path == "/" -> "$base/v1beta/models/$encodedModel:streamGenerateContent?alt=sse"
-                    else -> "$base/models/$encodedModel:streamGenerateContent?alt=sse"
+                    streaming && base.contains(":streamGenerateContent") -> base
+                    !streaming && base.contains(":generateContent") -> base
+                    !streaming && base.contains(":streamGenerateContent") ->
+                        base.replace(":streamGenerateContent", ":generateContent").substringBefore("?")
+                    path.isBlank() || path == "/" -> "$base/v1beta/models/$encodedModel$suffix"
+                    else -> "$base/models/$encodedModel$suffix"
                 }
             }
         }
     }
 
-    private fun buildStreamingPayload(
+    private fun buildDialectPayload(
         dialect: AiDialect,
         model: String,
         systemPrompt: String,
         history: List<Pair<String, String>>,
         userPrompt: String,
         temperature: Double,
-        maxTokens: Int
+        maxTokens: Int,
+        stream: Boolean
     ): String {
-        val roundedTemp = (temperature.coerceIn(0.0, 1.0) * 100.0).roundToInt() / 100.0
-        val safeMaxTokens = maxTokens.coerceIn(64, 16384)
+        val tempCap = if (dialect == AiDialect.OPENAI_COMPAT) 2.0 else 1.0
+        val roundedTemp = (temperature.coerceIn(0.0, tempCap) * 100.0).roundToInt() / 100.0
+        val safeMaxTokens = maxTokens.coerceIn(if (stream) 64 else 32, 16384)
         return when (dialect) {
             AiDialect.OPENAI_COMPAT -> buildJsonObject {
                 put("model", model)
-                put("stream", true)
+                if (stream) put("stream", true)
                 if (isReasoningModel(model)) {
                     put("max_completion_tokens", safeMaxTokens)
                 } else {
@@ -2126,7 +2633,7 @@ object AiNetworkAnalyzer {
             AiDialect.ANTHROPIC_NATIVE -> buildJsonObject {
                 put("model", model)
                 put("max_tokens", safeMaxTokens)
-                put("stream", true)
+                if (stream) put("stream", true)
                 put("temperature", roundedTemp)
                 if (systemPrompt.isNotBlank()) {
                     put("system", systemPrompt)
@@ -2190,15 +2697,16 @@ object AiNetworkAnalyzer {
     ): AiCallResult {
         currentCoroutineContext().ensureActive()
         val effectiveModel = slot.model.trim().ifBlank { defaultModelForDialect(slot.dialect) }
-        val endpoint = buildStreamingEndpoint(slot, effectiveModel)
-        val payload = buildStreamingPayload(
+        val endpoint = buildDialectEndpoint(slot, effectiveModel, streaming = true)
+        val payload = buildDialectPayload(
             dialect = slot.dialect,
             model = effectiveModel,
             systemPrompt = systemPrompt,
             history = history,
             userPrompt = userPrompt,
             temperature = temperature,
-            maxTokens = maxTokens
+            maxTokens = maxTokens,
+            stream = true
         )
         val t0 = System.nanoTime()
         return try {
@@ -2211,14 +2719,7 @@ object AiNetworkAnalyzer {
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "text/event-stream")
                 setRequestProperty("User-Agent", "NetSentinelOS/3.0")
-                when (slot.dialect) {
-                    AiDialect.OPENAI_COMPAT -> setRequestProperty("Authorization", "Bearer ${slot.apiKey.trim()}")
-                    AiDialect.ANTHROPIC_NATIVE -> {
-                        setRequestProperty("x-api-key", slot.apiKey.trim())
-                        setRequestProperty("anthropic-version", "2023-06-01")
-                    }
-                    AiDialect.GEMINI_NATIVE -> setRequestProperty("x-goog-api-key", slot.apiKey.trim())
-                }
+                applyDialectAuthHeaders(this, slot.dialect, slot.apiKey)
             }
             try {
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
@@ -2252,7 +2753,7 @@ object AiNetworkAnalyzer {
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val line = reader.readLine() ?: break
-                        streamBytes += line.length + 1
+                        streamBytes += line.toByteArray(Charsets.UTF_8).size + 1
                         if (streamBytes > MAX_RESPONSE_BYTES) {
                             throw IllegalStateException("Phản hồi SSE vượt giới hạn an toàn 512 KB")
                         }
