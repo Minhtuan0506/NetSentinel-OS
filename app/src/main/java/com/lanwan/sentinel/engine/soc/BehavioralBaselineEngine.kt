@@ -35,7 +35,7 @@ object BehavioralBaselineEngine {
         val severity: AlertSeverity,
         val title: String,
         val detail: String,
-        val triggerType: PlaybookTriggerType
+        val triggerType: PlaybookTriggerType?
     )
 
     data class BaselineUpdateResult(
@@ -84,13 +84,21 @@ object BehavioralBaselineEngine {
         val anomalies = mutableListOf<BaselineAnomaly>()
         val nextStreaks = LinkedHashMap(current.consecutiveAnomalyTicks)
 
+        val zdt = Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault())
+        val hour = zdt.hour
+        val minute = zdt.minute
+        val dowBit = 1 shl (zdt.dayOfWeek.value - 1).coerceIn(0, 6)
+        val hourBit = 1 shl hour.coerceIn(0, 23)
+        val isOffHoursWindow = (hour in 0..4) || (hour == 5 && minute <= 30)
+
         fun evaluateNumericMetric(
             key: String,
             stat: RunningStat,
             sample: Double,
             minAllowed: Double,
             minStdFloor: Double,
-            triggerType: PlaybookTriggerType,
+            triggerType: PlaybookTriggerType?,
+            severityOverride: AlertSeverity? = null,
             titleBuilder: (Double, Double) -> String,
             detailBuilder: (Double, Double, Double) -> String
         ): RunningStat {
@@ -106,9 +114,14 @@ object BehavioralBaselineEngine {
                 val streak = (nextStreaks[key] ?: 0) + 1
                 nextStreaks[key] = streak
                 if (streak >= REQUIRED_CONSECUTIVE_TICKS) {
+                    val computedSeverity = severityOverride ?: if (sample > stat.mean + 4.0 * effectiveStd) {
+                        AlertSeverity.CRITICAL
+                    } else {
+                        AlertSeverity.HIGH
+                    }
                     anomalies += BaselineAnomaly(
                         metricKey = key,
-                        severity = if (sample > stat.mean + 4.0 * effectiveStd) AlertSeverity.CRITICAL else AlertSeverity.HIGH,
+                        severity = computedSeverity,
                         title = titleBuilder(sample, stat.mean),
                         detail = detailBuilder(sample, stat.mean, threshold),
                         triggerType = triggerType
@@ -167,7 +180,8 @@ object BehavioralBaselineEngine {
             sample = onlineCount.toDouble(),
             minAllowed = 0.0,
             minStdFloor = 1.5,
-            triggerType = PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS,
+            triggerType = if (isOffHoursWindow) PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS else null,
+            severityOverride = if (isOffHoursWindow) null else AlertSeverity.WARNING,
             titleBuilder = { v, m -> "Số lượng thiết bị online tăng đột biến (${v.roundToInt()} vs nền ${m.roundToInt()})" },
             detailBuilder = { v, m, thr ->
                 String.format(Locale.US, "Đang có %.0f thiết bị online, vượt ngưỡng %.1f (nền %.1f) trong 3 chu kỳ liên tiếp.", v, thr, m)
@@ -186,13 +200,6 @@ object BehavioralBaselineEngine {
                 String.format(Locale.US, "QBSS airtime=%.1f%% vượt ngưỡng %.1f%% (nền %.1f%%) trong 3 chu kỳ liên tiếp.", v, thr, m)
             }
         )
-
-        val zdt = Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault())
-        val hour = zdt.hour
-        val minute = zdt.minute
-        val dowBit = 1 shl (zdt.dayOfWeek.value - 1).coerceIn(0, 6)
-        val hourBit = 1 shl hour.coerceIn(0, 23)
-        val isOffHoursWindow = (hour in 0..4) || (hour == 5 && minute <= 30)
 
         val nextBehaviors = LinkedHashMap(current.deviceBehaviors)
         for (dev in devices) {

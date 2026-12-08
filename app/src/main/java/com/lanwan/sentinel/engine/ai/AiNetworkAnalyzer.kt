@@ -76,7 +76,6 @@ object AiNetworkAnalyzer {
 
     val READ_ONLY_REACT_TOOLS: Set<String> = setOf(
         "AI_MODEL_INSPECT",
-        "AI_MODEL_SCAN",
         "AI_MODEL_TEST",
         "APP_GET_STATE",
         "PLAYBOOK_LIST",
@@ -1725,9 +1724,9 @@ object AiNetworkAnalyzer {
     }
 
     /**
-     * Executes a round of ReAct tool calls: read-only tools execute concurrently via
-     * `coroutineScope { async { ... } }.awaitAll()`, while mutating tools run sequentially
-     * afterwards, preserving original call ordering.
+     * Executes a round of ReAct tool calls in original batch order: contiguous segments of
+     * read-only tools execute concurrently, while mutating tools execute sequentially at their
+     * exact position so read-after-write ordering is preserved.
      */
     suspend fun executeReactToolBatch(
         batch: List<AiToolCall>,
@@ -1735,27 +1734,33 @@ object AiNetworkAnalyzer {
         executor: suspend (AiToolCall) -> Pair<Boolean, String>
     ): List<Triple<AiToolCall, Pair<Boolean, String>, Long>> {
         if (batch.isEmpty()) return emptyList()
-        val indexed = batch.withIndex().toList()
-        val readOnly = indexed.filter { it.value.toolName.trim().uppercase() in READ_ONLY_REACT_TOOLS }
-        val mutating = indexed.filter { it.value.toolName.trim().uppercase() !in READ_ONLY_REACT_TOOLS }
-
-        val resultByIdx = HashMap<Int, Triple<AiToolCall, Pair<Boolean, String>, Long>>(batch.size)
-
-        if (readOnly.isNotEmpty()) {
-            val concurrentResults = coroutineScope {
-                readOnly.map { (idx, call) ->
-                    async { idx to executeSingleReactToolTimed(call, perToolTimeoutMs, executor) }
-                }.awaitAll()
-            }
-            concurrentResults.forEach { (idx, triple) -> resultByIdx[idx] = triple }
-        }
-
-        for ((idx, call) in mutating) {
+        val results = ArrayList<Triple<AiToolCall, Pair<Boolean, String>, Long>>(batch.size)
+        var i = 0
+        while (i < batch.size) {
             currentCoroutineContext().ensureActive()
-            resultByIdx[idx] = executeSingleReactToolTimed(call, perToolTimeoutMs, executor)
+            val isReadOnly = batch[i].toolName.trim().uppercase() in READ_ONLY_REACT_TOOLS
+            if (!isReadOnly) {
+                results += executeSingleReactToolTimed(batch[i], perToolTimeoutMs, executor)
+                i++
+            } else {
+                val segStart = i
+                while (i < batch.size && batch[i].toolName.trim().uppercase() in READ_ONLY_REACT_TOOLS) {
+                    i++
+                }
+                val segment = batch.subList(segStart, i)
+                if (segment.size == 1) {
+                    results += executeSingleReactToolTimed(segment[0], perToolTimeoutMs, executor)
+                } else {
+                    val concurrent = coroutineScope {
+                        segment.map { call ->
+                            async { executeSingleReactToolTimed(call, perToolTimeoutMs, executor) }
+                        }.awaitAll()
+                    }
+                    results += concurrent
+                }
+            }
         }
-
-        return indexed.mapNotNull { resultByIdx[it.index] }
+        return results
     }
 
     private suspend fun executeSingleReactToolTimed(
@@ -1950,7 +1955,7 @@ object AiNetworkAnalyzer {
                 continue
             }
             val keyCheck = SecurityConfigValidator.validateAiProvider(
-                if (isLoopbackHttpBase(slot.baseUrl)) "https://127.0.0.1" else slot.baseUrl,
+                slot.baseUrl,
                 slot.apiKey,
                 slot.model
             )
@@ -2015,21 +2020,10 @@ object AiNetworkAnalyzer {
         )
     }
 
-    private fun isLoopbackHttpBase(rawUrl: String): Boolean {
-        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
-        return "http".equals(uri.scheme, ignoreCase = true) &&
-            uri.host == "127.0.0.1" &&
-            uri.port in 1..65535 &&
-            uri.rawUserInfo == null &&
-            uri.rawQuery == null &&
-            uri.rawFragment == null
-    }
-
     private fun validateSlotUrlForStream(rawUrl: String): SecurityConfigValidator.ValidationResult {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return SecurityConfigValidator.ValidationResult(false, "URL API AI không được để trống")
         if (trimmed.length > 256) return SecurityConfigValidator.ValidationResult(false, "URL API AI quá dài (tối đa 256 ký tự)")
-        if (isLoopbackHttpBase(trimmed)) return SecurityConfigValidator.ValidationResult(true)
         return SecurityConfigValidator.validateHttpsUrl(trimmed, "URL API AI")
     }
 
@@ -2248,11 +2242,8 @@ object AiNetworkAnalyzer {
 
                         val errText = extractStreamEventError(root)
                         if (errText != null) {
-                            if (sb.isEmpty()) {
-                                sseError = errText
-                                break
-                            }
-                            continue
+                            sseError = errText
+                            break
                         }
 
                         if (slot.dialect == AiDialect.ANTHROPIC_NATIVE &&
@@ -2269,7 +2260,7 @@ object AiNetworkAnalyzer {
                     }
                 }
                 val finalLatency = (System.nanoTime() - t0) / 1_000_000L
-                if (sseError != null && sb.isEmpty()) {
+                if (sseError != null) {
                     return AiCallResult(false, "", effectiveModel, finalLatency, error = "Lỗi SSE: $sseError")
                 }
                 val collected = sb.toString()

@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.engine.soc
 
+import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
@@ -9,19 +10,29 @@ import com.lanwan.sentinel.engine.ai.OfflineRemediationEngine
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.soc.AutomationPlaybookEngine.PlaybookEvent
 import com.lanwan.sentinel.model.*
+import com.lanwan.sentinel.ui.MainViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.net.InetAddress
-import java.net.ServerSocket
+import java.security.KeyStore
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.TrustManagerFactory
 import kotlin.math.sqrt
 
 /**
@@ -37,6 +48,50 @@ import kotlin.math.sqrt
  * - BackgroundWatchdogService v3 helpers (systemHttpProxy, TLS cert drift, Important #9 posture fingerprint)
  */
 class ProactiveBrainAndAiHubV3Test {
+
+    companion object {
+        private val testSslContext: SSLContext by lazy {
+            val keystoreFile = File.createTempFile("netsentinel-task5-tls-", ".p12").apply {
+                delete()
+                deleteOnExit()
+            }
+            val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+            val keytoolBin = File(
+                System.getProperty("java.home"),
+                "bin/keytool" + if (isWindows) ".exe" else ""
+            ).absolutePath
+            val password = "changeit"
+            val proc = ProcessBuilder(
+                keytoolBin,
+                "-genkeypair",
+                "-alias", "localhost",
+                "-keyalg", "RSA",
+                "-keysize", "2048",
+                "-storetype", "PKCS12",
+                "-keystore", keystoreFile.absolutePath,
+                "-storepass", password,
+                "-keypass", password,
+                "-dname", "CN=127.0.0.1",
+                "-ext", "SAN=ip:127.0.0.1,dns:localhost",
+                "-validity", "1"
+            ).redirectErrorStream(true).start()
+            val output = proc.inputStream.bufferedReader().readText()
+            val exit = proc.waitFor()
+            check(exit == 0) { "keytool failed ($exit): $output" }
+
+            val ks = KeyStore.getInstance("PKCS12")
+            FileInputStream(keystoreFile).use { ks.load(it, password.toCharArray()) }
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(ks, password.toCharArray())
+            }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(ks)
+            }
+            SSLContext.getInstance("TLS").apply {
+                init(kmf.keyManagers, tmf.trustManagers, null)
+            }
+        }
+    }
 
     @Test
     fun baselineRequiresWarmup10And3ConsecutiveAnomalyTicksBeforeAlerting() {
@@ -426,7 +481,17 @@ class ProactiveBrainAndAiHubV3Test {
         val dropMidStreamCalls = AtomicInteger(0)
 
         val executor = Executors.newCachedThreadPool()
-        val serverSocket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val serverSocket = testSslContext.serverSocketFactory.createServerSocket(
+            0,
+            32,
+            InetAddress.getByName("127.0.0.1")
+        ) as SSLServerSocket
+        val prevFactory = HttpsURLConnection.getDefaultSSLSocketFactory()
+        val prevVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+        HttpsURLConnection.setDefaultSSLSocketFactory(testSslContext.socketFactory)
+        HttpsURLConnection.setDefaultHostnameVerifier(HostnameVerifier { host, _ ->
+            host == "127.0.0.1" || host == "localhost"
+        })
         val running = AtomicBoolean(true)
         val acceptThread = Thread {
             while (running.get()) {
@@ -531,6 +596,20 @@ class ProactiveBrainAndAiHubV3Test {
                                     out.write(ssePayload)
                                     out.flush()
                                 }
+                                path == "/err-mid/v1/chat/completions" -> {
+                                    // Emit 1 partial token followed by an in-band SSE error event
+                                    val ssePayload = buildString {
+                                        append("""data: {"choices":[{"delta":{"content":"PartialErr "}}]}""" + "\n\n")
+                                        append("""data: {"type":"error","error":{"message":"overloaded_error"}}""" + "\n\n")
+                                    }.toByteArray(Charsets.UTF_8)
+                                    val resp = "HTTP/1.1 200 OK\r\n" +
+                                        "Content-Type: text/event-stream; charset=utf-8\r\n" +
+                                        "Content-Length: ${ssePayload.size}\r\n" +
+                                        "Connection: close\r\n\r\n"
+                                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                                    out.write(ssePayload)
+                                    out.flush()
+                                }
                                 path == "/drop/v1/chat/completions" -> {
                                     dropMidStreamCalls.incrementAndGet()
                                     // Send partial chunked SSE frame, then abruptly close TCP without 0\r\n\r\n terminator
@@ -564,7 +643,7 @@ class ProactiveBrainAndAiHubV3Test {
                 id = "slot-1",
                 displayName = "Primary OpenAI",
                 dialect = AiDialect.OPENAI_COMPAT,
-                baseUrl = "http://127.0.0.1:$port/slot1/v1",
+                baseUrl = "https://127.0.0.1:$port/slot1/v1",
                 apiKey = "sk-oai-test",
                 model = "gpt-4o",
                 enabled = true,
@@ -574,7 +653,7 @@ class ProactiveBrainAndAiHubV3Test {
                 id = "slot-2",
                 displayName = "Anthropic Backup",
                 dialect = AiDialect.ANTHROPIC_NATIVE,
-                baseUrl = "http://127.0.0.1:$port/slot2/v1",
+                baseUrl = "https://127.0.0.1:$port/slot2/v1",
                 apiKey = "sk-ant-test",
                 model = "claude-sonnet-4-20250514",
                 enabled = true,
@@ -584,7 +663,7 @@ class ProactiveBrainAndAiHubV3Test {
                 id = "slot-3",
                 displayName = "Gemini Backup",
                 dialect = AiDialect.GEMINI_NATIVE,
-                baseUrl = "http://127.0.0.1:$port/slot3/v1beta",
+                baseUrl = "https://127.0.0.1:$port/slot3/v1beta",
                 apiKey = "AIza-gemini-test",
                 model = "gemini-2.5-flash",
                 enabled = true,
@@ -654,8 +733,8 @@ class ProactiveBrainAndAiHubV3Test {
             assertEquals("Gemini OK", outcome5.content)
             assertTrue(slot3Calls.get() >= 1)
 
-            // 3. Mid-stream truncated chunked drop fails over cleanly without corrupting final content
-            val dropSlot = slot1.copy(id = "slot-drop", baseUrl = "http://127.0.0.1:$port/drop/v1", priority = 0)
+            // 3. Mid-stream truncated chunked drop AND in-band SSE error after partial token fail over cleanly
+            val dropSlot = slot1.copy(id = "slot-drop", baseUrl = "https://127.0.0.1:$port/drop/v1", priority = 0)
             val dropFailoverHub = AiHubConfig(
                 slots = listOf(dropSlot, slot2.copy(priority = 1)),
                 activeSlotId = "slot-drop",
@@ -676,14 +755,48 @@ class ProactiveBrainAndAiHubV3Test {
             assertEquals("Xin chào!", dropStreamBuffer.toString())
             assertEquals(1, dropMidStreamCalls.get())
 
-            // 4. Reject non-loopback plaintext HTTP URL
-            val unsafeHub = AiHubConfig(
-                slots = listOf(slot1.copy(id = "unsafe", baseUrl = "http://attacker.example/v1")),
-                activeSlotId = "unsafe",
+            val errMidSlot = slot1.copy(id = "slot-err-mid", baseUrl = "https://127.0.0.1:$port/err-mid/v1", priority = 0)
+            val errMidHub = AiHubConfig(
+                slots = listOf(errMidSlot, slot2.copy(priority = 1)),
+                activeSlotId = "slot-err-mid",
+                autoFailoverEnabled = true
+            )
+            val errStreamBuffer = StringBuilder()
+            val errResetCount = AtomicInteger(0)
+            val errMidOutcome = AiNetworkAnalyzer.streamAnalyzeWithFailover(
+                hubConfig = errMidHub,
+                systemPrompt = "S",
+                userPrompt = "U",
+                onToken = { errStreamBuffer.append(it) },
+                onFailoverReset = {
+                    errResetCount.incrementAndGet()
+                    errStreamBuffer.setLength(0)
+                }
+            )
+            assertTrue("In-band SSE error after partial tokens MUST fail over to slot-2", errMidOutcome.success)
+            assertEquals("slot-2", errMidOutcome.usedSlotId)
+            assertTrue(errMidOutcome.failedOver)
+            assertTrue("onFailoverReset MUST be invoked when mid-stream error triggers failover", errResetCount.get() >= 1)
+            assertEquals("Xin chào!", errMidOutcome.content)
+            assertEquals("Xin chào!", errStreamBuffer.toString())
+
+            // 4. Reject ALL plaintext HTTP URLs unconditionally (including 127.0.0.1 loopback!)
+            val unsafeRemoteHub = AiHubConfig(
+                slots = listOf(slot1.copy(id = "unsafe-remote", baseUrl = "http://attacker.example/v1")),
+                activeSlotId = "unsafe-remote",
                 autoFailoverEnabled = false
             )
-            val unsafeOutcome = AiNetworkAnalyzer.streamAnalyzeWithFailover(unsafeHub, "S", "U", {})
-            assertFalse(unsafeOutcome.success)
+            assertFalse(AiNetworkAnalyzer.streamAnalyzeWithFailover(unsafeRemoteHub, "S", "U", {}).success)
+
+            val unsafeLoopbackHub = AiHubConfig(
+                slots = listOf(slot1.copy(id = "unsafe-loopback", baseUrl = "http://127.0.0.1:$port/slot1/v1")),
+                activeSlotId = "unsafe-loopback",
+                autoFailoverEnabled = false
+            )
+            assertFalse(
+                "Cleartext http://127.0.0.1 MUST be rejected unconditionally",
+                AiNetworkAnalyzer.streamAnalyzeWithFailover(unsafeLoopbackHub, "S", "U", {}).success
+            )
 
             // 5. Parallel ReAct read-only batch executes concurrently
             val calls = listOf(
@@ -701,11 +814,147 @@ class ProactiveBrainAndAiHubV3Test {
             assertTrue("Parallel read-only ReAct batch should finish < 450ms (was ${elapsedMs}ms)", elapsedMs < 450L)
         } finally {
             AiNetworkAnalyzer.resetSlotCircuitBreaker()
+            HttpsURLConnection.setDefaultSSLSocketFactory(prevFactory)
+            HttpsURLConnection.setDefaultHostnameVerifier(prevVerifier)
             running.set(false)
             runCatching { serverSocket.close() }
             executor.shutdownNow()
             acceptThread.join(500)
         }
+    }
+
+    @Test
+    fun reactBatchPreservesReadAfterWriteOrderAndExcludesAiModelScan() = runTest {
+        assertFalse(
+            "AI_MODEL_SCAN mutates config/selectedModel so it MUST NOT be treated as read-only",
+            "AI_MODEL_SCAN" in AiNetworkAnalyzer.READ_ONLY_REACT_TOOLS
+        )
+        assertTrue("AI_MODEL_INSPECT" in AiNetworkAnalyzer.READ_ONLY_REACT_TOOLS)
+
+        // [MUTATING, READ_1, READ_2]: MUTATING must finish BEFORE READ_1 & READ_2 start, while READ_1 & READ_2 overlap concurrently
+        val trace = Collections.synchronizedList(mutableListOf<String>())
+        val mixedBatch = listOf(
+            AiToolCall("PLAYBOOK_MANAGE", "ENABLE", "pb-1"),
+            AiToolCall("SCAN_PORTS", "192.168.1.1"),
+            AiToolCall("AUDIT_GATEWAY", "192.168.1.1")
+        )
+        val t0 = System.nanoTime()
+        val mixedOut = AiNetworkAnalyzer.executeReactToolBatch(mixedBatch) { call ->
+            trace += "${call.toolName}:start"
+            if (call.toolName == "PLAYBOOK_MANAGE") {
+                delay(40L)
+            } else {
+                delay(180L)
+            }
+            trace += "${call.toolName}:end"
+            true to "ok-${call.toolName}"
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertEquals(listOf("PLAYBOOK_MANAGE", "SCAN_PORTS", "AUDIT_GATEWAY"), mixedOut.map { it.first.toolName })
+        assertTrue(
+            "Mutating call MUST finish before trailing read-only segment begins (trace=$trace)",
+            trace.indexOf("PLAYBOOK_MANAGE:end") < trace.indexOf("SCAN_PORTS:start") &&
+                trace.indexOf("PLAYBOOK_MANAGE:end") < trace.indexOf("AUDIT_GATEWAY:start")
+        )
+        assertTrue("Trailing read-only segment should execute concurrently (was ${elapsedMs}ms)", elapsedMs < 460L)
+
+        // [READ_1, AI_MODEL_SCAN, READ_2]: strict barrier around mutating AI_MODEL_SCAN
+        val barrierTrace = Collections.synchronizedList(mutableListOf<String>())
+        val barrierBatch = listOf(
+            AiToolCall("SCAN_PORTS", "192.168.1.1"),
+            AiToolCall("AI_MODEL_SCAN"),
+            AiToolCall("AI_MODEL_INSPECT")
+        )
+        val barrierOut = AiNetworkAnalyzer.executeReactToolBatch(barrierBatch) { call ->
+            barrierTrace += "${call.toolName}:start"
+            delay(25L)
+            barrierTrace += "${call.toolName}:end"
+            true to call.toolName
+        }
+        assertEquals(listOf("SCAN_PORTS", "AI_MODEL_SCAN", "AI_MODEL_INSPECT"), barrierOut.map { it.first.toolName })
+        assertEquals(
+            listOf(
+                "SCAN_PORTS:start", "SCAN_PORTS:end",
+                "AI_MODEL_SCAN:start", "AI_MODEL_SCAN:end",
+                "AI_MODEL_INSPECT:start", "AI_MODEL_INSPECT:end"
+            ),
+            barrierTrace
+        )
+    }
+
+    @Test
+    fun daytimeOnlineDeviceSpikeDoesNotTriggerRogueOffHoursAndEmptyTargetSkipsQuarantine() {
+        val zone = ZoneId.systemDefault()
+        val noonMs = LocalDateTime.of(2026, 12, 8, 12, 0, 0).atZone(zone).toInstant().toEpochMilli()
+        val router = NetworkDevice(
+            ip = "192.168.1.1",
+            mac = "AA:BB:CC:00:00:01",
+            hostname = "MainRouter",
+            isOnline = true,
+            isTrusted = true,
+            isGateway = true
+        )
+        var baseline: ProfileBaseline? = null
+        for (i in 0 until 10) {
+            baseline = BehavioralBaselineEngine.recordSample(
+                baseline = baseline,
+                profileId = "prof-home",
+                wanGatewayRttMs = 2.0,
+                internetRttMs = 20.0,
+                lossPct = 0.0,
+                onlineCount = 2,
+                wifiUtilPct = 15.0,
+                devices = listOf(router),
+                healthScore = 98,
+                blockedDelta = 0L,
+                nowMs = noonMs + i * 60_000L
+            ).updatedBaseline
+        }
+
+        // 3 consecutive daytime spikes at 12:11..12:13 MUST NOT trigger ROGUE_DEVICE_OFF_HOURS
+        var cur = baseline
+        var latestAnomalies = emptyList<BehavioralBaselineEngine.BaselineAnomaly>()
+        for (i in 11..13) {
+            val res = BehavioralBaselineEngine.recordSample(
+                baseline = cur,
+                profileId = "prof-home",
+                wanGatewayRttMs = 2.0,
+                internetRttMs = 20.0,
+                lossPct = 0.0,
+                onlineCount = 15,
+                wifiUtilPct = 15.0,
+                devices = listOf(router),
+                healthScore = 90,
+                blockedDelta = 0L,
+                nowMs = noonMs + i * 60_000L
+            )
+            cur = res.updatedBaseline
+            latestAnomalies = res.anomalies
+        }
+        assertTrue(
+            "Daytime onlineDeviceCount spike MUST NOT trigger ROGUE_DEVICE_OFF_HOURS",
+            latestAnomalies.none { it.triggerType == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS }
+        )
+
+        // Empty or invalid target IP/domain MUST NOT produce a TEMP_DPI_QUARANTINE_TTL decision
+        val rogueEnabled = AutomationPlaybookEngine.defaultPresets("prof-home")
+            .map { if (it.triggerType == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS) it.copy(enabled = true) else it }
+        val emptyTargetDecisions = AutomationPlaybookEngine.evaluate(
+            playbooks = rogueEnabled,
+            event = PlaybookEvent(
+                profileId = "prof-home",
+                triggerType = PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS,
+                targetIp = "",
+                targetDomain = "",
+                summary = "Count spike"
+            ),
+            vpnActive = true,
+            vpnMode = VpnInspectionMode.FULL_DPI
+        )
+        assertTrue(
+            "TEMP_DPI_QUARANTINE_TTL MUST NOT fire when suggestedRule == null (empty target)",
+            emptyTargetDecisions.isEmpty()
+        )
     }
 
     @Test
@@ -845,15 +1094,83 @@ class ProactiveBrainAndAiHubV3Test {
         assertTrue(report.pendingActions.any { it.target == RouterCommandTarget.MIKROTIK_DNS_HARDEN })
         assertTrue(report.pendingActions.any { it.target == RouterCommandTarget.MIKROTIK_DISABLE_SERVICE && it.payload == "telnet" })
         assertTrue(report.pendingActions.any { it.target == RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT && it.payload.contains("3389") })
+        val wifiFix = report.pendingActions.firstOrNull { it.target == RouterCommandTarget.MIKROTIK_WIFI_CONFIG }
+        assertNotNull("Congested 2.4GHz Wi-Fi must emit MIKROTIK_WIFI_CONFIG action", wifiFix)
+        assertEquals(
+            "Wi-Fi channel fix MUST keep SSID blank to avoid overwriting router SSID",
+            "wlan1::::2462",
+            wifiFix!!.payload
+        )
         assertTrue(
             report.pendingActions.all {
                 RouterAutomationEngine.classifySafety(it.target, it.action, it.payload).first != CommandRiskLevel.BLOCKED
             }
         )
 
+        // Guard against Android <unknown ssid> sentinel as well
+        val unknownSsidReport = OfflineRemediationEngine.buildReport(
+            localNet = localNet.copy(wifiSsid = "<unknown ssid>"),
+            wan = wan,
+            devices = devices,
+            alerts = alerts,
+            wifi = wifi,
+            upnp = upnp,
+            activePacks = emptySet()
+        )
+        val unknownSsidWifiFix = unknownSsidReport.pendingActions.first { it.target == RouterCommandTarget.MIKROTIK_WIFI_CONFIG }
+        assertEquals("wlan1::::2462", unknownSsidWifiFix.payload)
+
         assertTrue(
             "Offline report must suggest enabling MALWARE_C2 Shield Pack when disabled",
             report.pendingAppCommands.any { it.target == AiAppCommandTarget.PLAYBOOK_MANAGE && it.payload.contains("MALWARE_C2") }
+        )
+
+        // Critical #1: MainViewModel.stampOfflineReportIdentity stamps both pendingActions & pendingAppCommands
+        val stamped = MainViewModel.stampOfflineReportIdentity(
+            report = report,
+            sessionId = "sess-v3-1",
+            profileId = "prof-home",
+            profileEpoch = 7L,
+            primaryRouterId = "router-1"
+        )
+        assertTrue(stamped.pendingActions.isNotEmpty())
+        assertTrue(stamped.pendingAppCommands.isNotEmpty())
+        stamped.pendingActions.forEach { act ->
+            assertTrue(
+                "Stamped pendingAction must pass isValidExecutionIdentity",
+                MainViewModel.isValidExecutionIdentity(
+                    cmdSessionId = act.sessionId,
+                    cmdProfileId = act.profileId,
+                    cmdProfileEpoch = act.profileEpoch,
+                    currentSessionId = "sess-v3-1",
+                    currentProfileId = "prof-home",
+                    currentProfileEpoch = 7L
+                )
+            )
+        }
+        stamped.pendingAppCommands.forEach { cmd ->
+            assertTrue(
+                "Stamped pendingAppCommand must pass isValidExecutionIdentity",
+                MainViewModel.isValidExecutionIdentity(
+                    cmdSessionId = cmd.sessionId,
+                    cmdProfileId = cmd.profileId,
+                    cmdProfileEpoch = cmd.profileEpoch,
+                    currentSessionId = "sess-v3-1",
+                    currentProfileId = "prof-home",
+                    currentProfileEpoch = 7L
+                )
+            )
+        }
+        assertFalse(
+            "Stale profile epoch must be rejected",
+            MainViewModel.isValidExecutionIdentity(
+                cmdSessionId = stamped.pendingActions.first().sessionId,
+                cmdProfileId = stamped.pendingActions.first().profileId,
+                cmdProfileEpoch = stamped.pendingActions.first().profileEpoch,
+                currentSessionId = "sess-v3-1",
+                currentProfileId = "prof-home",
+                currentProfileEpoch = 8L
+            )
         )
 
         // AiUserReportParser.buildLocalFallbackUserReport delegates cleanly
@@ -914,5 +1231,42 @@ class ProactiveBrainAndAiHubV3Test {
             deepAudit = DeepSystemAuditReport(auditedAtMs = 1000L)
         )
         assertNotEquals(fpBase, fpMeshRogue)
+
+        // Important #5: Exact EXTRA_OPEN_TAB key, distinct per-playbook notif IDs/requestCodes & stamped targeted audit report
+        assertEquals(MainActivity.EXTRA_OPEN_TAB, BackgroundWatchdogService.NOTIFICATION_TAB_EXTRA_KEY)
+        val n1 = BackgroundWatchdogService.playbookNotifIdFor("pb-dns-proxy-hijack")
+        val n2 = BackgroundWatchdogService.playbookNotifIdFor("pb-wan-latency-drift")
+        assertNotEquals(n1, n2)
+        assertNotEquals(
+            BackgroundWatchdogService.playbookRequestCodeFor(n1, "PROTECTION"),
+            BackgroundWatchdogService.playbookRequestCodeFor(n2, "PROTECTION")
+        )
+
+        val stampedAudit = BackgroundWatchdogService.buildTargetedAuditReportStamped(
+            userRequest = "Playbook Audit: Chống chiếm quyền DNS",
+            localNet = LocalNetworkSnapshot(isConnected = true, localIp = "192.168.1.10", gatewayIp = "192.168.1.1"),
+            wan = WanTelemetry(dnsIntegrityOk = false, dnsIntegrityNote = "Hijacked DNS"),
+            devices = listOf(NetworkDevice(ip = "192.168.1.55", isOnline = true, isTrusted = false)),
+            alerts = emptyList(),
+            wifiScan = WifiScanSnapshot(),
+            correlation = CorrelationReport(healthScore = 45),
+            forensics = DeepForensicsReport(capturedAtMs = 1000L, dnsHijackSuspected = true),
+            meshReport = null,
+            deepAudit = null,
+            activePacks = emptySet(),
+            sessionId = "sess-wd",
+            profileId = "prof-wd",
+            profileEpoch = 3L,
+            primaryRouterId = "rtr-wd"
+        )
+        assertTrue(stampedAudit.pendingActions.isNotEmpty())
+        assertTrue(
+            stampedAudit.pendingActions.all {
+                MainViewModel.isValidExecutionIdentity(
+                    it.sessionId, it.profileId, it.profileEpoch,
+                    "sess-wd", "prof-wd", 3L
+                )
+            }
+        )
     }
 }

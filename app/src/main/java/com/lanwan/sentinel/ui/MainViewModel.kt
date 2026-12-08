@@ -1841,18 +1841,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (!aiCfg.isConfigured) {
                     _autopilotProgress.value = 1f
-                    val fallback = AiUserReportParser.buildLocalFallbackUserReport(
-                        userRequest = cleanRequest,
-                        localNet = repo.localNetwork.value,
-                        wan = repo.wanTelemetry.value,
-                        devices = repo.devices.value,
-                        wifiScan = repo.wifiScan.value,
-                        correlation = corr,
-                        forensics = forensicsReport,
-                        meshReport = meshReport,
-                        deepAudit = deepAuditReport,
-                        alerts = repo.alerts.value,
-                        activePacks = repo.activeShieldPacks.value
+                    val fallback = stampUserReportIdentity(
+                        AiUserReportParser.buildLocalFallbackUserReport(
+                            userRequest = cleanRequest,
+                            localNet = repo.localNetwork.value,
+                            wan = repo.wanTelemetry.value,
+                            devices = repo.devices.value,
+                            wifiScan = repo.wifiScan.value,
+                            correlation = corr,
+                            forensics = forensicsReport,
+                            meshReport = meshReport,
+                            deepAudit = deepAuditReport,
+                            alerts = repo.alerts.value,
+                            activePacks = repo.activeShieldPacks.value
+                        ),
+                        epoch = epoch
                     )
                     repo.updateFinalUserReport(fallback, expectedEpoch = epoch)
                     _fullSweepStatus.value = "Đã hoàn tất điều tra sâu trên máy (nhập Khóa AI trong Cài đặt để AI suy luận 3 vòng)"
@@ -2410,22 +2413,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _fullSweepStatus.value = "Hoàn tất! Đã kiểm tra xong toàn bộ mạng."
                     postToast(finalReport.headline)
                 } else {
-                    val fallback = AiUserReportParser.buildLocalFallbackUserReport(
-                        userRequest = cleanRequest,
-                        localNet = repo.localNetwork.value,
-                        wan = repo.wanTelemetry.value,
-                        devices = repo.devices.value,
-                        wifiScan = repo.wifiScan.value,
-                        correlation = corr,
-                        forensics = forensicsReport,
-                        meshReport = meshReport,
-                        deepAudit = deepAuditReport,
-                        aiConfigured = true,
-                        aiErrorNote = aiRes.error.orEmpty(),
-                        alerts = repo.alerts.value,
-                        activePacks = repo.activeShieldPacks.value
-                    ).copy(
-                        plainSummary = "Đã hoàn tất điều tra sâu trên máy, nhưng không gọi được máy chủ AI (${aiRes.error}). Dưới đây là kết quả đo đạc trực tiếp:"
+                    val fallback = stampUserReportIdentity(
+                        AiUserReportParser.buildLocalFallbackUserReport(
+                            userRequest = cleanRequest,
+                            localNet = repo.localNetwork.value,
+                            wan = repo.wanTelemetry.value,
+                            devices = repo.devices.value,
+                            wifiScan = repo.wifiScan.value,
+                            correlation = corr,
+                            forensics = forensicsReport,
+                            meshReport = meshReport,
+                            deepAudit = deepAuditReport,
+                            aiConfigured = true,
+                            aiErrorNote = aiRes.error.orEmpty(),
+                            alerts = repo.alerts.value,
+                            activePacks = repo.activeShieldPacks.value
+                        ).copy(
+                            plainSummary = "Đã hoàn tất điều tra sâu trên máy, nhưng không gọi được máy chủ AI (${aiRes.error}). Dưới đây là kết quả đo đạc trực tiếp:"
+                        ),
+                        epoch = epoch
                     )
                     repo.updateFinalUserReport(fallback, expectedEpoch = epoch)
                     _fullSweepStatus.value = "Không gọi được AI (${aiRes.error}) — đã hiển thị kết quả quét trực tiếp"
@@ -3992,6 +3998,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profileId = repo.activeProfileId.value,
         profileEpoch = epoch
     )
+
+    private fun stampUserReportIdentity(report: AiFinalUserReport, epoch: Long): AiFinalUserReport =
+        stampOfflineReportIdentity(
+            report = report,
+            sessionId = repo.sessionId,
+            profileId = repo.activeProfileId.value,
+            profileEpoch = epoch,
+            primaryRouterId = repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
+        )
 
     fun isValidCurrentExecutionIdentity(sessionId: String, profileId: String, profileEpoch: Long): Boolean =
         isValidExecutionIdentity(
@@ -7404,6 +7419,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fun canCommitPostAwaitAiConfig(latest: AiProviderConfig): Boolean = latest.apiKey.isNotBlank()
 
         fun canCommitPostAwaitVpsConfig(latest: VpsSyncConfig): Boolean = latest.apiToken.isNotBlank()
+
+        /**
+         * Stamps offline/remediation report actions and app commands with live execution identity
+         * so 1-tap buttons pass [isValidExecutionIdentity] rather than failing with blank/zero identity.
+         */
+        internal fun stampOfflineReportIdentity(
+            report: AiFinalUserReport,
+            sessionId: String,
+            profileId: String,
+            profileEpoch: Long,
+            primaryRouterId: String = ""
+        ): AiFinalUserReport = report.copy(
+            pendingActions = report.pendingActions
+                .filter { it.riskLevel != CommandRiskLevel.BLOCKED }
+                .map { act ->
+                    act.copy(
+                        sessionId = sessionId,
+                        profileId = profileId,
+                        profileEpoch = profileEpoch
+                    )
+                },
+            pendingAppCommands = report.pendingAppCommands
+                .filter { it.riskLevel != CommandRiskLevel.BLOCKED }
+                .map { cmd ->
+                    cmd.copy(
+                        sessionId = sessionId,
+                        profileId = profileId,
+                        profileEpoch = profileEpoch,
+                        targetRouterId = cmd.targetRouterId.ifBlank {
+                            if (cmd.target in ROUTER_HIGH_RISK_TARGETS) primaryRouterId else ""
+                        }
+                    )
+                }
+        )
 
         /**
          * Fail-closed execution identity check (no blank/zero bypass).

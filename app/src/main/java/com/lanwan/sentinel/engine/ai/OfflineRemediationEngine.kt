@@ -431,7 +431,6 @@ object OfflineRemediationEngine {
                 explanation = "Có ${congested24.apCount} điểm phát đè lên vùng kênh ${congested24.channel}, làm suy giảm tốc độ và tăng độ trễ.",
                 howToFix = "Chuyển kênh phát 2.4GHz sang kênh sạch hơn (${wifiScan.recommended24Channel}) hoặc ưu tiên băng tần 5GHz."
             )
-            val cleanSsid = localNet.wifiSsid.trim().takeIf { it.isNotBlank() && !it.contains("::") } ?: "HomeWiFi"
             val freqMhz = when (wifiScan.recommended24Channel) {
                 1 -> 2412
                 6 -> 2437
@@ -442,7 +441,7 @@ object OfflineRemediationEngine {
                 id = "off-wifi-ch-${wifiScan.recommended24Channel}",
                 target = RouterCommandTarget.MIKROTIK_WIFI_CONFIG,
                 action = "SET",
-                payload = "wlan1::$cleanSsid::$freqMhz",
+                payload = "wlan1::::$freqMhz",
                 description = "Đổi kênh Wi-Fi 2.4GHz sang kênh ${wifiScan.recommended24Channel} (${freqMhz}MHz) giảm nhiễu",
                 rollbackHint = "Đặt lại tần số Wi-Fi tự động (auto) trên Router"
             )

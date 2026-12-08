@@ -379,7 +379,7 @@ private fun NetSentinelRoot(
         val up = tabName.trim().uppercase()
         if (effectiveMode == AppExperienceMode.SIMPLE) {
             when (up) {
-                "HOME" -> {
+                "HOME", "PROTECTION", "SHIELD" -> {
                     showConsumerBrowser = false
                     consumerTab = ConsumerNavTab.HOME
                 }
@@ -407,9 +407,9 @@ private fun NetSentinelRoot(
                 "DEVICES" -> {
                     currentTab = MainNavTab.DEVICES
                 }
-                "DASHBOARD" -> {
+                "DASHBOARD", "PROTECTION", "SHIELD" -> {
                     currentTab = MainNavTab.DASHBOARD
-                    subTab?.let { monitorSubTab = it.coerceIn(0, 1) }
+                    monitorSubTab = if (subTab != null) subTab.coerceIn(0, 1) else 0
                 }
                 "PACKETS", "FIREWALL", "DPI" -> {
                     currentTab = MainNavTab.DASHBOARD

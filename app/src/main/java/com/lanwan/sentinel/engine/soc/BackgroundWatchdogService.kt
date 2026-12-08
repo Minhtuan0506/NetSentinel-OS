@@ -20,16 +20,19 @@ import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
+import com.lanwan.sentinel.engine.ai.OfflineRemediationEngine
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
 import com.lanwan.sentinel.engine.lan.PrivilegedKernelBridge
+import com.lanwan.sentinel.engine.lan.UpnpIgdAuditor
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.*
+import com.lanwan.sentinel.ui.MainViewModel
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -426,13 +429,12 @@ class BackgroundWatchdogService : Service() {
                             )
                             repo.updateProfileBaseline(baselineRes.updatedBaseline, expectedEpoch = epoch)
                             for (anomaly in baselineRes.anomalies) {
+                                val isDeviceCategory = anomaly.triggerType == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS ||
+                                    anomaly.metricKey == "onlineDeviceCount" ||
+                                    anomaly.metricKey.startsWith("rogue_off_hours_")
                                 repo.addAlert(
                                     severity = anomaly.severity,
-                                    category = if (anomaly.triggerType == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS) {
-                                        AlertCategory.ROGUE_DEVICE
-                                    } else {
-                                        AlertCategory.WAN_OUTAGE
-                                    },
+                                    category = if (isDeviceCategory) AlertCategory.ROGUE_DEVICE else AlertCategory.WAN_OUTAGE,
                                     title = anomaly.title,
                                     detail = anomaly.detail,
                                     expectedEpoch = epoch
@@ -445,16 +447,20 @@ class BackgroundWatchdogService : Service() {
                                     expectedEpoch = epoch,
                                     notifKey = "BL_${anomaly.metricKey}"
                                 )
+                                val trig = anomaly.triggerType ?: continue
                                 val rogueKey = anomaly.metricKey.removePrefix("rogue_off_hours_")
-                                val targetRogueIp = if (anomaly.triggerType == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS) {
+                                val targetRogueIp = if (trig == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS) {
                                     devicesSnapshot.firstOrNull {
                                         it.uniqueKey == rogueKey && it.isOnline && !it.isTrusted && !it.isGateway && !it.isLocalDevice
                                     }?.ip
                                         ?: devicesSnapshot.firstOrNull { it.isOnline && !it.isTrusted && !it.isGateway && !it.isLocalDevice }?.ip.orEmpty()
                                 } else ""
+                                if (trig == PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS && targetRogueIp.isBlank()) {
+                                    continue
+                                }
                                 pendingPlaybookEvents += AutomationPlaybookEngine.PlaybookEvent(
                                     profileId = activePid,
-                                    triggerType = anomaly.triggerType,
+                                    triggerType = trig,
                                     targetIp = targetRogueIp,
                                     summary = anomaly.detail
                                 )
@@ -523,6 +529,8 @@ class BackgroundWatchdogService : Service() {
                             val vpnActive = repo.vpnRunning.value
                             val vpnMode = repo.vpnMode.value
                             val nowMs = System.currentTimeMillis()
+                            var targetedAuditRanThisTick = false
+                            var lastTargetedAuditSummary = ""
                             for (ev in pendingPlaybookEvents.distinctBy { it.triggerType to it.targetIp }) {
                                 val decisions = AutomationPlaybookEngine.evaluate(
                                     playbooks = repo.playbooks.value,
@@ -588,9 +596,80 @@ class BackgroundWatchdogService : Service() {
                                         }
                                     }
 
+                                    var effectiveDecision = dec
+                                    if (dec.actionType == PlaybookActionType.TARGETED_DEEP_AUDIT && epoch == repo.currentProfileEpoch()) {
+                                        if (!targetedAuditRanThisTick) {
+                                            targetedAuditRanThisTick = true
+                                            val isCellular = snap.transportType.equals("CELLULAR", ignoreCase = true)
+                                            val forensicsPair = withTimeoutOrNull(12_000L) {
+                                                DeepNetworkForensicsEngine.runDeepForensics(
+                                                    localNet = snap,
+                                                    wan = repo.wanTelemetry.value,
+                                                    wifiScan = repo.wifiScan.value,
+                                                    devices = repo.devices.value,
+                                                    vpnRunning = vpnActive
+                                                )
+                                            }
+                                            val upnpProbe = if (!isCellular && snap.gatewayIp.isNotBlank()) {
+                                                withTimeoutOrNull(3_000L) {
+                                                    UpnpIgdAuditor.auditGatewayUpnpIgd(snap.gatewayIp)
+                                                }
+                                            } else null
+                                            if (epoch != repo.currentProfileEpoch()) break
+                                            if (forensicsPair != null) {
+                                                val (forensicsRes, auditedDevs) = forensicsPair
+                                                if (auditedDevs.isNotEmpty()) {
+                                                    repo.upsertDevices(auditedDevs, markMissingOffline = false, expectedEpoch = epoch)
+                                                }
+                                                repo.updateForensicsReport(forensicsRes, expectedEpoch = epoch)
+                                            }
+                                            val existingDeepAudit = repo.lastDeepAuditReport.value
+                                            val updatedDeepAudit = if (upnpProbe != null) {
+                                                existingDeepAudit?.copy(
+                                                    auditedAtMs = maxOf(existingDeepAudit.auditedAtMs, upnpProbe.auditedAtMs),
+                                                    upnpIgdReport = upnpProbe
+                                                ) ?: DeepSystemAuditReport(
+                                                    auditedAtMs = upnpProbe.auditedAtMs,
+                                                    upnpIgdReport = upnpProbe
+                                                )
+                                            } else existingDeepAudit
+                                            if (upnpProbe != null && epoch == repo.currentProfileEpoch()) {
+                                                repo.updateDeepAuditReport(updatedDeepAudit, expectedEpoch = epoch)
+                                            }
+                                            val auditCorr = repo.recomputeCorrelation(expectedEpoch = epoch)
+                                            if (epoch == repo.currentProfileEpoch()) {
+                                                val matchedRouterId = repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
+                                                val auditReport = buildTargetedAuditReportStamped(
+                                                    userRequest = "Playbook Audit: ${dec.playbook.name}",
+                                                    localNet = snap,
+                                                    wan = repo.wanTelemetry.value,
+                                                    devices = repo.devices.value,
+                                                    alerts = repo.alerts.value,
+                                                    wifiScan = repo.wifiScan.value,
+                                                    correlation = auditCorr,
+                                                    forensics = repo.lastForensicsReport.value,
+                                                    meshReport = repo.lastMeshReport.value,
+                                                    deepAudit = updatedDeepAudit,
+                                                    activePacks = repo.activeShieldPacks.value,
+                                                    sessionId = repo.sessionId,
+                                                    profileId = ev.profileId.ifBlank { activePid },
+                                                    profileEpoch = epoch,
+                                                    primaryRouterId = matchedRouterId
+                                                )
+                                                repo.updateFinalUserReport(auditReport, expectedEpoch = epoch)
+                                                lastTargetedAuditSummary = "Kiểm toán mục tiêu hoàn tất: ${auditReport.headline} (${auditReport.foundIssues.size} vấn đề, ${auditReport.pendingRules.size} luật, ${auditReport.pendingActions.size} đề xuất)."
+                                            }
+                                        }
+                                        if (lastTargetedAuditSummary.isNotBlank()) {
+                                            effectiveDecision = dec.copy(
+                                                notificationBody = "${dec.notificationBody} $lastTargetedAuditSummary".trim()
+                                            )
+                                        }
+                                    }
+
                                     repo.updatePlaybook(dec.playbook.copy(lastTriggeredMs = nowMs), expectedEpoch = epoch)
                                     val runRec = AutomationPlaybookEngine.buildRunRecord(
-                                        decision = dec,
+                                        decision = effectiveDecision,
                                         event = ev,
                                         persistedRuleId = persistedRuleId,
                                         packWasAlreadyEnabled = packWasOn,
@@ -600,12 +679,16 @@ class BackgroundWatchdogService : Service() {
                                     repo.recordPlaybookRun(runRec, expectedEpoch = epoch)
                                     postAlertNotification(
                                         this@BackgroundWatchdogService,
-                                        dec.notificationTitle,
-                                        dec.notificationBody,
-                                        NOTIF_PLAYBOOK_ACTION,
+                                        effectiveDecision.notificationTitle,
+                                        effectiveDecision.notificationBody,
+                                        playbookNotifIdFor(dec.playbook.id),
                                         expectedEpoch = epoch,
                                         notifKey = "PB_${dec.playbook.id}",
-                                        targetTab = if (dec.needsVpnPrompt) "PROTECTION" else ""
+                                        targetTab = if (effectiveDecision.needsVpnPrompt) {
+                                            "PROTECTION"
+                                        } else if (effectiveDecision.actionType == PlaybookActionType.TARGETED_DEEP_AUDIT) {
+                                            "AI_SOC"
+                                        } else ""
                                     )
                                 }
                             }
@@ -853,10 +936,68 @@ class BackgroundWatchdogService : Service() {
         const val NOTIF_ARP_SPOOF = 5208
         const val NOTIF_BASELINE_ANOMALY = 5209
         const val NOTIF_PLAYBOOK_ACTION = 5210
+        const val NOTIFICATION_TAB_EXTRA_KEY = MainActivity.EXTRA_OPEN_TAB
         const val ALERT_COOLDOWN_MS = 15L * 60_000L
         private val sharedNotifSeq = AtomicInteger(5600)
         private val alertNotifLock = Any()
         private val alertCooldownTracker = AlertCooldownTracker(ALERT_COOLDOWN_MS)
+
+        internal fun playbookNotifIdFor(playbookId: String): Int {
+            val offset = when (playbookId) {
+                "pb-dns-proxy-hijack" -> 0
+                "pb-wan-latency-drift" -> 1
+                "pb-rogue-off-hours" -> 2
+                "pb-c2-scan-pcap" -> 3
+                "pb-audit-critical-shield" -> 4
+                else -> 5 + ((playbookId.hashCode() and 0x7FFFFFFF) % 251)
+            }
+            return NOTIF_PLAYBOOK_ACTION + offset
+        }
+
+        internal fun playbookRequestCodeFor(notifId: Int, targetTab: String): Int =
+            if (targetTab.isNotBlank()) 1000 + (notifId and 0x3FF) else 2
+
+        internal fun buildTargetedAuditReportStamped(
+            userRequest: String,
+            localNet: LocalNetworkSnapshot,
+            wan: WanTelemetry,
+            devices: List<NetworkDevice>,
+            alerts: List<SecurityAlert>,
+            wifiScan: WifiScanSnapshot,
+            correlation: CorrelationReport,
+            forensics: DeepForensicsReport?,
+            meshReport: MeshTopologyReport?,
+            deepAudit: DeepSystemAuditReport?,
+            activePacks: Set<ShieldPackId>,
+            sessionId: String,
+            profileId: String,
+            profileEpoch: Long,
+            primaryRouterId: String = ""
+        ): AiFinalUserReport {
+            val raw = OfflineRemediationEngine.buildDetailedReport(
+                userRequest = userRequest,
+                localNet = localNet,
+                wan = wan,
+                devices = devices,
+                alerts = alerts,
+                wifiScan = wifiScan,
+                correlation = correlation,
+                forensics = forensics,
+                meshReport = meshReport,
+                deepAudit = deepAudit,
+                upnpOverride = deepAudit?.upnpIgdReport,
+                activePacks = activePacks,
+                aiConfigured = false,
+                aiErrorNote = ""
+            )
+            return MainViewModel.stampOfflineReportIdentity(
+                report = raw,
+                sessionId = sessionId,
+                profileId = profileId,
+                profileEpoch = profileEpoch,
+                primaryRouterId = primaryRouterId
+            )
+        }
 
         fun detectUnexpectedSystemProxy(
             proxyHost: String? = System.getProperty("http.proxyHost"),
@@ -1046,7 +1187,7 @@ class BackgroundWatchdogService : Service() {
                         NOTIF_WAN_OUTAGE, NOTIF_ROUTER_TELNET, NOTIF_EVIL_TWIN, NOTIF_AI_GUARDIAN,
                         NOTIF_AUTOPILOT_ALERT, NOTIF_TLS_DRIFT, NOTIF_SYSTEM_PROXY,
                         NOTIF_ARP_SPOOF, NOTIF_BASELINE_ANOMALY, NOTIF_PLAYBOOK_ACTION
-                    )) {
+                    ) + (NOTIF_PLAYBOOK_ACTION..(NOTIF_PLAYBOOK_ACTION + 255))) {
                         nm.cancel(NOTIF_TAG_PROFILE_ALERT, id)
                         nm.cancel(id)
                     }
@@ -1090,11 +1231,11 @@ class BackgroundWatchdogService : Service() {
                     val nm = context.getSystemService(NotificationManager::class.java) ?: return
                     val openIntent = PendingIntent.getActivity(
                         context,
-                        if (targetTab.isNotBlank()) 4 else 2,
+                        playbookRequestCodeFor(notifId, targetTab),
                         Intent(context, MainActivity::class.java).apply {
                             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                             if (targetTab.isNotBlank()) {
-                                putExtra("sentinel_target_tab", targetTab)
+                                putExtra(MainActivity.EXTRA_OPEN_TAB, targetTab)
                             }
                         },
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT

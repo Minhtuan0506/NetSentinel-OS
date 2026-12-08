@@ -168,12 +168,13 @@ object AutomationPlaybookEngine {
                             )
                         else -> null
                     }
-                    val needsUpgrade = vpnMode != VpnInspectionMode.FULL_DPI
+                    if (rule == null) continue
+                    val needsUpgrade = vpnMode != VpnInspectionMode.FULL_DPI && rule.type != RuleType.BLOCK_DOMAIN
                     val needsPrompt = !vpnActive || needsUpgrade
                     val vpnHint = when {
                         !vpnActive -> " Đã lưu luật cách ly ${safeTtl}p — chạm để bật Lá chắn VPN DPI bảo vệ ngay."
                         needsUpgrade -> " Đang ở chế độ DNS Guard — chạm để nâng lên Full DPI nhằm thực thi chặn IP."
-                        else -> " Đã tự động cách ly ${rule?.value ?: cleanIp} trong ${safeTtl} phút."
+                        else -> " Đã tự động cách ly ${rule.value} trong ${safeTtl} phút."
                     }
                     decisions += PlaybookDecision(
                         playbook = pb,
