@@ -5,6 +5,9 @@ import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.UserInfo
+import com.lanwan.sentinel.data.InMemoryTofuPinStore
+import com.lanwan.sentinel.data.TofuPinStore
+import com.lanwan.sentinel.model.SshKnownHostPin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -87,7 +90,161 @@ object SshClientManager {
         }
     }
 
-    val defaultHostKeyVerifier: HostKeyVerifier = InMemoryTofuHostKeyVerifier()
+    class StoreBackedTofuHostKeyVerifier(
+        private val pinStore: TofuPinStore,
+        private val networkProfileId: String = DEFAULT_PROFILE_ID,
+        private val keyType: String = ""
+    ) : HostKeyVerifier {
+        override fun verifyAndPin(
+            host: String,
+            port: Int,
+            fingerprintSha256: String,
+            allowChangedHostKey: Boolean
+        ): HostKeyCheckResult = verifyHostKey(
+            host = host,
+            port = port,
+            fingerprintSha256 = fingerprintSha256,
+            networkProfileId = networkProfileId,
+            allowChangedHostKey = allowChangedHostKey,
+            pinStore = pinStore,
+            keyType = keyType
+        )
+
+        internal fun verifyWithKeyType(
+            host: String,
+            port: Int,
+            fingerprintSha256: String,
+            allowChangedHostKey: Boolean,
+            resolvedKeyType: String
+        ): HostKeyCheckResult = verifyHostKey(
+            host = host,
+            port = port,
+            fingerprintSha256 = fingerprintSha256,
+            networkProfileId = networkProfileId,
+            allowChangedHostKey = allowChangedHostKey,
+            pinStore = pinStore,
+            keyType = resolvedKeyType.ifBlank { keyType }
+        )
+
+        override fun getPinnedFingerprint(host: String, port: Int): String? =
+            getPinnedHostKey(host, port, networkProfileId = networkProfileId, pinStore = pinStore)
+
+        override fun clearPins() {
+            val cleanProf = normalizeProfileId(networkProfileId)
+            val (sshPins, _) = pinStore.listPinsForProfile(cleanProf)
+            sshPins.forEach { pinStore.clearSshHostPin(cleanProf, it.targetKey) }
+        }
+    }
+
+    private const val DEFAULT_PROFILE_ID = "default"
+    private val defaultInMemoryPinStore = InMemoryTofuPinStore()
+
+    @Volatile
+    var defaultPinStore: TofuPinStore = defaultInMemoryPinStore
+        private set
+
+    fun configurePinStore(store: TofuPinStore) {
+        defaultPinStore = store
+    }
+
+    private fun normalizeProfileId(profileId: String): String =
+        profileId.trim().ifBlank { DEFAULT_PROFILE_ID }
+
+    fun targetPinKey(host: String, port: Int): String {
+        val cleanHost = host.trim().trim('[', ']').lowercase()
+        val effectivePort = if (port > 0) port else 22
+        return "$cleanHost:$effectivePort"
+    }
+
+    /**
+     * Verifies and persists SSH host key SHA-256 fingerprint scoped strictly by `"$profileId::$host:$port"` (**C4**).
+     * Never overwrites a mismatched pin unless [allowChangedHostKey] is explicitly true.
+     */
+    fun verifyHostKey(
+        host: String,
+        port: Int = 22,
+        fingerprintSha256: String,
+        networkProfileId: String = DEFAULT_PROFILE_ID,
+        allowChangedHostKey: Boolean = false,
+        pinStore: TofuPinStore = defaultPinStore,
+        keyType: String = ""
+    ): HostKeyCheckResult {
+        val cleanProfile = normalizeProfileId(networkProfileId)
+        val targetKey = targetPinKey(host, port)
+        val cleanFp = fingerprintSha256.trim()
+        val now = System.currentTimeMillis()
+        synchronized(pinStore) {
+            val existing = pinStore.getSshHostPin(cleanProfile, targetKey)
+            if (existing == null) {
+                pinStore.saveSshHostPin(
+                    SshKnownHostPin(
+                        networkProfileId = cleanProfile,
+                        targetKey = targetKey,
+                        keyType = keyType,
+                        sha256Fingerprint = cleanFp,
+                        firstSeenMs = now,
+                        lastVerifiedMs = now
+                    )
+                )
+                return HostKeyCheckResult.Trusted(firstSeen = true, fingerprintSha256 = cleanFp)
+            }
+            if (existing.sha256Fingerprint == cleanFp) {
+                pinStore.saveSshHostPin(
+                    existing.copy(
+                        keyType = keyType.ifBlank { existing.keyType },
+                        lastVerifiedMs = now
+                    )
+                )
+                return HostKeyCheckResult.Trusted(firstSeen = false, fingerprintSha256 = cleanFp)
+            }
+            if (allowChangedHostKey) {
+                pinStore.saveSshHostPin(
+                    existing.copy(
+                        sha256Fingerprint = cleanFp,
+                        keyType = keyType.ifBlank { existing.keyType },
+                        lastVerifiedMs = now
+                    )
+                )
+                return HostKeyCheckResult.Trusted(firstSeen = false, fingerprintSha256 = cleanFp)
+            }
+            return HostKeyCheckResult.Mismatch(
+                expectedFingerprint = existing.sha256Fingerprint,
+                actualFingerprint = cleanFp
+            )
+        }
+    }
+
+    fun getPinnedHostKey(
+        host: String,
+        port: Int = 22,
+        networkProfileId: String = DEFAULT_PROFILE_ID,
+        pinStore: TofuPinStore = defaultPinStore
+    ): String? = pinStore.getSshHostPin(normalizeProfileId(networkProfileId), targetPinKey(host, port))?.sha256Fingerprint
+
+    fun clearHostKeyPin(
+        host: String,
+        port: Int = 22,
+        networkProfileId: String = DEFAULT_PROFILE_ID,
+        pinStore: TofuPinStore = defaultPinStore
+    ) {
+        pinStore.clearSshHostPin(normalizeProfileId(networkProfileId), targetPinKey(host, port))
+    }
+
+    val defaultHostKeyVerifier: HostKeyVerifier = object : HostKeyVerifier {
+        override fun verifyAndPin(
+            host: String,
+            port: Int,
+            fingerprintSha256: String,
+            allowChangedHostKey: Boolean
+        ): HostKeyCheckResult = verifyHostKey(host, port, fingerprintSha256, DEFAULT_PROFILE_ID, allowChangedHostKey, defaultPinStore)
+
+        override fun getPinnedFingerprint(host: String, port: Int): String? =
+            getPinnedHostKey(host, port, DEFAULT_PROFILE_ID, defaultPinStore)
+
+        override fun clearPins() {
+            StoreBackedTofuHostKeyVerifier(defaultPinStore, DEFAULT_PROFILE_ID).clearPins()
+        }
+    }
 
     fun computeHostKeySha256(rawKeyBytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(rawKeyBytes)
@@ -107,7 +264,13 @@ object SshClientManager {
         override fun check(host: String?, key: ByteArray?): Int {
             if (key == null || key.isEmpty()) return HostKeyRepository.NOT_INCLUDED
             val fp = computeHostKeySha256(key)
-            return when (val res = verifier.verifyAndPin(targetHost, targetPort, fp, allowChangedHostKey)) {
+            val keyType = runCatching { HostKey(targetHost, key).type.orEmpty() }.getOrDefault("")
+            val res = if (verifier is StoreBackedTofuHostKeyVerifier) {
+                verifier.verifyWithKeyType(targetHost, targetPort, fp, allowChangedHostKey, keyType)
+            } else {
+                verifier.verifyAndPin(targetHost, targetPort, fp, allowChangedHostKey)
+            }
+            return when (res) {
                 is HostKeyCheckResult.Trusted -> HostKeyRepository.OK
                 is HostKeyCheckResult.Mismatch -> {
                     mismatch = res
@@ -218,12 +381,15 @@ object SshClientManager {
         command: String,
         timeoutMs: Int = 10_000,
         allowChangedHostKey: Boolean = false,
-        hostKeyVerifier: HostKeyVerifier = defaultHostKeyVerifier
+        hostKeyVerifier: HostKeyVerifier? = null,
+        networkProfileId: String = DEFAULT_PROFILE_ID,
+        pinStore: TofuPinStore = defaultPinStore
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeTimeoutMs = timeoutMs.coerceIn(500, 120_000)
         var session: com.jcraft.jsch.Session? = null
         var channel: ChannelExec? = null
-        val tofuRepo = TofuHostKeyRepository(host, port, allowChangedHostKey, hostKeyVerifier)
+        val effectiveVerifier = hostKeyVerifier ?: StoreBackedTofuHostKeyVerifier(pinStore, networkProfileId)
+        val tofuRepo = TofuHostKeyRepository(host, port, allowChangedHostKey, effectiveVerifier)
         try {
             val jsch = JSch()
             jsch.hostKeyRepository = tofuRepo

@@ -9,6 +9,7 @@ import com.lanwan.sentinel.model.PortFinding
 import com.lanwan.sentinel.model.RiskLevel
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -26,6 +27,8 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+import kotlin.math.exp
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /**
@@ -81,6 +84,12 @@ object DeviceFingerprintEngine {
         val detailNote: String = ""
     )
 
+    data class BayesianCategoryResult(
+        val category: DeviceCategory,
+        val confidence: Int,
+        val evidence: List<String>
+    )
+
     data class SynthesizedIdentity(
         val hostname: String,
         val vendor: String,
@@ -89,7 +98,9 @@ object DeviceFingerprintEngine {
         val category: DeviceCategory,
         val fingerprintSource: String,
         val extraServices: List<String>,
-        val detectedFaults: List<String>
+        val detectedFaults: List<String>,
+        val categoryConfidence: Int = 0,
+        val identityEvidence: List<String> = emptyList()
     )
 
     /**
@@ -97,7 +108,10 @@ object DeviceFingerprintEngine {
      * Smart TVs (Google Cast, Android TV Remote, Samsung MSF, AirPlay/RAOP), Apple, IoT/Matter/HomeKit,
      * Printers, NAS, SSH, Workstations, and Mesh Nodes.
      */
-    fun probeMdns(outByIp: ConcurrentHashMap<String, MutableList<String>>) {
+    fun probeMdns(
+        outByIp: ConcurrentHashMap<String, MutableList<String>>,
+        preferredInterfaceName: String = ""
+    ) {
         runCatching {
             val queries = listOf(
                 "_services._dns-sd._udp.local",
@@ -118,12 +132,7 @@ object DeviceFingerprintEngine {
                 "_esphomelib._tcp.local"
             )
             val group = InetAddress.getByName("224.0.0.251")
-            val lanIf = runCatching {
-                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-                    .filter { it.isUp && !it.isLoopback && it.supportsMulticast() && !LocalNetworkInfoProvider.isExcludedLanInterfaceName(it.name) }
-                    .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
-                    .firstOrNull()
-            }.getOrNull()
+            val lanIf = LanDiscoveryEngine.findActiveLanMulticastInterface(preferredInterfaceName)
 
             var mcastSock: MulticastSocket? = null
             var joinedGroup = false
@@ -160,10 +169,10 @@ object DeviceFingerprintEngine {
                         val dp = DatagramPacket(buf, buf.size)
                         sock.receive(dp)
                         val senderIp = dp.address.hostAddress.orEmpty()
-                        if (senderIp.isBlank() || senderIp.contains(":")) continue
+                        if (senderIp.isBlank()) continue
                         val parsedByIp = parseMdnsResponseByIp(dp.data, dp.length, senderIp)
                         parsedByIp.forEach { (targetIp, tokens) ->
-                            if (tokens.isNotEmpty()) {
+                            if (tokens.isNotEmpty() && !targetIp.contains(":")) {
                                 val list = outByIp.computeIfAbsent(targetIp) { java.util.Collections.synchronizedList(mutableListOf()) }
                                 list.addAll(tokens)
                             }
@@ -259,6 +268,21 @@ object DeviceFingerprintEngine {
                         }
                     } else if (clean.isNotBlank() && !clean.startsWith("_")) {
                         pendingTokens += ownerLower to "HOST:$clean"
+                    }
+                }
+                28 -> { // AAAA record -> harvest IPv6 address (attached to IPv4 A-record or owner)
+                    if (rdLen == 16) {
+                        val ip6Bytes = slice.copyOfRange(rdataOff, rdataOff + 16)
+                        if (!PacketCodec.isMulticastOrUnspecifiedIpv6(ip6Bytes)) {
+                            val ip6 = PacketCodec.formatIpv6(ip6Bytes, 0)
+                            if (ip6.isNotBlank() && ip6 != "::1") {
+                                pendingTokens += ownerLower to "IPV6:$ip6"
+                                val clean = rrName.removeSuffix(".local").trim()
+                                if (clean.isNotBlank() && !clean.startsWith("_")) {
+                                    pendingTokens += ownerLower to "HOST:$clean"
+                                }
+                            }
+                        }
                     }
                 }
                 12 -> { // PTR -> instance name like "Canon MF643Cdw._ipp._tcp.local"
@@ -408,6 +432,73 @@ object DeviceFingerprintEngine {
         return name to hardware
     }
 
+    private val CONTENT_LENGTH_REGEX = Regex("""(?im)^Content-Length:\s*(\d+)\b""")
+    private val HTTP_STATUS_CODE_REGEX = Regex("""^HTTP/\d\.\d\s+(\d{3})\b""", RegexOption.IGNORE_CASE)
+    private val NO_BODY_WAIT_STATUSES = setOf(204, 301, 302, 303, 304, 307, 308, 401, 403, 404, 405)
+
+    /**
+     * Reads an HTTP or RTSP banner up to [maxBytes], terminating immediately as soon as `</title>`
+     * or a terminal header boundary (`\r\n\r\n` / `\n\n`) completes so Keep-Alive servers never
+     * force a full socket timeout stall (M18).
+     */
+    fun readBannerEarlyTerminate(input: InputStream, maxBytes: Int = 4096): String {
+        val cap = maxBytes.coerceIn(64, 65_536)
+        val buf = ByteArray(cap)
+        var total = 0
+        while (total < cap) {
+            val r = try {
+                input.read(buf, total, cap - total)
+            } catch (_: java.net.SocketTimeoutException) {
+                break
+            }
+            if (r <= 0) break
+            total += r
+
+            val text = String(buf, 0, total, Charsets.ISO_8859_1)
+            if (text.contains("</title>", ignoreCase = true)) break
+
+            val crlfIdx = text.indexOf("\r\n\r\n")
+            val lfIdx = text.indexOf("\n\n")
+            val headerEnd = when {
+                crlfIdx >= 0 && lfIdx >= 0 -> if (crlfIdx <= lfIdx) crlfIdx + 4 else lfIdx + 2
+                crlfIdx >= 0 -> crlfIdx + 4
+                lfIdx >= 0 -> lfIdx + 2
+                else -> -1
+            }
+            if (headerEnd < 0) continue
+
+            val headers = text.substring(0, headerEnd)
+            val body = text.substring(headerEnd)
+            val contentLen = CONTENT_LENGTH_REGEX.find(headers)?.groupValues?.get(1)?.toIntOrNull()
+
+            if (text.startsWith("RTSP/", ignoreCase = true)) {
+                if (!headers.contains("200 OK", ignoreCase = true)) break
+                if (contentLen != null && (contentLen <= 0 || total >= headerEnd + contentLen)) break
+                if (body.contains("m=video", ignoreCase = true) || body.contains("m=audio", ignoreCase = true)) break
+                val expectsSdp = headers.contains("application/sdp", ignoreCase = true)
+                if (contentLen == null && !expectsSdp && total == headerEnd && input.available() == 0) break
+                continue
+            }
+
+            if (contentLen != null) {
+                if (contentLen <= 0 || total >= headerEnd + contentLen) break
+                continue
+            }
+
+            val status = HTTP_STATUS_CODE_REGEX.find(headers)?.groupValues?.get(1)?.toIntOrNull()
+            val isChunked = headers.contains("transfer-encoding:", ignoreCase = true) &&
+                headers.contains("chunked", ignoreCase = true)
+            val isHtml = headers.contains("text/html", ignoreCase = true) ||
+                headers.contains("application/xhtml", ignoreCase = true)
+
+            if (!isChunked && status in NO_BODY_WAIT_STATUSES) break
+            if (isChunked && body.contains("0\r\n\r\n")) break
+            if (body.contains("</html>", ignoreCase = true)) break
+            if (!isHtml && !isChunked && total == headerEnd && input.available() == 0) break
+        }
+        return if (total > 0) String(buf, 0, total, Charsets.ISO_8859_1) else ""
+    }
+
     /**
      * Fast HTTP GET probe reading Server header, WWW-Authenticate realm, and HTML <title>.
      */
@@ -419,20 +510,9 @@ object DeviceFingerprintEngine {
                 val req = "GET / HTTP/1.0\r\nHost: $ip\r\nUser-Agent: NetSentinelOS/2.5\r\nConnection: close\r\n\r\n"
                 sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                 sock.getOutputStream().flush()
-                val buf = ByteArray(4096)
-                var total = 0
-                val inp = sock.getInputStream()
-                while (total < buf.size) {
-                    val r = try {
-                        inp.read(buf, total, buf.size - total)
-                    } catch (_: java.net.SocketTimeoutException) {
-                        break
-                    }
-                    if (r <= 0) break
-                    total += r
-                }
-                if (total <= 0) return null
-                parseHttpIdentityResponse(port, String(buf, 0, total, Charsets.ISO_8859_1))
+                val raw = readBannerEarlyTerminate(sock.getInputStream(), maxBytes = 4096)
+                if (raw.isEmpty()) return null
+                parseHttpIdentityResponse(port, raw)
             }
         }.getOrNull()
     }
@@ -569,15 +649,7 @@ object DeviceFingerprintEngine {
                                 .toByteArray(Charsets.US_ASCII)
                         )
                         ds.getOutputStream().flush()
-                        val buf = ByteArray(1024)
-                        var total = 0
-                        val inp = ds.getInputStream()
-                        while (total < buf.size) {
-                            val r = try { inp.read(buf, total, buf.size - total) } catch (_: java.net.SocketTimeoutException) { break }
-                            if (r <= 0) break
-                            total += r
-                        }
-                        val text = if (total > 0) String(buf, 0, total, Charsets.ISO_8859_1) else ""
+                        val text = readBannerEarlyTerminate(ds.getInputStream(), maxBytes = 1024)
                         if (isConfirmedUnauthRtspBanner(text)) {
                             "DESCRIBE 200 OK SDP (v=0/m=video)"
                         } else ""
@@ -895,6 +967,250 @@ object DeviceFingerprintEngine {
         )
     }
 
+    private val HTTP_SERVER_LABEL_REGEX = Regex("""(?i)\bserver\s*:""")
+    private val BAYESIAN_IPTV_REGEX = Regex("""\btv\b""", RegexOption.IGNORE_CASE)
+    private val BAYESIAN_SERVER_HOST_REGEX = Regex("""(?i)(?:^|[-_.])(srv|server|nas)(?:[-_.0-9]|$)""")
+
+    /**
+     * Calibrated log-odds Bayesian device identity classifier fusing OUI, open ports, discovered services,
+     * HTTP/TLS banners, hostname, and gateway role into a posterior category, 0..100 confidence, and evidence trace.
+     */
+    fun scoreCategoryBayesian(
+        ouiVendor: String,
+        openPorts: List<PortFinding>,
+        services: List<String>,
+        httpBanner: String,
+        tlsOrg: String,
+        hostname: String,
+        isGateway: Boolean
+    ): BayesianCategoryResult {
+        val scores = LinkedHashMap<DeviceCategory, Double>(DeviceCategory.entries.size)
+        val reasons = LinkedHashMap<DeviceCategory, MutableList<Pair<Double, String>>>()
+        for (cat in DeviceCategory.entries) {
+            scores[cat] = if (cat == DeviceCategory.UNKNOWN) 0.0 else -1.2
+        }
+
+        fun addEvidence(cat: DeviceCategory, logOdds: Double, label: String) {
+            scores[cat] = (scores[cat] ?: 0.0) + logOdds
+            if (logOdds > 0.0 && label.isNotBlank()) {
+                reasons.getOrPut(cat) { mutableListOf() }.add(logOdds to label)
+            }
+        }
+
+        if (isGateway) {
+            addEvidence(DeviceCategory.ROUTER, 6.5, "Active default gateway interface")
+            addEvidence(DeviceCategory.MODEM, 1.4, "Gateway role (possible ONT/modem)")
+        }
+
+        val portNums = openPorts.map { it.port }.toSet()
+        val portBanners = openPorts.mapNotNull { it.banner.takeIf { b -> b.isNotBlank() } }
+        val cleanedServices = (services + portBanners).map { HTTP_SERVER_LABEL_REGEX.replace(it, "httphdr:") }
+        val cleanHttpBanner = HTTP_SERVER_LABEL_REGEX.replace(httpBanner, "httphdr:")
+        val combinedText = listOf(
+            cleanedServices.joinToString(" "),
+            cleanHttpBanner,
+            tlsOrg,
+            hostname
+        ).joinToString(" ").lowercase()
+        val ouiLower = ouiVendor.trim().lowercase()
+        val isWorkstationContext = (22 in portNums) || (445 in portNums) || (3389 in portNums) ||
+            WORKSTATION_HINT_REGEX.containsMatchIn(combinedText)
+
+        // 1. Open port likelihood ratios
+        if (554 in portNums) addEvidence(DeviceCategory.CAMERA_NVR, 3.2, "Open RTSP port 554")
+        if (37777 in portNums || 34567 in portNums) {
+            addEvidence(DeviceCategory.CAMERA_NVR, 4.2, "Open DVR/NVR vendor port")
+        }
+        if (8291 in portNums || 8728 in portNums || 8729 in portNums || 179 in portNums) {
+            addEvidence(DeviceCategory.ROUTER, 4.0, "Open router management/routing port")
+        }
+        if (8001 in portNums || 8002 in portNums || 8008 in portNums || 8009 in portNums ||
+            8060 in portNums || 6466 in portNums || 6467 in portNums || 1400 in portNums || 9197 in portNums
+        ) {
+            addEvidence(DeviceCategory.SMART_TV_MEDIA, 3.4, "Open Smart TV / Cast / Media API port")
+        }
+        if (7000 in portNums) {
+            if (isWorkstationContext) {
+                addEvidence(DeviceCategory.PC_WORKSTATION, 0.5, "AirPlay receiver alongside workstation signals (:7000)")
+                addEvidence(DeviceCategory.SMART_TV_MEDIA, 0.3, "")
+            } else {
+                addEvidence(DeviceCategory.SMART_TV_MEDIA, 1.8, "Open AirPlay service port 7000")
+            }
+        }
+        if (9100 in portNums || 631 in portNums || 515 in portNums) {
+            addEvidence(DeviceCategory.PRINTER, 3.8, "Open printing protocol port (IPP/JetDirect/LPD)")
+        }
+        if (1883 in portNums) addEvidence(DeviceCategory.IOT, 3.6, "Open MQTT IoT port 1883")
+        if (3389 in portNums) addEvidence(DeviceCategory.PC_WORKSTATION, 3.5, "Open Windows RDP port 3389")
+        if (445 in portNums || 135 in portNums || 139 in portNums) {
+            addEvidence(DeviceCategory.PC_WORKSTATION, 2.0, "Open SMB/RPC file-sharing ports")
+            addEvidence(DeviceCategory.SERVER_NAS, 1.6, "Open SMB port 445")
+        }
+        if (22 in portNums) {
+            addEvidence(DeviceCategory.PC_WORKSTATION, 1.3, "Open SSH port 22")
+            addEvidence(DeviceCategory.SERVER_NAS, 1.4, "Open SSH port 22")
+            addEvidence(DeviceCategory.ROUTER, 0.8, "Open SSH port 22")
+            addEvidence(DeviceCategory.SWITCH_AP, 0.8, "Open SSH port 22")
+            addEvidence(DeviceCategory.MOBILE, -1.8, "")
+            addEvidence(DeviceCategory.SMART_TV_MEDIA, -1.5, "")
+        }
+        if (5000 in portNums || 5001 in portNums || 8006 in portNums || 2049 in portNums ||
+            3306 in portNums || 5432 in portNums || 6379 in portNums || 2375 in portNums || 9090 in portNums
+        ) {
+            addEvidence(DeviceCategory.SERVER_NAS, 3.3, "Open Server/NAS/Database service port")
+        }
+        if (161 in portNums) {
+            addEvidence(DeviceCategory.SWITCH_AP, 1.6, "Open SNMP port 161")
+            addEvidence(DeviceCategory.ROUTER, 1.2, "Open SNMP port 161")
+            addEvidence(DeviceCategory.PRINTER, 1.0, "Open SNMP port 161")
+        }
+        if (80 in portNums || 443 in portNums || 8080 in portNums || 8443 in portNums) {
+            listOf(
+                DeviceCategory.ROUTER,
+                DeviceCategory.SWITCH_AP,
+                DeviceCategory.SERVER_NAS,
+                DeviceCategory.IOT,
+                DeviceCategory.CAMERA_NVR,
+                DeviceCategory.PRINTER,
+                DeviceCategory.MESH_NODE
+            ).forEach { addEvidence(it, 0.25, "") }
+        }
+
+        // 2. OUI vendor log-odds
+        if (ouiVendor.isNotBlank() && !OuiDatabase.isUnknownOrRandomVendor(ouiVendor)) {
+            when {
+                listOf("mesh", "deco", "orbi", "velop", "aimesh", "zenwifi", "eero", "nest wifi", "halo", "nova")
+                    .any { ouiLower.contains(it) } ->
+                    addEvidence(DeviceCategory.MESH_NODE, 3.8, "OUI vendor: $ouiVendor")
+                listOf("mikrotik", "draytek", "fortinet", "fortigate", "pfsense", "openwrt")
+                    .any { ouiLower.contains(it) } ->
+                    addEvidence(DeviceCategory.ROUTER, 3.4, "OUI vendor: $ouiVendor")
+                listOf("vnpt", "zte", "huawei").any { ouiLower.contains(it) } -> {
+                    addEvidence(DeviceCategory.MODEM, 2.5, "OUI vendor: $ouiVendor")
+                    addEvidence(DeviceCategory.ROUTER, 2.2, "OUI vendor: $ouiVendor")
+                }
+                listOf("unifi", "ubiquiti", "ruijie", "aruba", "cisco", "tp-link", "netgear")
+                    .any { ouiLower.contains(it) } -> {
+                    addEvidence(DeviceCategory.SWITCH_AP, 2.6, "OUI vendor: $ouiVendor")
+                    addEvidence(DeviceCategory.ROUTER, 1.8, "OUI vendor: $ouiVendor")
+                }
+                listOf("hikvision", "dahua", "axis", "reolink", "uniview", "imou", "ezviz")
+                    .any { ouiLower.contains(it) } ->
+                    addEvidence(DeviceCategory.CAMERA_NVR, 4.0, "OUI vendor: $ouiVendor")
+                listOf("synology", "qnap", "vmware", "proxmox", "qemu", "hyper-v", "raspberry pi")
+                    .any { ouiLower.contains(it) } ->
+                    addEvidence(DeviceCategory.SERVER_NAS, 3.5, "OUI vendor: $ouiVendor")
+                listOf("canon", "epson", "brother", "kyocera", "ricoh", "printer")
+                    .any { ouiLower.contains(it) } ->
+                    addEvidence(DeviceCategory.PRINTER, 3.8, "OUI vendor: $ouiVendor")
+                listOf("espressif", "tuya", "philips hue", "iot")
+                    .any { ouiLower.contains(it) } ->
+                    addEvidence(DeviceCategory.IOT, 3.6, "OUI vendor: $ouiVendor")
+                listOf("smart tv", "bravia", "roku", "sonos", "chromecast", "apple tv")
+                    .any { ouiLower.contains(it) } ->
+                    addEvidence(DeviceCategory.SMART_TV_MEDIA, 3.8, "OUI vendor: $ouiVendor")
+                listOf("dell", "lenovo", "asrock", "giga-byte", "msi", "intel", "virtualbox")
+                    .any { ouiLower.contains(it) } ->
+                    addEvidence(DeviceCategory.PC_WORKSTATION, 2.8, "OUI vendor: $ouiVendor")
+                ouiLower.contains("apple") -> {
+                    addEvidence(DeviceCategory.PC_WORKSTATION, 1.2, "OUI vendor: Apple")
+                    addEvidence(DeviceCategory.MOBILE, 1.6, "OUI vendor: Apple")
+                    addEvidence(DeviceCategory.SMART_TV_MEDIA, 0.4, "OUI vendor: Apple")
+                }
+                ouiLower.contains("samsung") || ouiLower.contains("xiaomi") ->
+                    addEvidence(DeviceCategory.MOBILE, 2.1, "OUI vendor: $ouiVendor")
+            }
+        } else if (ouiLower.contains("mac ngẫu nhiên")) {
+            addEvidence(DeviceCategory.MOBILE, 1.3, "Locally-administered randomized client MAC")
+        }
+
+        // 3. Banner / Service / Hostname / TLS Org text fusion
+        if (listOf("onvif", "rtsp", "hikvision", "dahua", "dnvrs-webs", "app-webs", "dh-ipc", "reolink", "uniview", "ezviz", "imou", "ipcam", "camera", "nvr", "dvr")
+                .any { combinedText.contains(it) }
+        ) {
+            addEvidence(DeviceCategory.CAMERA_NVR, 4.2, "Camera/ONVIF/RTSP banner or service")
+        }
+        if (WORKSTATION_HINT_REGEX.containsMatchIn(combinedText)) {
+            addEvidence(DeviceCategory.PC_WORKSTATION, 4.8, "Workstation/OS banner or hostname ($hostname)")
+            addEvidence(DeviceCategory.SMART_TV_MEDIA, -3.2, "")
+            addEvidence(DeviceCategory.MOBILE, -2.5, "")
+        }
+        if (APPLE_TV_MODEL_REGEX.containsMatchIn(combinedText) ||
+            listOf("tizen", "webos", "bravia", "chromecast", "googlecast", "android tv", "androidtv", "google tv", "roku", "sonos", "smart tv", "smarttv", "mediarenderer", "dial-multiscreen", "dlna")
+                .any { combinedText.contains(it) } ||
+            BAYESIAN_IPTV_REGEX.containsMatchIn(combinedText)
+        ) {
+            addEvidence(DeviceCategory.SMART_TV_MEDIA, 4.4, "Smart TV / streaming protocol signal")
+        }
+        if (listOf("mesh", "deco", "aimesh", "zenwifi", "orbi", "velop", "eero", "nest wifi", "halo", "tenda nova", "ew12", "satellite", "802.11r")
+                .any { combinedText.contains(it) }
+        ) {
+            addEvidence(DeviceCategory.MESH_NODE, 3.9, "Mesh Wi-Fi node signal")
+        }
+        if (listOf("mikrotik", "routeros", "openwrt", "dropbear", "luci", "pfsense", "opnsense", "draytek", "vigor", "fortigate", "gateway")
+                .any { combinedText.contains(it) }
+        ) {
+            addEvidence(DeviceCategory.ROUTER, 3.6, "RouterOS/OpenWrt/Firewall signature")
+        }
+        if (listOf("igate", "gpon", "ont", "modem", "epon").any { combinedText.contains(it) }) {
+            addEvidence(DeviceCategory.MODEM, if (isGateway) 1.5 else 3.8, "ISP Modem/ONT signature")
+        }
+        if (listOf("unifi", "ubiquiti", "omada", "ruijie", "reyee", "aruba", "access point", "switch")
+                .any { combinedText.contains(it) }
+        ) {
+            addEvidence(DeviceCategory.SWITCH_AP, 3.5, "Enterprise Switch/AP signature")
+        }
+        if (listOf("synology", "qnap", "proxmox", "truenas", "unraid", "esxi", "diskstation", "supermicro", "poweredge", "proliant")
+                .any { combinedText.contains(it) } ||
+            BAYESIAN_SERVER_HOST_REGEX.containsMatchIn(hostname)
+        ) {
+            addEvidence(DeviceCategory.SERVER_NAS, 3.8, "Server/NAS/Hypervisor signature")
+        }
+        if (listOf("printer", "_ipp._tcp", "_printer._tcp", "laserjet", "officejet", "epson", "canon", "brother")
+                .any { combinedText.contains(it) }
+        ) {
+            addEvidence(DeviceCategory.PRINTER, 3.8, "Printer / IPP service signature")
+        }
+        if (listOf("iphone", "ipad", "galaxy", "redmi", "pixel").any { combinedText.contains(it) } ||
+            (combinedText.contains("android") && !combinedText.contains("android tv") && !combinedText.contains("androidtv"))
+        ) {
+            addEvidence(DeviceCategory.MOBILE, 3.3, "Mobile/tablet device identifier")
+        }
+        if (listOf("philips hue", "_hap._tcp", "_matter._tcp", "_esphomelib._tcp", "esphome", "smart-plug", "tuya", "mqtt", "thermostat")
+                .any { combinedText.contains(it) }
+        ) {
+            addEvidence(DeviceCategory.IOT, 3.6, "IoT / Smart-Home protocol signal")
+        }
+
+        val winner = scores.entries.maxByOrNull { it.value }!!
+        val maxVal = winner.value
+        val expSum = scores.values.sumOf { exp((it - maxVal).coerceIn(-30.0, 0.0)) }
+        val prob = if (expSum > 0.0) 1.0 / expSum else 0.0
+        val confidence = (prob * 100.0).roundToInt().coerceIn(0, 100)
+
+        val winnerEvidence = reasons[winner.key]
+            .orEmpty()
+            .sortedByDescending { it.first }
+            .map { it.second }
+            .distinct()
+            .take(8)
+            .ifEmpty {
+                listOf(
+                    if (winner.key == DeviceCategory.UNKNOWN) {
+                        "Insufficient identifying OUI, port, or banner evidence"
+                    } else {
+                        "Classified as ${winner.key.labelVi}"
+                    }
+                )
+            }
+
+        return BayesianCategoryResult(
+            category = winner.key,
+            confidence = confidence,
+            evidence = winnerEvidence
+        )
+    }
+
     /**
      * Pure deterministic identity synthesizer: fuses all observed signals into real hostname, vendor,
      * modelName, osHint, category, fingerprintSource, and verifiable security/network faults.
@@ -1109,14 +1425,34 @@ object DeviceFingerprintEngine {
             else -> ouiVendor
         }
 
-        val category = OuiDatabase.inferCategoryFromSignals(
+        val httpBannerCombined = listOfNotNull(
+            httpIdentity?.serverHeader?.takeIf { it.isNotBlank() }?.let { "HttpHdr: $it" },
+            httpIdentity?.title?.takeIf { it.isNotBlank() }?.let { "Title: $it" },
+            httpIdentity?.authRealm?.takeIf { it.isNotBlank() }?.let { "Realm: $it" }
+        ).joinToString(" | ")
+        val tlsOrgCombined = listOfNotNull(
+            tlsIdentity?.organization?.takeIf { it.isNotBlank() },
+            tlsIdentity?.commonName?.takeIf { it.isNotBlank() }
+        ).joinToString(" ")
+        val bayesian = scoreCategoryBayesian(
+            ouiVendor = observedVendor,
+            openPorts = openPorts,
+            services = baseServices + extraServices,
+            httpBanner = httpBannerCombined,
+            tlsOrg = tlsOrgCombined,
+            hostname = hostname,
+            isGateway = isGateway
+        )
+        val ruleCategory = OuiDatabase.inferCategoryFromSignals(
             vendorCategory = ouiCat,
             openPorts = openPortNums,
             services = baseServices + extraServices,
             hostname = hostname,
             isGateway = isGateway,
             modelName = "$modelName $osHint $observedVendor"
-        ).let { if (isLocalDevice && it == DeviceCategory.UNKNOWN) DeviceCategory.MOBILE else it }
+        )
+        val category = (if (bayesian.category != DeviceCategory.UNKNOWN) bayesian.category else ruleCategory)
+            .let { if (isLocalDevice && it == DeviceCategory.UNKNOWN) DeviceCategory.MOBILE else it }
 
         return SynthesizedIdentity(
             hostname = hostname,
@@ -1126,7 +1462,9 @@ object DeviceFingerprintEngine {
             category = category,
             fingerprintSource = sources.distinct().joinToString(" + "),
             extraServices = extraServices.distinct(),
-            detectedFaults = faults.distinct()
+            detectedFaults = faults.distinct(),
+            categoryConfidence = bayesian.confidence,
+            identityEvidence = bayesian.evidence
         )
     }
 }

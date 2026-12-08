@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.mgmt
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.data.TofuPinStore
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.DhcpLeaseEntry
 import com.lanwan.sentinel.model.EnterpriseConnectorSnapshot
@@ -28,7 +29,12 @@ object EnterpriseConnectors {
     private val STRICT_MAC_REGEX = Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 
     fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
-    fun lastObservedCertSha256(host: String, port: Int): String? = LanTlsPinning.lastObservedCertSha256(host, port)
+    fun lastObservedCertSha256(
+        host: String,
+        port: Int,
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
+    ): String? = LanTlsPinning.lastObservedCertSha256(host, port, networkProfileId, pinStore)
 
     suspend fun fetchUniFiSnapshot(
         baseUrl: String,
@@ -36,7 +42,9 @@ object EnterpriseConnectors {
         password: String,
         allowSelfSignedLan: Boolean = false,
         site: String = "default",
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Pair<EnterpriseConnectorSnapshot, List<DhcpLeaseEntry>> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL UniFi Controller")
         if (!check.ok) {
@@ -56,10 +64,10 @@ object EnterpriseConnectors {
         var isUnifiOs = true
         try {
             // Try UniFi OS (/api/auth/login) first, then classic Controller (/api/login)
-            cookie = tryLogin("$cleanBase/api/auth/login", loginPayload, allowSelfSignedLan, pinnedCertSha256)
+            cookie = tryLogin("$cleanBase/api/auth/login", loginPayload, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             if (cookie == null) {
                 isUnifiOs = false
-                cookie = tryLogin("$cleanBase/api/login", loginPayload, allowSelfSignedLan, pinnedCertSha256)
+                cookie = tryLogin("$cleanBase/api/login", loginPayload, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             }
             if (cookie == null) {
                 return@withContext EnterpriseConnectorSnapshot(
@@ -71,9 +79,9 @@ object EnterpriseConnectors {
             }
 
             val prefix = if (isUnifiOs) "$cleanBase/proxy/network" else cleanBase
-            val devJson = getAuthedJson("$prefix/api/s/$cleanSite/stat/device", cookie, allowSelfSignedLan, pinnedCertSha256)
+            val devJson = getAuthedJson("$prefix/api/s/$cleanSite/stat/device", cookie, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             val staJson = try {
-                getAuthedJson("$prefix/api/s/$cleanSite/stat/sta", cookie, allowSelfSignedLan, pinnedCertSha256)
+                getAuthedJson("$prefix/api/s/$cleanSite/stat/sta", cookie, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -129,7 +137,7 @@ object EnterpriseConnectors {
             val activeCookie = cookie
             if (activeCookie != null) {
                 val logoutUrl = if (isUnifiOs) "$cleanBase/api/auth/logout" else "$cleanBase/api/logout"
-                bestEffortLogout(logoutUrl, activeCookie, allowSelfSignedLan, pinnedCertSha256)
+                bestEffortLogout(logoutUrl, activeCookie, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             }
         }
     }
@@ -138,14 +146,24 @@ object EnterpriseConnectors {
         host: String,
         port: Int = 22,
         username: String = "root",
-        password: String
+        password: String,
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = SshClientManager.defaultPinStore
     ): Pair<EnterpriseConnectorSnapshot, List<DhcpLeaseEntry>> = withContext(Dispatchers.IO) {
         val sentinel = UUID.randomUUID().toString().replace("-", "")
         val memMark = "===MEM_$sentinel==="
         val leasesMark = "===LEASES_$sentinel==="
         val wifiMark = "===WIFI_$sentinel==="
         val cmd = "cat /etc/openwrt_release 2>/dev/null | head -n 4; echo '$memMark'; free -m | head -n 3; echo '$leasesMark'; cat /tmp/dhcp.leases 2>/dev/null; echo '$wifiMark'; iwinfo 2>/dev/null | head -n 25"
-        val res = SshClientManager.executeCommand(host, port, username, password, cmd)
+        val res = SshClientManager.executeCommand(
+            host = host,
+            port = port,
+            username = username,
+            password = password,
+            command = cmd,
+            networkProfileId = networkProfileId,
+            pinStore = pinStore
+        )
         res.fold(
             onSuccess = { out ->
                 val leases = parseOpenWrtDhcpLeases(out, leasesMarker = leasesMark, endMarker = wifiMark)
@@ -196,10 +214,12 @@ object EnterpriseConnectors {
         urlStr: String,
         jsonBody: String,
         allowSelfSigned: Boolean,
-        pinnedCertSha256: String
+        pinnedCertSha256: String,
+        networkProfileId: String,
+        pinStore: TofuPinStore
     ): String? {
         return runCatching {
-            val conn = openConn(urlStr, "POST", allowSelfSigned, pinnedCertSha256)
+            val conn = openConn(urlStr, "POST", allowSelfSigned, pinnedCertSha256, networkProfileId, pinStore)
             try {
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/json")
@@ -221,10 +241,12 @@ object EnterpriseConnectors {
         urlStr: String,
         cookie: String,
         allowSelfSigned: Boolean,
-        pinnedCertSha256: String
+        pinnedCertSha256: String,
+        networkProfileId: String,
+        pinStore: TofuPinStore
     ) {
         runCatching {
-            val conn = openConn(urlStr, "POST", allowSelfSigned, pinnedCertSha256)
+            val conn = openConn(urlStr, "POST", allowSelfSigned, pinnedCertSha256, networkProfileId, pinStore)
             conn.connectTimeout = 2000
             conn.readTimeout = 2000
             conn.setRequestProperty("Cookie", cookie)
@@ -240,9 +262,11 @@ object EnterpriseConnectors {
         urlStr: String,
         cookie: String,
         allowSelfSigned: Boolean,
-        pinnedCertSha256: String
+        pinnedCertSha256: String,
+        networkProfileId: String,
+        pinStore: TofuPinStore
     ): String {
-        val conn = openConn(urlStr, "GET", allowSelfSigned, pinnedCertSha256)
+        val conn = openConn(urlStr, "GET", allowSelfSigned, pinnedCertSha256, networkProfileId, pinStore)
         conn.setRequestProperty("Cookie", cookie)
         conn.setRequestProperty("Accept", "application/json")
         try {
@@ -271,7 +295,9 @@ object EnterpriseConnectors {
         urlStr: String,
         method: String,
         allowSelfSigned: Boolean,
-        pinnedCertSha256: String
+        pinnedCertSha256: String,
+        networkProfileId: String,
+        pinStore: TofuPinStore
     ): HttpURLConnection {
         val parsedUrl = URL(urlStr)
         val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
@@ -287,7 +313,9 @@ object EnterpriseConnectors {
                 host = parsedUrl.host,
                 allowSelfSignedLan = allowSelfSigned,
                 pinnedCertSha256 = pinnedCertSha256,
-                port = effectivePort
+                port = effectivePort,
+                networkProfileId = networkProfileId,
+                pinStore = pinStore
             )
             if (sslInfo != null) {
                 conn.sslSocketFactory = sslInfo.first.socketFactory

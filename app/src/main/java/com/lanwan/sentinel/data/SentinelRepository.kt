@@ -93,7 +93,10 @@ class SentinelRepository internal constructor(
         },
         stateStore = SentinelSqliteStore(context),
         fastPrefs = AndroidFastPrefs(context)
-    )
+    ) {
+        com.lanwan.sentinel.engine.mgmt.SshClientManager.configurePinStore(vault)
+        com.lanwan.sentinel.engine.mgmt.LanTlsPinning.configurePinStore(vault)
+    }
 
     private val effectiveFastPrefs: SentinelFastPrefs =
         fastPrefs ?: FileFastPrefs(File(stateDir, "sentinel_fast_prefs.properties"))

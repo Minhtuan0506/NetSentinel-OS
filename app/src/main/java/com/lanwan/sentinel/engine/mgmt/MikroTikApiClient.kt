@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.engine.mgmt
 
+import com.lanwan.sentinel.data.TofuPinStore
 import com.lanwan.sentinel.model.MikroTikResourceInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -26,7 +27,12 @@ object MikroTikApiClient {
     private class MikroTikApiTrapException(message: String) : IllegalStateException(message)
 
     fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
-    fun lastObservedCertSha256(host: String, port: Int): String? = LanTlsPinning.lastObservedCertSha256(host, port)
+    fun lastObservedCertSha256(
+        host: String,
+        port: Int,
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
+    ): String? = LanTlsPinning.lastObservedCertSha256(host, port, networkProfileId, pinStore)
 
     suspend fun fetchDashboard(
         host: String,
@@ -35,11 +41,13 @@ object MikroTikApiClient {
         password: String,
         useTls: Boolean = false,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): MikroTikResourceInfo = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -99,11 +107,13 @@ object MikroTikApiClient {
         listName: String = "NetSentinel_Block",
         comment: String = "Blocked by NetSentinel OS",
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<String> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -136,7 +146,9 @@ object MikroTikApiClient {
         useTls: Boolean = false,
         serviceName: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<String> = withContext(Dispatchers.IO) {
         val cleanSvc = serviceName.trim().lowercase()
         if (cleanSvc !in setOf("telnet", "ftp", "www", "api", "winbox", "ssh", "www-ssl", "api-ssl")) {
@@ -144,7 +156,7 @@ object MikroTikApiClient {
         }
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -171,11 +183,13 @@ object MikroTikApiClient {
         serversCsv: String,
         allowSelfSignedLan: Boolean = false,
         allowRemoteRequests: Boolean? = null,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<String> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -208,13 +222,15 @@ object MikroTikApiClient {
         dstPort: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeChain = chain.lowercase().takeIf { it in setOf("input", "forward", "output") } ?: "input"
         val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -249,7 +265,9 @@ object MikroTikApiClient {
         srcAddress: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -261,7 +279,9 @@ object MikroTikApiClient {
             "=comment=${comment.ifBlank { "NetSentinel-AI Isolate WAN" }}"
         ),
         allowSelfSignedLan = allowSelfSignedLan,
-        pinnedCertSha256 = pinnedCertSha256
+        pinnedCertSha256 = pinnedCertSha256,
+        networkProfileId = networkProfileId,
+        pinStore = pinStore
     ).map { "Đã cô lập chiều ra WAN cho $srcAddress trên MikroTik $host" }
 
     suspend fun setSimpleQueueLimit(
@@ -274,7 +294,9 @@ object MikroTikApiClient {
         maxLimit: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -285,7 +307,9 @@ object MikroTikApiClient {
             "=comment=${comment.ifBlank { "NetSentinel-AI QoS" }}"
         ),
         allowSelfSignedLan = allowSelfSignedLan,
-        pinnedCertSha256 = pinnedCertSha256
+        pinnedCertSha256 = pinnedCertSha256,
+        networkProfileId = networkProfileId,
+        pinStore = pinStore
     ).map { "Đã giới hạn băng thông $targetIp = $maxLimit trên MikroTik $host" }
 
     suspend fun addNatPortForward(
@@ -300,7 +324,9 @@ object MikroTikApiClient {
         lanPort: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<String> {
         val normProto = protocol.trim().lowercase()
         if (normProto !in setOf("tcp", "udp")) {
@@ -319,7 +345,9 @@ object MikroTikApiClient {
                 "=comment=${comment.ifBlank { "NetSentinel-AI NAT" }}"
             ),
             allowSelfSignedLan = allowSelfSignedLan,
-            pinnedCertSha256 = pinnedCertSha256
+            pinnedCertSha256 = pinnedCertSha256,
+            networkProfileId = networkProfileId,
+            pinStore = pinStore
         ).map { "Đã mở Port Forward $normProto:$wanPort -> $lanIp:$lanPort trên MikroTik $host" }
     }
 
@@ -333,7 +361,9 @@ object MikroTikApiClient {
         mac: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<String> = executeRawApiCommand(
         host, port, username, password, useTls,
         listOf(
@@ -343,7 +373,9 @@ object MikroTikApiClient {
             "=comment=${comment.ifBlank { "NetSentinel-AI Static Lease" }}"
         ),
         allowSelfSignedLan = allowSelfSignedLan,
-        pinnedCertSha256 = pinnedCertSha256
+        pinnedCertSha256 = pinnedCertSha256,
+        networkProfileId = networkProfileId,
+        pinStore = pinStore
     ).map { "Đã cố định IP $ip cho MAC $mac trên MikroTik $host" }
 
     suspend fun executeRawApiCommand(
@@ -354,11 +386,13 @@ object MikroTikApiClient {
         useTls: Boolean = false,
         words: List<String>,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Result<List<Map<String, String>>> = withContext(Dispatchers.IO) {
         var sock: Socket? = null
         try {
-            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256)
+            sock = openSocket(host, port, useTls, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
             val input = sock.getInputStream()
             val out = sock.getOutputStream()
             login(input, out, username, password)
@@ -378,14 +412,18 @@ object MikroTikApiClient {
         port: Int,
         useTls: Boolean,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
     ): Socket {
         return if (useTls) {
             val sslInfo = LanTlsPinning.createSslContextIfNeeded(
                 host = host,
                 allowSelfSignedLan = allowSelfSignedLan,
                 pinnedCertSha256 = pinnedCertSha256,
-                port = port
+                port = port,
+                networkProfileId = networkProfileId,
+                pinStore = pinStore
             )
             val s = if (sslInfo != null) {
                 sslInfo.first.socketFactory.createSocket().also { sock ->

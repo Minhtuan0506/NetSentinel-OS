@@ -1,9 +1,12 @@
 package com.lanwan.sentinel.engine.mgmt
 
+import com.lanwan.sentinel.data.InMemoryTofuPinStore
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.data.TofuPinStore
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.AiAppCommandTarget
 import com.lanwan.sentinel.model.DhcpLeaseEntry
+import com.lanwan.sentinel.model.LanTlsCertPin
 import com.lanwan.sentinel.model.MikroTikRestSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -34,12 +37,27 @@ import javax.net.ssl.X509TrustManager
  */
 object LanTlsPinning {
 
+    private const val DEFAULT_PROFILE_ID = "default"
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
     private val observedCertSha256 = ConcurrentHashMap<String, String>()
     private val latestObservedByHost = ConcurrentHashMap<String, String>()
 
+    @Volatile
+    private var defaultInMemoryStore = InMemoryTofuPinStore()
+
+    @Volatile
+    var defaultPinStore: TofuPinStore = defaultInMemoryStore
+        private set
+
+    fun configurePinStore(store: TofuPinStore) {
+        defaultPinStore = store
+    }
+
     fun normalizeSha256(raw: String): String =
         raw.trim().lowercase().replace(":", "").replace(" ", "")
+
+    private fun normalizeProfileId(profileId: String): String =
+        profileId.trim().ifBlank { DEFAULT_PROFILE_ID }
 
     private fun pinKey(host: String, port: Int): String {
         val cleanHost = host.trim().trim('[', ']').lowercase()
@@ -47,17 +65,50 @@ object LanTlsPinning {
         return "$cleanHost:$effectivePort"
     }
 
-    fun lastObservedCertSha256(host: String, port: Int): String? =
-        observedCertSha256[pinKey(host, port)]
+    private fun scopedCacheKey(profileId: String, host: String, port: Int): String =
+        "${normalizeProfileId(profileId)}::${pinKey(host, port)}"
+
+    fun lastObservedCertSha256(
+        host: String,
+        port: Int,
+        networkProfileId: String = DEFAULT_PROFILE_ID,
+        pinStore: TofuPinStore = defaultPinStore
+    ): String? {
+        val cleanProfile = normalizeProfileId(networkProfileId)
+        val tk = pinKey(host, port)
+        return pinStore.getLanTlsPin(cleanProfile, tk)?.sha256Fingerprint
+            ?: observedCertSha256[scopedCacheKey(cleanProfile, host, port)]
+    }
 
     fun lastObservedCertSha256(host: String): String? {
         val cleanHost = host.trim().trim('[', ']').lowercase()
-        return observedCertSha256["$cleanHost:443"] ?: latestObservedByHost[cleanHost]
+        return lastObservedCertSha256(host, 443, DEFAULT_PROFILE_ID, defaultPinStore)
+            ?: latestObservedByHost["$DEFAULT_PROFILE_ID::$cleanHost"]
+            ?: latestObservedByHost.entries.firstOrNull { it.key.endsWith("::$cleanHost") }?.value
     }
 
-    fun clearObservedPins() {
-        observedCertSha256.clear()
-        latestObservedByHost.clear()
+    fun clearObservedPins(
+        networkProfileId: String? = null,
+        pinStore: TofuPinStore = defaultPinStore
+    ) {
+        if (networkProfileId == null) {
+            observedCertSha256.clear()
+            latestObservedByHost.clear()
+            if (defaultPinStore === defaultInMemoryStore) {
+                defaultInMemoryStore = InMemoryTofuPinStore()
+                defaultPinStore = defaultInMemoryStore
+            } else {
+                val ( _, tlsPins ) = pinStore.listPinsForProfile(DEFAULT_PROFILE_ID)
+                tlsPins.forEach { pinStore.clearLanTlsPin(DEFAULT_PROFILE_ID, it.targetKey) }
+            }
+            return
+        }
+        val cleanProf = normalizeProfileId(networkProfileId)
+        val prefix = "$cleanProf::"
+        observedCertSha256.keys.removeIf { it.startsWith(prefix) }
+        latestObservedByHost.keys.removeIf { it.startsWith(prefix) }
+        val (_, tlsPins) = pinStore.listPinsForProfile(cleanProf)
+        tlsPins.forEach { pinStore.clearLanTlsPin(cleanProf, it.targetKey) }
     }
 
     fun computeLeafSha256(cert: X509Certificate): String =
@@ -65,16 +116,86 @@ object LanTlsPinning {
             .digest(cert.encoded)
             .joinToString("") { "%02x".format(it) }
 
+    private fun extractDistinguishedCn(dn: String): String =
+        Regex("""(?:^|,)\s*CN=([^,]+)""", RegexOption.IGNORE_CASE)
+            .find(dn)?.groupValues?.get(1)?.trim()?.trim('"').orEmpty()
+
+    private fun sha256Equals(a: String, b: String): Boolean =
+        MessageDigest.isEqual(
+            a.toByteArray(Charsets.US_ASCII),
+            b.toByteArray(Charsets.US_ASCII)
+        )
+
+    private fun recordVerifiedPin(
+        pinStore: TofuPinStore,
+        profileId: String,
+        host: String,
+        port: Int,
+        sha256: String,
+        subjectCn: String = "",
+        issuerCn: String = ""
+    ) {
+        val cleanProf = normalizeProfileId(profileId)
+        val cleanHost = host.trim().trim('[', ']').lowercase()
+        val tk = pinKey(cleanHost, port)
+        pinStore.saveLanTlsPin(
+            LanTlsCertPin(
+                networkProfileId = cleanProf,
+                targetKey = tk,
+                sha256Fingerprint = sha256,
+                subjectCn = subjectCn,
+                issuerCn = issuerCn,
+                firstSeenMs = System.currentTimeMillis()
+            )
+        )
+        observedCertSha256["$cleanProf::$tk"] = sha256
+        latestObservedByHost["$cleanProf::$cleanHost"] = sha256
+    }
+
+    /**
+     * Verifies and persists a LAN TLS leaf SHA-256 pin scoped by `"$networkProfileId::$host:$port"` (**C4**).
+     * Rejects mismatched pins unless [allowChangedHostKey] is explicitly true.
+     */
+    fun verifyAndPinCertSha256(
+        host: String,
+        port: Int = 443,
+        actualSha256: String,
+        networkProfileId: String = DEFAULT_PROFILE_ID,
+        allowChangedHostKey: Boolean = false,
+        pinStore: TofuPinStore = defaultPinStore,
+        subjectCn: String = "",
+        issuerCn: String = ""
+    ): Boolean {
+        val cleanProf = normalizeProfileId(networkProfileId)
+        val tk = pinKey(host, port)
+        val cleanActual = normalizeSha256(actualSha256)
+        if (!SHA256_HEX_REGEX.matches(cleanActual)) return false
+        synchronized(pinStore) {
+            val existing = pinStore.getLanTlsPin(cleanProf, tk)
+            if (existing != null && !allowChangedHostKey) {
+                val expected = normalizeSha256(existing.sha256Fingerprint)
+                if (!sha256Equals(cleanActual, expected)) {
+                    return false
+                }
+            }
+            recordVerifiedPin(pinStore, cleanProf, host, port, cleanActual, subjectCn, issuerCn)
+            return true
+        }
+    }
+
     fun createSslContextIfNeeded(
         host: String,
         allowSelfSignedLan: Boolean,
         pinnedCertSha256: String = "",
         port: Int = 443,
-        allowChangedPin: Boolean = false
+        allowChangedPin: Boolean = false,
+        networkProfileId: String = DEFAULT_PROFILE_ID,
+        pinStore: TofuPinStore = defaultPinStore
     ): Pair<SSLContext, Boolean>? {
         val cleanHost = host.trim().trim('[', ']').lowercase()
         val effectivePort = if (port > 0) port else 443
-        val endpointKey = "$cleanHost:$effectivePort"
+        val cleanProf = normalizeProfileId(networkProfileId)
+        val endpointKey = pinKey(cleanHost, effectivePort)
         val cleanPin = normalizeSha256(pinnedCertSha256)
         if (cleanPin.isNotEmpty() && !SHA256_HEX_REGEX.matches(cleanPin)) {
             throw SSLPeerUnverifiedException("Mã pin SHA-256 chứng chỉ TLS không hợp lệ (cần đúng 64 ký tự hex)")
@@ -88,34 +209,36 @@ object LanTlsPinning {
                     if (chain.isEmpty()) {
                         throw CertificateException("Máy chủ LAN không cung cấp chứng chỉ TLS")
                     }
-                    val actualSha = computeLeafSha256(chain[0])
+                    val leaf = chain[0]
+                    val actualSha = computeLeafSha256(leaf)
+                    val subjectCn = extractDistinguishedCn(leaf.subjectX500Principal?.name.orEmpty())
+                    val issuerCn = extractDistinguishedCn(leaf.issuerX500Principal?.name.orEmpty())
                     if (cleanPin.isNotEmpty()) {
-                        if (!MessageDigest.isEqual(
-                                actualSha.toByteArray(Charsets.US_ASCII),
-                                cleanPin.toByteArray(Charsets.US_ASCII)
-                            )
-                        ) {
+                        if (!sha256Equals(actualSha, cleanPin)) {
                             throw CertificateException(
                                 "CẢNH BÁO MITM TLS: Chứng chỉ của $endpointKey không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
                             )
                         }
-                        observedCertSha256[endpointKey] = actualSha
-                        latestObservedByHost[cleanHost] = actualSha
-                    } else if (allowChangedPin) {
-                        observedCertSha256[endpointKey] = actualSha
-                        latestObservedByHost[cleanHost] = actualSha
+                        synchronized(pinStore) {
+                            recordVerifiedPin(pinStore, cleanProf, cleanHost, effectivePort, actualSha, subjectCn, issuerCn)
+                        }
                     } else {
-                        val prevSha = observedCertSha256.putIfAbsent(endpointKey, actualSha)
-                        if (prevSha != null && !MessageDigest.isEqual(
-                                actualSha.toByteArray(Charsets.US_ASCII),
-                                prevSha.toByteArray(Charsets.US_ASCII)
-                            )
-                        ) {
+                        val accepted = verifyAndPinCertSha256(
+                            host = cleanHost,
+                            port = effectivePort,
+                            actualSha256 = actualSha,
+                            networkProfileId = cleanProf,
+                            allowChangedHostKey = allowChangedPin,
+                            pinStore = pinStore,
+                            subjectCn = subjectCn,
+                            issuerCn = issuerCn
+                        )
+                        if (!accepted) {
+                            val expectedSha = pinStore.getLanTlsPin(cleanProf, endpointKey)?.sha256Fingerprint.orEmpty()
                             throw CertificateException(
-                                "TLS MITM suspected: certificate SHA-256 changed for $endpointKey (expected=$prevSha actual=$actualSha)"
+                                "TLS MITM suspected: certificate SHA-256 changed for [$cleanProf] $endpointKey (expected=$expectedSha actual=$actualSha)"
                             )
                         }
-                        latestObservedByHost[cleanHost] = actualSha
                     }
                 }
                 override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
@@ -138,18 +261,24 @@ object LanTlsPinning {
                 override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
                     defaultTm.checkServerTrusted(chain, authType)
                     if (chain.isEmpty()) throw CertificateException("Chuỗi chứng chỉ TLS rỗng")
-                    val actualSha = computeLeafSha256(chain[0])
-                    if (!MessageDigest.isEqual(
-                            actualSha.toByteArray(Charsets.US_ASCII),
-                            cleanPin.toByteArray(Charsets.US_ASCII)
-                        )
-                    ) {
+                    val leaf = chain[0]
+                    val actualSha = computeLeafSha256(leaf)
+                    if (!sha256Equals(actualSha, cleanPin)) {
                         throw CertificateException(
                             "CẢNH BÁO MITM TLS: Chứng chỉ của $endpointKey không khớp SHA-256 đã ghim! expected=$cleanPin actual=$actualSha"
                         )
                     }
-                    observedCertSha256[endpointKey] = actualSha
-                    latestObservedByHost[cleanHost] = actualSha
+                    synchronized(pinStore) {
+                        recordVerifiedPin(
+                            pinStore,
+                            cleanProf,
+                            cleanHost,
+                            effectivePort,
+                            actualSha,
+                            extractDistinguishedCn(leaf.subjectX500Principal?.name.orEmpty()),
+                            extractDistinguishedCn(leaf.issuerX500Principal?.name.orEmpty())
+                        )
+                    }
                 }
                 override fun getAcceptedIssuers(): Array<X509Certificate> = defaultTm.acceptedIssuers
             }
@@ -194,7 +323,12 @@ object MikroTikRestClient {
     private val WIFI_FORBIDDEN_IFACE_NAMES = setOf("security", "security-profiles")
 
     fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
-    fun lastObservedCertSha256(host: String, port: Int): String? = LanTlsPinning.lastObservedCertSha256(host, port)
+    fun lastObservedCertSha256(
+        host: String,
+        port: Int,
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
+    ): String? = LanTlsPinning.lastObservedCertSha256(host, port, networkProfileId, pinStore)
 
     private inline fun <T> runCatchingNonCancel(block: () -> T): Result<T> = try {
         Result.success(block())
@@ -209,7 +343,10 @@ object MikroTikRestClient {
         username: String,
         password: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): MikroTikRestSnapshot = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) {
@@ -219,20 +356,20 @@ object MikroTikRestClient {
         val authHeader = buildBasicAuth(username, password)
 
         try {
-            val identityJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/system/identity", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
-            val resourceJson = requestJson("GET", "$cleanBase/rest/system/resource", authHeader, null, allowSelfSignedLan, pinnedCertSha256)
-            val ifacesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
-            val leasesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/dhcp-server/lease", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
-            val wifiJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface/wifi/registration-table", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }
+            val identityJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/system/identity", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin) }.getOrNull()
+            val resourceJson = requestJson("GET", "$cleanBase/rest/system/resource", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
+            val ifacesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin) }.getOrNull()
+            val leasesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/dhcp-server/lease", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin) }.getOrNull()
+            val wifiJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface/wifi/registration-table", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin) }
                 .fold(
                     onSuccess = { it },
                     onFailure = {
-                        runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface/wireless/registration-table", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
+                        runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/interface/wireless/registration-table", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin) }.getOrNull()
                     }
                 )
-            val ipServicesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/service", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
-            val fwFilterJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/firewall/filter", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
-            val logsJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/log", authHeader, null, allowSelfSignedLan, pinnedCertSha256) }.getOrNull()
+            val ipServicesJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/service", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin) }.getOrNull()
+            val fwFilterJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/ip/firewall/filter", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin) }.getOrNull()
+            val logsJson = runCatchingNonCancel { requestJson("GET", "$cleanBase/rest/log", authHeader, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin) }.getOrNull()
 
             val idObj = identityJson?.let { parseFirstObject(it) }
             val resObj = parseFirstObject(resourceJson)
@@ -330,14 +467,17 @@ object MikroTikRestClient {
         listName: String = "NetSentinel_Block",
         comment: String = "AI-SOC Blocked",
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val body = buildJsonObject {
             put("list", listName)
             put("address", targetIp.trim())
             put("comment", comment)
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/address-list", body, allowSelfSignedLan, pinnedCertSha256)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/address-list", body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             .map { "Đã chặn $targetIp trong address-list '$listName' qua RouterOS REST HTTPS" }
     }
 
@@ -347,7 +487,10 @@ object MikroTikRestClient {
         password: String,
         serviceName: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
@@ -358,7 +501,7 @@ object MikroTikRestClient {
             return@withContext Result.failure(IllegalArgumentException("Tên dịch vụ RouterOS không hợp lệ: $serviceName"))
         }
         runCatchingNonCancel {
-            val svcJson = requestJson("GET", "$cleanBase/rest/ip/service", auth, null, allowSelfSignedLan, pinnedCertSha256)
+            val svcJson = requestJson("GET", "$cleanBase/rest/ip/service", auth, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             val arr = parseJsonArray(svcJson)
             var foundId: String? = null
             for (el in arr) {
@@ -375,12 +518,12 @@ object MikroTikRestClient {
                 put("disabled", "true")
             }.toString()
             runCatchingNonCancel {
-                requestJson("POST", "$cleanBase/rest/ip/service/set", auth, setBody, allowSelfSignedLan, pinnedCertSha256)
+                requestJson("POST", "$cleanBase/rest/ip/service/set", auth, setBody, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             }.fold(
                 onSuccess = { it },
                 onFailure = {
                     val patchBody = buildJsonObject { put("disabled", "true") }.toString()
-                    requestJson("PATCH", "$cleanBase/rest/ip/service/$targetId", auth, patchBody, allowSelfSignedLan, pinnedCertSha256)
+                    requestJson("PATCH", "$cleanBase/rest/ip/service/$targetId", auth, patchBody, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
                 }
             )
             "Đã tắt dịch vụ '$cleanSvc' (.id=$targetId) thành công trên MikroTik REST!"
@@ -392,14 +535,17 @@ object MikroTikRestClient {
         username: String,
         password: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
         val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
         val auth = buildBasicAuth(username, password)
         runCatchingNonCancel {
-            val dnsJson = requestJson("GET", "$cleanBase/rest/ip/dns", auth, null, allowSelfSignedLan, pinnedCertSha256)
+            val dnsJson = requestJson("GET", "$cleanBase/rest/ip/dns", auth, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             val obj = parseFirstObject(dnsJson)
             obj.optStr("servers").trim()
         }
@@ -412,7 +558,10 @@ object MikroTikRestClient {
         serversCsv: String,
         allowSelfSignedLan: Boolean = false,
         allowRemoteRequests: Boolean? = null,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         // Important #4: Do NOT hardcode allow-remote-requests=yes (preserves prior setting unless explicitly provided)
         val body = buildJsonObject {
@@ -421,7 +570,7 @@ object MikroTikRestClient {
                 put("allow-remote-requests", if (allowRemoteRequests) "yes" else "no")
             }
         }.toString()
-        executeRestWrite(baseUrl, username, password, "POST", "/rest/ip/dns/set", body, allowSelfSignedLan, pinnedCertSha256)
+        executeRestWrite(baseUrl, username, password, "POST", "/rest/ip/dns/set", body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             .map { "Đã cập nhật DNS an toàn ($serversCsv) trên MikroTik REST!" }
     }
 
@@ -434,7 +583,10 @@ object MikroTikRestClient {
         dstPort: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeChain = chain.lowercase().takeIf { it in setOf("input", "forward", "output") } ?: "input"
         val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
@@ -445,7 +597,7 @@ object MikroTikRestClient {
             put("action", "drop")
             put("comment", comment.ifBlank { "NetSentinel-AI Drop $safeProto/$dstPort" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan, pinnedCertSha256)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             .map { "Đã thêm rule DROP $safeProto/$dstPort (chain=$safeChain) trên MikroTik Firewall!" }
     }
 
@@ -456,7 +608,10 @@ object MikroTikRestClient {
         srcAddress: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val body = buildJsonObject {
             put("chain", "forward")
@@ -465,7 +620,7 @@ object MikroTikRestClient {
             put("action", "drop")
             put("comment", comment.ifBlank { "NetSentinel-AI Isolate WAN $srcAddress" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan, pinnedCertSha256)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             .map { "Đã cô lập chiều ra Internet cho $srcAddress trên MikroTik (vẫn truy cập LAN bình thường)!" }
     }
 
@@ -477,7 +632,10 @@ object MikroTikRestClient {
         maxLimit: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val body = buildJsonObject {
             put("name", "NetSentinel_QoS_${targetIp.replace(".", "_").replace("/", "_")}")
@@ -485,7 +643,7 @@ object MikroTikRestClient {
             put("max-limit", maxLimit.trim())
             put("comment", comment.ifBlank { "NetSentinel-AI QoS Limit" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/queue/simple", body, allowSelfSignedLan, pinnedCertSha256)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/queue/simple", body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             .map { "Đã giới hạn băng thông $targetIp ở mức $maxLimit trên MikroTik!" }
     }
 
@@ -499,7 +657,10 @@ object MikroTikRestClient {
         lanPort: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val safeProto = protocol.lowercase().takeIf { it in setOf("tcp", "udp") } ?: "tcp"
         val body = buildJsonObject {
@@ -511,7 +672,7 @@ object MikroTikRestClient {
             put("to-ports", lanPort.trim())
             put("comment", comment.ifBlank { "NetSentinel-AI PortForward $safeProto/$wanPort -> $lanIp:$lanPort" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/nat", body, allowSelfSignedLan, pinnedCertSha256)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/nat", body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             .map { "Đã mở NAT Port Forward $safeProto:$wanPort -> $lanIp:$lanPort trên MikroTik!" }
     }
 
@@ -523,14 +684,17 @@ object MikroTikRestClient {
         mac: String,
         comment: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val body = buildJsonObject {
             put("address", ip.trim())
             put("mac-address", mac.trim().uppercase())
             put("comment", comment.ifBlank { "NetSentinel-AI Static Lease" })
         }.toString()
-        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/dhcp-server/lease", body, allowSelfSignedLan, pinnedCertSha256)
+        executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/dhcp-server/lease", body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             .map { "Đã cố định IP $ip cho MAC $mac trên DHCP Server MikroTik!" }
     }
 
@@ -542,7 +706,10 @@ object MikroTikRestClient {
         ssid: String,
         channelFreq: String,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val cleanIface = ifaceName.trim()
         if (cleanIface.isEmpty() ||
@@ -572,11 +739,11 @@ object MikroTikRestClient {
         val auth = buildBasicAuth(username, password)
         runCatchingNonCancel {
             runCatchingNonCancel {
-                requestJson("PATCH", "$cleanBase/rest/interface/wireless/$encodedSegment", auth, patch, allowSelfSignedLan, pinnedCertSha256)
+                requestJson("PATCH", "$cleanBase/rest/interface/wireless/$encodedSegment", auth, patch, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             }.fold(
                 onSuccess = { it },
                 onFailure = {
-                    requestJson("PATCH", "$cleanBase/rest/interface/wifi/$encodedSegment", auth, patch, allowSelfSignedLan, pinnedCertSha256)
+                    requestJson("PATCH", "$cleanBase/rest/interface/wifi/$encodedSegment", auth, patch, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
                 }
             )
             "Đã cập nhật Wi-Fi '$cleanIface' (SSID=${ssid.ifBlank { "giữ nguyên" }}, kênh/tần số=${channelFreq.ifBlank { "auto" }}) trên MikroTik!"
@@ -591,7 +758,10 @@ object MikroTikRestClient {
         restPath: String,
         jsonBody: String?,
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
@@ -614,7 +784,7 @@ object MikroTikRestClient {
         val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
         val auth = buildBasicAuth(username, password)
         runCatchingNonCancel {
-            val resp = requestJson(normMethod, "$cleanBase$cleanPath", auth, jsonBody, allowSelfSignedLan, pinnedCertSha256)
+            val resp = requestJson(normMethod, "$cleanBase$cleanPath", auth, jsonBody, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             if (resp.isBlank()) "OK ($normMethod $cleanPath)" else resp.take(260)
         }
     }
@@ -631,7 +801,10 @@ object MikroTikRestClient {
         actionType: AiAppCommandTarget,
         payload: String = "",
         allowSelfSignedLan: Boolean = false,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
         if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
@@ -640,7 +813,7 @@ object MikroTikRestClient {
 
         when (actionType) {
             AiAppCommandTarget.ROUTER_REBOOT -> runCatchingNonCancel {
-                requestJson("POST", "$cleanBase/rest/system/reboot", auth, "{}", allowSelfSignedLan, pinnedCertSha256)
+                requestJson("POST", "$cleanBase/rest/system/reboot", auth, "{}", allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
                 "Đã gửi lệnh khởi động lại RouterOS (/rest/system/reboot) theo xác nhận của bạn."
             }
 
@@ -649,7 +822,7 @@ object MikroTikRestClient {
                 val body = buildJsonObject {
                     put("no-defaults", "no")
                 }.toString()
-                requestJson("POST", "$cleanBase/rest/system/reset-configuration", auth, body, allowSelfSignedLan, pinnedCertSha256)
+                requestJson("POST", "$cleanBase/rest/system/reset-configuration", auth, body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
                 "Đã gửi lệnh khôi phục cài đặt gốc RouterOS (/rest/system/reset-configuration) theo xác nhận của bạn."
             }
 
@@ -666,7 +839,7 @@ object MikroTikRestClient {
 
                 // Try RouterOS v7 Wi-Fi Wave2/CAPsMAN (/rest/interface/wifi/security) first, fallback to legacy wireless security-profiles
                 val wave2Result = runCatchingNonCancel {
-                    val secJson = requestJson("GET", "$cleanBase/rest/interface/wifi/security", auth, null, allowSelfSignedLan, pinnedCertSha256)
+                    val secJson = requestJson("GET", "$cleanBase/rest/interface/wifi/security", auth, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
                     val arr = parseJsonArray(secJson)
                     var id: String? = null
                     for (el in arr) {
@@ -680,11 +853,11 @@ object MikroTikRestClient {
                     }
                     val targetId = id?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("No wifi security profile")
                     val patch = buildJsonObject { put("passphrase", newPass) }.toString()
-                    requestJson("PATCH", "$cleanBase/rest/interface/wifi/security/$targetId", auth, patch, allowSelfSignedLan, pinnedCertSha256)
+                    requestJson("PATCH", "$cleanBase/rest/interface/wifi/security/$targetId", auth, patch, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
                     "Đã đổi mật khẩu Wi-Fi (Wave2 security .id=$targetId) thành công trên MikroTik REST!"
                 }
                 wave2Result.getOrElse {
-                    val legacyJson = requestJson("GET", "$cleanBase/rest/interface/wireless/security-profiles", auth, null, allowSelfSignedLan, pinnedCertSha256)
+                    val legacyJson = requestJson("GET", "$cleanBase/rest/interface/wireless/security-profiles", auth, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
                     val arr = parseJsonArray(legacyJson)
                     var id: String? = null
                     for (el in arr) {
@@ -704,7 +877,7 @@ object MikroTikRestClient {
                         put("wpa2-pre-shared-key", newPass)
                         put("wpa-pre-shared-key", newPass)
                     }.toString()
-                    requestJson("PATCH", "$cleanBase/rest/interface/wireless/security-profiles/$targetId", auth, patch, allowSelfSignedLan, pinnedCertSha256)
+                    requestJson("PATCH", "$cleanBase/rest/interface/wireless/security-profiles/$targetId", auth, patch, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
                     "Đã đổi mật khẩu Wi-Fi (security-profile .id=$targetId) thành công trên MikroTik REST!"
                 }
             }
@@ -724,7 +897,10 @@ object MikroTikRestClient {
         authHeader: String,
         jsonBody: String?,
         allowSelfSignedLan: Boolean,
-        pinnedCertSha256: String = ""
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
     ): String {
         val parsedUrl = URL(urlStr)
         val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
@@ -746,7 +922,10 @@ object MikroTikRestClient {
                 host = parsedUrl.host,
                 allowSelfSignedLan = allowSelfSignedLan,
                 pinnedCertSha256 = pinnedCertSha256,
-                port = effectivePort
+                port = effectivePort,
+                allowChangedPin = allowChangedPin,
+                networkProfileId = networkProfileId,
+                pinStore = pinStore
             )
             if (sslInfo != null) {
                 conn.sslSocketFactory = sslInfo.first.socketFactory

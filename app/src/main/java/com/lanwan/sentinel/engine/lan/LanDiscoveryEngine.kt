@@ -14,11 +14,17 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Socket
+import java.net.MulticastSocket
+import java.net.NetworkInterface
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
+import java.nio.channels.SocketChannel
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -82,13 +88,22 @@ object LanDiscoveryEngine {
             val ssdpRecords = ConcurrentHashMap<String, SsdpDiscoveryRecord>()
             val onvifRecords = ConcurrentHashMap<String, OnvifDiscoveryRecord>()
             val discoveredHosts = ConcurrentHashMap<String, HostProbeResult>()
+            val lanIf = findActiveLanMulticastInterface(snapshot.interfaceName)
 
-            // Phase 1: Parallel multicast discovery (mDNS + SSDP + ONVIF) + Router SNMP ARP Harvest + Active IPv4 sweep (up to /22 -> 512 hosts!)
+            val gwRttMs = if (snapshot.gatewayIp.isNotBlank()) measureGatewayRttMs(snapshot.gatewayIp) else -1L
+            val adaptiveTimeoutMs = computeAdaptiveConnectTimeoutMs(gwRttMs)
+
+            // Phase 1: Parallel multicast discovery (mDNS + SSDP + ONVIF) + Router SNMP ARP + IPv6 NDP + Single-Selector NIO TCP sweep
             val snmpArpMacs = ConcurrentHashMap<String, String>()
+            val ipv6NeighborsByMac = ConcurrentHashMap<String, List<String>>()
             coroutineScope {
-                val mdnsJob = async { DeviceFingerprintEngine.probeMdns(mdnsNames) }
-                val ssdpJob = async { probeSsdp(ssdpRecords) }
-                val onvifJob = async { probeWsDiscoveryOnvif(onvifRecords) }
+                val mdnsJob = async { DeviceFingerprintEngine.probeMdns(mdnsNames, snapshot.interfaceName) }
+                val ssdpJob = async { probeSsdp(ssdpRecords, lanIf) }
+                val onvifJob = async { probeWsDiscoveryOnvif(onvifRecords, lanIf) }
+                val ipv6NeighJob = async {
+                    PrivilegedKernelBridge.readKernelIpv6Neighbors(allowRootProbe = false)
+                        .forEach { (mac, ips) -> ipv6NeighborsByMac[mac] = ips }
+                }
                 val snmpArpJob = async {
                     if (snapshot.gatewayIp.isNotBlank()) {
                         val harvest = ActiveServiceExploitAuditor.harvestSnmpRouterTables(snapshot.gatewayIp, walkFullTables = true)
@@ -97,29 +112,112 @@ object LanDiscoveryEngine {
                 }
 
                 val targets = computeScanHosts(snapshot.localIp, snapshot.prefixLength, maxHosts = 512, gatewayIp = snapshot.gatewayIp)
-                val semaphore = Semaphore(32)
                 val total = targets.size.coerceAtLeast(1)
-                val completed = AtomicInteger(0)
 
-                val jobs = targets.map { ip ->
+                val aliveRtt = ConcurrentHashMap<String, Long>()
+                if (snapshot.localIp.isNotBlank()) {
+                    aliveRtt[snapshot.localIp] = 0L
+                }
+
+                // Quick non-blocking Wave 1 across up to 192 concurrent sockets on a single Selector
+                val wave1Targets = ArrayList<Pair<String, Int>>(targets.size * coreFastDiscoveryPorts.size)
+                val fullScannedWave1 = HashSet<String>()
+                for (ip in targets) {
+                    if (ip == snapshot.localIp) continue
+                    if (ip == snapshot.gatewayIp) {
+                        fullScannedWave1 += ip
+                        for (port in quickDiscoveryPorts) wave1Targets += ip to port
+                    } else {
+                        for (port in coreFastDiscoveryPorts) wave1Targets += ip to port
+                    }
+                }
+                onProgress(0.12f, "Quét NIO Selector (192 sockets, ${adaptiveTimeoutMs}ms) ${targets.size} IP...")
+                val wave1Open = probePortsNioSelector(
+                    targets = wave1Targets,
+                    maxConcurrent = MAX_NIO_CONCURRENT_SOCKETS,
+                    connectTimeoutMs = adaptiveTimeoutMs
+                ) { aliveIp, rttMs ->
+                    aliveRtt.merge(aliveIp, rttMs) { a, b -> minOf(a, b) }
+                }
+
+                // Also probe ICMP reachability lightly for hosts that drop TCP RST (e.g. silent firewalls)
+                val silentCandidates = targets.filter { it != snapshot.localIp && !aliveRtt.containsKey(it) && !wave1Open.containsKey(it) }
+                val icmpSem = Semaphore(32)
+                val doneCount = AtomicInteger(targets.size - silentCandidates.size)
+                silentCandidates.map { ip ->
                     async {
-                        semaphore.withPermit {
-                            val probe = probeSingleHost(ip, ip == snapshot.localIp, ip == snapshot.gatewayIp)
-                            if (probe != null) {
-                                discoveredHosts[ip] = probe
+                        icmpSem.withPermit {
+                            val t0 = System.nanoTime()
+                            val ok = runCatching { InetAddress.getByName(ip).isReachable(adaptiveTimeoutMs) }.getOrDefault(false)
+                            if (ok) {
+                                val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                                aliveRtt.merge(ip, rtt) { a, b -> minOf(a, b) }
                             }
-                            val done = completed.incrementAndGet()
-                            if (done % 12 == 0 || done == total) {
-                                val pct = 0.08f + (done.toFloat() / total.toFloat()) * 0.54f
-                                onProgress(pct, "Quét sâu LAN: $done/$total IP (${discoveredHosts.size} thiết bị)")
+                            val done = doneCount.incrementAndGet()
+                            if (done % 24 == 0 || done == total) {
+                                val pct = 0.16f + (done.toFloat() / total.toFloat()) * 0.28f
+                                onProgress(pct, "Quét NIO LAN: $done/$total IP (${aliveRtt.size} phản hồi)")
+                            }
+                        }
+                    }
+                }.awaitAll()
+
+                // Wave 2: sweep remaining quickDiscoveryPorts ONLY on live hosts discovered in Wave 1 / ICMP
+                val wave2Targets = ArrayList<Pair<String, Int>>()
+                val coreSet = coreFastDiscoveryPorts.toHashSet()
+                for (ip in aliveRtt.keys) {
+                    if (ip == snapshot.localIp || ip in fullScannedWave1) continue
+                    for (port in quickDiscoveryPorts) {
+                        if (port !in coreSet) wave2Targets += ip to port
+                    }
+                }
+                onProgress(0.48f, "Quét sâu cổng dịch vụ trên ${aliveRtt.size} thiết bị sống...")
+                val wave2Open = if (wave2Targets.isNotEmpty()) {
+                    probePortsNioSelector(
+                        targets = wave2Targets,
+                        maxConcurrent = MAX_NIO_CONCURRENT_SOCKETS,
+                        connectTimeoutMs = adaptiveTimeoutMs
+                    )
+                } else emptyMap()
+
+                for (ip in targets) {
+                    if (ip == snapshot.localIp) {
+                        discoveredHosts[ip] = HostProbeResult(ip, 0L, emptyList(), "This Device (IT Console)", "")
+                        continue
+                    }
+                    val hits = (wave1Open[ip].orEmpty() + wave2Open[ip].orEmpty())
+                        .groupBy { it.first }
+                        .map { (port, list) -> port to list.minOf { it.second } }
+                    val rtt = listOfNotNull(
+                        aliveRtt[ip],
+                        hits.minOfOrNull { it.second }
+                    ).minOrNull() ?: -1L
+                    if (rtt >= 0L || hits.isNotEmpty()) {
+                        val findings = hits.sortedBy { it.first }
+                            .map { (p, _) -> PortVulnerabilityScanner.classifyOpenPort(p, "") }
+                        discoveredHosts[ip] = HostProbeResult(ip, rtt, findings, "", "")
+                    }
+                }
+
+                // Wake sleeping phones/TVs into kernel ARP/NDP neighbor cache using a single LAN-bound UDP socket
+                val deadTargets = targets.filter { it != snapshot.localIp && !discoveredHosts.containsKey(it) }
+                if (deadTargets.isNotEmpty()) {
+                    runCatching {
+                        openLanBoundMulticastSocket(lanIf).use { wakeSock ->
+                            val pulse = byteArrayOf(0)
+                            for (deadIp in deadTargets) {
+                                runCatching {
+                                    wakeSock.send(DatagramPacket(pulse, 1, InetAddress.getByName(deadIp), 5353))
+                                }
                             }
                         }
                     }
                 }
-                jobs.awaitAll()
+
                 mdnsJob.await()
                 ssdpJob.await()
                 onvifJob.await()
+                ipv6NeighJob.await()
                 snmpArpJob.await()
             }
 
@@ -228,6 +326,13 @@ object LanDiscoveryEngine {
                             ssdpRec?.summaries?.let { baseServices += it }
                             if (onvifRec != null) baseServices += "ONVIF Camera (${onvifRec.xAddr})"
                             if (nb != null && nb.first.isNotBlank()) baseServices += "NetBIOS: ${nb.first}"
+                            val harvestedIpv6s = (
+                                mdnsNames[host.ip].orEmpty()
+                                    .filter { it.startsWith("IPV6:") }
+                                    .map { it.removePrefix("IPV6:") } +
+                                    mac.takeIf { it.isNotBlank() }?.let { ipv6NeighborsByMac[it.uppercase()].orEmpty() }.orEmpty()
+                                ).distinct().take(3)
+                            harvestedIpv6s.forEach { ip6 -> baseServices += "IPv6: $ip6" }
 
                             // Attach observed banners directly to the open PortFindings!
                             val enrichedPorts = host.openPorts.map { pf ->
@@ -323,7 +428,9 @@ object LanDiscoveryEngine {
                                 riskReasons = finalReasons,
                                 webAdminPort = webPort,
                                 rtspUrl = rtsp,
-                                onvifEndpoint = onvifRec?.xAddr.orEmpty()
+                                onvifEndpoint = onvifRec?.xAddr.orEmpty(),
+                                categoryConfidence = synthesized.categoryConfidence,
+                                identityEvidence = synthesized.identityEvidence
                             )
                         }
                     }
@@ -345,87 +452,192 @@ object LanDiscoveryEngine {
         val netbiosMac: String
     )
 
-    private fun probeSingleHost(ip: String, isSelf: Boolean, isGateway: Boolean): HostProbeResult? {
-        if (isSelf) {
-            return HostProbeResult(ip, 0L, emptyList(), "This Device (IT Console)", "")
-        }
+    private const val MAX_NIO_CONCURRENT_SOCKETS = 192
 
-        val start = System.nanoTime()
-        var reachable = false
-        var bestRtt = -1L
-
-        val reachableOk = runCatching {
-            InetAddress.getByName(ip).isReachable(260)
-        }.getOrDefault(false)
-        if (reachableOk) {
-            reachable = true
-            bestRtt = ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(1L)
-        }
-
-        // Fast TCP connect probe: if host failed ICMP isReachable, test core fast ports first so dead IPs fail fast;
-        // once a core port responds, sweep the remaining quickDiscoveryPorts so live ICMP-blocking hosts have zero blind spots.
-        val openPorts = mutableListOf<PortFinding>()
-        val openPortSet = HashSet<Int>()
-        if (isGateway || reachable) {
-            for (port in quickDiscoveryPorts) {
-                val t0 = System.nanoTime()
-                if (tryTcpConnect(ip, port, 150)) {
-                    val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                    if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
-                    reachable = true
-                    if (openPortSet.add(port)) {
-                        openPorts += PortVulnerabilityScanner.classifyOpenPort(port, "")
-                    }
-                }
-            }
-        } else {
-            for (port in coreFastDiscoveryPorts) {
-                val t0 = System.nanoTime()
-                if (tryTcpConnect(ip, port, 75)) {
-                    val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                    if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
-                    reachable = true
-                    if (openPortSet.add(port)) {
-                        openPorts += PortVulnerabilityScanner.classifyOpenPort(port, "")
-                    }
-                }
-            }
-            if (reachable) {
-                for (port in quickDiscoveryPorts) {
-                    if (port in openPortSet) continue
-                    val t0 = System.nanoTime()
-                    if (tryTcpConnect(ip, port, 120)) {
-                        val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                        if (bestRtt < 0 || rtt < bestRtt) bestRtt = rtt
-                        if (openPortSet.add(port)) {
-                            openPorts += PortVulnerabilityScanner.classifyOpenPort(port, "")
-                        }
-                    }
-                }
-            }
-        }
-
-        if (!reachable) {
-            // Send 1 lightweight UDP wake-up pulse to trigger kernel ARP/NDP neighbor entry for sleeping phones/TVs!
-            runCatching {
-                DatagramSocket().use { ds ->
-                    val b = byteArrayOf(0)
-                    ds.send(DatagramPacket(b, 1, InetAddress.getByName(ip), 5353))
-                }
-            }
-            return null
-        }
-        return HostProbeResult(ip, bestRtt, openPorts, "", "")
+    /**
+     * Scales NIO TCP connect timeout cleanly within `120..350ms` from observed gateway RTT.
+     */
+    fun computeAdaptiveConnectTimeoutMs(gatewayRttMs: Long): Int {
+        if (gatewayRttMs < 0L) return 200
+        return (120L + gatewayRttMs * 8L).toInt().coerceIn(120, 350)
     }
 
-    private fun tryTcpConnect(ip: String, port: Int, timeoutMs: Int): Boolean {
-        return try {
-            Socket().use { sock ->
-                sock.connect(InetSocketAddress(ip, port), timeoutMs)
-                true
+    private fun measureGatewayRttMs(gatewayIp: String): Long {
+        if (gatewayIp.isBlank()) return -1L
+        val t0 = System.nanoTime()
+        val reachable = runCatching { InetAddress.getByName(gatewayIp).isReachable(180) }.getOrDefault(false)
+        if (reachable) {
+            return ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+        }
+        val probe = probePortsNioSelector(
+            targets = listOf(gatewayIp to 80, gatewayIp to 443, gatewayIp to 53, gatewayIp to 22),
+            maxConcurrent = 4,
+            connectTimeoutMs = 180
+        )
+        return probe[gatewayIp]?.minOfOrNull { it.second } ?: -1L
+    }
+
+    private data class InFlightProbe(
+        val ip: String,
+        val port: Int,
+        val startedNs: Long,
+        val deadlineNs: Long
+    )
+
+    /**
+     * Single-Selector non-blocking TCP prober supporting up to [maxConcurrent] (default 192)
+     * simultaneous in-flight sockets without thread-pool starvation.
+     */
+    fun probePortsNioSelector(
+        targets: List<Pair<String, Int>>,
+        maxConcurrent: Int = MAX_NIO_CONCURRENT_SOCKETS,
+        connectTimeoutMs: Int = 200,
+        onHostAliveByRst: ((String, Long) -> Unit)? = null
+    ): Map<String, List<Pair<Int, Long>>> {
+        if (targets.isEmpty()) return emptyMap()
+        val concurrencyCap = maxConcurrent.coerceIn(1, MAX_NIO_CONCURRENT_SOCKETS)
+        val timeoutMs = connectTimeoutMs.coerceIn(40, 2000)
+        val timeoutNs = timeoutMs.toLong() * 1_000_000L
+        val queue = ArrayDeque(targets)
+        val results = LinkedHashMap<String, MutableList<Pair<Int, Long>>>()
+
+        Selector.open().use { selector ->
+            try {
+                while (queue.isNotEmpty() || selector.keys().isNotEmpty()) {
+                    while (queue.isNotEmpty() && selector.keys().size < concurrencyCap) {
+                        val (ip, port) = queue.removeFirst()
+                        if (port !in 1..65535) continue
+                        var ch: SocketChannel? = null
+                        try {
+                            ch = SocketChannel.open()
+                            ch.configureBlocking(false)
+                            val startNs = System.nanoTime()
+                            val connectedNow = ch.connect(InetSocketAddress(ip, port))
+                            if (connectedNow) {
+                                val rttMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                                results.getOrPut(ip) { mutableListOf() }.add(port to rttMs)
+                                onHostAliveByRst?.invoke(ip, rttMs)
+                                runCatching { ch.close() }
+                            } else {
+                                ch.register(
+                                    selector,
+                                    SelectionKey.OP_CONNECT,
+                                    InFlightProbe(ip, port, startNs, startNs + timeoutNs)
+                                )
+                            }
+                        } catch (e: IOException) {
+                            runCatching { ch?.close() }
+                            if (e is ConnectException) {
+                                onHostAliveByRst?.invoke(ip, 1L)
+                            }
+                        } catch (_: Exception) {
+                            runCatching { ch?.close() }
+                        }
+                    }
+
+                    if (selector.keys().isEmpty()) continue
+                    val nowNs = System.nanoTime()
+                    var minWaitMs = 25L
+                    for (k in selector.keys()) {
+                        if (!k.isValid) continue
+                        val st = k.attachment() as? InFlightProbe ?: continue
+                        val remMs = ((st.deadlineNs - nowNs) / 1_000_000L).coerceAtLeast(1L)
+                        if (remMs < minWaitMs) minWaitMs = remMs
+                    }
+                    selector.select(minWaitMs)
+
+                    var cancelledAny = false
+                    val iter = selector.selectedKeys().iterator()
+                    while (iter.hasNext()) {
+                        val key = iter.next()
+                        iter.remove()
+                        val st = key.attachment() as? InFlightProbe
+                        val ch = key.channel() as? SocketChannel
+                        try {
+                            if (key.isValid && key.isConnectable && ch != null && st != null) {
+                                if (ch.finishConnect()) {
+                                    val rttMs = ((System.nanoTime() - st.startedNs) / 1_000_000L).coerceAtLeast(1L)
+                                    results.getOrPut(st.ip) { mutableListOf() }.add(st.port to rttMs)
+                                    onHostAliveByRst?.invoke(st.ip, rttMs)
+                                }
+                            }
+                        } catch (e: IOException) {
+                            if (e is ConnectException && st != null) {
+                                val rttMs = ((System.nanoTime() - st.startedNs) / 1_000_000L).coerceAtLeast(1L)
+                                onHostAliveByRst?.invoke(st.ip, rttMs)
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            runCatching { key.cancel() }
+                            runCatching { ch?.close() }
+                            cancelledAny = true
+                        }
+                    }
+
+                    val postNs = System.nanoTime()
+                    for (key in selector.keys().toList()) {
+                        val st = key.attachment() as? InFlightProbe ?: continue
+                        if (postNs >= st.deadlineNs) {
+                            runCatching { key.cancel() }
+                            runCatching { key.channel().close() }
+                            cancelledAny = true
+                        }
+                    }
+                    if (cancelledAny) {
+                        runCatching { selector.selectNow() }
+                    }
+                }
+            } finally {
+                for (key in selector.keys().toList()) {
+                    runCatching { key.cancel() }
+                    runCatching { key.channel().close() }
+                }
             }
-        } catch (_: Exception) {
-            false
+        }
+        return results
+    }
+
+    /**
+     * Resolves the active non-VPN, non-cellular LAN [NetworkInterface] (preferring [preferredIfaceName],
+     * `wlan*`, then `eth*`) for explicit multicast socket binding (M17).
+     */
+    fun findActiveLanMulticastInterface(preferredIfaceName: String = ""): NetworkInterface? {
+        return runCatching {
+            val cleanPref = preferredIfaceName.trim()
+            val candidates = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter {
+                    it.isUp &&
+                        !it.isLoopback &&
+                        it.supportsMulticast() &&
+                        !LocalNetworkInfoProvider.isExcludedLanInterfaceName(it.name)
+                }
+            if (cleanPref.isNotBlank()) {
+                candidates.firstOrNull { it.name.equals(cleanPref, ignoreCase = true) }?.let { return it }
+            }
+            candidates.sortedByDescending {
+                when {
+                    it.name.startsWith("wlan") -> 2
+                    it.name.startsWith("eth") -> 1
+                    else -> 0
+                }
+            }.firstOrNull()
+        }.getOrNull()
+    }
+
+    /** Opens a UDP multicast-capable socket explicitly bound to [lanIf] via `IP_MULTICAST_IF` (M17). */
+    internal fun openLanBoundMulticastSocket(lanIf: NetworkInterface?): DatagramSocket {
+        if (lanIf == null) return DatagramSocket()
+        var mcast: MulticastSocket? = null
+        return runCatching {
+            MulticastSocket(null).also { ms ->
+                mcast = ms
+                ms.reuseAddress = true
+                ms.bind(InetSocketAddress(0))
+                ms.networkInterface = lanIf
+            }
+        }.getOrElse {
+            runCatching { mcast?.close() }
+            DatagramSocket()
         }
     }
 
@@ -489,7 +701,10 @@ object LanDiscoveryEngine {
      * explicitly queries ssdp:all, Smart TV DIAL (YouTube/Netflix/Tizen/webOS/Bravia/Android TV),
      * DLNA MediaRenderer, and InternetGatewayDevice/Mesh routers.
      */
-    private fun probeSsdp(out: ConcurrentHashMap<String, SsdpDiscoveryRecord>) {
+    private fun probeSsdp(
+        out: ConcurrentHashMap<String, SsdpDiscoveryRecord>,
+        lanIf: NetworkInterface? = findActiveLanMulticastInterface()
+    ) {
         runCatching {
             val searchTargets = listOf(
                 "ssdp:all",
@@ -498,7 +713,7 @@ object LanDiscoveryEngine {
                 "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
             )
 
-            DatagramSocket().use { sock ->
+            openLanBoundMulticastSocket(lanIf).use { sock ->
                 sock.soTimeout = 1100
                 val group = InetAddress.getByName("239.255.255.250")
                 for (st in searchTargets) {
@@ -543,7 +758,10 @@ object LanDiscoveryEngine {
     /**
      * WS-Discovery multicast SOAP probe on 239.255.255.250:3702 — extracts XAddr + exact ONVIF name/hardware scopes!
      */
-    private fun probeWsDiscoveryOnvif(out: ConcurrentHashMap<String, OnvifDiscoveryRecord>) {
+    private fun probeWsDiscoveryOnvif(
+        out: ConcurrentHashMap<String, OnvifDiscoveryRecord>,
+        lanIf: NetworkInterface? = findActiveLanMulticastInterface()
+    ) {
         runCatching {
             val uuid = UUID.randomUUID().toString()
             val probeXml = """
@@ -565,7 +783,7 @@ object LanDiscoveryEngine {
                 </e:Envelope>
             """.trimIndent().toByteArray(Charsets.UTF_8)
 
-            DatagramSocket().use { sock ->
+            openLanBoundMulticastSocket(lanIf).use { sock ->
                 sock.soTimeout = 1200
                 val group = InetAddress.getByName("239.255.255.250")
                 sock.send(DatagramPacket(probeXml, probeXml.size, group, 3702))

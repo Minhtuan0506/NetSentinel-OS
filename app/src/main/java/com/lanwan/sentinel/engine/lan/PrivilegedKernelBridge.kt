@@ -81,6 +81,29 @@ object PrivilegedKernelBridge {
         return out
     }
 
+    /**
+     * Reads IPv6 neighbor cache entries (`ip -6 neigh show`), returning `MAC -> List<IPv6>`
+     * for non-failed entries so LAN discovery can correlate dual-stack neighbors by MAC.
+     */
+    fun readKernelIpv6Neighbors(allowRootProbe: Boolean = false): Map<String, List<String>> {
+        val raw = runShellBounded(listOf("ip", "-6", "neigh", "show"), timeoutMs = 1200L)
+        val merged = LinkedHashMap<String, LinkedHashSet<String>>()
+        if (raw.isNotBlank()) {
+            parseIp6NeighText(raw).forEach { (mac, ips) ->
+                merged.getOrPut(mac) { LinkedHashSet() }.addAll(ips)
+            }
+        }
+        if (allowRootProbe && isRootAvailableFast()) {
+            val rootRaw = runShellBounded(listOf("su", "-c", "ip -6 neigh show"), timeoutMs = 1500L)
+            if (rootRaw.isNotBlank()) {
+                parseIp6NeighText(rootRaw).forEach { (mac, ips) ->
+                    merged.getOrPut(mac) { LinkedHashSet() }.addAll(ips)
+                }
+            }
+        }
+        return merged.mapValues { it.value.toList() }
+    }
+
     @Suppress("DEPRECATION")
     suspend fun probeSystemKernel(context: Context): PrivilegedKernelReport = withContext(Dispatchers.IO) {
         val rootOk = isRootAvailableFast()
@@ -287,6 +310,29 @@ object PrivilegedKernelBridge {
             }
         }
         return out
+    }
+
+    /** Parses `ip -6 neigh show` output into `MAC -> List<IPv6>`. */
+    fun parseIp6NeighText(text: String): Map<String, List<String>> {
+        val out = LinkedHashMap<String, LinkedHashSet<String>>()
+        text.lines().forEach { line ->
+            val upper = line.uppercase(Locale.US)
+            if (upper.contains("FAILED") || upper.contains("INCOMPLETE")) return@forEach
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.isEmpty() || !parts[0].contains(':')) return@forEach
+            val ip6Bytes = com.lanwan.sentinel.engine.dpi.PacketCodec.parseIpv6Bytes(parts[0]) ?: return@forEach
+            if (com.lanwan.sentinel.engine.dpi.PacketCodec.isMulticastOrUnspecifiedIpv6(ip6Bytes)) return@forEach
+            val formattedIp = com.lanwan.sentinel.engine.dpi.PacketCodec.formatIpv6(ip6Bytes, 0)
+            if (formattedIp == "::1") return@forEach
+            val llIdx = parts.indexOf("lladdr")
+            if (llIdx >= 0 && llIdx + 1 < parts.size) {
+                val mac = parts[llIdx + 1].uppercase(Locale.US)
+                if (mac.matches(MAC_REGEX) && mac != "00:00:00:00:00:00") {
+                    out.getOrPut(mac) { LinkedHashSet() }.add(formattedIp)
+                }
+            }
+        }
+        return out.mapValues { it.value.toList() }
     }
 
     fun parseProcNetSockets(text: String, protocol: String, isIpv6: Boolean): List<KernelSocketEntry> {

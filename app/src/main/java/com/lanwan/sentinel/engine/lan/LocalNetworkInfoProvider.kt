@@ -6,11 +6,13 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.model.LocalNetworkSnapshot
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface
 
 /**
@@ -49,10 +51,13 @@ object LocalNetworkInfoProvider {
         var caps = cm.getNetworkCapabilities(targetNetwork)
         var linkProps = cm.getLinkProperties(targetNetwork)
 
-        // When NetSentinel's own local DPI VPN (tun0 / 10.215.0.x) is active, unwrap the underlying physical
+        // When NetSentinel's own local DPI VPN (tun0 / 10.215.0.x / fd00:215::x) is active, unwrap the underlying physical
         // Ethernet/Wi-Fi/Cellular network so Wi-Fi SSID/BSSID/RSSI, real DNS & Gateway remain accurate!
         val isLocalVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true ||
-            linkProps?.linkAddresses?.any { it.address.hostAddress?.startsWith("10.215.0.") == true } == true
+            linkProps?.linkAddresses?.any { addr ->
+                val raw = addr.address.hostAddress.orEmpty()
+                raw.startsWith("10.215.0.") || raw.startsWith("fd00:215:", ignoreCase = true)
+            } == true
         if (isLocalVpn) {
             val underlying = cm.allNetworks
                 .filter { net ->
@@ -134,17 +139,25 @@ object LocalNetworkInfoProvider {
             gatewayIp = localIp.substringBeforeLast(".") + ".1"
         }
 
-        val dnsServers = mutableListOf<String>()
+        val dnsV4Servers = mutableListOf<String>()
+        val dnsV6Servers = mutableListOf<String>()
         linkProps?.dnsServers?.forEach { dns ->
-            if (dns is Inet4Address) {
-                val addr = dns.hostAddress.orEmpty()
-                if (addr.isNotBlank() && addr != "10.215.0.2") dnsServers += addr
+            when (dns) {
+                is Inet4Address -> {
+                    val addr = dns.hostAddress.orEmpty()
+                    if (addr.isNotBlank() && !isVirtualVpnDnsIp(addr)) dnsV4Servers += addr
+                }
+                is Inet6Address -> {
+                    val addr = PacketCodec.formatIpv6(dns.address, 0)
+                    if (addr.isNotBlank() && !isVirtualVpnDnsIp(addr)) dnsV6Servers += addr
+                }
             }
         }
-        if (dnsServers.isEmpty() && dhcp != null) {
-            if (dhcp.dns1 != 0) dnsServers += intLeToIpv4(dhcp.dns1)
-            if (dhcp.dns2 != 0) dnsServers += intLeToIpv4(dhcp.dns2)
+        if (dnsV4Servers.isEmpty() && dhcp != null) {
+            if (dhcp.dns1 != 0) dnsV4Servers += intLeToIpv4(dhcp.dns1)
+            if (dhcp.dns2 != 0) dnsV4Servers += intLeToIpv4(dhcp.dns2)
         }
+        val dnsServers = filterLanDnsServers(dnsV4Servers + dnsV6Servers)
 
         if (!isWifiTransport) {
             liveCallbackWifiInfo = null
@@ -201,6 +214,24 @@ object LocalNetworkInfoProvider {
             transportType = transport
         )
     }.getOrDefault(LocalNetworkSnapshot())
+
+    private val VIRTUAL_VPN_DNS_V4 = setOf("10.215.0.53", "10.215.0.2")
+    private const val VIRTUAL_VPN_DNS_V6 = "fd00:215::53"
+
+    /** Returns true for NetSentinel's own virtual VPN DNS addresses (IPv4/IPv6 + legacy IPv4). */
+    fun isVirtualVpnDnsIp(rawIp: String): Boolean {
+        val clean = rawIp.trim().trim('[', ']').substringBefore('%').trim()
+        if (clean.isEmpty()) return false
+        if (clean in VIRTUAL_VPN_DNS_V4) return true
+        val v6 = PacketCodec.parseIpv6Bytes(clean) ?: return false
+        return PacketCodec.formatIpv6(v6, 0).equals(VIRTUAL_VPN_DNS_V6, ignoreCase = true)
+    }
+
+    /** Excludes blank and NetSentinel virtual VPN DNS entries from LAN DNS server lists. */
+    fun filterLanDnsServers(rawServers: List<String>): List<String> =
+        rawServers.map { it.trim() }
+            .filter { it.isNotBlank() && !isVirtualVpnDnsIp(it) }
+            .distinct()
 
     private val EXCLUDED_LAN_IFACE_PREFIXES = listOf(
         "tun", "tap", "ppp", "rmnet", "ccmni", "v4-", "pdp", "svnet", "wwan", "clat", "dummy", "epdg", "ipsec", "lo"

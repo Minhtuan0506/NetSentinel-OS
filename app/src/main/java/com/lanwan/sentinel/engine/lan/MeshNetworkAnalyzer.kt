@@ -3,6 +3,7 @@ package com.lanwan.sentinel.engine.lan
 import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.model.*
 import kotlin.math.abs
+import kotlin.math.pow
 
 /**
  * Enterprise Wi-Fi Mesh Topology, Multi-Node Backhaul & Roaming Analyzer (v2.6.1).
@@ -77,8 +78,8 @@ object MeshNetworkAnalyzer {
             )
         }
 
-        // Anchor-based clustering with strict physical-radio constraints (no transitive single-linkage chaining!):
-        // Two radios on the same SSID sharing band=="2.4 GHz" OR sharing identical (band, channel) NEVER merge.
+        // Anchor-based clustering fusing OUI + SSID + Wi-Fi 7 MLE MLD-MAC + multi-octet vendor offset tolerance
+        // without transitive single-linkage chaining across distinct physical units.
         val physicalGroups = mutableListOf<MutableList<WifiApRecord>>()
         for (ap in clusterAps.sortedBy { OuiDatabase.normalizeMac(it.bssid) }) {
             var bestGroup: MutableList<WifiApRecord>? = null
@@ -90,7 +91,7 @@ object MeshNetworkAnalyzer {
                         (existing.band == ap.band && existing.channel > 0 && ap.channel > 0 && existing.channel == ap.channel)
                 }
                 if (conflict) continue
-                val dist = physicalNodeMacDistance(anchor.bssid, ap.bssid, maxDelta = 8) ?: continue
+                val dist = physicalRadioDistance(anchor, ap, maxDelta = 32) ?: continue
                 if (dist < bestDist) {
                     bestDist = dist
                     bestGroup = grp
@@ -171,7 +172,7 @@ object MeshNetworkAnalyzer {
             val radios = contexts[gIdx].radios
             for (dev in devices) {
                 if (dev.mac.isBlank()) continue
-                val minDist = radios.mapNotNull { r -> physicalNodeMacDistance(dev.mac, r.bssid, maxDelta = 16) }.minOrNull()
+                val minDist = radios.mapNotNull { r -> physicalMacToRadioDistance(dev.mac, r, maxDelta = 32) }.minOrNull()
                 if (minDist != null) {
                     candidatePairs += Triple(gIdx, dev, minDist)
                 }
@@ -193,7 +194,7 @@ object MeshNetworkAnalyzer {
             for (gIdx in contexts.indices) {
                 if (rogueFlags[gIdx]) continue
                 val dist = contexts[gIdx].radios
-                    .mapNotNull { r -> physicalNodeMacDistance(effectiveGwMac, r.bssid, maxDelta = 16) }
+                    .mapNotNull { r -> physicalMacToRadioDistance(effectiveGwMac, r, maxDelta = 32) }
                     .minOrNull() ?: continue
                 if (dist < bestGwDist) {
                     bestGwDist = dist
@@ -329,7 +330,15 @@ object MeshNetworkAnalyzer {
         if (isMesh && overlapCount > 0) {
             healthScore -= (overlapCount * 9).coerceAtMost(25)
             issues += "Các Node Mesh đang phát trùng kênh nhau ($overlapCount cặp trùng kênh), gây tự nhiễu đồng kênh và giảm băng thông."
-            recs += "Phân kênh không chồng cho các Node gần nhau (2.4GHz: luân phiên CH 1 / 6 / 11; 5GHz: tách CH 36–48 và CH 149–161) hoặc dùng Ethernet Backhaul."
+            val dsatur5 = computeDsaturChannelPlan(validNodes, "5GHz")
+            val planText = validNodes.mapNotNull { n ->
+                dsatur5[n.nodeId]?.let { ch -> "${n.label.substringBefore(" •")}→CH $ch" }
+            }.joinToString(", ")
+            recs += if (planText.isNotBlank()) {
+                "Phân kênh DSATUR không chồng cho các Node gần nhau (5 GHz: $planText; 2.4 GHz: CH 1/6/11) hoặc dùng Ethernet Backhaul."
+            } else {
+                "Phân kênh không chồng cho các Node gần nhau (2.4GHz: luân phiên CH 1 / 6 / 11; 5GHz: tách CH 36–48 và CH 149–161) hoặc dùng Ethernet Backhaul."
+            }
         }
         if (weakNodes.isNotEmpty() && isMesh) {
             healthScore -= 12
@@ -384,10 +393,135 @@ object MeshNetworkAnalyzer {
     }
 
     /**
+     * Computes physical-unit distance between two scanned AP radios on the same SSID,
+     * fusing Wi-Fi 7 MLE MLD-MAC identity first, then LAA-cleared OUI + multi-octet BSSID steps.
+     */
+    fun physicalRadioDistance(apA: WifiApRecord, apB: WifiApRecord, maxDelta: Int = 32): Long? {
+        val mldA = OuiDatabase.normalizeMac(apA.mleMldMac).takeIf { it.length == 17 }
+        val mldB = OuiDatabase.normalizeMac(apB.mleMldMac).takeIf { it.length == 17 }
+        val bssidA = OuiDatabase.normalizeMac(apA.bssid).takeIf { it.length == 17 }
+        val bssidB = OuiDatabase.normalizeMac(apB.bssid).takeIf { it.length == 17 }
+        if (mldA != null && (mldA == mldB || mldA == bssidB)) return 0L
+        if (mldB != null && mldB == bssidA) return 0L
+        return physicalNodeMacDistance(apA.bssid, apB.bssid, maxDelta = maxDelta)
+    }
+
+    private fun physicalMacToRadioDistance(mac: String, radio: WifiApRecord, maxDelta: Int = 32): Long? {
+        val normMac = OuiDatabase.normalizeMac(mac).takeIf { it.length == 17 } ?: return null
+        val normMld = OuiDatabase.normalizeMac(radio.mleMldMac).takeIf { it.length == 17 }
+        if (normMld != null && normMld == normMac) return 0L
+        return physicalNodeMacDistance(normMac, radio.bssid, maxDelta = maxDelta)
+    }
+
+    /**
+     * DSATUR weighted graph coloring channel assignment across Mesh nodes on [band].
+     * Returns `Map<nodeId, channel>` assigning non-overlapping channels in priority of clean/non-DFS slots.
+     */
+    fun computeDsaturChannelPlan(nodes: List<MeshNodeInfo>, band: String = "5GHz"): Map<String, Int> {
+        val validNodes = nodes.filter { !it.suspectedRogue }
+        if (validNodes.isEmpty()) return emptyMap()
+        val normBand = normalizeBand(band)
+        val channelPool = when (normBand) {
+            "2.4 GHz" -> listOf(1, 6, 11)
+            "6 GHz" -> listOf(5, 37, 69, 101, 133, 165, 197, 21, 53, 85, 117, 149, 181, 213)
+            else -> listOf(36, 149, 52, 100, 116, 132, 44, 157, 60, 108, 124, 140, 40, 48, 153, 161, 165)
+        }
+        val n = validNodes.size
+        val effRssi = IntArray(n) { i ->
+            val node = validNodes[i]
+            val bandRssi = node.radios.firstOrNull { normalizeBand(it.band) == normBand }?.rssiDbm
+            val raw = bandRssi ?: node.bestRssiDbm
+            if (raw < 0) raw.coerceIn(-110, -20) else -55
+        }
+        val adj = Array(n) { DoubleArray(n) }
+        for (i in 0 until n) {
+            for (j in i + 1 until n) {
+                val bothAudible = minOf(effRssi[i], effRssi[j]) >= -85 || n <= 6
+                if (bothAudible) {
+                    val w = 10.0.pow(effRssi[i] / 10.0) + 10.0.pow(effRssi[j] / 10.0)
+                    adj[i][j] = w
+                    adj[j][i] = w
+                }
+            }
+        }
+
+        val assigned = IntArray(n) { -1 }
+        var remaining = n
+        while (remaining > 0) {
+            var bestIdx = -1
+            var bestSat = -1
+            var bestWeightedSat = -1.0
+            var bestDegree = -1
+            var bestRssi = Int.MIN_VALUE
+
+            for (i in 0 until n) {
+                if (assigned[i] != -1) continue
+                val distinctColors = HashSet<Int>()
+                var weightedSat = 0.0
+                var degree = 0
+                for (j in 0 until n) {
+                    if (adj[i][j] > 0.0) {
+                        degree++
+                        if (assigned[j] != -1) {
+                            distinctColors += assigned[j]
+                            weightedSat += adj[i][j]
+                        }
+                    }
+                }
+                val sat = distinctColors.size
+                val better = when {
+                    sat != bestSat -> sat > bestSat
+                    weightedSat != bestWeightedSat -> weightedSat > bestWeightedSat
+                    degree != bestDegree -> degree > bestDegree
+                    else -> effRssi[i] > bestRssi
+                }
+                if (better) {
+                    bestIdx = i
+                    bestSat = sat
+                    bestWeightedSat = weightedSat
+                    bestDegree = degree
+                    bestRssi = effRssi[i]
+                }
+            }
+
+            if (bestIdx < 0) break
+            val neighborPenalty = LinkedHashMap<Int, Double>()
+            for (ch in channelPool) neighborPenalty[ch] = 0.0
+            for (j in 0 until n) {
+                val neighborCh = assigned[j]
+                if (adj[bestIdx][j] > 0.0 && neighborCh != -1) {
+                    neighborPenalty[neighborCh] = (neighborPenalty[neighborCh] ?: 0.0) + adj[bestIdx][j]
+                }
+            }
+            val chosenChannel = channelPool.firstOrNull { (neighborPenalty[it] ?: 0.0) == 0.0 }
+                ?: channelPool.minByOrNull { neighborPenalty[it] ?: Double.MAX_VALUE }
+                ?: channelPool.first()
+            assigned[bestIdx] = chosenChannel
+            remaining--
+        }
+
+        val out = LinkedHashMap<String, Int>(n)
+        for (i in 0 until n) {
+            out[validNodes[i].nodeId] = assigned[i]
+        }
+        return out
+    }
+
+    private fun normalizeBand(raw: String): String {
+        val u = raw.trim().uppercase()
+        return when {
+            u.contains("2.4") -> "2.4 GHz"
+            u.contains("6") -> "6 GHz"
+            else -> "5 GHz"
+        }
+    }
+
+    /**
      * Returns numeric MAC distance if two MACs/BSSIDs can belong to the same physical multi-radio unit, else null.
      * Supports:
-     * 1) Identical LAA-cleared OUI (top 24 bits with bit 0x02 cleared) + lower-24-bit difference <= maxDelta.
-     * 2) Exact 5-byte lower match with locally-administered virtual BSSID bit flipped on first octet.
+     * 1) Identical LAA-cleared OUI (top 24 bits with bit 0x02 cleared) + single- or multi-octet vendor stepping
+     *    (Asus AiMesh, TP-Link Deco, Huawei, Cisco `+16/+32` steps).
+     * 2) Exact 4/5-byte lower match with locally-administered virtual BSSID bit flipped on first octet.
      */
     fun physicalNodeMacDistance(macA: String, macB: String, maxDelta: Int = 8): Long? {
         val a = macToLong(macA) ?: return null
@@ -397,18 +531,41 @@ object MeshNetworkAnalyzer {
         val normA = a and 0xFDFFFFFFFFFFL
         val normB = b and 0xFDFFFFFFFFFFL
         if ((normA ushr 24) == (normB ushr 24)) {
-            val diff = abs(normA - normB)
-            if (diff <= maxDelta.toLong()) return diff
+            val b3A = ((normA ushr 16) and 0xFFL).toInt()
+            val b3B = ((normB ushr 16) and 0xFFL).toInt()
+            val b4A = ((normA ushr 8) and 0xFFL).toInt()
+            val b4B = ((normB ushr 8) and 0xFFL).toInt()
+            val b5A = (normA and 0xFFL).toInt()
+            val b5B = (normB and 0xFFL).toInt()
+            val d3 = abs(b3A - b3B)
+            val d4 = abs(b4A - b4B)
+            val d5 = abs(b5A - b5B)
+
+            if (d3 == 0 && d4 == 0 && d5 <= maxDelta) {
+                if (d5 > 8 && (d5 == 16 || d5 == 32) && (b5A and 0x0F) == (b5B and 0x0F)) {
+                    return (d5 / 4).coerceAtLeast(1).toLong()
+                }
+                return d5.toLong()
+            }
+            if (maxDelta >= 16 && ((d3 in 1..maxDelta && d4 == 0 && d5 <= 8) || (d4 in 1..maxDelta && d3 == 0 && d5 <= 8))) {
+                return (d3 * 4 + d4 * 2 + d5).toLong()
+            }
         }
 
-        // Exact 5-byte virtual BSSID match where top octet differs by LAA slot (e.g. UniFi/Deco multi-BSSID)
+        // Exact 5-byte (or 4-byte middle + delta octet5) virtual BSSID match where top octet carries LAA slot
         val lowA = a and 0x00FFFFFFFFFFL
         val lowB = b and 0x00FFFFFFFFFFL
         val topA = (a ushr 40).toInt()
         val topB = (b ushr 40).toInt()
         val eitherLocallyAdmin = ((topA and 0x02) != 0) || ((topB and 0x02) != 0)
-        if (lowA == lowB && ((topA and 0x01) == 0) && ((topB and 0x01) == 0) && eitherLocallyAdmin) {
-            return 0L
+        if (((topA and 0x01) == 0) && ((topB and 0x01) == 0) && eitherLocallyAdmin) {
+            if (lowA == lowB) return 0L
+            val midA = (a ushr 8) and 0x00FFFFFFFFL
+            val midB = (b ushr 8) and 0x00FFFFFFFFL
+            val d5 = abs((a and 0xFFL) - (b and 0xFFL))
+            if (midA == midB && d5 <= maxDelta.toLong()) {
+                return d5
+            }
         }
         return null
     }

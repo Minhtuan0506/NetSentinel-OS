@@ -21,6 +21,39 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.nio.ByteBuffer
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.roundToInt
+
+data class ChannelCandidateScore(
+    val channel: Int,
+    val centerFreqMhz: Int,
+    val widthMhz: Int,
+    val lowMhz: Int,
+    val highMhz: Int,
+    val interferenceMw: Double,
+    val sinrDb: Double,
+    val overlappingApCount: Int,
+    val isDfs: Boolean = false,
+    val isPsc: Boolean = false,
+    val gridLabel: String = ""
+)
+
+data class ChannelRecommendationResult(
+    val band: String,
+    val widthMhz: Int,
+    val recommendedChannel: Int,
+    val recommendedCenterFreqMhz: Int,
+    val recommendedLowMhz: Int,
+    val recommendedHighMhz: Int,
+    val gridLabel: String = "",
+    val estimatedSinrDb: Double = 0.0,
+    val interferenceMw: Double = 0.0,
+    val candidates: List<ChannelCandidateScore> = emptyList(),
+    val rationale: String = ""
+)
 
 /**
  * Wi-Fi RF Spectrum, Access Point Security & Channel Overlap Analyzer.
@@ -137,10 +170,37 @@ object WifiSpectrumAnalyzer {
                         else -> ""
                     }
                 } else ""
+                var qbssStationCount: Int? = null
+                var qbssUtilPct: Int? = null
+                var mleMldMac = ""
                 val ieTags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     runCatching {
                         val ies = sr.informationElements.orEmpty()
                         val ids = ies.map { it.id }.toSet()
+                        val ie11Bytes = ies.firstOrNull { it.id == 11 }?.bytes?.let { readByteBufferBytes(it) }
+                        if (ie11Bytes != null) {
+                            parseQbssLoadIe(ie11Bytes)?.let { (staCount, utilPct) ->
+                                qbssStationCount = staCount
+                                qbssUtilPct = utilPct
+                            }
+                        }
+                        for (ie in ies) {
+                            if (ie.id == 255) {
+                                val bytes = readByteBufferBytes(ie.bytes) ?: continue
+                                val isMleExt107 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    ie.idExt == 107
+                                } else {
+                                    bytes.isNotEmpty() && (bytes[0].toInt() and 0xFF) == 107
+                                }
+                                if (isMleExt107) {
+                                    val mld = parseMleMldMac(bytes)
+                                    if (!mld.isNullOrBlank()) {
+                                        mleMldMac = mld
+                                        break
+                                    }
+                                }
+                            }
+                        }
                         val ie127 = ies.firstOrNull { it.id == 127 }?.bytes
                         // IEEE 802.11-2020 §9.4.2.26: 802.11v BSS Transition is Bit 19 (octet 2, mask 0x08) of Extended Capabilities IE 127
                         val supports11v = ie127 != null && ie127.remaining() >= 3 &&
@@ -168,7 +228,10 @@ object WifiSpectrumAnalyzer {
                     isInsecure = insecure,
                     isCurrentAp = currentBssid.isNotBlank() && bssid.equals(currentBssid, ignoreCase = true),
                     centerFreq0Mhz = sr.centerFreq0,
-                    centerFreq1Mhz = sr.centerFreq1
+                    centerFreq1Mhz = sr.centerFreq1,
+                    qbssUtilizationPct = qbssUtilPct,
+                    qbssStationCount = qbssStationCount,
+                    mleMldMac = mleMldMac
                 )
             }
             val dedupedAps = deduplicateAccessPoints(aps)
@@ -279,8 +342,15 @@ object WifiSpectrumAnalyzer {
         if (freq <= 0) return emptyList()
         val width = ap.channelWidthMhz.coerceIn(20, 320)
 
-        // Explicit 80+80 MHz non-contiguous segments
-        if (ap.centerFreq0Mhz > 0 && ap.centerFreq1Mhz > 0) {
+        // Explicit 80+80 MHz non-contiguous segments (only when width is 160 / 80+80 and centers are distinct in band)
+        if (ap.channelWidthMhz == 160 &&
+            ap.centerFreq0Mhz > 0 &&
+            ap.centerFreq1Mhz > 0 &&
+            ap.centerFreq1Mhz != ap.centerFreq0Mhz &&
+            abs(ap.centerFreq1Mhz - ap.centerFreq0Mhz) >= 80 &&
+            isCenterFreqValidForBand(freq, ap.centerFreq0Mhz) &&
+            isCenterFreqValidForBand(freq, ap.centerFreq1Mhz)
+        ) {
             return listOf(
                 (ap.centerFreq0Mhz - 40)..(ap.centerFreq0Mhz + 40),
                 (ap.centerFreq1Mhz - 40)..(ap.centerFreq1Mhz + 40)
@@ -289,12 +359,7 @@ object WifiSpectrumAnalyzer {
 
         // Explicit centerFreq0Mhz within matching band
         val c0 = ap.centerFreq0Mhz
-        val validC0 = when {
-            freq in 2412..2484 -> c0 in 2412..2484
-            freq in 5160..5885 -> c0 in 5160..5885
-            freq in 5925..7125 -> c0 in 5925..7125
-            else -> false
-        }
+        val validC0 = isCenterFreqValidForBand(freq, c0)
         if (validC0) {
             val half = width / 2
             return listOf((c0 - half)..(c0 + half))
@@ -325,6 +390,9 @@ object WifiSpectrumAnalyzer {
                 width >= 80 -> 80
                 width >= 40 -> 40
                 else -> 20
+            }
+            if (effW == 320 && freq > 6905) {
+                return listOf(6745..7065)
             }
             val blockIdx = ((freq - 5945).coerceAtLeast(0)) / effW
             val lo = 5945 + blockIdx * effW
@@ -388,11 +456,7 @@ object WifiSpectrumAnalyzer {
         val congestion = mutableListOf<ChannelCongestionInfo>()
 
         val ap24 = aps.filter { it.band == "2.4 GHz" && it.channel in 1..14 }
-        val nonOverlap24 = listOf(1, 6, 11)
-        var best24 = 1
-        var best24Score = Int.MAX_VALUE
-
-        for (ch in nonOverlap24) {
+        for (ch in listOf(1, 6, 11)) {
             val candFreq = if (ch == 14) 2484 else 2407 + ch * 5
             val candRange = listOf((candFreq - 10)..(candFreq + 10))
             val exact = ap24.count { it.channel == ch }
@@ -400,17 +464,11 @@ object WifiSpectrumAnalyzer {
             val strongest = ap24.filter { it.channel == ch || intervalsOverlap(candRange, rfSpectrumIntervals(it)) }
                 .maxOfOrNull { it.rssiDbm } ?: -100
             congestion += ChannelCongestionInfo("2.4 GHz", ch, exact, overlap, strongest)
-            val score = exact * 10 + overlap * 6 + (strongest + 100) / 8
-            if (score < best24Score) {
-                best24Score = score
-                best24 = ch
-            }
         }
+        val best24 = computeSinrMwChannelPlan(aps, "2.4 GHz", 20).recommendedChannel
 
         val ap5 = aps.filter { it.band == "5 GHz" && it.channel > 0 }
         val common5 = listOf(36, 40, 44, 48, 149, 153, 157, 161)
-        var best5 = 36
-        var best5Score = Int.MAX_VALUE
         for (ch in common5) {
             val candFreq = 5000 + ch * 5
             val candRange = listOf((candFreq - 10)..(candFreq + 10))
@@ -421,13 +479,334 @@ object WifiSpectrumAnalyzer {
             if (exact > 0 || overlap > 0 || ch in listOf(36, 44, 149, 157)) {
                 congestion += ChannelCongestionInfo("5 GHz", ch, exact, overlap, strongest)
             }
-            val score = exact * 10 + overlap * 7 + (strongest + 100) / 10
-            if (score < best5Score) {
-                best5Score = score
-                best5 = ch
-            }
         }
+        val best5 = computeSinrMwChannelPlan(aps, "5 GHz", 20).recommendedChannel
 
         return Triple(congestion, best24, best5)
+    }
+
+    private fun isCenterFreqValidForBand(primaryFreqMhz: Int, centerFreqMhz: Int): Boolean = when {
+        primaryFreqMhz in 2412..2484 -> centerFreqMhz in 2412..2484
+        primaryFreqMhz in 5160..5885 -> centerFreqMhz in 5160..5885
+        primaryFreqMhz in 5925..7125 -> centerFreqMhz in 5925..7125
+        else -> false
+    }
+
+    private fun readByteBufferBytes(bb: ByteBuffer?): ByteArray? {
+        if (bb == null) return null
+        val dup = bb.duplicate()
+        val out = ByteArray(dup.remaining())
+        dup.get(out)
+        return out
+    }
+
+    /**
+     * Parses IEEE 802.11e QBSS Load Element (Element ID `11`) into `(stationCount, utilizationPct 0..100)`.
+     * Accepts either the 3..5-byte IE information field or a 7-byte TLV (`[11, 5, ...]`).
+     */
+    fun parseQbssLoadIe(payload: ByteArray): Pair<Int, Int>? {
+        val offset = when {
+            payload.size == 7 && (payload[0].toInt() and 0xFF) == 11 && (payload[1].toInt() and 0xFF) == 5 -> 2
+            payload.size in 3..5 -> 0
+            else -> return null
+        }
+        val stationCount = (payload[offset].toInt() and 0xFF) or
+            ((payload[offset + 1].toInt() and 0xFF) shl 8)
+        val rawUtil = payload[offset + 2].toInt() and 0xFF
+        val utilPct = (rawUtil * 100.0 / 255.0).roundToInt().coerceIn(0, 100)
+        return stationCount to utilPct
+    }
+
+    /**
+     * Parses IEEE 802.11be Wi-Fi 7 Basic Multi-Link Element (`ID=255, Ext=107`) into its MLD MAC string.
+     * Supports raw Android `idExt`-stripped payload, `Ext=107`-prefixed payload, and full `[255, len, 107, ...]` TLV.
+     */
+    fun parseMleMldMac(payload: ByteArray): String? {
+        if (payload.size < 9) return null
+        val mlCtrlOffset = when {
+            payload.size >= 12 &&
+                (payload[0].toInt() and 0xFF) == 255 &&
+                (payload[2].toInt() and 0xFF) == 107 &&
+                (payload[1].toInt() and 0xFF) in 9..(payload.size - 2) -> 3
+            (payload[0].toInt() and 0xFF) == 107 -> 1
+            (payload[0].toInt() and 0x07) == 0 -> 0
+            else -> return null
+        }
+        if (payload.size < mlCtrlOffset + 9) return null
+        val mlType = payload[mlCtrlOffset].toInt() and 0x07
+        if (mlType != 0) return null
+        val commonInfoLen = payload[mlCtrlOffset + 2].toInt() and 0xFF
+        if (commonInfoLen < 7) return null
+        val macOff = mlCtrlOffset + 3
+        val firstOctet = payload[macOff].toInt() and 0xFF
+        if ((firstOctet and 0x01) != 0) return null // MLD MAC is strictly unicast
+        val mac = (0..5).joinToString(":") { i -> "%02X".format(payload[macOff + i].toInt() and 0xFF) }
+        if (mac == "00:00:00:00:00:00" || mac == "FF:FF:FF:FF:FF:FF") return null
+        return mac
+    }
+
+    private data class CandidateChannelBlock(
+        val primaryChannel: Int,
+        val centerFreqMhz: Int,
+        val widthMhz: Int,
+        val lowMhz: Int,
+        val highMhz: Int,
+        val isDfs: Boolean = false,
+        val isPsc: Boolean = false,
+        val gridLabel: String = "",
+        val candidatePscs: List<Int> = emptyList()
+    )
+
+    private val SIX_GHZ_PSC_CHANNELS = (0..13).map { 5 + it * 16 }
+
+    /**
+     * Physics-based mW-domain SINR channel planner (`P_mW = 10^(RSSI/10)`) integrating fractional
+     * spectral overlap across 20/40/80/160/320 MHz candidate blocks for 2.4 GHz, 5 GHz (with mild
+     * DFS penalty), and 6 GHz (PSC + IEEE 802.11be `320-1`/`320-2` overlapping grids).
+     */
+    fun computeSinrMwChannelPlan(
+        aps: List<WifiApRecord>,
+        band: String,
+        widthMhz: Int
+    ): ChannelRecommendationResult {
+        val normBand = normalizeBandLabel(band)
+        val effectiveWidth = when (normBand) {
+            "2.4 GHz" -> if (widthMhz >= 40) 40 else 20
+            "5 GHz" -> when {
+                widthMhz >= 160 -> 160
+                widthMhz >= 80 -> 80
+                widthMhz >= 40 -> 40
+                else -> 20
+            }
+            else -> when {
+                widthMhz >= 320 -> 320
+                widthMhz >= 160 -> 160
+                widthMhz >= 80 -> 80
+                widthMhz >= 40 -> 40
+                else -> 20
+            }
+        }
+        val bandAps = aps.filter { normalizeBandLabel(it.band) == normBand && it.frequencyMhz > 0 }
+        val blocks = buildCandidateBlocks(normBand, effectiveWidth)
+        val signalMw = 1e-6 // Reference -60 dBm client RSSI
+        val noiseDbm = -174.0 + 10.0 * log10(effectiveWidth * 1_000_000.0) + 5.0
+        val noiseMw = 10.0.pow(noiseDbm / 10.0)
+
+        val scored = blocks.map { blk ->
+            var interferenceMw = 0.0
+            var overlapCount = 0
+            for (ap in bandAps) {
+                val apIntervals = rfSpectrumIntervals(ap)
+                var overlappedMhz = 0
+                for (iv in apIntervals) {
+                    val o = (minOf(blk.highMhz, iv.last) - maxOf(blk.lowMhz, iv.first)).coerceAtLeast(0)
+                    overlappedMhz += o
+                }
+                if (overlappedMhz <= 0) continue
+                val overlapFrac = (overlappedMhz.toDouble() / effectiveWidth.toDouble()).coerceIn(0.0, 1.0)
+                val apPowerMw = 10.0.pow(ap.rssiDbm.coerceIn(-120, -10) / 10.0)
+                val qbssWeight = ap.qbssUtilizationPct?.let { u ->
+                    0.25 + 1.5 * (u.coerceIn(0, 100) / 100.0)
+                } ?: 1.0
+                interferenceMw += apPowerMw * overlapFrac * qbssWeight
+                overlapCount++
+            }
+            val rawSinrDb = 10.0 * log10(signalMw / (noiseMw + interferenceMw))
+            val effectiveSinrDb = rawSinrDb -
+                (if (blk.isDfs) 3.0 else 0.0) +
+                (if (blk.isPsc) 0.5 else 0.0)
+            val chosenPrimary = if (blk.candidatePscs.size > 1) {
+                pickCleanestPscInBlock(blk.candidatePscs, bandAps)
+            } else {
+                blk.primaryChannel
+            }
+            blk to ChannelCandidateScore(
+                channel = chosenPrimary,
+                centerFreqMhz = blk.centerFreqMhz,
+                widthMhz = blk.widthMhz,
+                lowMhz = blk.lowMhz,
+                highMhz = blk.highMhz,
+                interferenceMw = interferenceMw,
+                sinrDb = effectiveSinrDb,
+                overlappingApCount = overlapCount,
+                isDfs = blk.isDfs,
+                isPsc = blk.isPsc,
+                gridLabel = blk.gridLabel
+            )
+        }
+
+        val bestPair = scored.maxWithOrNull(
+            compareBy<Pair<CandidateChannelBlock, ChannelCandidateScore>> { it.second.sinrDb }
+                .thenByDescending { -it.second.interferenceMw }
+                .thenByDescending { !it.second.isDfs }
+                .thenByDescending { it.second.isPsc }
+                .thenByDescending { -it.second.channel }
+        ) ?: return ChannelRecommendationResult(
+            band = normBand,
+            widthMhz = effectiveWidth,
+            recommendedChannel = when (normBand) {
+                "2.4 GHz" -> 1
+                "6 GHz" -> 5
+                else -> 36
+            },
+            recommendedCenterFreqMhz = 0,
+            recommendedLowMhz = 0,
+            recommendedHighMhz = 0
+        )
+
+        val winner = bestPair.second
+        val rationale = buildString {
+            append("mW SINR=${"%.1f".format(winner.sinrDb)} dB")
+            append(", I=${"%.2e".format(winner.interferenceMw)} mW")
+            append(" (${winner.overlappingApCount} overlapping APs)")
+            if (winner.gridLabel.isNotBlank()) append(" [${winner.gridLabel}]")
+            if (winner.isPsc) append(" [PSC]")
+            if (winner.isDfs) append(" [DFS -3dB]")
+        }
+        return ChannelRecommendationResult(
+            band = normBand,
+            widthMhz = effectiveWidth,
+            recommendedChannel = winner.channel,
+            recommendedCenterFreqMhz = winner.centerFreqMhz,
+            recommendedLowMhz = winner.lowMhz,
+            recommendedHighMhz = winner.highMhz,
+            gridLabel = winner.gridLabel,
+            estimatedSinrDb = winner.sinrDb,
+            interferenceMw = winner.interferenceMw,
+            candidates = scored.map { it.second },
+            rationale = rationale
+        )
+    }
+
+    private fun pickCleanestPscInBlock(pscs: List<Int>, bandAps: List<WifiApRecord>): Int {
+        var bestPsc = pscs.first()
+        var lowestInterference = Double.MAX_VALUE
+        for (psc in pscs) {
+            val f = 5950 + psc * 5
+            val lo = f - 10
+            val hi = f + 10
+            var mw = 0.0
+            for (ap in bandAps) {
+                val overlap = rfSpectrumIntervals(ap).sumOf { iv ->
+                    (minOf(hi, iv.last) - maxOf(lo, iv.first)).coerceAtLeast(0)
+                }
+                if (overlap > 0) {
+                    mw += 10.0.pow(ap.rssiDbm.coerceIn(-120, -10) / 10.0) * (overlap / 20.0)
+                }
+            }
+            if (mw < lowestInterference) {
+                lowestInterference = mw
+                bestPsc = psc
+            }
+        }
+        return bestPsc
+    }
+
+    private fun normalizeBandLabel(raw: String): String {
+        val u = raw.trim().uppercase()
+        return when {
+            u.contains("2.4") -> "2.4 GHz"
+            u.contains("6") -> "6 GHz"
+            else -> "5 GHz"
+        }
+    }
+
+    private fun buildCandidateBlocks(
+        band: String,
+        widthMhz: Int
+    ): List<CandidateChannelBlock> {
+        return when (band) {
+            "2.4 GHz" -> {
+                if (widthMhz >= 40) {
+                    listOf(
+                        CandidateChannelBlock(1, 2422, 40, 2402, 2442),
+                        CandidateChannelBlock(6, 2437, 40, 2417, 2457),
+                        CandidateChannelBlock(11, 2452, 40, 2432, 2472)
+                    )
+                } else {
+                    listOf(1, 6, 11).map { ch ->
+                        val f = 2407 + ch * 5
+                        CandidateChannelBlock(ch, f, 20, f - 10, f + 10)
+                    }
+                }
+            }
+            "5 GHz" -> when (widthMhz) {
+                160 -> listOf(
+                    CandidateChannelBlock(36, 5250, 160, 5170, 5330, isDfs = true),
+                    CandidateChannelBlock(100, 5570, 160, 5490, 5650, isDfs = true)
+                )
+                80 -> listOf(
+                    CandidateChannelBlock(36, 5210, 80, 5170, 5250, isDfs = false),
+                    CandidateChannelBlock(149, 5775, 80, 5735, 5815, isDfs = false),
+                    CandidateChannelBlock(52, 5290, 80, 5250, 5330, isDfs = true),
+                    CandidateChannelBlock(100, 5530, 80, 5490, 5570, isDfs = true),
+                    CandidateChannelBlock(116, 5610, 80, 5570, 5650, isDfs = true),
+                    CandidateChannelBlock(132, 5690, 80, 5650, 5730, isDfs = true)
+                )
+                40 -> listOf(
+                    CandidateChannelBlock(36, 5190, 40, 5170, 5210, isDfs = false),
+                    CandidateChannelBlock(44, 5230, 40, 5210, 5250, isDfs = false),
+                    CandidateChannelBlock(149, 5755, 40, 5735, 5775, isDfs = false),
+                    CandidateChannelBlock(157, 5795, 40, 5775, 5815, isDfs = false),
+                    CandidateChannelBlock(52, 5270, 40, 5250, 5290, isDfs = true),
+                    CandidateChannelBlock(60, 5310, 40, 5290, 5330, isDfs = true),
+                    CandidateChannelBlock(100, 5510, 40, 5490, 5530, isDfs = true),
+                    CandidateChannelBlock(108, 5550, 40, 5530, 5570, isDfs = true),
+                    CandidateChannelBlock(116, 5590, 40, 5570, 5610, isDfs = true),
+                    CandidateChannelBlock(124, 5630, 40, 5610, 5650, isDfs = true),
+                    CandidateChannelBlock(132, 5670, 40, 5650, 5690, isDfs = true),
+                    CandidateChannelBlock(140, 5710, 40, 5690, 5730, isDfs = true)
+                )
+                else -> {
+                    val nonDfs = listOf(36, 40, 44, 48, 149, 153, 157, 161, 165)
+                    val dfs = listOf(52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144)
+                    nonDfs.map { ch ->
+                        val f = 5000 + ch * 5
+                        CandidateChannelBlock(ch, f, 20, f - 10, f + 10, isDfs = false)
+                    } + dfs.map { ch ->
+                        val f = 5000 + ch * 5
+                        CandidateChannelBlock(ch, f, 20, f - 10, f + 10, isDfs = true)
+                    }
+                }
+            }
+            else -> when (widthMhz) {
+                320 -> listOf(
+                    // IEEE 802.11be 320-1 grid (CH 31, 95, 159)
+                    CandidateChannelBlock(5, 6105, 320, 5945, 6265, isPsc = true, gridLabel = "320-1", candidatePscs = listOf(5, 21, 37, 53)),
+                    CandidateChannelBlock(69, 6425, 320, 6265, 6585, isPsc = true, gridLabel = "320-1", candidatePscs = listOf(69, 85, 101, 117)),
+                    CandidateChannelBlock(133, 6745, 320, 6585, 6905, isPsc = true, gridLabel = "320-1", candidatePscs = listOf(133, 149, 165, 181)),
+                    // IEEE 802.11be 320-2 grid (CH 63, 127, 191)
+                    CandidateChannelBlock(37, 6265, 320, 6105, 6425, isPsc = true, gridLabel = "320-2", candidatePscs = listOf(37, 53, 69, 85)),
+                    CandidateChannelBlock(101, 6585, 320, 6425, 6745, isPsc = true, gridLabel = "320-2", candidatePscs = listOf(101, 117, 133, 149)),
+                    CandidateChannelBlock(165, 6905, 320, 6745, 7065, isPsc = true, gridLabel = "320-2", candidatePscs = listOf(165, 181, 197, 213))
+                )
+                160 -> (0..6).map { k ->
+                    val lo = 5945 + k * 160
+                    val pscA = 5 + k * 32
+                    val pscB = pscA + 16
+                    CandidateChannelBlock(
+                        primaryChannel = pscA,
+                        centerFreqMhz = lo + 80,
+                        widthMhz = 160,
+                        lowMhz = lo,
+                        highMhz = lo + 160,
+                        isPsc = true,
+                        candidatePscs = listOf(pscA, pscB)
+                    )
+                }
+                80 -> SIX_GHZ_PSC_CHANNELS.mapIndexed { k, psc ->
+                    val lo = 5945 + k * 80
+                    CandidateChannelBlock(psc, lo + 40, 80, lo, lo + 80, isPsc = true)
+                }
+                40 -> SIX_GHZ_PSC_CHANNELS.mapIndexed { k, psc ->
+                    val lo = 5945 + k * 80
+                    CandidateChannelBlock(psc, lo + 20, 40, lo, lo + 40, isPsc = true)
+                }
+                else -> SIX_GHZ_PSC_CHANNELS.map { psc ->
+                    val f = 5950 + psc * 5
+                    CandidateChannelBlock(psc, f, 20, f - 10, f + 10, isPsc = true)
+                }
+            }
+        }
     }
 }

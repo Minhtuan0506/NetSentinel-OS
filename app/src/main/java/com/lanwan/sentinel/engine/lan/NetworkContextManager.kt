@@ -26,10 +26,7 @@ object NetworkContextManager {
     private const val MIN_MATCH_SCORE = 50
 
     fun buildDnsSignature(dnsServers: List<String>): String =
-        dnsServers
-            .map { it.trim() }
-            .filter { it.isNotBlank() && it != "10.215.0.2" }
-            .distinct()
+        LocalNetworkInfoProvider.filterLanDnsServers(dnsServers)
             .take(2)
             .joinToString(",")
 

@@ -9,7 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
@@ -295,11 +294,75 @@ object UpnpIgdAuditor {
 
     private fun resolveUrlSafe(baseUrl: String, relativeOrFull: String): String? {
         return runCatching {
-            val resolved = URL(URL(baseUrl), relativeOrFull.trim())
-            if (resolved.protocol.equals("http", true) && PacketCodec.isLanNonLoopbackIp(resolved.host)) {
-                resolved.toString()
-            } else null
-        }.getOrNull()
+                val resolved = URL(URL(baseUrl), relativeOrFull.trim())
+                if (resolved.protocol.equals("http", true) && PacketCodec.isLanNonLoopbackIp(resolved.host)) {
+                    resolved.toString()
+                } else null
+            }.getOrNull()
+        }
+
+    /**
+     * Builds a sanitized UPnP IGD SOAP `DeletePortMapping` envelope (validating [serviceType],
+     * [externalPort] in `1..65535`, and TCP/UDP [protocol]).
+     */
+    fun buildDeletePortMappingSoap(
+        serviceType: String,
+        externalPort: Int,
+        protocol: String
+    ): String {
+        val cleanSvc = serviceType.trim()
+        require(SAFE_SERVICE_TYPE_REGEX.matches(cleanSvc)) {
+            "serviceType UPnP không hợp lệ: $serviceType"
+        }
+        require(externalPort in 1..65535) {
+            "Cổng ngoài UPnP phải nằm trong 1..65535 (nhận: $externalPort)"
+        }
+        val cleanProto = protocol.trim().uppercase()
+        require(cleanProto == "TCP" || cleanProto == "UDP") {
+            "Giao thức UPnP phải là TCP hoặc UDP (nhận: $protocol)"
+        }
+        val inner = """
+            <NewRemoteHost></NewRemoteHost>
+            <NewExternalPort>$externalPort</NewExternalPort>
+            <NewProtocol>$cleanProto</NewProtocol>
+        """.trimIndent()
+        return buildSoapEnvelope(cleanSvc, "DeletePortMapping", inner)
+    }
+
+    /**
+     * Sends a confirmation-gated UPnP IGD `DeletePortMapping` SOAP request strictly to a LAN-only
+     * [controlUrl] (`http://` + RFC1918/RFC3927) and validated port `1..65535`.
+     */
+    suspend fun deletePortMapping(
+        controlUrl: String,
+        serviceType: String,
+        externalPort: Int,
+        protocol: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val cleanUrl = controlUrl.trim()
+            val u = URL(cleanUrl)
+            require(u.protocol.equals("http", ignoreCase = true) && PacketCodec.isLanNonLoopbackIp(u.host)) {
+                "Từ chối UPnP DeletePortMapping: controlUrl phải là HTTP tới IP LAN nội bộ ($controlUrl)"
+            }
+            val cleanSvc = serviceType.trim()
+            val cleanProto = protocol.trim().uppercase()
+            val envelope = buildDeletePortMappingSoap(cleanSvc, externalPort, cleanProto)
+            val resp = postSoapEnvelope(u, cleanSvc, "DeletePortMapping", envelope)
+                ?: return@withContext Result.failure(IllegalStateException("Router không phản hồi UPnP DeletePortMapping"))
+            val (code, body) = resp
+            if (code !in 200..299 || body.contains(":Fault>", ignoreCase = true) || body.contains("<errorCode>", ignoreCase = true)) {
+                val errDesc = extractXmlTag(body, "errorDescription").ifBlank {
+                    extractXmlTag(body, "faultstring")
+                }.ifBlank { "HTTP $code" }
+                return@withContext Result.failure(IllegalStateException("Xóa cổng UPnP thất bại: $errDesc"))
+            }
+            Result.success("Đã xóa ánh xạ cổng UPnP $cleanProto:$externalPort trên Router IGD")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     private fun discoverIgdLocations(gatewayIp: String): List<String> {
@@ -310,8 +373,9 @@ object UpnpIgdAuditor {
             "urn:schemas-upnp-org:service:WANIPConnection:1",
             "urn:schemas-upnp-org:service:WANPPPConnection:1"
         )
+        val lanIf = LanDiscoveryEngine.findActiveLanMulticastInterface()
         runCatching {
-            DatagramSocket().use { sock ->
+            LanDiscoveryEngine.openLanBoundMulticastSocket(lanIf).use { sock ->
                 sock.soTimeout = 900
                 val group = InetAddress.getByName("239.255.255.250")
                 val gwAddr = InetAddress.getByName(gatewayIp)
@@ -370,38 +434,46 @@ object UpnpIgdAuditor {
         }.getOrNull()
     }
 
+    private fun buildSoapEnvelope(serviceType: String, actionName: String, innerBody: String): String = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+          <s:Body>
+            <u:$actionName xmlns:u="$serviceType">$innerBody</u:$actionName>
+          </s:Body>
+        </s:Envelope>
+    """.trimIndent()
+
     private fun sendSoapAction(controlUrl: String, serviceType: String, actionName: String, innerBody: String): String? {
         if (!SAFE_SERVICE_TYPE_REGEX.matches(serviceType)) return null
         return runCatching {
             val u = URL(controlUrl)
-            if (!PacketCodec.isLanNonLoopbackIp(u.host)) return null
-            val envelope = """
-                <?xml version="1.0"?>
-                <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-                  <s:Body>
-                    <u:$actionName xmlns:u="$serviceType">$innerBody</u:$actionName>
-                  </s:Body>
-                </s:Envelope>
-            """.trimIndent().toByteArray(Charsets.UTF_8)
-
-            val conn = (u.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                instanceFollowRedirects = false
-                connectTimeout = 900
-                readTimeout = 1200
-                setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
-                setRequestProperty("SOAPACTION", "\"$serviceType#$actionName\"")
-                setRequestProperty("User-Agent", "NetSentinelOS/2.5")
-            }
-            try {
-                conn.outputStream.use { it.write(envelope) }
-                val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-                if (stream != null) readBounded(stream, 32 * 1024) else null
-            } finally {
-                conn.disconnect()
-            }
+            if (!u.protocol.equals("http", ignoreCase = true) || !PacketCodec.isLanNonLoopbackIp(u.host)) return null
+            val envelope = buildSoapEnvelope(serviceType, actionName, innerBody)
+            postSoapEnvelope(u, serviceType, actionName, envelope)?.second
         }.getOrNull()
+    }
+
+    private fun postSoapEnvelope(u: URL, serviceType: String, actionName: String, envelopeXml: String): Pair<Int, String>? {
+        val envelope = envelopeXml.toByteArray(Charsets.UTF_8)
+        val conn = (u.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            instanceFollowRedirects = false
+            connectTimeout = 900
+            readTimeout = 1200
+            setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
+            setRequestProperty("SOAPACTION", "\"$serviceType#$actionName\"")
+            setRequestProperty("User-Agent", "NetSentinelOS/2.5")
+        }
+        return try {
+            conn.outputStream.use { it.write(envelope) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = if (stream != null) readBounded(stream, 32 * 1024) else ""
+            code to body
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun readBounded(inp: java.io.InputStream, maxBytes: Int): String {

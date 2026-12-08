@@ -61,6 +61,13 @@ object RouterAutomationEngine {
     private val OPENWRT_UCI_ALLOWLIST_REGEX = Regex(
         """^uci set (firewall|wireless|network|dhcp)\.[A-Za-z0-9_.@\[\]-]+=[^;&|`$><{}\r\n]+(?:\s*&&\s*uci commit(?:\s+(firewall|wireless|network|dhcp))?(?:\s*&&\s*(?:wifi reload|/etc/init\.d/firewall reload))?)?$"""
     )
+    private val FORBIDDEN_OPENWRT_UCI_PATTERNS = listOf(
+        Regex("""(?i)\bwireless\.[^\s=]+\.(?:key\d*|psk\d*|sae_password)\s*="""),
+        Regex("""(?i)\bwireless\.[^\s=]+\.encryption\s*=\s*['"]?(?:none|open|)['"]?(?=\s|$|&&)"""),
+        Regex("""(?i)\bfirewall\.[^\s=]+\.input\s*=\s*['"]?ACCEPT['"]?(?=\s|$|&&)"""),
+        Regex("""(?i)\bnetwork\.lan\.(?:ipaddr|netmask|proto)\s*="""),
+        Regex("""(?i)\b(?:dropbear|uhttpd)\b""")
+    )
 
     // D2: Strict RouterOS CLI parser — forbids arbitrary '[', ']', ':', '{', '}', '$';
     // permits ONLY a single non-nested [find ...] predicate on `remove` commands with zero '/' inside brackets.
@@ -157,8 +164,9 @@ object RouterAutomationEngine {
         if (SSH_HARD_FORBIDDEN_CHARS_REGEX.containsMatchIn(cmd)) return false
         if (destructivePatterns.any { it.containsMatchIn(cmd) }) return false
         if (FORBIDDEN_SSH_BINARIES_REGEX.containsMatchIn(cmd)) return false
-        return isSafeReadOnlyDiagnosticCommand(cmd) ||
-            OPENWRT_UCI_ALLOWLIST_REGEX.matches(cmd) ||
+        if (isSafeReadOnlyDiagnosticCommand(cmd)) return true
+        if (FORBIDDEN_OPENWRT_UCI_PATTERNS.any { it.containsMatchIn(cmd) }) return false
+        return OPENWRT_UCI_ALLOWLIST_REGEX.matches(cmd) ||
             isAllowlistedMikroTikCli(cmd)
     }
 
@@ -428,6 +436,7 @@ object RouterAutomationEngine {
         }
 
         val hostOnly = extractHostFromUrlOrHost(router.urlOrHost)
+        val profileId = router.networkProfileId.ifBlank { "default" }
         val ruleTag = buildRuleTag(cmd.id)
 
         return when (cmd.target) {
@@ -441,7 +450,8 @@ object RouterAutomationEngine {
                             targetIp = cmd.payload,
                             comment = "$ruleTag: ${cmd.description.take(40)}",
                             allowSelfSignedLan = router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.blockIpOnRouter(
@@ -453,7 +463,8 @@ object RouterAutomationEngine {
                             targetIp = cmd.payload,
                             comment = "$ruleTag: ${cmd.description.take(40)}",
                             allowSelfSignedLan = router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload, "targetIp") }.fold(
@@ -463,7 +474,8 @@ object RouterAutomationEngine {
                                     port = router.port,
                                     username = router.username,
                                     password = router.password,
-                                    command = "/ip firewall address-list add list=NetSentinel_Block address=$safeTarget comment=\"$ruleTag\""
+                                    command = "/ip firewall address-list add list=NetSentinel_Block address=$safeTarget comment=\"$ruleTag\"",
+                                    networkProfileId = profileId
                                 ).map { "Đã chạy lệnh chặn $safeTarget qua SSH trên ${router.name}:\n$it" }
                             },
                             onFailure = { Result.failure(it) }
@@ -481,7 +493,8 @@ object RouterAutomationEngine {
                             password = router.password,
                             serviceName = cmd.payload,
                             allowSelfSignedLan = router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.disableIpService(
@@ -492,7 +505,8 @@ object RouterAutomationEngine {
                             useTls = router.port == 8729,
                             serviceName = cmd.payload,
                             allowSelfSignedLan = router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload.lowercase(), "serviceName") }.fold(
@@ -502,7 +516,8 @@ object RouterAutomationEngine {
                                     port = router.port,
                                     username = router.username,
                                     password = router.password,
-                                    command = "/ip service set $safeSvc disabled=yes"
+                                    command = "/ip service set $safeSvc disabled=yes",
+                                    networkProfileId = profileId
                                 ).map { "Đã tắt dịch vụ '$safeSvc' qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -520,7 +535,8 @@ object RouterAutomationEngine {
                             password = router.password,
                             serversCsv = cmd.payload,
                             allowSelfSignedLan = router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.configureSecureDns(
@@ -531,7 +547,8 @@ object RouterAutomationEngine {
                             useTls = router.port == 8729,
                             serversCsv = cmd.payload,
                             allowSelfSignedLan = router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(cmd.payload, "dnsServers") }.fold(
@@ -542,7 +559,8 @@ object RouterAutomationEngine {
                                     port = router.port,
                                     username = router.username,
                                     password = router.password,
-                                    command = "/ip dns set servers=$safeDns"
+                                    command = "/ip dns set servers=$safeDns",
+                                    networkProfileId = profileId
                                 ).map { "Đã cập nhật DNS ($safeDns) qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -567,7 +585,8 @@ object RouterAutomationEngine {
                             dstPort = portSpec,
                             comment = "$ruleTag: ${cmd.description.take(36)}",
                             allowSelfSignedLan = router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addFirewallDropPort(
@@ -581,7 +600,8 @@ object RouterAutomationEngine {
                             dstPort = portSpec,
                             comment = "$ruleTag: ${cmd.description.take(36)}",
                             allowSelfSignedLan = router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -597,7 +617,8 @@ object RouterAutomationEngine {
                                     port = router.port,
                                     username = router.username,
                                     password = router.password,
-                                    command = "/ip firewall filter add chain=$safeChain protocol=$safeProto dst-port=$safePort action=drop comment=\"$ruleTag\""
+                                    command = "/ip firewall filter add chain=$safeChain protocol=$safeProto dst-port=$safePort action=drop comment=\"$ruleTag\"",
+                                    networkProfileId = profileId
                                 ).map { "Đã thêm rule DROP $safeProto/$safePort ($safeChain) qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -613,20 +634,23 @@ object RouterAutomationEngine {
                         MikroTikRestClient.isolateHostFromWan(
                             router.urlOrHost, router.username, router.password, srcAddr,
                             "$ruleTag: ${cmd.description.take(36)}", router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.isolateHostFromWan(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
                             srcAddr, "$ruleTag: ${cmd.description.take(36)}", router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching { sanitizeCliToken(srcAddr, "srcAddr") }.fold(
                             onSuccess = { safeSrc ->
                                 SshClientManager.executeCommand(
                                     hostOnly, router.port, router.username, router.password,
-                                    "/ip firewall filter add chain=forward src-address=$safeSrc dst-address-type=!local action=drop comment=\"$ruleTag Isolate\""
+                                    "/ip firewall filter add chain=forward src-address=$safeSrc dst-address-type=!local action=drop comment=\"$ruleTag Isolate\"",
+                                    networkProfileId = profileId
                                 ).map { "Đã cô lập Internet cho $safeSrc qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -643,13 +667,15 @@ object RouterAutomationEngine {
                         MikroTikRestClient.setSimpleQueueLimit(
                             router.urlOrHost, router.username, router.password, targetIp, limit,
                             "$ruleTag QoS", router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.setSimpleQueueLimit(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
                             targetIp, limit, "$ruleTag QoS", router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -659,7 +685,8 @@ object RouterAutomationEngine {
                                 val qSuffix = safeIp.replace(".", "_").replace("/", "_")
                                 SshClientManager.executeCommand(
                                     hostOnly, router.port, router.username, router.password,
-                                    "/queue simple add name=NetSentinel_QoS_$qSuffix target=$safeIp max-limit=$safeLimit comment=\"$ruleTag QoS\""
+                                    "/queue simple add name=NetSentinel_QoS_$qSuffix target=$safeIp max-limit=$safeLimit comment=\"$ruleTag QoS\"",
+                                    networkProfileId = profileId
                                 ).map { "Đã giới hạn băng thông $safeIp = $safeLimit qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -682,13 +709,15 @@ object RouterAutomationEngine {
                         MikroTikRestClient.addNatPortForward(
                             router.urlOrHost, router.username, router.password, proto, wanPort, lanIp, lanPort,
                             "$ruleTag NAT", router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addNatPortForward(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
                             proto, wanPort, lanIp, lanPort, "$ruleTag NAT", router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -702,7 +731,8 @@ object RouterAutomationEngine {
                             onSuccess = { (safeProto, safeWanPort, safeLanIp, safeLanPort) ->
                                 SshClientManager.executeCommand(
                                     hostOnly, router.port, router.username, router.password,
-                                    "/ip firewall nat add chain=dstnat protocol=$safeProto dst-port=$safeWanPort action=dst-nat to-addresses=$safeLanIp to-ports=$safeLanPort comment=\"$ruleTag NAT\""
+                                    "/ip firewall nat add chain=dstnat protocol=$safeProto dst-port=$safeWanPort action=dst-nat to-addresses=$safeLanIp to-ports=$safeLanPort comment=\"$ruleTag NAT\"",
+                                    networkProfileId = profileId
                                 ).map { "Đã mở NAT $safeProto:$safeWanPort -> $safeLanIp:$safeLanPort qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -720,7 +750,8 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.configureWifiBasic(
                             router.urlOrHost, router.username, router.password, iface, ssid, freq, router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -735,7 +766,8 @@ object RouterAutomationEngine {
                             onSuccess = { (safeIface, args) ->
                                 SshClientManager.executeCommand(
                                     hostOnly, router.port, router.username, router.password,
-                                    "/interface wireless set [find name=$safeIface] $args"
+                                    "/interface wireless set [find name=$safeIface] $args",
+                                    networkProfileId = profileId
                                 ).map { "Đã cập nhật Wi-Fi $safeIface ($args) qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -756,13 +788,15 @@ object RouterAutomationEngine {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.addStaticDhcpLease(
                             router.urlOrHost, router.username, router.password, ip, mac, note, router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.MIKROTIK_BINARY_API ->
                         MikroTikApiClient.addStaticDhcpLease(
                             hostOnly, router.port, router.username, router.password, router.port == 8729,
                             ip, mac, note, router.allowSelfSignedLan,
-                            pinnedCertSha256 = router.pinnedCertSha256
+                            pinnedCertSha256 = router.pinnedCertSha256,
+                            networkProfileId = profileId
                         )
                     RouterConnectorType.SSH_CLI ->
                         runCatching {
@@ -775,7 +809,8 @@ object RouterAutomationEngine {
                             onSuccess = { (safeIp, safeMac, safeNote) ->
                                 SshClientManager.executeCommand(
                                     hostOnly, router.port, router.username, router.password,
-                                    "/ip dhcp-server lease add address=$safeIp mac-address=$safeMac comment=\"$safeNote\""
+                                    "/ip dhcp-server lease add address=$safeIp mac-address=$safeMac comment=\"$safeNote\"",
+                                    networkProfileId = profileId
                                 ).map { "Đã cố định IP $safeIp -> $safeMac qua SSH trên ${router.name}" }
                             },
                             onFailure = { Result.failure(it) }
@@ -801,7 +836,8 @@ object RouterAutomationEngine {
                     restPath = pathPart,
                     jsonBody = jsonPart,
                     allowSelfSignedLan = router.allowSelfSignedLan,
-                    pinnedCertSha256 = router.pinnedCertSha256
+                    pinnedCertSha256 = router.pinnedCertSha256,
+                    networkProfileId = profileId
                 )
             }
 
@@ -817,7 +853,8 @@ object RouterAutomationEngine {
                     port = sshPort,
                     username = router.username,
                     password = router.password,
-                    command = cmd.payload
+                    command = cmd.payload,
+                    networkProfileId = profileId
                 ).map { out -> "SSH (${router.name} @ $hostOnly:$sshPort) OK:\n${out.take(400)}" }
             }
 
