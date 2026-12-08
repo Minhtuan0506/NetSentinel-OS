@@ -7,21 +7,31 @@ import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
 import com.lanwan.sentinel.engine.soc.ThreatCorrelationEngine
 import com.lanwan.sentinel.model.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -67,7 +77,9 @@ private data class PersistedState(
 class SentinelRepository internal constructor(
     private val stateDir: File,
     val vault: CredentialVault,
-    private val onCancelAlertNotifications: () -> Unit = {}
+    private val onCancelAlertNotifications: () -> Unit = {},
+    private val stateStore: SentinelStateStore? = null,
+    fastPrefs: SentinelFastPrefs? = null
 ) {
 
     constructor(context: Context) : this(
@@ -78,8 +90,13 @@ class SentinelRepository internal constructor(
                 BackgroundWatchdogService.cancelAllAlertNotifications(context)
             } catch (_: Throwable) {
             }
-        }
+        },
+        stateStore = SentinelSqliteStore(context),
+        fastPrefs = AndroidFastPrefs(context)
     )
+
+    private val effectiveFastPrefs: SentinelFastPrefs =
+        fastPrefs ?: FileFastPrefs(File(stateDir, "sentinel_fast_prefs.properties"))
 
     private val json = Json {
         prettyPrint = false
@@ -87,6 +104,9 @@ class SentinelRepository internal constructor(
         encodeDefaults = true
         coerceInputValues = true
     }
+
+    private val repoIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val hydrationReady = CompletableDeferred<Unit>()
 
     // Single-threaded background persistence queue with latest-state coalescing (0ms Main-thread UI jank!)
     private val persistExecutor = Executors.newSingleThreadExecutor { r ->
@@ -96,11 +116,21 @@ class SentinelRepository internal constructor(
         Thread(r, "NetSentinel-PktFlush").apply { isDaemon = true }
     }
     private val pendingPersistState = AtomicReference<PersistedState?>(null)
+    private val pendingPersistSnapshot = AtomicReference<SentinelStateSnapshot?>(null)
 
-    // Ring buffer & UI throttle state for high-throughput VPN packet recording (guarded by `this` lock)
+    // Dedicated packet-only ring buffer & lock-free rule-hit accumulator (never contend with repo lock!)
+    private val packetRingLock = Any()
     private val packetRing = ArrayDeque<PacketRecord>(MAX_PACKETS)
     private var lastPacketEmitNs: Long = 0L
     private var packetEmitPending: Boolean = false
+    private val pendingRuleHits = ConcurrentHashMap<String, AtomicLong>()
+    private val ruleHitFlushScheduled = AtomicBoolean(false)
+
+    private val fastPrefDirtyFlagSecure = AtomicBoolean(false)
+    private val fastPrefDirtyDarkTheme = AtomicBoolean(false)
+    private val fastPrefDirtyAppMode = AtomicBoolean(false)
+    private val fastPrefDirtyVpnMode = AtomicBoolean(false)
+    private val fastPrefDirtyAutoBlockIoc = AtomicBoolean(false)
 
     private val stateFile: File
         get() = File(stateDir, "sentinel_state_v2.json")
@@ -116,6 +146,44 @@ class SentinelRepository internal constructor(
 
     @Volatile
     private var profileLocalRules: List<FirewallRule> = emptyList()
+
+    private val activeShieldPacksByProfile = LinkedHashMap<String, Set<ShieldPackId>>()
+    private val baselinesByProfile = LinkedHashMap<String, ProfileBaseline>()
+    private val playbooksByProfile = LinkedHashMap<String, List<AutomationPlaybook>>()
+    private val playbookRunsByProfile = LinkedHashMap<String, List<PlaybookRunRecord>>()
+    private val domainStatsByProfile = LinkedHashMap<String, List<DomainTrafficStat>>()
+    private val vpsSyncRevision = AtomicLong(0L)
+    private val kvMetaCache = LinkedHashMap<String, String>()
+
+    private val _isHydrated = MutableStateFlow(false)
+    val isHydrated: StateFlow<Boolean> = _isHydrated.asStateFlow()
+
+    private val _aiHubConfig = MutableStateFlow(AiHubMigrationHelper.migrateFromLegacy(null))
+    val aiHubConfig: StateFlow<AiHubConfig> = _aiHubConfig.asStateFlow()
+
+    private val _activeShieldPacks = MutableStateFlow<Set<ShieldPackId>>(emptySet())
+    val activeShieldPacks: StateFlow<Set<ShieldPackId>> = _activeShieldPacks.asStateFlow()
+
+    private val _domainStats = MutableStateFlow<List<DomainTrafficStat>>(emptyList())
+    val domainStats: StateFlow<List<DomainTrafficStat>> = _domainStats.asStateFlow()
+
+    private val _playbooks = MutableStateFlow<List<AutomationPlaybook>>(emptyList())
+    val playbooks: StateFlow<List<AutomationPlaybook>> = _playbooks.asStateFlow()
+
+    private val _playbookRuns = MutableStateFlow<List<PlaybookRunRecord>>(emptyList())
+    val playbookRuns: StateFlow<List<PlaybookRunRecord>> = _playbookRuns.asStateFlow()
+
+    private val _profileBaseline = MutableStateFlow<ProfileBaseline?>(null)
+    val profileBaseline: StateFlow<ProfileBaseline?> = _profileBaseline.asStateFlow()
+
+    private val _fleetIocs = MutableStateFlow<List<FleetIocNotice>>(emptyList())
+    val fleetIocs: StateFlow<List<FleetIocNotice>> = _fleetIocs.asStateFlow()
+
+    private val _autoBlockFleetIocs = MutableStateFlow(false)
+    val autoBlockFleetIocs: StateFlow<Boolean> = _autoBlockFleetIocs.asStateFlow()
+
+    private val _lastActiveVpnMode = MutableStateFlow(VpnInspectionMode.FULL_DPI)
+    val lastActiveVpnMode: StateFlow<VpnInspectionMode> = _lastActiveVpnMode.asStateFlow()
 
     private val _devices = MutableStateFlow<List<NetworkDevice>>(emptyList())
     val devices: StateFlow<List<NetworkDevice>> = _devices.asStateFlow()
@@ -303,8 +371,136 @@ class SentinelRepository internal constructor(
         private set
 
     init {
-        loadPersistedState()
-        refreshSensorCoverage()
+        val initialFast = effectiveFastPrefs.read()
+        _flagSecureEnabled.value = initialFast.flagSecureEnabled
+        _darkTheme.value = initialFast.darkTheme
+        _appMode.value = initialFast.appExperienceMode
+        _vpnMode.value = initialFast.lastActiveVpnMode
+        _lastActiveVpnMode.value = initialFast.lastActiveVpnMode
+        _autoBlockFleetIocs.value = initialFast.autoBlockFleetIocs
+
+        if (stateStore != null) {
+            repoIoScope.launch {
+                try {
+                    hydrateFromStateStore(stateStore)
+                } finally {
+                    _isHydrated.value = true
+                    hydrationReady.complete(Unit)
+                    refreshSensorCoverage()
+                }
+            }
+        } else {
+            loadPersistedState()
+            _isHydrated.value = true
+            hydrationReady.complete(Unit)
+            refreshSensorCoverage()
+        }
+    }
+
+    suspend fun awaitHydrated() {
+        hydrationReady.await()
+    }
+
+    internal fun awaitHydratedSync() {
+        if (!hydrationReady.isCompleted) {
+            runBlocking { hydrationReady.await() }
+        }
+    }
+
+    private fun writeFastPrefsFromLiveState() {
+        effectiveFastPrefs.write(
+            FastPrefsSnapshot(
+                flagSecureEnabled = _flagSecureEnabled.value,
+                darkTheme = _darkTheme.value,
+                appExperienceMode = _appMode.value,
+                lastActiveVpnMode = _lastActiveVpnMode.value,
+                autoBlockFleetIocs = _autoBlockFleetIocs.value
+            )
+        )
+    }
+
+    private fun hydrateFromStateStore(store: SentinelStateStore) {
+        val loadedHub = vault.loadAiHubConfig()
+        val loadedAiLegacy = vault.loadAiProvider()
+        val loadedRouters = vault.loadRouters()
+        val loadedCreds = vault.loadDeviceCredentials()
+        val loadedVps = vault.loadVpsConfig()
+
+        runCatching {
+            LegacyJsonMigrator.migrateIfNeeded(stateFile, store)
+        }
+        val snapshot = runCatching { store.loadSnapshot() }.getOrElse { SentinelStateSnapshot() }
+
+        synchronized(this) {
+            _aiHubConfig.value = loadedHub
+            _aiConfig.value = loadedAiLegacy
+            _routers.value = loadedRouters
+            _credentials.value = loadedCreds
+            _vpsConfig.value = loadedVps
+
+            val prefs = snapshot.globalPrefs
+            _sites.value = prefs.sites
+            _activeSiteId.value = prefs.activeSiteId
+            _dlpThresholdMb.value = prefs.dlpThresholdMb.coerceIn(1, 2048)
+            _biometricLockEnabled.value = prefs.biometricLockEnabled
+            _aiAutoObserver.value = prefs.aiAutoObserver
+            _aiAdvancedSettings.value = prefs.aiAdvancedSettings
+            _autoProfileSwitchEnabled.value = prefs.autoProfileSwitchEnabled
+            _currentNetworkKey.value = prefs.currentNetworkKey
+            _currentNetworkLabel.value = prefs.currentNetworkLabel
+            _fleetIocs.value = prefs.fleetIocs
+            vpsSyncRevision.set(prefs.vpsSyncRevision)
+            kvMetaCache.clear()
+            kvMetaCache.putAll(snapshot.kvMeta)
+
+            val hadFastPrefs = effectiveFastPrefs.hasSavedValues()
+            if (!hadFastPrefs) {
+                if (!fastPrefDirtyFlagSecure.get()) _flagSecureEnabled.value = prefs.flagSecureEnabled
+                if (!fastPrefDirtyDarkTheme.get()) _darkTheme.value = prefs.darkTheme
+                if (!fastPrefDirtyAppMode.get()) _appMode.value = prefs.appMode
+                if (!fastPrefDirtyVpnMode.get()) {
+                    _vpnMode.value = prefs.vpnMode
+                    _lastActiveVpnMode.value = prefs.lastActiveVpnMode
+                }
+                if (!fastPrefDirtyAutoBlockIoc.get()) _autoBlockFleetIocs.value = prefs.autoBlockFleetIocs
+                writeFastPrefsFromLiveState()
+            }
+
+            globalRules = snapshot.globalRules.ifEmpty { defaultRules() }
+
+            activeShieldPacksByProfile.clear()
+            activeShieldPacksByProfile.putAll(snapshot.activeShieldPacksByProfile)
+            baselinesByProfile.clear()
+            baselinesByProfile.putAll(snapshot.baselinesByProfile)
+            playbooksByProfile.clear()
+            playbooksByProfile.putAll(snapshot.playbooksByProfile)
+            playbookRunsByProfile.clear()
+            playbookRunsByProfile.putAll(snapshot.playbookRunsByProfile)
+            domainStatsByProfile.clear()
+            domainStatsByProfile.putAll(snapshot.domainStatsByProfile)
+
+            if (snapshot.profiles.isNotEmpty()) {
+                val cleanProfiles = snapshot.profiles
+                    .take(MAX_NETWORK_PROFILES)
+                    .map { it.copy(pendingHighRiskCommands = emptyList()) }
+                cleanProfiles.forEach { p ->
+                    if (playbooksByProfile[p.id].isNullOrEmpty()) {
+                        playbooksByProfile[p.id] = defaultPlaybooksForProfile(p.id)
+                    }
+                }
+                _networkProfiles.value = cleanProfiles
+                val active = cleanProfiles.firstOrNull { it.id == prefs.activeProfileId }
+                if (active != null) {
+                    applyProfileToLiveStateLocked(active, bumpEpoch = false)
+                } else {
+                    _pendingHighRiskCommands.value = emptyList()
+                    refreshCombinedRulesLocked()
+                }
+            } else {
+                _pendingHighRiskCommands.value = emptyList()
+                refreshCombinedRulesLocked()
+            }
+        }
     }
 
     fun currentProfileEpoch(): Long = profileEpochSeq.get()
@@ -359,6 +555,7 @@ class SentinelRepository internal constructor(
     @Synchronized
     private fun loadPersistedState() {
         // Load encrypted credentials from Android Keystore AES-256-GCM vault
+        _aiHubConfig.value = vault.loadAiHubConfig()
         _aiConfig.value = vault.loadAiProvider()
         _routers.value = vault.loadRouters()
         _credentials.value = vault.loadDeviceCredentials()
@@ -382,6 +579,8 @@ class SentinelRepository internal constructor(
             _autoProfileSwitchEnabled.value = state.autoProfileSwitchEnabled
             _appMode.value = state.appMode
             _vpnMode.value = state.vpnMode
+            _lastActiveVpnMode.value = state.vpnMode
+            writeFastPrefsFromLiveState()
 
             val loadedGlobal = state.rules.filter { it.profileId.isBlank() }
             globalRules = loadedGlobal.ifEmpty { defaultRules() }
@@ -392,6 +591,11 @@ class SentinelRepository internal constructor(
                 _networkProfiles.value = state.networkProfiles
                     .take(MAX_NETWORK_PROFILES)
                     .map { it.copy(pendingHighRiskCommands = emptyList()) }
+                _networkProfiles.value.forEach { p ->
+                    if (playbooksByProfile[p.id].isNullOrEmpty()) {
+                        playbooksByProfile[p.id] = defaultPlaybooksForProfile(p.id)
+                    }
+                }
                 val active = _networkProfiles.value.firstOrNull { it.id == state.activeProfileId }
                 if (active != null) {
                     applyProfileToLiveStateLocked(active, bumpEpoch = false)
@@ -506,9 +710,18 @@ class SentinelRepository internal constructor(
 
     @Synchronized
     private fun syncLiveStateIntoActiveProfileLocked() {
+        flushRuleHitsNow()
         val activeId = _activeProfileId.value
         if (activeId.isBlank()) return
         val now = System.currentTimeMillis()
+        activeShieldPacksByProfile[activeId] = _activeShieldPacks.value.toSet()
+        _profileBaseline.value?.let { baselinesByProfile[activeId] = it }
+        if (_playbooks.value.isNotEmpty()) {
+            playbooksByProfile[activeId] = _playbooks.value.toList()
+        }
+        playbookRunsByProfile[activeId] = _playbookRuns.value.take(200)
+        domainStatsByProfile[activeId] = _domainStats.value.take(500)
+
         _networkProfiles.update { list ->
             list.map { p ->
                 if (p.id == activeId) {
@@ -527,7 +740,7 @@ class SentinelRepository internal constructor(
                         routerExecLogs = _routerExecLogs.value.take(50),
                         configBackups = _configBackups.value.take(80),
                         customBookmarks = _customBookmarks.value.take(30),
-                        localFirewallRules = profileLocalRules.take(128),
+                        localFirewallRules = profileLocalRules.take(MAX_CUSTOM_RULES),
                         customSlaTargets = _pingTargets.value.filterNot { isDefaultSlaLabel(it.label) }.take(16),
                         aiCommandAuditLogs = _aiCommandAuditLogs.value.take(80),
                         pendingHighRiskCommands = _pendingHighRiskCommands.value.take(20)
@@ -544,9 +757,12 @@ class SentinelRepository internal constructor(
     private fun clearTransientSensorsLocked() {
         _wifiScan.value = WifiScanSnapshot()
         _wanTelemetry.value = WanTelemetry()
-        packetRing.clear()
-        lastPacketEmitNs = 0L
-        packetEmitPending = false
+        synchronized(packetRingLock) {
+            packetRing.clear()
+            lastPacketEmitNs = 0L
+            packetEmitPending = false
+        }
+        pendingRuleHits.clear()
         _packets.value = emptyList()
         _dlpStats.value = emptyList()
         _trafficHistory.value = emptyList()
@@ -585,6 +801,24 @@ class SentinelRepository internal constructor(
         _configBackups.value = emptyList()
         _customBookmarks.value = emptyList()
         _pingTargets.value = emptyList()
+        _activeShieldPacks.value = emptySet()
+        _domainStats.value = emptyList()
+        _playbookRuns.value = emptyList()
+        _profileBaseline.value = null
+        val pid = _activeProfileId.value
+        _playbooks.value = if (pid.isNotBlank()) {
+            val freshPlaybooks = defaultPlaybooksForProfile(pid)
+            playbooksByProfile[pid] = freshPlaybooks
+            freshPlaybooks
+        } else {
+            emptyList()
+        }
+        if (pid.isNotBlank()) {
+            activeShieldPacksByProfile[pid] = emptySet()
+            domainStatsByProfile.remove(pid)
+            playbookRunsByProfile.remove(pid)
+            baselinesByProfile.remove(pid)
+        }
         profileLocalRules = emptyList()
         globalRules = globalRules.map { it.copy(hitCount = 0L) }
         refreshCombinedRulesLocked()
@@ -626,8 +860,15 @@ class SentinelRepository internal constructor(
         _configBackups.value = profile.configBackups.take(80)
         _customBookmarks.value = profile.customBookmarks.take(30)
         _pingTargets.value = profile.customSlaTargets.take(16)
-        profileLocalRules = profile.localFirewallRules.take(128)
+        profileLocalRules = profile.localFirewallRules.take(MAX_CUSTOM_RULES)
         globalRules = globalRules.map { it.copy(hitCount = 0L) }
+        _activeShieldPacks.value = activeShieldPacksByProfile[profile.id].orEmpty()
+        _domainStats.value = domainStatsByProfile[profile.id].orEmpty()
+        _profileBaseline.value = baselinesByProfile[profile.id]
+        val seededPlaybooks = playbooksByProfile[profile.id]?.takeIf { it.isNotEmpty() }
+            ?: defaultPlaybooksForProfile(profile.id).also { playbooksByProfile[profile.id] = it }
+        _playbooks.value = seededPlaybooks
+        _playbookRuns.value = playbookRunsByProfile[profile.id].orEmpty()
         refreshCombinedRulesLocked()
         clearTransientSensorsLocked()
     }
@@ -678,13 +919,52 @@ class SentinelRepository internal constructor(
                 .take(MAX_NETWORK_PROFILES)
             _networkProfiles.value = orderedProfiles
 
+            if (stateStore != null) {
+                val validIds = orderedProfiles.map { it.id }.toSet()
+                val snapshot = SentinelStateSnapshot(
+                    globalPrefs = SentinelGlobalPrefsSnapshot(
+                        sites = _sites.value.take(64),
+                        activeSiteId = _activeSiteId.value,
+                        dlpThresholdMb = _dlpThresholdMb.value,
+                        darkTheme = _darkTheme.value,
+                        flagSecureEnabled = _flagSecureEnabled.value,
+                        biometricLockEnabled = _biometricLockEnabled.value,
+                        aiAutoObserver = _aiAutoObserver.value,
+                        aiAdvancedSettings = _aiAdvancedSettings.value,
+                        activeProfileId = _activeProfileId.value,
+                        autoProfileSwitchEnabled = _autoProfileSwitchEnabled.value,
+                        appMode = _appMode.value,
+                        vpnMode = _vpnMode.value,
+                        lastActiveVpnMode = _lastActiveVpnMode.value,
+                        autoBlockFleetIocs = _autoBlockFleetIocs.value,
+                        currentNetworkKey = _currentNetworkKey.value,
+                        currentNetworkLabel = _currentNetworkLabel.value,
+                        vpsSyncRevision = vpsSyncRevision.get(),
+                        fleetIocs = _fleetIocs.value.take(200)
+                    ),
+                    globalRules = globalRules.take(MAX_CUSTOM_RULES),
+                    profiles = orderedProfiles.map { it.copy(pendingHighRiskCommands = emptyList()) },
+                    activeShieldPacksByProfile = activeShieldPacksByProfile.filterKeys { it in validIds },
+                    baselinesByProfile = baselinesByProfile.filterKeys { it in validIds },
+                    playbooksByProfile = playbooksByProfile.filterKeys { it in validIds },
+                    playbookRunsByProfile = playbookRunsByProfile.filterKeys { it in validIds },
+                    domainStatsByProfile = domainStatsByProfile.filterKeys { it in validIds },
+                    kvMeta = LinkedHashMap(kvMetaCache)
+                )
+                val wasIdle = pendingPersistSnapshot.getAndSet(snapshot) == null
+                if (wasIdle) {
+                    persistExecutor.execute { flushPersistedStateQueue() }
+                }
+                return
+            }
+
             // Avoid duplicating active-profile lists twice when native v2.0+ networkProfiles exist
             // (legacy top-level lists remain readable on load when networkProfiles is empty).
             val hasProfiles = orderedProfiles.isNotEmpty()
             val persistedProfiles = orderedProfiles.map { it.copy(pendingHighRiskCommands = emptyList()) }
             val state = PersistedState(
                 devices = if (hasProfiles) emptyList() else _devices.value.take(MAX_DEVICES),
-                rules = globalRules.take(MAX_FIREWALL_RULES),
+                rules = globalRules.take(MAX_CUSTOM_RULES),
                 alerts = if (hasProfiles) emptyList() else _alerts.value.take(200),
                 sites = _sites.value.take(64),
                 activeSiteId = _activeSiteId.value,
@@ -723,10 +1003,20 @@ class SentinelRepository internal constructor(
     }
 
     internal fun flushPersistenceSync() {
+        awaitHydratedSync()
         runCatching { persistExecutor.submit { flushPersistedStateQueue() }.get() }
     }
 
     private fun flushPersistedStateQueue() {
+        awaitHydratedSync()
+        val store = stateStore
+        if (store != null) {
+            while (true) {
+                val nextSnap = pendingPersistSnapshot.getAndSet(null) ?: break
+                runCatching { store.saveSnapshot(nextSnap) }
+            }
+            return
+        }
         while (true) {
             val next = pendingPersistState.getAndSet(null) ?: break
             stateDir.mkdirs()
@@ -763,18 +1053,24 @@ class SentinelRepository internal constructor(
     fun nextPacketId(): Long = packetIdSeq.getAndIncrement()
 
     fun toggleDarkTheme() {
+        fastPrefDirtyDarkTheme.set(true)
         _darkTheme.update { !it }
+        writeFastPrefsFromLiveState()
         savePersistedState()
     }
 
     fun setDarkTheme(enabled: Boolean) {
-        if (_darkTheme.value == enabled) return
+        if (_darkTheme.value == enabled && fastPrefDirtyDarkTheme.get()) return
+        fastPrefDirtyDarkTheme.set(true)
         _darkTheme.value = enabled
+        writeFastPrefsFromLiveState()
         savePersistedState()
     }
 
     fun setFlagSecure(enabled: Boolean) {
+        fastPrefDirtyFlagSecure.set(true)
         _flagSecureEnabled.value = enabled
+        writeFastPrefsFromLiveState()
         savePersistedState()
     }
 
@@ -793,7 +1089,16 @@ class SentinelRepository internal constructor(
     }
 
     fun setAppMode(mode: AppExperienceMode) {
+        fastPrefDirtyAppMode.set(true)
         _appMode.value = mode
+        writeFastPrefsFromLiveState()
+        savePersistedState()
+    }
+
+    fun setAutoBlockFleetIocs(enabled: Boolean) {
+        fastPrefDirtyAutoBlockIoc.set(true)
+        _autoBlockFleetIocs.value = enabled
+        writeFastPrefsFromLiveState()
         savePersistedState()
     }
 
@@ -827,9 +1132,151 @@ class SentinelRepository internal constructor(
         val saved = vault.saveAiProvider(config)
         if (saved) {
             _aiConfig.value = config
+            val curHub = _aiHubConfig.value
+            val activeId = curHub.activeSlotId
+            val updatedSlots = if (curHub.slots.any { it.id == activeId }) {
+                curHub.slots.map {
+                    if (it.id == activeId) {
+                        it.copy(
+                            baseUrl = config.baseUrl,
+                            apiKey = config.apiKey,
+                            model = config.selectedModel,
+                            dialect = AiHubMigrationHelper.inferDialect(config.baseUrl)
+                        )
+                    } else it
+                }
+            } else curHub.slots
+            _aiHubConfig.value = curHub.copy(slots = updatedSlots)
         }
         return saved
     }
+
+    @Synchronized
+    fun updateAiHubConfig(config: AiHubConfig): Boolean {
+        val saved = vault.saveAiHubConfig(config)
+        if (saved) {
+            _aiHubConfig.value = config
+            _aiConfig.value = AiHubMigrationHelper.toLegacyConfig(config, _aiConfig.value)
+        }
+        return saved
+    }
+
+    @Synchronized
+    fun setActiveShieldPacks(packs: Set<ShieldPackId>, expectedEpoch: Long = -1L) {
+        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+        val pid = _activeProfileId.value
+        _activeShieldPacks.value = packs.toSet()
+        if (pid.isNotBlank()) {
+            activeShieldPacksByProfile[pid] = packs.toSet()
+        }
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun setShieldPackEnabled(packId: ShieldPackId, enabled: Boolean, expectedEpoch: Long = -1L) {
+        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+        val next = if (enabled) _activeShieldPacks.value + packId else _activeShieldPacks.value - packId
+        setActiveShieldPacks(next, expectedEpoch)
+    }
+
+    @Synchronized
+    fun updateDomainStats(stats: List<DomainTrafficStat>, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
+        val bounded = stats.sortedByDescending { it.bytesOut + it.bytesIn + it.queryCount }.take(500)
+        _domainStats.value = bounded
+        val pid = _activeProfileId.value
+        if (pid.isNotBlank()) {
+            domainStatsByProfile[pid] = bounded
+        }
+    }
+
+    @Synchronized
+    fun updateProfileBaseline(baseline: ProfileBaseline?, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
+        _profileBaseline.value = baseline
+        val pid = _activeProfileId.value
+        if (pid.isNotBlank()) {
+            if (baseline != null) {
+                baselinesByProfile[pid] = baseline
+            } else {
+                baselinesByProfile.remove(pid)
+            }
+        }
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun setPlaybookEnabled(playbookId: String, enabled: Boolean, expectedEpoch: Long = -1L): Boolean {
+        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+        var changed = false
+        _playbooks.update { list ->
+            list.map { pb ->
+                if (pb.id == playbookId) {
+                    changed = true
+                    pb.copy(enabled = enabled)
+                } else pb
+            }
+        }
+        if (changed) {
+            val pid = _activeProfileId.value
+            if (pid.isNotBlank()) playbooksByProfile[pid] = _playbooks.value
+            savePersistedState()
+        }
+        return changed
+    }
+
+    @Synchronized
+    fun updatePlaybook(playbook: AutomationPlaybook, expectedEpoch: Long = -1L) {
+        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+        _playbooks.update { list ->
+            val exists = list.any { it.id == playbook.id }
+            if (exists) list.map { if (it.id == playbook.id) playbook else it } else list + playbook
+        }
+        val pid = _activeProfileId.value
+        if (pid.isNotBlank()) playbooksByProfile[pid] = _playbooks.value
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun recordPlaybookRun(run: PlaybookRunRecord, expectedEpoch: Long? = null) {
+        if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
+        val pid = _activeProfileId.value
+        val stamped = run.copy(profileId = run.profileId.ifBlank { pid })
+        _playbookRuns.update { (listOf(stamped) + it.filterNot { r -> r.id == stamped.id }).take(200) }
+        if (pid.isNotBlank()) playbookRunsByProfile[pid] = _playbookRuns.value
+        savePersistedState()
+    }
+
+    @Synchronized
+    fun markPlaybookRunUndone(runId: String, expectedEpoch: Long = -1L): Boolean {
+        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
+        var found = false
+        _playbookRuns.update { list ->
+            list.map { r ->
+                if (r.id == runId) {
+                    found = true
+                    r.copy(undone = true)
+                } else r
+            }
+        }
+        if (found) {
+            val pid = _activeProfileId.value
+            if (pid.isNotBlank()) playbookRunsByProfile[pid] = _playbookRuns.value
+            savePersistedState()
+        }
+        return found
+    }
+
+    @Synchronized
+    fun updateFleetIocs(iocs: List<FleetIocNotice>, syncRevision: Long? = null) {
+        _fleetIocs.value = iocs.take(200)
+        if (syncRevision != null && syncRevision >= 0L) {
+            vpsSyncRevision.set(syncRevision)
+        }
+        savePersistedState()
+    }
+
+    fun currentVpsSyncRevision(): Long = vpsSyncRevision.get()
 
     @Synchronized
     fun appendAiMessage(
@@ -1047,13 +1494,14 @@ class SentinelRepository internal constructor(
         if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) {
             return _correlationReport.value
         }
+        val packetSnapshot = synchronized(packetRingLock) { ArrayList(packetRing) }
         val report = ThreatCorrelationEngine.correlate(
             localNet = _localNetwork.value,
             wan = _wanTelemetry.value,
             wifiScan = _wifiScan.value,
             devices = _devices.value,
             alerts = _alerts.value,
-            packets = ArrayList(packetRing),
+            packets = packetSnapshot,
             dlpStats = _dlpStats.value,
             pingTargets = _pingTargets.value,
             activeSite = activeSite(),
@@ -1109,6 +1557,7 @@ class SentinelRepository internal constructor(
     fun wipeAllVaultCredentials() {
         vault.wipeAllSecrets()
         _aiConfig.value = AiProviderConfig()
+        _aiHubConfig.value = AiHubMigrationHelper.migrateFromLegacy(null)
         _routers.value = emptyList()
         _credentials.value = emptyMap()
         _vpsConfig.value = VpsSyncConfig()
@@ -1358,6 +1807,11 @@ class SentinelRepository internal constructor(
 
         val deletingActive = _activeProfileId.value == profileId
         _networkProfiles.update { it.filterNot { p -> p.id == profileId } }
+        activeShieldPacksByProfile.remove(profileId)
+        baselinesByProfile.remove(profileId)
+        playbooksByProfile.remove(profileId)
+        playbookRunsByProfile.remove(profileId)
+        domainStatsByProfile.remove(profileId)
 
         // Unbind routers that pointed to the deleted profile (never destroy encrypted credentials silently)
         val updatedRouters = _routers.value.map { r ->
@@ -1432,7 +1886,10 @@ class SentinelRepository internal constructor(
     }
 
     fun setVpnMode(mode: VpnInspectionMode) {
+        fastPrefDirtyVpnMode.set(true)
         _vpnMode.value = mode
+        _lastActiveVpnMode.value = mode
+        writeFastPrefsFromLiveState()
         savePersistedState()
     }
 
@@ -2014,52 +2471,74 @@ class SentinelRepository internal constructor(
         return map[ip] ?: DeviceCredentials(ip = ip, webAdminUrl = "http://$ip", networkProfileId = profId)
     }
 
-    @Synchronized
     fun recordPacket(record: PacketRecord, expectedEpoch: Long? = null) {
+        recordPacketFast(record, expectedEpoch)
+    }
+
+    /**
+     * Lock-free VPN hot-path packet ingestion:
+     * NEVER acquires `SentinelRepository`'s coarse persistence/profile lock (`this`).
+     * Buffers into a bounded dedicated ring flushed to `_packets` on a 250ms ticker
+     * (or immediately on BLOCKED / FLAGGED / HIGH+ threat packets).
+     */
+    fun recordPacketFast(pkt: PacketRecord, expectedEpoch: Long? = null) {
         if (expectedEpoch != null && expectedEpoch != -1L && expectedEpoch != profileEpochSeq.get()) return
         _totalPacketsInspected.update { it + 1 }
-        if (record.action == PacketAction.BLOCKED) {
+        if (pkt.action == PacketAction.BLOCKED) {
             _totalPacketsBlocked.update { it + 1 }
         }
-        if (record.direction == TrafficDirection.OUTBOUND) {
-            _totalBytesOut.update { it + record.sizeBytes }
-        } else if (record.direction == TrafficDirection.INBOUND) {
-            _totalBytesIn.update { it + record.sizeBytes }
+        if (pkt.direction == TrafficDirection.OUTBOUND) {
+            _totalBytesOut.update { it + pkt.sizeBytes }
+        } else if (pkt.direction == TrafficDirection.INBOUND) {
+            _totalBytesIn.update { it + pkt.sizeBytes }
         }
-        if (packetRing.size >= MAX_PACKETS) {
-            packetRing.removeLast()
-        }
-        packetRing.addFirst(record)
 
-        val nowNs = System.nanoTime()
-        val isUrgent = record.action == PacketAction.BLOCKED ||
-            record.action == PacketAction.FLAGGED ||
-            record.risk.weight >= RiskLevel.HIGH.weight
-        if (isUrgent || lastPacketEmitNs == 0L || (nowNs - lastPacketEmitNs) >= PACKET_EMIT_INTERVAL_NS) {
-            _packets.value = ArrayList(packetRing)
-            lastPacketEmitNs = nowNs
-            packetEmitPending = false
-        } else if (!packetEmitPending) {
-            packetEmitPending = true
+        var immediateSnapshot: List<PacketRecord>? = null
+        var shouldSchedule = false
+        synchronized(packetRingLock) {
+            if (packetRing.size >= MAX_PACKETS) {
+                packetRing.removeLast()
+            }
+            packetRing.addFirst(pkt)
+
+            val nowNs = System.nanoTime()
+            val isUrgent = pkt.action == PacketAction.BLOCKED ||
+                pkt.action == PacketAction.FLAGGED ||
+                pkt.risk.weight >= RiskLevel.HIGH.weight
+            if (isUrgent || lastPacketEmitNs == 0L || (nowNs - lastPacketEmitNs) >= PACKET_EMIT_INTERVAL_NS) {
+                immediateSnapshot = ArrayList(packetRing)
+                lastPacketEmitNs = nowNs
+                packetEmitPending = false
+            } else if (!packetEmitPending) {
+                packetEmitPending = true
+                shouldSchedule = true
+            }
+        }
+        if (immediateSnapshot != null) {
+            _packets.value = immediateSnapshot!!
+        } else if (shouldSchedule) {
             runCatching {
                 packetFlushExecutor.schedule({ flushPendingPackets() }, PACKET_EMIT_INTERVAL_MS, TimeUnit.MILLISECONDS)
             }
         }
     }
 
-    @Synchronized
     internal fun flushPendingPackets() {
-        if (!packetEmitPending) return
-        _packets.value = ArrayList(packetRing)
-        lastPacketEmitNs = System.nanoTime()
-        packetEmitPending = false
+        val snapshot = synchronized(packetRingLock) {
+            if (!packetEmitPending) return
+            packetEmitPending = false
+            lastPacketEmitNs = System.nanoTime()
+            ArrayList(packetRing)
+        }
+        _packets.value = snapshot
     }
 
-    @Synchronized
     fun clearPackets() {
-        packetRing.clear()
-        lastPacketEmitNs = 0L
-        packetEmitPending = false
+        synchronized(packetRingLock) {
+            packetRing.clear()
+            lastPacketEmitNs = 0L
+            packetEmitPending = false
+        }
         _packets.value = emptyList()
     }
 
@@ -2081,16 +2560,19 @@ class SentinelRepository internal constructor(
         value: String,
         description: String,
         scopeToCurrentProfile: Boolean? = null,
-        expectedEpoch: Long = -1L
+        expectedEpoch: Long = -1L,
+        origin: String = "LOCAL",
+        remotePolicyId: String = "",
+        expiresAtEpochMs: Long? = null
     ): Boolean {
         if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return false
         val clean = value.trim()
         if (!isValidFirewallRuleValue(type, clean)) return false
-        if (_rules.value.size >= MAX_FIREWALL_RULES) return false
+        if (_rules.value.size >= MAX_CUSTOM_RULES) return false
         val existing = _rules.value.any { it.type == type && it.value.equals(clean, ignoreCase = true) }
         if (existing) return false
 
-        val isLanIpRule = type == RuleType.BLOCK_IP &&
+        val isLanIpRule = (type == RuleType.BLOCK_IP || type == RuleType.ALLOW_IP) &&
             PacketCodec.isPrivateOrLanIp(clean.substringBefore("/"))
         val useProfileScope = (scopeToCurrentProfile ?: isLanIpRule) && _activeProfileId.value.isNotBlank()
         val rule = FirewallRule(
@@ -2099,16 +2581,71 @@ class SentinelRepository internal constructor(
             value = clean,
             enabled = true,
             description = description.ifBlank { "${type.labelVi}: $clean" },
-            profileId = if (useProfileScope) _activeProfileId.value else ""
+            profileId = if (useProfileScope) _activeProfileId.value else "",
+            origin = origin.ifBlank { "LOCAL" },
+            remotePolicyId = remotePolicyId,
+            expiresAtEpochMs = expiresAtEpochMs
         )
         if (useProfileScope) {
-            profileLocalRules = (listOf(rule) + profileLocalRules).take(128)
+            profileLocalRules = (listOf(rule) + profileLocalRules).take(MAX_CUSTOM_RULES)
         } else {
-            globalRules = (listOf(rule) + globalRules).take(MAX_FIREWALL_RULES)
+            globalRules = (listOf(rule) + globalRules).take(MAX_CUSTOM_RULES)
         }
         refreshCombinedRulesLocked()
         savePersistedState()
         return true
+    }
+
+    /**
+     * Authoritative reconciliation for `origin == "VPS"` policies ONLY:
+     * adds new remote policies, updates changed remote policies (preserving local hit counts),
+     * and deletes VPS policies removed remotely — NEVER mutating or deleting `origin == "LOCAL"` rules.
+     */
+    @Synchronized
+    fun reconcileVpsRules(remoteRules: List<FirewallRule>, expectedEpoch: Long = -1L) {
+        if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
+
+        val existingVpsByKey = LinkedHashMap<String, FirewallRule>()
+        (profileLocalRules + globalRules)
+            .filter { it.origin.equals("VPS", ignoreCase = true) }
+            .forEach { existing ->
+                val key = existing.remotePolicyId.ifBlank { existing.id }
+                existingVpsByKey[key] = existing
+            }
+
+        val localNonVpsGlobal = globalRules.filterNot { it.origin.equals("VPS", ignoreCase = true) }
+        val localNonVpsProfile = profileLocalRules.filterNot { it.origin.equals("VPS", ignoreCase = true) }
+        val nonVpsIds = (localNonVpsGlobal + localNonVpsProfile).map { it.id }.toSet()
+        val nonVpsCount = (localNonVpsProfile + localNonVpsGlobal).distinctBy { it.id }.size
+        val vpsBudget = (MAX_CUSTOM_RULES - nonVpsCount).coerceAtLeast(0)
+
+        val reconciledVps = remoteRules
+            .asSequence()
+            .filter { isValidFirewallRuleValue(it.type, it.value) }
+            .map { raw ->
+                val polId = raw.remotePolicyId.ifBlank { raw.id }
+                val cleanId = raw.id.ifBlank { "vps-$polId" }.let { candidate ->
+                    if (candidate in nonVpsIds) "vps-$candidate" else candidate
+                }
+                val prev = existingVpsByKey[polId] ?: existingVpsByKey[cleanId]
+                raw.copy(
+                    id = prev?.id ?: cleanId,
+                    value = raw.value.trim(),
+                    origin = "VPS",
+                    remotePolicyId = polId,
+                    hitCount = prev?.hitCount ?: raw.hitCount,
+                    createdAtMs = prev?.createdAtMs ?: raw.createdAtMs,
+                    profileId = ""
+                )
+            }
+            .distinctBy { it.remotePolicyId.ifBlank { it.id } }
+            .take(vpsBudget)
+            .toList()
+
+        profileLocalRules = localNonVpsProfile
+        globalRules = localNonVpsGlobal + reconciledVps
+        refreshCombinedRulesLocked()
+        savePersistedState()
     }
 
     fun isValidFirewallRuleValue(type: RuleType, rawValue: String): Boolean =
@@ -2154,18 +2691,64 @@ class SentinelRepository internal constructor(
 
     @Synchronized
     fun deleteFirewallRule(id: String) {
+        pendingRuleHits.remove(id)
         profileLocalRules = profileLocalRules.filterNot { it.id == id }
         globalRules = globalRules.filterNot { it.id == id }
         refreshCombinedRulesLocked()
         savePersistedState()
     }
 
-    @Synchronized
     fun incrementRuleHit(id: String, expectedEpoch: Long = -1L) {
+        incrementRuleHitFast(id, expectedEpoch)
+    }
+
+    /**
+     * Lock-free per-packet firewall rule hit accumulator using [ConcurrentHashMap] + [AtomicLong],
+     * batched into `_rules` every 1s (or on demand via [flushRuleHitsNow]).
+     */
+    fun incrementRuleHitFast(ruleId: String, expectedEpoch: Long = -1L) {
         if (expectedEpoch > 0L && expectedEpoch != profileEpochSeq.get()) return
-        profileLocalRules = profileLocalRules.map { if (it.id == id) it.copy(hitCount = it.hitCount + 1) else it }
-        globalRules = globalRules.map { if (it.id == id) it.copy(hitCount = it.hitCount + 1) else it }
-        refreshCombinedRulesLocked()
+        if (ruleId.isBlank()) return
+        pendingRuleHits.computeIfAbsent(ruleId) { AtomicLong(0L) }.incrementAndGet()
+        if (ruleHitFlushScheduled.compareAndSet(false, true)) {
+            runCatching {
+                packetFlushExecutor.schedule({ flushRuleHitsNow() }, RULE_HIT_FLUSH_INTERVAL_MS, TimeUnit.MILLISECONDS)
+            }.onFailure {
+                ruleHitFlushScheduled.set(false)
+            }
+        }
+    }
+
+    fun flushRuleHitsNow() {
+        ruleHitFlushScheduled.set(false)
+        val drained = HashMap<String, Long>()
+        for (key in pendingRuleHits.keys) {
+            val delta = pendingRuleHits[key]?.getAndSet(0L) ?: 0L
+            if (delta > 0L) {
+                drained[key] = delta
+            }
+        }
+        if (drained.isEmpty()) return
+        synchronized(this) {
+            var anyUpdated = false
+            profileLocalRules = profileLocalRules.map { rule ->
+                val d = drained[rule.id]
+                if (d != null && d > 0L) {
+                    anyUpdated = true
+                    rule.copy(hitCount = rule.hitCount + d)
+                } else rule
+            }
+            globalRules = globalRules.map { rule ->
+                val d = drained[rule.id]
+                if (d != null && d > 0L) {
+                    anyUpdated = true
+                    rule.copy(hitCount = rule.hitCount + d)
+                } else rule
+            }
+            if (anyUpdated) {
+                refreshCombinedRulesLocked()
+            }
+        }
     }
 
     @Synchronized
@@ -2230,17 +2813,80 @@ class SentinelRepository internal constructor(
     }
 
     companion object {
+        const val MAX_CUSTOM_RULES = 500
         private const val MAX_PACKETS = 1500
         private const val MAX_DEVICES = 256
-        private const val MAX_FIREWALL_RULES = 256
+        private const val MAX_FIREWALL_RULES = MAX_CUSTOM_RULES
         private const val MAX_NETWORK_PROFILES = 24
         private const val MAX_CONFIG_BACKUP_BYTES = 64 * 1024
-        private const val PACKET_EMIT_INTERVAL_MS = 200L
+        private const val PACKET_EMIT_INTERVAL_MS = 250L
         private const val PACKET_EMIT_INTERVAL_NS = PACKET_EMIT_INTERVAL_MS * 1_000_000L
+        private const val RULE_HIT_FLUSH_INTERVAL_MS = 1000L
 
         private val PORT_TOKEN_REGEX = Regex("^\\d{1,5}(-\\d{1,5})?$")
         private val STRICT_RFC_DOMAIN_REGEX = Regex(
             "^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)+(?:[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]{1,59})$"
+        )
+
+        fun defaultPlaybooksForProfile(profileId: String): List<AutomationPlaybook> = listOf(
+            AutomationPlaybook(
+                id = "pb-dns-proxy-hijack",
+                profileId = profileId,
+                name = "Chống chiếm quyền DNS / Proxy MITM",
+                description = "Tự động kiểm tra sâu và cảnh báo khẩn cấp khi phát hiện DNS hijack hoặc proxy MITM bất thường.",
+                enabled = true,
+                triggerType = PlaybookTriggerType.DNS_OR_PROXY_HIJACK,
+                actionType = PlaybookActionType.TARGETED_DEEP_AUDIT,
+                ttlMinutes = 60,
+                cooldownMinutes = 15
+            ),
+            AutomationPlaybook(
+                id = "pb-wan-latency-drift",
+                profileId = profileId,
+                name = "Cảnh báo suy hao mạng WAN kéo dài",
+                description = "Tự động chẩn đoán nguyên nhân khi độ trễ WAN tăng vượt 2.5σ trong 3 chu kỳ liên tiếp.",
+                enabled = true,
+                triggerType = PlaybookTriggerType.WAN_LATENCY_DRIFT,
+                thresholdParams = mapOf("sigma" to "2.5", "consecutiveTicks" to "3"),
+                actionType = PlaybookActionType.TARGETED_DEEP_AUDIT,
+                ttlMinutes = 60,
+                cooldownMinutes = 30
+            ),
+            AutomationPlaybook(
+                id = "pb-rogue-off-hours",
+                profileId = profileId,
+                name = "Cách ly thiết bị lạ giờ khuya",
+                description = "Tạm cách ly trên DPI Firewall trong 60 phút nếu thiết bị lạ xuất hiện từ 00:00–05:30.",
+                enabled = false,
+                triggerType = PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS,
+                thresholdParams = mapOf("startHour" to "0", "endHour" to "5", "endMinute" to "30"),
+                actionType = PlaybookActionType.TEMP_DPI_QUARANTINE_TTL,
+                ttlMinutes = 60,
+                cooldownMinutes = 30
+            ),
+            AutomationPlaybook(
+                id = "pb-c2-scan-pcap",
+                profileId = profileId,
+                name = "Tự quay PCAP chứng cứ khi có quét cổng / C2",
+                description = "Tự động ghi gói tin .pcap trong 60 giây khi phát hiện quét ngang hoặc dấu hiệu C2.",
+                enabled = false,
+                triggerType = PlaybookTriggerType.C2_OR_SCAN_BURST,
+                actionType = PlaybookActionType.TIMED_PCAP_60S,
+                ttlMinutes = 1,
+                cooldownMinutes = 15
+            ),
+            AutomationPlaybook(
+                id = "pb-audit-critical-shield",
+                profileId = profileId,
+                name = "Tự bật Khiên Mã độc khi phát hiện lỗ hổng Critical",
+                description = "Tự động bật gói Khiên Mã độc & C2 khi kiểm toán phát hiện lỗ hổng nghiêm trọng.",
+                enabled = false,
+                triggerType = PlaybookTriggerType.MESH_OR_AUDIT_CRITICAL,
+                actionType = PlaybookActionType.SHIELD_PACK_ENABLE,
+                actionParams = mapOf("packId" to ShieldPackId.MALWARE_C2.name),
+                ttlMinutes = 60,
+                cooldownMinutes = 30
+            )
         )
 
         /**
@@ -2269,20 +2915,36 @@ class SentinelRepository internal constructor(
                         }
                     }
                 }
-                RuleType.BLOCK_IP -> {
+                RuleType.BLOCK_IP, RuleType.ALLOW_IP -> {
                     if (clean.any { it.isWhitespace() }) return false
                     val parts = clean.split("/")
                     if (parts.size > 2) return false
-                    val ipBytes = PacketCodec.parseIpv4Bytes(parts[0]) ?: return false
-                    if ((ipBytes[0].toInt() and 0xFF) == 0) return false
-                    if (parts.size == 2) {
-                        val prefix = parts[1].toIntOrNull() ?: return false
-                        prefix in 8..32
+                    val addrPart = parts[0]
+                    val ipBytes = PacketCodec.parseIpv4Bytes(addrPart)
+                    if (ipBytes != null) {
+                        if ((ipBytes[0].toInt() and 0xFF) == 0) return false
+                        if (parts.size == 2) {
+                            val prefix = parts[1].toIntOrNull() ?: return false
+                            prefix in 8..32
+                        } else {
+                            true
+                        }
+                    } else if (addrPart.contains(':')) {
+                        if (!addrPart.all { it in "0123456789abcdefABCDEF:." }) return false
+                        val parsed = runCatching { InetAddress.getByName(addrPart) }.getOrNull() as? Inet6Address
+                            ?: return false
+                        if (parsed.isAnyLocalAddress) return false
+                        if (parts.size == 2) {
+                            val prefix = parts[1].toIntOrNull() ?: return false
+                            prefix in 8..128
+                        } else {
+                            true
+                        }
                     } else {
-                        true
+                        false
                     }
                 }
-                RuleType.BLOCK_DOMAIN -> {
+                RuleType.BLOCK_DOMAIN, RuleType.ALLOW_DOMAIN -> {
                     if (clean.any { it.isWhitespace() } || clean.contains("://")) return false
                     val domainCore = if (clean.startsWith("*.")) clean.substring(2) else clean
                     if (domainCore.isEmpty() || domainCore.contains('*')) return false

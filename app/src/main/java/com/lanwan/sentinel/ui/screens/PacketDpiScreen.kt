@@ -486,6 +486,8 @@ private fun FirewallDlpTab(
                                     RuleType.BLOCK_DOMAIN -> "Domain / Wildcard (VD: *.tiktok.com)"
                                     RuleType.BLOCK_IP -> "IP hoặc CIDR (VD: 185.220.0.0/16)"
                                     RuleType.BLOCK_PORT -> "Cổng hoặc dải (VD: 23 hoặc 6660-6669)"
+                                    RuleType.ALLOW_DOMAIN -> "Domain / Wildcard được phép (VD: *.company.com)"
+                                    RuleType.ALLOW_IP -> "IP hoặc CIDR được phép (VD: 192.168.1.50)"
                                 }
                             )
                         },

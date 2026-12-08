@@ -50,7 +50,20 @@ class FirewallDlpEngine {
 
         for (rule in rules) {
             if (!rule.enabled) continue
+            val matchedAllow = when (rule.type) {
+                RuleType.ALLOW_IP -> matchesIpOrCidr(rule.value, dstIp)
+                RuleType.ALLOW_DOMAIN -> normalizedDomain.isNotEmpty() && matchesNormalizedDomain(rule.value, normalizedDomain)
+                else -> false
+            }
+            if (matchedAllow) {
+                return RuleMatch(false, rule, "Cho phép theo Whitelist ${rule.value}: ${rule.description}")
+            }
+        }
+
+        for (rule in rules) {
+            if (!rule.enabled) continue
             when (rule.type) {
+                RuleType.ALLOW_IP, RuleType.ALLOW_DOMAIN -> Unit
                 RuleType.BLOCK_PORT -> {
                     if (matchesPort(rule.value, dstPort)) {
                         return RuleMatch(true, rule, "Chặn bởi luật cổng ${rule.value}: ${rule.description}")

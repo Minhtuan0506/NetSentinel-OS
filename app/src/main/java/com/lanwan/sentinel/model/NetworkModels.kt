@@ -84,7 +84,9 @@ data class NetworkDevice(
     val lastSeenEpochMs: Long = System.currentTimeMillis(),
     val webAdminPort: Int? = null,
     val rtspUrl: String = "",
-    val onvifEndpoint: String = ""
+    val onvifEndpoint: String = "",
+    val categoryConfidence: Int = 0,
+    val identityEvidence: List<String> = emptyList()
 ) {
     val displayName: String
         get() = customLabel.ifBlank {
@@ -139,14 +141,17 @@ data class PacketRecord(
     val risk: RiskLevel = RiskLevel.SAFE,
     val threatReason: String = "",
     val sourceEngine: String = "VPN-DPI",
-    val hexPreview: String = ""
+    val hexPreview: String = "",
+    val ja4Fingerprint: String = ""
 )
 
 @Serializable
 enum class RuleType(val labelVi: String) {
     BLOCK_DOMAIN("Chặn Domain / SNI"),
     BLOCK_IP("Chặn IP / CIDR"),
-    BLOCK_PORT("Chặn Cổng Đích")
+    BLOCK_PORT("Chặn Cổng Đích"),
+    ALLOW_DOMAIN("Cho phép Domain (Whitelist)"),
+    ALLOW_IP("Cho phép IP / CIDR (Whitelist)")
 }
 
 @Serializable
@@ -158,7 +163,10 @@ data class FirewallRule(
     val description: String = "",
     val hitCount: Long = 0,
     val createdAtMs: Long = System.currentTimeMillis(),
-    val profileId: String = ""
+    val profileId: String = "",
+    val origin: String = "LOCAL",
+    val remotePolicyId: String = "",
+    val expiresAtEpochMs: Long? = null
 )
 
 @Serializable
@@ -593,7 +601,10 @@ data class WifiApRecord(
     val isInsecure: Boolean,
     val isCurrentAp: Boolean = false,
     val centerFreq0Mhz: Int = 0,
-    val centerFreq1Mhz: Int = 0
+    val centerFreq1Mhz: Int = 0,
+    val qbssUtilizationPct: Int? = null,
+    val qbssStationCount: Int? = null,
+    val mleMldMac: String = ""
 )
 
 @Serializable
@@ -1283,3 +1294,207 @@ data class AiModelFallbackResult(
     val latencyMs: Long = 0L,
     val error: String = ""
 )
+
+// ==================== v3.0.0 ("2027 FLAGSHIP") MODELS ====================
+
+@Serializable
+enum class ShieldPackId(val assetFileName: String, val labelVi: String, val subtitleVi: String) {
+    MALWARE_C2(
+        assetFileName = "malware_c2.txt.gz",
+        labelVi = "Chặn Mã độc & C2",
+        subtitleVi = "Chặn tên miền mã độc, ransomware, botnet & máy chủ điều khiển C2"
+    ),
+    PHISHING_VN(
+        assetFileName = "phishing_vn.txt.gz",
+        labelVi = "Chống Lừa đảo VN",
+        subtitleVi = "Chặn giả mạo ngân hàng, ví điện tử & trang lừa đảo tại Việt Nam"
+    ),
+    ADS_TRACKERS(
+        assetFileName = "ads_trackers.txt.gz",
+        labelVi = "Chặn Quảng cáo & Theo dõi",
+        subtitleVi = "Giảm theo dõi hành vi chéo ứng dụng và telemetry quảng cáo"
+    ),
+    IOT_TELEMETRY(
+        assetFileName = "iot_telemetry.txt.gz",
+        labelVi = "Chặn Telemetry IoT / TV",
+        subtitleVi = "Hạn chế Smart TV, Camera & thiết bị IoT gửi dữ liệu về hãng"
+    ),
+    FAMILY_SAFE(
+        assetFileName = "family_safe.txt.gz",
+        labelVi = "An toàn Gia đình",
+        subtitleVi = "Chặn nội dung người lớn, cờ bạc và website không an toàn"
+    )
+}
+
+@Serializable
+data class DomainTrafficStat(
+    val domain: String,
+    val queryCount: Long = 0L,
+    val bytesOut: Long = 0L,
+    val bytesIn: Long = 0L,
+    val blockedCount: Long = 0L,
+    val categoryPackId: String = "",
+    val lastSeenMs: Long = 0L
+)
+
+@Serializable
+data class RunningStat(
+    val count: Long = 0L,
+    val mean: Double = 0.0,
+    val m2: Double = 0.0,
+    val ewma: Double = 0.0
+)
+
+@Serializable
+data class DeviceBehaviorRecord(
+    val mac: String,
+    val hourlyPresenceBitmask: Int = 0,
+    val dayOfWeekBitmask: Int = 0,
+    val seenCount: Long = 0L,
+    val typicalPorts: List<Int> = emptyList(),
+    val lastSeenMs: Long = 0L
+)
+
+@Serializable
+data class HourlyTrendBucket(
+    val hourEpoch: Long,
+    val avgHealthScore: Int = 100,
+    val avgWanRttMs: Double = 0.0,
+    val blockedCount: Long = 0L
+)
+
+@Serializable
+data class ProfileBaseline(
+    val profileId: String,
+    val wanGatewayRtt: RunningStat = RunningStat(),
+    val internetRtt: RunningStat = RunningStat(),
+    val packetLossPct: RunningStat = RunningStat(),
+    val onlineDeviceCount: RunningStat = RunningStat(),
+    val wifiUtilPct: RunningStat = RunningStat(),
+    val consecutiveAnomalyTicks: Map<String, Int> = emptyMap(),
+    val deviceBehaviors: Map<String, DeviceBehaviorRecord> = emptyMap(),
+    val trendBuckets: List<HourlyTrendBucket> = emptyList(),
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+enum class PlaybookTriggerType {
+    ROGUE_DEVICE_OFF_HOURS,
+    DNS_OR_PROXY_HIJACK,
+    C2_OR_SCAN_BURST,
+    WAN_LATENCY_DRIFT,
+    MESH_OR_AUDIT_CRITICAL
+}
+
+/**
+ * Strictly SAFE/MODERATE reversible automated Playbook actions.
+ * Destructive / HIGH_IMPACT mutations are structurally unrepresentable here (Fail-Closed).
+ */
+@Serializable
+enum class PlaybookActionType {
+    TEMP_DPI_QUARANTINE_TTL,
+    TIMED_PCAP_60S,
+    TARGETED_DEEP_AUDIT,
+    SHIELD_PACK_ENABLE,
+    NOTIFY_HIGH_PRIORITY
+}
+
+@Serializable
+data class AutomationPlaybook(
+    val id: String,
+    val profileId: String,
+    val name: String,
+    val description: String,
+    val enabled: Boolean,
+    val triggerType: PlaybookTriggerType,
+    val thresholdParams: Map<String, String> = emptyMap(),
+    val actionType: PlaybookActionType,
+    val actionParams: Map<String, String> = emptyMap(),
+    val ttlMinutes: Int = 60,
+    val cooldownMinutes: Int = 15,
+    val lastTriggeredMs: Long = 0L
+)
+
+@Serializable
+data class PlaybookRunRecord(
+    val id: String,
+    val playbookId: String,
+    val profileId: String,
+    val timestampMs: Long,
+    val triggerSummary: String,
+    val actionTaken: String,
+    val undoPayload: String = "",
+    val undone: Boolean = false
+)
+
+@Serializable
+enum class AiDialect(val labelVi: String) {
+    OPENAI_COMPAT("OpenAI Compatible"),
+    GEMINI_NATIVE("Google Gemini"),
+    ANTHROPIC_NATIVE("Anthropic Claude")
+}
+
+@Serializable
+data class AiProviderSlot(
+    val id: String,
+    val displayName: String,
+    val dialect: AiDialect = AiDialect.OPENAI_COMPAT,
+    val baseUrl: String,
+    val apiKey: String = "",
+    val model: String = "",
+    val enabled: Boolean = true,
+    val priority: Int = 0
+) {
+    override fun toString(): String =
+        "AiProviderSlot(id=$id, displayName=$displayName, dialect=$dialect, baseUrl=$baseUrl, apiKey=${if (apiKey.isNotBlank()) "***REDACTED***" else ""}, model=$model, enabled=$enabled, priority=$priority)"
+}
+
+@Serializable
+data class AiHubConfig(
+    val slots: List<AiProviderSlot> = emptyList(),
+    val activeSlotId: String = "",
+    val autoFailoverEnabled: Boolean = true
+) {
+    override fun toString(): String =
+        "AiHubConfig(slotsCount=${slots.size}, activeSlotId=$activeSlotId, autoFailoverEnabled=$autoFailoverEnabled, slots=$slots)"
+}
+
+@Serializable
+data class SshKnownHostPin(
+    val networkProfileId: String,
+    val targetKey: String,
+    val keyType: String = "",
+    val sha256Fingerprint: String,
+    val firstSeenMs: Long = 0L,
+    val lastVerifiedMs: Long = 0L
+)
+
+@Serializable
+data class LanTlsCertPin(
+    val networkProfileId: String,
+    val targetKey: String,
+    val sha256Fingerprint: String,
+    val subjectCn: String = "",
+    val issuerCn: String = "",
+    val firstSeenMs: Long = 0L
+)
+
+@Serializable
+data class FleetIocNotice(
+    val id: String,
+    val type: RuleType = RuleType.BLOCK_DOMAIN,
+    val value: String,
+    val siteCount: Int = 0,
+    val sites: List<String> = emptyList(),
+    val severity: AlertSeverity = AlertSeverity.HIGH,
+    val lastSeenMs: Long = 0L,
+    val blockedLocally: Boolean = false
+)
+
+@Serializable
+enum class ConsumerNavTab(val labelVi: String) {
+    HOME("Trang chủ"),
+    PROTECTION("Bảo vệ"),
+    DEVICES("Thiết bị"),
+    SETTINGS("Cài đặt")
+}

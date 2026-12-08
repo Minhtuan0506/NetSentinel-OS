@@ -4,10 +4,15 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import com.lanwan.sentinel.model.AiDialect
+import com.lanwan.sentinel.model.AiHubConfig
 import com.lanwan.sentinel.model.AiProviderConfig
+import com.lanwan.sentinel.model.AiProviderSlot
 import com.lanwan.sentinel.model.DeviceCredentials
+import com.lanwan.sentinel.model.LanTlsCertPin
 import com.lanwan.sentinel.model.RouterConnectorType
 import com.lanwan.sentinel.model.RouterProfile
+import com.lanwan.sentinel.model.SshKnownHostPin
 import com.lanwan.sentinel.model.VpsSyncConfig
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -121,6 +126,221 @@ object SecurityConfigValidator {
 }
 
 /**
+ * Pure-Kotlin per-profile TOFU pin storage contract for SSH host keys & LAN TLS certificates.
+ * Strictly isolated by `"$profileId::$targetKey"` so identical LAN IPs across networks never collide.
+ */
+interface TofuPinStore {
+    fun getSshHostPin(profileId: String, targetKey: String): SshKnownHostPin?
+    fun saveSshHostPin(pin: SshKnownHostPin)
+    fun clearSshHostPin(profileId: String, targetKey: String)
+    fun getLanTlsPin(profileId: String, targetKey: String): LanTlsCertPin?
+    fun saveLanTlsPin(pin: LanTlsCertPin)
+    fun clearLanTlsPin(profileId: String, targetKey: String)
+    fun listPinsForProfile(profileId: String): Pair<List<SshKnownHostPin>, List<LanTlsCertPin>>
+}
+
+class InMemoryTofuPinStore : TofuPinStore {
+    private val sshPins = LinkedHashMap<String, SshKnownHostPin>()
+    private val tlsPins = LinkedHashMap<String, LanTlsCertPin>()
+
+    private fun key(profileId: String, targetKey: String): String =
+        "${profileId.trim()}::${targetKey.trim().lowercase()}"
+
+    @Synchronized
+    override fun getSshHostPin(profileId: String, targetKey: String): SshKnownHostPin? =
+        sshPins[key(profileId, targetKey)]
+
+    @Synchronized
+    override fun saveSshHostPin(pin: SshKnownHostPin) {
+        sshPins[key(pin.networkProfileId, pin.targetKey)] = pin
+    }
+
+    @Synchronized
+    override fun clearSshHostPin(profileId: String, targetKey: String) {
+        sshPins.remove(key(profileId, targetKey))
+    }
+
+    @Synchronized
+    override fun getLanTlsPin(profileId: String, targetKey: String): LanTlsCertPin? =
+        tlsPins[key(profileId, targetKey)]
+
+    @Synchronized
+    override fun saveLanTlsPin(pin: LanTlsCertPin) {
+        tlsPins[key(pin.networkProfileId, pin.targetKey)] = pin
+    }
+
+    @Synchronized
+    override fun clearLanTlsPin(profileId: String, targetKey: String) {
+        tlsPins.remove(key(profileId, targetKey))
+    }
+
+    @Synchronized
+    override fun listPinsForProfile(profileId: String): Pair<List<SshKnownHostPin>, List<LanTlsCertPin>> {
+        val clean = profileId.trim()
+        return sshPins.values.filter { it.networkProfileId.trim() == clean } to
+            tlsPins.values.filter { it.networkProfileId.trim() == clean }
+    }
+}
+
+/**
+ * Pure-Kotlin lossless migration helper converting legacy single-provider [AiProviderConfig]
+ * into multi-provider [AiHubConfig] with built-in provider presets.
+ */
+object AiHubMigrationHelper {
+
+    fun builtInPresets(): List<AiProviderSlot> = listOf(
+        AiProviderSlot(
+            id = "preset-nobihome",
+            displayName = "NobiHome AI",
+            dialect = AiDialect.OPENAI_COMPAT,
+            baseUrl = AiProviderConfig.DEFAULT_AI_BASE_URL,
+            apiKey = "",
+            model = "",
+            enabled = true,
+            priority = 0
+        ),
+        AiProviderSlot(
+            id = "preset-gemini",
+            displayName = "Google Gemini",
+            dialect = AiDialect.GEMINI_NATIVE,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            apiKey = "",
+            model = "gemini-2.5-flash",
+            enabled = true,
+            priority = 1
+        ),
+        AiProviderSlot(
+            id = "preset-openai",
+            displayName = "OpenAI",
+            dialect = AiDialect.OPENAI_COMPAT,
+            baseUrl = "https://api.openai.com/v1",
+            apiKey = "",
+            model = "gpt-4o-mini",
+            enabled = true,
+            priority = 2
+        ),
+        AiProviderSlot(
+            id = "preset-anthropic",
+            displayName = "Anthropic Claude",
+            dialect = AiDialect.ANTHROPIC_NATIVE,
+            baseUrl = "https://api.anthropic.com/v1",
+            apiKey = "",
+            model = "claude-sonnet-4-20250514",
+            enabled = true,
+            priority = 3
+        ),
+        AiProviderSlot(
+            id = "preset-openrouter",
+            displayName = "OpenRouter",
+            dialect = AiDialect.OPENAI_COMPAT,
+            baseUrl = "https://openrouter.ai/api/v1",
+            apiKey = "",
+            model = "anthropic/claude-3.5-sonnet",
+            enabled = true,
+            priority = 4
+        ),
+        AiProviderSlot(
+            id = "preset-groq",
+            displayName = "Groq",
+            dialect = AiDialect.OPENAI_COMPAT,
+            baseUrl = "https://api.groq.com/openai/v1",
+            apiKey = "",
+            model = "llama-3.3-70b-versatile",
+            enabled = true,
+            priority = 5
+        )
+    )
+
+    fun inferDialect(baseUrl: String): AiDialect {
+        val low = baseUrl.trim().lowercase()
+        return when {
+            low.contains("api.anthropic.com") -> AiDialect.ANTHROPIC_NATIVE
+            low.contains("generativelanguage.googleapis.com") -> AiDialect.GEMINI_NATIVE
+            else -> AiDialect.OPENAI_COMPAT
+        }
+    }
+
+    fun migrateFromLegacy(legacy: AiProviderConfig?): AiHubConfig {
+        val presets = builtInPresets()
+        if (legacy == null) {
+            return AiHubConfig(
+                slots = presets,
+                activeSlotId = presets.first().id,
+                autoFailoverEnabled = true
+            )
+        }
+        val normLegacyUrl = SecurityConfigValidator.normalizeBaseUrl(legacy.baseUrl)
+            .ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }
+        val normDefaultUrl = SecurityConfigValidator.normalizeBaseUrl(AiProviderConfig.DEFAULT_AI_BASE_URL)
+        val hasCustomState = legacy.apiKey.isNotBlank() ||
+            legacy.selectedModel.isNotBlank() ||
+            !normLegacyUrl.equals(normDefaultUrl, ignoreCase = true)
+
+        if (!hasCustomState) {
+            return AiHubConfig(
+                slots = presets,
+                activeSlotId = presets.first().id,
+                autoFailoverEnabled = true
+            )
+        }
+
+        val matchingPreset = presets.firstOrNull {
+            SecurityConfigValidator.normalizeBaseUrl(it.baseUrl).equals(normLegacyUrl, ignoreCase = true)
+        }
+        val slot0 = if (matchingPreset != null) {
+            matchingPreset.copy(
+                baseUrl = normLegacyUrl,
+                apiKey = legacy.apiKey,
+                model = legacy.selectedModel.ifBlank { matchingPreset.model },
+                enabled = true,
+                priority = 0
+            )
+        } else {
+            AiProviderSlot(
+                id = "slot-legacy-primary",
+                displayName = "Custom AI (Migrated)",
+                dialect = inferDialect(normLegacyUrl),
+                baseUrl = normLegacyUrl,
+                apiKey = legacy.apiKey,
+                model = legacy.selectedModel,
+                enabled = true,
+                priority = 0
+            )
+        }
+
+        val remaining = presets
+            .filterNot { matchingPreset != null && it.id == matchingPreset.id }
+            .mapIndexed { idx, slot -> slot.copy(priority = idx + 1) }
+
+        val allSlots = listOf(slot0) + remaining
+        return AiHubConfig(
+            slots = allSlots,
+            activeSlotId = slot0.id,
+            autoFailoverEnabled = true
+        )
+    }
+
+    fun toLegacyConfig(cfg: AiHubConfig, previous: AiProviderConfig? = null): AiProviderConfig {
+        val activeSlot = cfg.slots.firstOrNull { it.id == cfg.activeSlotId }
+            ?: cfg.slots.firstOrNull { it.enabled && it.apiKey.isNotBlank() }
+            ?: cfg.slots.firstOrNull()
+            ?: return previous ?: AiProviderConfig()
+
+        val sameBase = previous != null &&
+            SecurityConfigValidator.normalizeBaseUrl(previous.baseUrl)
+                .equals(SecurityConfigValidator.normalizeBaseUrl(activeSlot.baseUrl), ignoreCase = true)
+        return AiProviderConfig(
+            baseUrl = activeSlot.baseUrl,
+            apiKey = activeSlot.apiKey,
+            selectedModel = activeSlot.model,
+            availableModels = if (sameBase) previous!!.availableModels else emptyList(),
+            lastTestedMs = if (sameBase) previous!!.lastTestedMs else 0L,
+            lastTestStatus = if (sameBase) previous!!.lastTestStatus else "Chưa kiểm tra"
+        )
+    }
+}
+
+/**
  * Result ADT distinguishing clean absence (`NotFound`) from genuine decryption/integrity failure (`DecryptError`),
  * preventing transient Keystore glitches from causing silent credential wipes on subsequent saves.
  */
@@ -195,7 +415,7 @@ internal class AndroidKeystoreVaultKeyProvider : VaultKeyProvider {
 class CredentialVault internal constructor(
     private val vaultDirProvider: () -> File,
     private val keyProvider: VaultKeyProvider
-) {
+) : TofuPinStore {
     constructor(context: Context) : this(
         vaultDirProvider = { context.noBackupFilesDir },
         keyProvider = AndroidKeystoreVaultKeyProvider()
@@ -209,9 +429,12 @@ class CredentialVault internal constructor(
 
     private val vaultDir: File get() = vaultDirProvider()
     private val aiFile: File get() = File(vaultDir, FILE_AI)
+    private val aiHubFile: File get() = File(vaultDir, FILE_AI_HUB)
     private val routersFile: File get() = File(vaultDir, FILE_ROUTERS)
     private val deviceCredsFile: File get() = File(vaultDir, FILE_DEVCREDS)
     private val vpsFile: File get() = File(vaultDir, FILE_VPS)
+    private val sshPinsFile: File get() = File(vaultDir, FILE_SSH_PINS)
+    private val tlsPinsFile: File get() = File(vaultDir, FILE_TLS_PINS)
 
     private val corruptedOrLockedFiles = LinkedHashSet<String>()
 
@@ -414,6 +637,141 @@ class CredentialVault internal constructor(
         }.getOrDefault(false)
 
     @Synchronized
+    fun loadAiHubConfigResult(): VaultLoadResult<AiHubConfig> {
+        return when (val hubRes = decodeVaultFile(aiHubFile, KEY_ALIAS_AI_HUB) { json.decodeFromString<AiHubConfig>(it) }) {
+            is VaultLoadResult.Found -> hubRes
+            is VaultLoadResult.DecryptError -> hubRes
+            is VaultLoadResult.NotFound -> {
+                when (val legacyRes = loadAiProviderResult()) {
+                    is VaultLoadResult.Found -> {
+                        val migrated = AiHubMigrationHelper.migrateFromLegacy(legacyRes.data)
+                        runCatching {
+                            encryptAndWrite(aiHubFile, KEY_ALIAS_AI_HUB, json.encodeToString(migrated))
+                        }
+                        VaultLoadResult.Found(migrated)
+                    }
+                    else -> VaultLoadResult.NotFound
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun loadAiHubConfig(): AiHubConfig = when (val res = loadAiHubConfigResult()) {
+        is VaultLoadResult.Found -> res.data
+        else -> AiHubMigrationHelper.migrateFromLegacy(null)
+    }
+
+    @Synchronized
+    fun saveAiHubConfig(cfg: AiHubConfig): Boolean {
+        val hubSaved = runCatching {
+            encryptAndWrite(aiHubFile, KEY_ALIAS_AI_HUB, json.encodeToString(cfg))
+            true
+        }.getOrDefault(false)
+        if (!hubSaved) return false
+
+        if (!isFileLocked(FILE_AI)) {
+            val prevLegacy = (loadAiProviderResult() as? VaultLoadResult.Found)?.data
+            val mirrored = AiHubMigrationHelper.toLegacyConfig(cfg, prevLegacy)
+            runCatching {
+                encryptAndWrite(aiFile, KEY_ALIAS_AI, json.encodeToString(mirrored))
+            }
+        }
+        return true
+    }
+
+    private fun scopedPinKey(profileId: String, targetKey: String): String =
+        "${profileId.trim()}::${targetKey.trim().lowercase()}"
+
+    private fun loadSshHostPinsResult(): VaultLoadResult<Map<String, SshKnownHostPin>> =
+        decodeVaultFile(sshPinsFile, KEY_ALIAS_SSH_PINS) { raw ->
+            json.decodeFromString<List<SshKnownHostPin>>(raw)
+                .associateBy { scopedPinKey(it.networkProfileId, it.targetKey) }
+        }
+
+    private fun loadLanTlsPinsResult(): VaultLoadResult<Map<String, LanTlsCertPin>> =
+        decodeVaultFile(tlsPinsFile, KEY_ALIAS_TLS_PINS) { raw ->
+            json.decodeFromString<List<LanTlsCertPin>>(raw)
+                .associateBy { scopedPinKey(it.networkProfileId, it.targetKey) }
+        }
+
+    @Synchronized
+    override fun getSshHostPin(profileId: String, targetKey: String): SshKnownHostPin? {
+        val map = (loadSshHostPinsResult() as? VaultLoadResult.Found)?.data ?: return null
+        return map[scopedPinKey(profileId, targetKey)]
+    }
+
+    @Synchronized
+    override fun saveSshHostPin(pin: SshKnownHostPin) {
+        val current = when (val res = loadSshHostPinsResult()) {
+            is VaultLoadResult.Found -> res.data
+            is VaultLoadResult.NotFound -> emptyMap()
+            is VaultLoadResult.DecryptError -> return
+        }
+        val k = scopedPinKey(pin.networkProfileId, pin.targetKey)
+        val next = LinkedHashMap(current)
+        next[k] = pin
+        runCatching {
+            encryptAndWrite(sshPinsFile, KEY_ALIAS_SSH_PINS, json.encodeToString(next.values.toList()))
+        }
+    }
+
+    @Synchronized
+    override fun clearSshHostPin(profileId: String, targetKey: String) {
+        val current = (loadSshHostPinsResult() as? VaultLoadResult.Found)?.data ?: return
+        val k = scopedPinKey(profileId, targetKey)
+        if (!current.containsKey(k)) return
+        val next = LinkedHashMap(current)
+        next.remove(k)
+        runCatching {
+            encryptAndWrite(sshPinsFile, KEY_ALIAS_SSH_PINS, json.encodeToString(next.values.toList()))
+        }
+    }
+
+    @Synchronized
+    override fun getLanTlsPin(profileId: String, targetKey: String): LanTlsCertPin? {
+        val map = (loadLanTlsPinsResult() as? VaultLoadResult.Found)?.data ?: return null
+        return map[scopedPinKey(profileId, targetKey)]
+    }
+
+    @Synchronized
+    override fun saveLanTlsPin(pin: LanTlsCertPin) {
+        val current = when (val res = loadLanTlsPinsResult()) {
+            is VaultLoadResult.Found -> res.data
+            is VaultLoadResult.NotFound -> emptyMap()
+            is VaultLoadResult.DecryptError -> return
+        }
+        val k = scopedPinKey(pin.networkProfileId, pin.targetKey)
+        val next = LinkedHashMap(current)
+        next[k] = pin
+        runCatching {
+            encryptAndWrite(tlsPinsFile, KEY_ALIAS_TLS_PINS, json.encodeToString(next.values.toList()))
+        }
+    }
+
+    @Synchronized
+    override fun clearLanTlsPin(profileId: String, targetKey: String) {
+        val current = (loadLanTlsPinsResult() as? VaultLoadResult.Found)?.data ?: return
+        val k = scopedPinKey(profileId, targetKey)
+        if (!current.containsKey(k)) return
+        val next = LinkedHashMap(current)
+        next.remove(k)
+        runCatching {
+            encryptAndWrite(tlsPinsFile, KEY_ALIAS_TLS_PINS, json.encodeToString(next.values.toList()))
+        }
+    }
+
+    @Synchronized
+    override fun listPinsForProfile(profileId: String): Pair<List<SshKnownHostPin>, List<LanTlsCertPin>> {
+        val clean = profileId.trim()
+        val ssh = (loadSshHostPinsResult() as? VaultLoadResult.Found)?.data?.values
+            ?.filter { it.networkProfileId.trim() == clean }.orEmpty()
+        val tls = (loadLanTlsPinsResult() as? VaultLoadResult.Found)?.data?.values
+            ?.filter { it.networkProfileId.trim() == clean }.orEmpty()
+        return ssh to tls
+    }
+
+    @Synchronized
     fun loadRoutersResult(): VaultLoadResult<List<RouterProfile>> =
         decodeVaultFile(routersFile, KEY_ALIAS_ROUTERS) { json.decodeFromString<List<RouterProfile>>(it) }
 
@@ -471,7 +829,7 @@ class CredentialVault internal constructor(
     @Synchronized
     fun wipeAllSecrets() {
         val dir = vaultDir
-        listOf(aiFile, routersFile, deviceCredsFile, vpsFile).forEach { f ->
+        listOf(aiFile, aiHubFile, routersFile, deviceCredsFile, vpsFile, sshPinsFile, tlsPinsFile).forEach { f ->
             runCatching { if (f.exists()) f.delete() }
         }
         // Delete any leftover temporary files
@@ -491,33 +849,46 @@ class CredentialVault internal constructor(
 
     @Synchronized
     fun vaultStatusSummary(): String {
-        val aiEnc = if (aiFile.exists()) FILE_AI else "chưa lưu AI"
+        val aiEnc = if (aiHubFile.exists()) FILE_AI_HUB else if (aiFile.exists()) FILE_AI else "chưa lưu AI"
         val rtrEnc = if (routersFile.exists()) FILE_ROUTERS else "chưa lưu Router"
         val vpsEnc = if (vpsFile.exists()) FILE_VPS else "chưa lưu VPS"
         val devEnc = if (deviceCredsFile.exists()) FILE_DEVCREDS else "chưa lưu DeviceCreds"
+        val pinEnc = listOfNotNull(
+            FILE_SSH_PINS.takeIf { sshPinsFile.exists() },
+            FILE_TLS_PINS.takeIf { tlsPinsFile.exists() }
+        ).joinToString(", ").ifBlank { "chưa lưu TOFU pins" }
         val lockNote = if (corruptedOrLockedFiles.isNotEmpty()) {
             " • CẢNH BÁO khóa lỗi giải mã: ${corruptedOrLockedFiles.joinToString()}"
         } else ""
-        return "Android Keystore AES-256-GCM (per-file aliases) • noBackupFilesDir [$aiEnc, $rtrEnc, $vpsEnc, $devEnc]$lockNote"
+        return "Android Keystore AES-256-GCM (per-file aliases) • noBackupFilesDir [$aiEnc, $rtrEnc, $vpsEnc, $devEnc, $pinEnc]$lockNote"
     }
 
     companion object {
         internal const val FILE_AI = "ai-provider.enc"
+        internal const val FILE_AI_HUB = "ai-hub.enc"
         internal const val FILE_ROUTERS = "routers.enc"
         internal const val FILE_VPS = "vps-sync.enc"
         internal const val FILE_DEVCREDS = "device-creds.enc"
+        internal const val FILE_SSH_PINS = "ssh-pins.enc"
+        internal const val FILE_TLS_PINS = "tls-pins.enc"
 
         internal const val LEGACY_KEY_ALIAS = "netsentinel-vault-v1"
         internal const val KEY_ALIAS_AI = "netsentinel-vault-ai-v1"
+        internal const val KEY_ALIAS_AI_HUB = "netsentinel-vault-ai-hub-v1"
         internal const val KEY_ALIAS_ROUTERS = "netsentinel-vault-routers-v1"
         internal const val KEY_ALIAS_VPS = "netsentinel-vault-vps-v1"
         internal const val KEY_ALIAS_DEVCREDS = "netsentinel-vault-devcreds-v1"
+        internal const val KEY_ALIAS_SSH_PINS = "netsentinel-vault-ssh-pins-v1"
+        internal const val KEY_ALIAS_TLS_PINS = "netsentinel-vault-tls-pins-v1"
 
         private val ALL_KEY_ALIASES = listOf(
             KEY_ALIAS_AI,
+            KEY_ALIAS_AI_HUB,
             KEY_ALIAS_ROUTERS,
             KEY_ALIAS_VPS,
             KEY_ALIAS_DEVCREDS,
+            KEY_ALIAS_SSH_PINS,
+            KEY_ALIAS_TLS_PINS,
             LEGACY_KEY_ALIAS
         )
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
