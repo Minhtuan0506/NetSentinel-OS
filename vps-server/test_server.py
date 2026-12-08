@@ -345,13 +345,18 @@ class VpsSocServerTestSuite(unittest.TestCase):
             self.assertEqual(len(r_snaps.json()["snapshots"]), 1)
             self.assertEqual(r_snaps.json()["snapshots"][0]["networkProfileId"], "site:legacy-hq")
 
-        # Verify schema uses UNIQUE(rule_type, value)
-        with self.srv.open_db() as c:
+        # Verify schema uses UNIQUE(rule_type, value) and v2.6.1 legacy snapshots ALTER TABLE migration
+        with migrated_srv.open_db() as c:
             row = c.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='policy_rules'"
             ).fetchone()
             schema_sql = " ".join((row[0] or "").upper().split())
             self.assertIn("UNIQUE(RULE_TYPE, VALUE)", schema_sql)
+            snap_cols = {r[1] for r in c.execute("PRAGMA table_info(snapshots)").fetchall()}
+            for col in ("network_profile_id", "network_key", "agent_id"):
+                self.assertIn(col, snap_cols, f"Legacy snapshots table missing migrated column {col}")
+            backfilled = c.execute("SELECT network_profile_id FROM snapshots WHERE id = 1").fetchone()
+            self.assertEqual(backfilled[0], "site:legacy-hq")
 
         # 2. Enforce MAX_POLICY_RULES = 500 cap (inserting 501st distinct rule rejected with 400; updating existing succeeds)
         self.assertEqual(getattr(self.srv, "MAX_POLICY_RULES", None), 500)
@@ -1205,6 +1210,49 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertIn("198.51.100.1", vals)
         self.assertNotIn("198.51.100.201", vals)
         self.assertNotIn("low-top.evil.example", vals)
+
+    def test_unicode_superscript_validation_and_duplicate_xff_headers(self):
+        # 1. Unicode superscripts and non-ASCII digits must return HTTP 400 cleanly (never 500)
+        unicode_bad_policies = [
+            {"type": "BLOCK_IP", "value": "2001:db8::/²"},
+            {"type": "BLOCK_IP", "value": "2001:db8::/\u0662\u0664"},
+            {"type": "BLOCK_IP", "value": "198.51.100.1/\u0662\u0664"},
+            {"type": "BLOCK_PORT", "value": "²"},
+            {"type": "BLOCK_PORT", "value": "80-²"},
+            {"type": "BLOCK_PORT", "value": "\u0668\u0660"},
+            {"type": "BLOCK_PORT", "value": "\u0668\u0660-\u0669\u0660"},
+        ]
+        for bad in unicode_bad_policies:
+            r = self.client.post("/api/v1/sentinel/policy", json=bad, headers=self.auth)
+            self.assertEqual(r.status_code, 400, f"Expected 400 for {bad}, got {r.status_code}")
+
+        # _parse_ip_addr must also ignore non-ASCII port tokens safely without ValueError
+        self.assertIsNone(self.srv._parse_ip_addr("203.0.113.5:²"))
+
+        # 2. Duplicate X-Forwarded-For headers must be combined so forged first header cannot bypass rate limit
+        with TestClient(self.srv.app, client=("127.0.0.1", 50000)) as proxy_client:
+            statuses = []
+            for i in range(25):
+                r = proxy_client.get(
+                    "/api/v1/sentinel/policy",
+                    headers=[
+                        ("Authorization", "Bearer wrong-token"),
+                        ("X-Forwarded-For", f"198.51.100.{10 + i}"),
+                        ("X-Forwarded-For", "203.0.113.66"),
+                    ],
+                )
+                statuses.append(r.status_code)
+            self.assertIn(429, statuses, f"Real client 203.0.113.66 across duplicate XFF headers must hit 429: {statuses}")
+
+            # Innocent user whose IP was spoofed in the first XFF header must NOT be blocked
+            r_innocent = proxy_client.get(
+                "/api/v1/sentinel/policy",
+                headers=[
+                    ("Authorization", f"Bearer {self.token}"),
+                    ("X-Forwarded-For", "198.51.100.10"),
+                ],
+            )
+            self.assertEqual(r_innocent.status_code, 200)
 
 
 if __name__ == "__main__":

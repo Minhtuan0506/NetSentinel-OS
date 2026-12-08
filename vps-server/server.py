@@ -82,8 +82,8 @@ _RATE_LOCK = threading.Lock()
 _AUTH_FAIL_BUCKETS: Dict[str, Deque[float]] = {}
 _API_REQ_BUCKETS: Dict[str, Deque[float]] = {}
 
-_PORT_TOKEN_RE = re.compile(r"^\d{1,5}(-\d{1,5})?$")
-_STRICT_IPV4_CIDR_RE = re.compile(r"^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}(?:/(?:[1-9]|[12]\d|3[0-2]))?$")
+_PORT_TOKEN_RE = re.compile(r"^\d{1,5}(-\d{1,5})?$", re.ASCII)
+_STRICT_IPV4_CIDR_RE = re.compile(r"^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}(?:/(?:[1-9]|[12]\d|3[0-2]))?$", re.ASCII)
 _STRICT_DOMAIN_RE = re.compile(
     r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})$"
 )
@@ -224,7 +224,7 @@ def _parse_ip_addr(raw: str) -> Optional[Union[ipaddress.IPv4Address, ipaddress.
         text = text[1 : text.index("]")]
     elif text.count(":") == 1 and "." in text:
         host_part, port_part = text.rsplit(":", 1)
-        if port_part.isdigit():
+        if port_part.isascii() and port_part.isdigit():
             text = host_part
     try:
         addr = ipaddress.ip_address(text)
@@ -253,7 +253,7 @@ def _client_ip(request: Request) -> str:
     if peer_addr is None or not _is_trusted_proxy_ip(peer_addr):
         return str(peer_addr) if peer_addr is not None else peer_raw
 
-    xff_raw = request.headers.get("x-forwarded-for", "")
+    xff_raw = ",".join(request.headers.getlist("x-forwarded-for"))
     valid_hops: List[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]] = []
     for hop in xff_raw.split(","):
         parsed = _parse_ip_addr(hop)
@@ -672,10 +672,14 @@ def _is_valid_port_spec(val: str) -> bool:
             return False
         if "-" in part:
             lo_s, hi_s = part.split("-", 1)
+            if not (lo_s.isascii() and lo_s.isdigit() and hi_s.isascii() and hi_s.isdigit()):
+                return False
             lo, hi = int(lo_s), int(hi_s)
             if lo < 1 or hi > 65535 or lo > hi:
                 return False
         else:
+            if not (part.isascii() and part.isdigit()):
+                return False
             port = int(part)
             if port < 1 or port > 65535:
                 return False
@@ -714,7 +718,7 @@ def _is_valid_ip_or_cidr(val: str) -> bool:
         if addr.is_unspecified:
             return False
         if len(parts) == 2:
-            if not parts[1].isdigit():
+            if not (parts[1].isascii() and parts[1].isdigit()):
                 return False
             prefix = int(parts[1])
             if prefix < 8 or prefix > 128:
