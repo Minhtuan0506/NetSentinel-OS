@@ -1,6 +1,9 @@
 package com.lanwan.sentinel.engine.vps
 
 import android.content.Context
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.model.OtaUpdateInfo
@@ -29,6 +32,7 @@ object OtaUpdater {
     private const val MAX_APK_BYTES = 120L * 1024L * 1024L
     private const val MAX_MANIFEST_BYTES = 64 * 1024
     private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private val SHA256_HEX_LOWER_REGEX = Regex("^[0-9a-f]{64}$")
     private val VERSIONED_APK_REGEX = Regex("^NetSentinelOS_v\\d+\\.apk$")
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -130,12 +134,111 @@ object OtaUpdater {
         context: Context,
         info: OtaUpdateInfo,
         onProgress: (Float) -> Unit
-    ): Result<File> = downloadAndVerifyApkToDir(
-        outDir = File(context.filesDir, "exports"),
-        info = info,
-        currentVersionCode = BuildConfig.VERSION_CODE,
-        onProgress = onProgress
-    )
+    ): Result<File> {
+        val dl = downloadAndVerifyApkToDir(
+            outDir = File(context.filesDir, "exports"),
+            info = info,
+            currentVersionCode = BuildConfig.VERSION_CODE,
+            onProgress = onProgress
+        )
+        val apkFile = dl.getOrElse { return dl }
+        val sigCheck = verifyApkSigningLineage(context, apkFile)
+        if (sigCheck.isFailure) {
+            runCatching { apkFile.delete() }
+            return Result.failure(
+                sigCheck.exceptionOrNull()
+                    ?: SecurityException("Từ chối cài đặt OTA: chữ ký APK không khớp chứng chỉ gốc!")
+            )
+        }
+        return Result.success(apkFile)
+    }
+
+    /**
+     * Normalizes a SHA-256 certificate fingerprint string into lowercase bare hex.
+     */
+    fun normalizeCertDigest(raw: String): String =
+        raw.trim().lowercase().replace(":", "").replace(" ", "")
+
+    /**
+     * Constant-time fail-closed check verifying that an OTA APK's signing-certificate SHA-256 lineage
+     * shares at least one valid SHA-256 digest with the currently installed package (**M21**).
+     */
+    fun verifyApkSigningDigestMatchesInstalled(
+        apkDigests: Set<String>,
+        installedDigests: Set<String>
+    ): Boolean {
+        val normApk = apkDigests.map(::normalizeCertDigest).filter { SHA256_HEX_LOWER_REGEX.matches(it) }
+        val normInstalled = installedDigests.map(::normalizeCertDigest).filter { SHA256_HEX_LOWER_REGEX.matches(it) }
+        if (normApk.isEmpty() || normInstalled.isEmpty()) return false
+        return normApk.any { apkHex ->
+            val apkBytes = apkHex.toByteArray(Charsets.US_ASCII)
+            normInstalled.any { instHex ->
+                MessageDigest.isEqual(apkBytes, instHex.toByteArray(Charsets.US_ASCII))
+            }
+        }
+    }
+
+    /**
+     * Extracts signing-certificate SHA-256 lineage from [apkFile] and compares against the installed
+     * app package via [PackageManager.GET_SIGNING_CERTIFICATES] (API 28+) / legacy `GET_SIGNATURES` (**M21**).
+     */
+    @Suppress("DEPRECATION")
+    fun verifyApkSigningLineage(context: Context, apkFile: File): Result<Unit> {
+        if (!apkFile.exists() || !apkFile.isFile) {
+            return Result.failure(SecurityException("Tệp APK OTA không tồn tại"))
+        }
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val installedInfo = runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull()
+            ?: return Result.failure(SecurityException("Không đọc được chứng chỉ ký của ứng dụng đang cài đặt"))
+        val archiveInfo = runCatching { pm.getPackageArchiveInfo(apkFile.absolutePath, flags) }.getOrNull()
+            ?: return Result.failure(SecurityException("Tệp APK OTA không hợp lệ hoặc bị hỏng chữ ký"))
+        if (archiveInfo.packageName != context.packageName) {
+            return Result.failure(
+                SecurityException("Từ chối APK OTA sai mã gói (${archiveInfo.packageName} != ${context.packageName})")
+            )
+        }
+        val installedDigests = extractSigningSha256Digests(installedInfo)
+        val apkDigests = extractSigningSha256Digests(archiveInfo)
+        return if (verifyApkSigningDigestMatchesInstalled(apkDigests, installedDigests)) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                SecurityException("Từ chối cài đặt OTA: chữ ký APK không khớp chứng chỉ gốc của NetSentinel OS!")
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSigningSha256Digests(pkgInfo: PackageInfo): Set<String> {
+        val out = LinkedHashSet<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = pkgInfo.signingInfo
+            if (signingInfo != null) {
+                signingInfo.signingCertificateHistory?.forEach { sig ->
+                    out += sha256HexOfBytes(sig.toByteArray())
+                }
+                signingInfo.apkContentsSigners?.forEach { sig ->
+                    out += sha256HexOfBytes(sig.toByteArray())
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            pkgInfo.signatures?.forEach { sig ->
+                out += sha256HexOfBytes(sig.toByteArray())
+            }
+        }
+        return out
+    }
+
+    private fun sha256HexOfBytes(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
 
     internal suspend fun downloadAndVerifyApkToDir(
         outDir: File,

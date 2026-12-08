@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.vps
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
+import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -11,6 +12,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.time.Instant
 
 /**
  * Hardened HTTPS Cloud / VPS Fleet Sync Client (pre-configured for https://soc.tuannguyenminh.com).
@@ -61,6 +63,35 @@ object VpsSyncClient {
         val latencyMs: Long = 0L,
         val pulledRules: List<AiSuggestedRule> = emptyList()
     )
+
+    data class SyncUpdateMeta(
+        val versionCode: Int = 0,
+        val versionName: String = "",
+        val apkUrl: String = "",
+        val sha256: String = "",
+        val apkAvailable: Boolean = false
+    )
+
+    data class SyncBundleResult(
+        val ok: Boolean,
+        val message: String,
+        val notModified: Boolean = false,
+        val revision: Int = 0,
+        val etag: String = "",
+        val policies: List<FirewallRule> = emptyList(),
+        val fleetIocs: List<FleetIocNotice> = emptyList(),
+        val updateMeta: SyncUpdateMeta? = null,
+        val otaUpdateInfo: OtaUpdateInfo? = null,
+        val latencyMs: Long = 0L
+    )
+
+    private data class HttpResponseWithHeaders(
+        val code: Int,
+        val body: String,
+        val etag: String = ""
+    )
+
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
     suspend fun testHealth(config: VpsSyncConfig): VpsCallResult = withContext(Dispatchers.IO) {
         val check = SecurityConfigValidator.validateHttpsUrl(config.baseUrl, "URL VPS Sync")
@@ -158,6 +189,196 @@ object VpsSyncClient {
         } catch (e: Exception) {
             VpsCallResult(false, "Lỗi kéo chính sách từ VPS: ${e.message}")
         }
+    }
+
+    /**
+     * Pulls the unified v3 `/api/v1/sentinel/sync-bundle` over strict HTTPS with ETag (`304 Not Modified`)
+     * support and exact Ruling 4 JSON decoding (`revision`, `etag`, `policies`, `fleetIocs`, `updateMeta`).
+     */
+    suspend fun pullSyncBundle(
+        config: VpsSyncConfig,
+        sinceRevision: Int = 0,
+        etag: String = ""
+    ): SyncBundleResult = withContext(Dispatchers.IO) {
+        val check = SecurityConfigValidator.validateHttpsUrl(config.baseUrl, "URL VPS Sync")
+        if (!check.ok) return@withContext SyncBundleResult(ok = false, message = check.error)
+        if (config.apiToken.isBlank()) return@withContext SyncBundleResult(ok = false, message = "Chưa nhập VPS Sync Token")
+        val tokCheck = SecurityConfigValidator.validateVpsToken(config.apiToken)
+        if (!tokCheck.ok) return@withContext SyncBundleResult(ok = false, message = tokCheck.error)
+
+        val base = SecurityConfigValidator.normalizeBaseUrl(config.baseUrl)
+        val safeRev = sinceRevision.coerceAtLeast(0)
+        val cleanEtag = etag.trim().filterNot { it == '\r' || it == '\n' }
+        val extraHeaders = if (cleanEtag.isNotBlank()) mapOf("If-None-Match" to cleanEtag) else emptyMap()
+        val t0 = System.nanoTime()
+        try {
+            val resp = executeRequestWithHeadersRetry(
+                urlStr = "$base/api/v1/sentinel/sync-bundle?since_revision=$safeRev",
+                method = "GET",
+                token = config.apiToken,
+                body = null,
+                extraHeaders = extraHeaders
+            )
+            val rtt = (System.nanoTime() - t0) / 1_000_000L
+            if (resp.code == 304) {
+                return@withContext SyncBundleResult(
+                    ok = true,
+                    message = "VPS không có thay đổi mới (304 Not Modified • ${rtt}ms)",
+                    notModified = true,
+                    revision = safeRev,
+                    etag = resp.etag.ifBlank { cleanEtag },
+                    latencyMs = rtt
+                )
+            }
+            if (resp.code !in 200..299) {
+                return@withContext SyncBundleResult(
+                    ok = false,
+                    message = "Đồng bộ /sync-bundle thất bại (HTTP ${resp.code})",
+                    latencyMs = rtt
+                )
+            }
+            parseSyncBundle(
+                jsonBody = resp.body,
+                baseUrl = base,
+                headerEtag = resp.etag.ifBlank { cleanEtag }
+            ).copy(latencyMs = rtt)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            SyncBundleResult(ok = false, message = "Lỗi đồng bộ /sync-bundle từ VPS: ${e.message}")
+        }
+    }
+
+    fun parseSyncBundle(
+        jsonBody: String,
+        baseUrl: String = "",
+        headerEtag: String = ""
+    ): SyncBundleResult {
+        val root = Json.parseToJsonElement(jsonBody).jsonObject
+        val revision = root["revision"]?.jsonPrimitive?.intOrNull ?: 0
+        val bodyEtag = root["etag"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val resolvedEtag = bodyEtag.ifBlank { headerEtag.trim() }
+
+        val policiesArr = (root["policies"] as? JsonArray) ?: (root["rules"] as? JsonArray)
+        val policies = mutableListOf<FirewallRule>()
+        policiesArr?.forEachIndexed { idx, el ->
+            val obj = el as? JsonObject ?: return@forEachIndexed
+            val typeStr = obj["type"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
+            val ruleType = when (typeStr) {
+                "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
+                "BLOCK_IP", "IP", "CIDR" -> RuleType.BLOCK_IP
+                "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
+                "ALLOW_DOMAIN" -> RuleType.ALLOW_DOMAIN
+                "ALLOW_IP" -> RuleType.ALLOW_IP
+                else -> return@forEachIndexed
+            }
+            val value = obj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (value.isBlank() || !SentinelRepository.isValidFirewallRuleValue(ruleType, value)) {
+                return@forEachIndexed
+            }
+            val policyId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                .ifBlank { "vps-${ruleType.name}-${idx}" }
+            val reason = obj["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
+            val createdAt = parseTimestampField(obj["createdAt"] ?: obj["created_at"])
+            policies += FirewallRule(
+                id = policyId,
+                type = ruleType,
+                value = value,
+                enabled = enabled,
+                description = reason.ifBlank { "Chính sách từ VPS tuannguyenminh.com" },
+                createdAtMs = createdAt,
+                origin = "VPS",
+                remotePolicyId = policyId
+            )
+        }
+
+        val iocsArr = (root["fleetIocs"] as? JsonArray) ?: (root["fleet_iocs"] as? JsonArray)
+        val fleetIocs = mutableListOf<FleetIocNotice>()
+        iocsArr?.forEach { el ->
+            val obj = el as? JsonObject ?: return@forEach
+            val iocVal = obj["value"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val typeStr = obj["type"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase().orEmpty()
+            val iocType = when (typeStr) {
+                "BLOCK_IP", "IP", "CIDR" -> RuleType.BLOCK_IP
+                "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
+                else -> return@forEach
+            }
+            if (iocVal.isBlank() || !SentinelRepository.isValidFirewallRuleValue(iocType, iocVal)) {
+                return@forEach
+            }
+            val iocId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                .ifBlank { "ioc-${iocType.name}-${iocVal.lowercase()}" }
+            val sites = (obj["sites"] as? JsonArray)
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                ?.take(20)
+                .orEmpty()
+            val siteCount = obj["siteCount"]?.jsonPrimitive?.intOrNull
+                ?: obj["site_count"]?.jsonPrimitive?.intOrNull
+                ?: sites.size
+            val severity = obj["severity"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase()?.let { sev ->
+                runCatching { AlertSeverity.valueOf(sev) }.getOrNull()
+            } ?: AlertSeverity.HIGH
+            val lastSeenMs = parseTimestampField(obj["lastSeenMs"] ?: obj["last_seen_ms"])
+            fleetIocs += FleetIocNotice(
+                id = iocId,
+                type = iocType,
+                value = iocVal,
+                siteCount = siteCount,
+                sites = sites,
+                severity = severity,
+                lastSeenMs = lastSeenMs,
+                blockedLocally = false
+            )
+        }
+
+        val metaObj = (root["updateMeta"] as? JsonObject) ?: (root["update_meta"] as? JsonObject)
+        val updateMeta = metaObj?.let { m ->
+            SyncUpdateMeta(
+                versionCode = m["versionCode"]?.jsonPrimitive?.intOrNull
+                    ?: m["version_code"]?.jsonPrimitive?.intOrNull ?: 0,
+                versionName = (m["versionName"] ?: m["version_name"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                apkUrl = (m["apkUrl"] ?: m["apk_url"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                sha256 = m["sha256"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                apkAvailable = (m["apkAvailable"] ?: m["apk_available"])?.jsonPrimitive?.booleanOrNull ?: false
+            )
+        }
+
+        val baseHost = runCatching { URL(SecurityConfigValidator.normalizeBaseUrl(baseUrl)).host }.getOrDefault("")
+        val otaInfo = updateMeta?.takeIf { meta ->
+            meta.apkAvailable &&
+                meta.versionCode > 0 &&
+                SHA256_HEX_REGEX.matches(meta.sha256) &&
+                SecurityConfigValidator.validateHttpsUrl(meta.apkUrl, "URL OTA APK").ok &&
+                (baseHost.isBlank() || runCatching { URL(meta.apkUrl).host.equals(baseHost, ignoreCase = true) }.getOrDefault(false))
+        }?.let { meta ->
+            OtaUpdateInfo(
+                versionCode = meta.versionCode,
+                versionName = meta.versionName,
+                apkUrl = meta.apkUrl,
+                sha256 = meta.sha256
+            )
+        }
+
+        return SyncBundleResult(
+            ok = true,
+            message = "Đồng bộ VPS rev=$revision (${policies.size} policy, ${fleetIocs.size} Fleet IOC)",
+            notModified = false,
+            revision = revision,
+            etag = resolvedEtag,
+            policies = policies,
+            fleetIocs = fleetIocs,
+            updateMeta = updateMeta,
+            otaUpdateInfo = otaInfo
+        )
+    }
+
+    private fun parseTimestampField(el: JsonElement?): Long {
+        val prim = el as? JsonPrimitive ?: return 0L
+        prim.longOrNull?.let { return it }
+        val str = prim.contentOrNull?.trim().orEmpty()
+        if (str.isBlank()) return 0L
+        return runCatching { Instant.parse(str).toEpochMilli() }.getOrDefault(0L)
     }
 
     private fun buildTelemetryJsonWithCaps(
@@ -313,13 +534,24 @@ object VpsSyncClient {
         token: String,
         body: String?
     ): Pair<Int, String> {
+        val res = executeRequestWithHeadersRetry(urlStr, method, token, body)
+        return res.code to res.body
+    }
+
+    private suspend fun executeRequestWithHeadersRetry(
+        urlStr: String,
+        method: String,
+        token: String,
+        body: String?,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): HttpResponseWithHeaders {
         var lastError: IOException? = null
-        var lastResult: Pair<Int, String>? = null
+        var lastResult: HttpResponseWithHeaders? = null
         for (attempt in 0..MAX_RETRIES) {
             try {
-                val res = executeRequestOnce(urlStr, method, token, body)
+                val res = executeRequestOnce(urlStr, method, token, body, extraHeaders)
                 lastResult = res
-                if (res.first !in 500..599 || attempt == MAX_RETRIES) {
+                if (res.code !in 500..599 || attempt == MAX_RETRIES) {
                     return res
                 }
             } catch (e: CancellationException) {
@@ -338,8 +570,9 @@ object VpsSyncClient {
         urlStr: String,
         method: String,
         token: String,
-        body: String?
-    ): Pair<Int, String> {
+        body: String?,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): HttpResponseWithHeaders {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             instanceFollowRedirects = false
@@ -349,6 +582,11 @@ object VpsSyncClient {
             setRequestProperty("User-Agent", "NetSentinelOS/$CLIENT_VERSION")
             if (token.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer ${token.trim()}")
+            }
+            extraHeaders.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    setRequestProperty(k, v)
+                }
             }
             if (body != null) {
                 doOutput = true
@@ -360,6 +598,10 @@ object VpsSyncClient {
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val code = conn.responseCode
+            val etagHdr = conn.getHeaderField("ETag").orEmpty().trim()
+            if (code == 304) {
+                return HttpResponseWithHeaders(code = 304, body = "", etag = etagHdr)
+            }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val out = ByteArrayOutputStream()
             stream?.use { inp ->
@@ -373,7 +615,7 @@ object VpsSyncClient {
                     out.write(buf, 0, r)
                 }
             }
-            return code to out.toString("UTF-8")
+            return HttpResponseWithHeaders(code = code, body = out.toString("UTF-8"), etag = etagHdr)
         } finally {
             conn.disconnect()
         }

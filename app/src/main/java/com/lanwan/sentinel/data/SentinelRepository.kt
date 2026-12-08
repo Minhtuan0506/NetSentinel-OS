@@ -1676,7 +1676,8 @@ class SentinelRepository internal constructor(
             activeSite = activeSite(),
             fusedFromRouterCount = lastFusedFromRouterCount,
             mikrotikRest = lastMikroTikRestSnapshot,
-            activeProfileId = _activeProfileId.value
+            activeProfileId = _activeProfileId.value,
+            deepForensics = _lastForensicsReport.value
         )
         _correlationReport.value = report
         refreshSensorCoverage()
