@@ -533,13 +533,17 @@ private fun DeviceWebAdminTab(
     var webViewRef by remember(ip, defaultPort) { mutableStateOf<WebView?>(null) }
     var pendingSslTofu by remember(ip, defaultPort) { mutableStateOf<PendingSslTofuRequest?>(null) }
     val approvedSslFingerprints = remember(ip, defaultPort) { mutableStateMapOf<String, String>() }
+    val pinsVersion by vm.pinsVersion.collectAsStateWithLifecycle()
 
-    LaunchedEffect(ip, activeProfileId) {
-        val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
-        tlsPins.forEach { pin ->
-            val host = pin.targetKey.substringBefore(':').trim().lowercase()
-            if (host.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
-                approvedSslFingerprints.putIfAbsent(host, pin.sha256Fingerprint)
+    LaunchedEffect(ip, activeProfileId, pinsVersion, allowSelfSignedLan) {
+        approvedSslFingerprints.clear()
+        if (allowSelfSignedLan) {
+            val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
+            tlsPins.forEach { pin ->
+                val key = WebViewSecurityPolicy.normalizePinTargetKey(pin.targetKey)
+                if (key.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
+                    approvedSslFingerprints[key] = pin.sha256Fingerprint
+                }
             }
         }
     }
@@ -610,6 +614,14 @@ private fun DeviceWebAdminTab(
                         approvedSslFingerprints.clear()
                         onToast("TLS Trust Shield TẮT: chỉ chấp nhận chứng chỉ CA chuẩn")
                     } else {
+                        approvedSslFingerprints.clear()
+                        val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
+                        tlsPins.forEach { pin ->
+                            val key = WebViewSecurityPolicy.normalizePinTargetKey(pin.targetKey)
+                            if (key.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
+                                approvedSslFingerprints[key] = pin.sha256Fingerprint
+                            }
+                        }
                         onToast("TLS Trust Shield BẬT: xác thực TOFU chứng chỉ tự ký LAN")
                         webViewRef?.reload()
                     }
@@ -709,13 +721,14 @@ private fun DeviceWebAdminTab(
             req = req,
             onTrust = {
                 if (req.host.isNotBlank() && req.sha256Fingerprint.isNotBlank()) {
-                    approvedSslFingerprints[req.host] = req.sha256Fingerprint
+                    val key = req.targetKey.ifBlank { WebViewSecurityPolicy.extractHostPortKey(req.url) }
+                        .ifBlank { "${req.host.lowercase()}:443" }
+                    approvedSslFingerprints[key] = req.sha256Fingerprint
                     val pid = activeProfileId.ifBlank { "default" }
-                    val port = runCatching { URL(req.url).port.takeIf { pPort -> pPort > 0 } ?: 443 }.getOrDefault(443)
-                    vm.repo.vault.saveLanTlsPin(
+                    vm.saveLanTlsPin(
                         LanTlsCertPin(
                             networkProfileId = pid,
-                            targetKey = "${req.host.lowercase()}:$port",
+                            targetKey = key,
                             sha256Fingerprint = req.sha256Fingerprint,
                             firstSeenMs = System.currentTimeMillis()
                         )
@@ -723,7 +736,7 @@ private fun DeviceWebAdminTab(
                 }
                 req.handlers.forEach { it.proceed() }
                 pendingSslTofu = null
-                onToast("Đã tin cậy & ghim TOFU '${req.host}' cho Profile hiện tại")
+                onToast("Đã tin cậy & ghim TOFU '${req.targetKey}' cho Profile hiện tại")
             },
             onCancel = {
                 req.handlers.forEach { it.cancel() }

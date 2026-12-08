@@ -133,6 +133,9 @@ class RouterOpsController(
     private val _latestConfigDiff = MutableStateFlow<ConfigDiffEngine.DiffSummary?>(null)
     val latestConfigDiff: StateFlow<ConfigDiffEngine.DiffSummary?> = _latestConfigDiff.asStateFlow()
 
+    private val _pinsVersion = MutableStateFlow(0L)
+    val pinsVersion: StateFlow<Long> = _pinsVersion.asStateFlow()
+
     private var mikrotikRestJob: Job? = null
     private var mikrotikBinaryJob: Job? = null
     private var sshJob: Job? = null
@@ -509,7 +512,13 @@ class RouterOpsController(
     fun clearRouterPin(targetKey: String, isSsh: Boolean) {
         val pid = repo.activeProfileId.value.ifBlank { "default" }
         if (isSsh) repo.vault.clearSshHostPin(pid, targetKey) else repo.vault.clearLanTlsPin(pid, targetKey)
+        _pinsVersion.value += 1L
         postToast("Đã xóa pin TOFU ${if (isSsh) "SSH" else "TLS"} ($targetKey)")
+    }
+
+    fun saveLanTlsPin(pin: LanTlsCertPin) {
+        repo.vault.saveLanTlsPin(pin)
+        _pinsVersion.value += 1L
     }
 
     fun retrustRouterPin(routerId: String, newFingerprint: String, isSsh: Boolean = false): Boolean {
@@ -527,6 +536,7 @@ class RouterOpsController(
             repo.vault.saveLanTlsPin(LanTlsCertPin(pid, targetKey, cleanFp, firstSeenMs = now))
             repo.saveRouterProfile(rtr.copy(pinnedCertSha256 = cleanFp), expectedEpoch = repo.currentProfileEpoch())
         }
+        _pinsVersion.value += 1L
         postToast("Đã cập nhật pin mới (${cleanFp.take(16)}...) cho '${rtr.name}'")
         return true
     }

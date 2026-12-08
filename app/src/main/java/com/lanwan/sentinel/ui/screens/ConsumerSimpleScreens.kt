@@ -184,6 +184,22 @@ object ConsumerTextFormatter {
         val needsShieldAction: Boolean get() = requiredShieldMode != null
     }
 
+    enum class ShieldActionKind {
+        NONE,
+        START_VPN,
+        UPGRADE_MODE
+    }
+
+    fun resolveShieldActivationAction(
+        vpnRunning: Boolean,
+        currentMode: VpnInspectionMode,
+        requiredMode: VpnInspectionMode
+    ): ShieldActionKind = when {
+        !vpnRunning -> ShieldActionKind.START_VPN
+        currentMode != requiredMode -> ShieldActionKind.UPGRADE_MODE
+        else -> ShieldActionKind.NONE
+    }
+
     fun evaluateFirewallRuleFeedback(
         ruleType: RuleType,
         ruleValue: String,
@@ -350,7 +366,7 @@ object ConsumerDeepLinkRouter {
                 ConsumerNavigationTarget(tab = ConsumerNavTab.PROTECTION)
             "DEVICES" ->
                 ConsumerNavigationTarget(tab = ConsumerNavTab.DEVICES)
-            "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS" ->
+            "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS", "AI_HUB", "AI_SETTINGS" ->
                 ConsumerNavigationTarget(tab = ConsumerNavTab.SETTINGS)
             "MODEM_BROWSER", "BROWSER" ->
                 ConsumerNavigationTarget(tab = ConsumerNavTab.HOME, openModemBrowser = true)
@@ -1293,12 +1309,10 @@ fun ConsumerHomeScreen(
                     maxLines = 2,
                     onClick = {
                         pendingShieldEnablePrompt = null
-                        if (vpnRunning) {
-                            if (vpnMode != targetMode) {
-                                vm.setVpnModeAndNotify(targetMode)
-                            }
-                        } else {
-                            onToggleVpnRequest(targetMode)
+                        when (ConsumerTextFormatter.resolveShieldActivationAction(vpnRunning, vpnMode, targetMode)) {
+                            ConsumerTextFormatter.ShieldActionKind.UPGRADE_MODE -> vm.setVpnModeAndNotify(targetMode)
+                            ConsumerTextFormatter.ShieldActionKind.START_VPN -> onToggleVpnRequest(targetMode)
+                            ConsumerTextFormatter.ShieldActionKind.NONE -> Unit
                         }
                     }
                 )
@@ -2196,7 +2210,11 @@ fun ConsumerProtectionScreen(
                     compact = true,
                     onClick = {
                         pendingShieldPrompt = null
-                        if (vpnRunning) vm.setVpnModeAndNotify(modeTarget) else onToggleVpnRequest(modeTarget)
+                        when (ConsumerTextFormatter.resolveShieldActivationAction(vpnRunning, vpnMode, modeTarget)) {
+                            ConsumerTextFormatter.ShieldActionKind.UPGRADE_MODE -> vm.setVpnModeAndNotify(modeTarget)
+                            ConsumerTextFormatter.ShieldActionKind.START_VPN -> onToggleVpnRequest(modeTarget)
+                            ConsumerTextFormatter.ShieldActionKind.NONE -> Unit
+                        }
                     }
                 )
             },
@@ -2547,7 +2565,12 @@ fun ConsumerDevicesScreen(
                                 )
                                 vm.postToast(fb.message)
                                 if (added && fb.needsShieldAction) {
-                                    onToggleVpnRequest(fb.requiredShieldMode ?: VpnInspectionMode.FULL_DPI)
+                                    val reqMode = fb.requiredShieldMode ?: VpnInspectionMode.FULL_DPI
+                                    when (ConsumerTextFormatter.resolveShieldActivationAction(vpnRunning, vpnMode, reqMode)) {
+                                        ConsumerTextFormatter.ShieldActionKind.UPGRADE_MODE -> vm.setVpnModeAndNotify(reqMode)
+                                        ConsumerTextFormatter.ShieldActionKind.START_VPN -> onToggleVpnRequest(reqMode)
+                                        ConsumerTextFormatter.ShieldActionKind.NONE -> Unit
+                                    }
                                 }
                             }
                         )

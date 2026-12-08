@@ -706,10 +706,10 @@ private fun SimpleAiAutopilotContent(
                     compact = true,
                     onClick = {
                         pendingShieldFeedback = null
-                        if (vpnRunning && fb.isUpgradeFromDnsGuard) {
-                            vm.setVpnModeAndNotify(reqMode)
-                        } else {
-                            onToggleVpnRequest(reqMode)
+                        when (ConsumerTextFormatter.resolveShieldActivationAction(vpnRunning, vpnMode, reqMode)) {
+                            ConsumerTextFormatter.ShieldActionKind.UPGRADE_MODE -> vm.setVpnModeAndNotify(reqMode)
+                            ConsumerTextFormatter.ShieldActionKind.START_VPN -> onToggleVpnRequest(reqMode)
+                            ConsumerTextFormatter.ShieldActionKind.NONE -> Unit
                         }
                     }
                 )

@@ -95,6 +95,14 @@ object AiDraftGuard {
 
     fun markSavedHubDraft(savedHub: AiHubConfig): Pair<AiHubConfig, Boolean> =
         savedHub to false
+
+    fun resolveSelectedSlotId(currentSelectedId: String, hub: AiHubConfig): String {
+        if (currentSelectedId.isNotBlank() && hub.slots.any { it.id == currentSelectedId }) {
+            return currentSelectedId
+        }
+        return hub.slots.firstOrNull { it.id == hub.activeSlotId }?.id
+            ?: hub.slots.firstOrNull()?.id.orEmpty()
+    }
 }
 
 @Composable
@@ -1368,11 +1376,14 @@ fun AiSettingsAndVaultTab(
         hubDirty = dirty
         lastHubProfileId = activeProfileId
     }
-    var selectedHubSlotId by remember(hubDraft.slots, hubDraft.activeSlotId) {
+    var selectedHubSlotId by rememberSaveable(activeProfileId) {
         mutableStateOf(
-            hubDraft.slots.firstOrNull { it.id == hubDraft.activeSlotId }?.id
-                ?: hubDraft.slots.firstOrNull()?.id.orEmpty()
+            AiDraftGuard.resolveSelectedSlotId("", hubDraft)
         )
+    }
+    val hubSlotIds = remember(hubDraft.slots) { hubDraft.slots.map { it.id } }
+    LaunchedEffect(hubSlotIds, hubDraft.activeSlotId) {
+        selectedHubSlotId = AiDraftGuard.resolveSelectedSlotId(selectedHubSlotId, hubDraft)
     }
 
     var revealKey by remember { mutableStateOf(false) }

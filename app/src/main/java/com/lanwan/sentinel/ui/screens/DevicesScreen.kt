@@ -344,7 +344,8 @@ private fun RoutersAndSitesTab(
     }
 
     var pinRefreshTick by remember { mutableIntStateOf(0) }
-    val routerPins = remember(activeProfileId, routers, pinRefreshTick) {
+    val pinsVersion by vm.pinsVersion.collectAsStateWithLifecycle()
+    val routerPins = remember(activeProfileId, routers, pinRefreshTick, pinsVersion) {
         vm.listRouterPinsForActiveProfile()
     }
     var retrustTarget by remember { mutableStateOf<Pair<Boolean, String>?>(null) } // isSsh to targetKey

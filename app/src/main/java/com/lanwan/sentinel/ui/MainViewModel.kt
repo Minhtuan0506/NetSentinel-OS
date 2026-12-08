@@ -243,6 +243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val mikrotikRestBusy: StateFlow<Boolean> = routerOps.mikrotikRestBusy
     val lastConfigDiff: StateFlow<String> = routerOps.lastConfigDiff
     val latestConfigDiff: StateFlow<ConfigDiffEngine.DiffSummary?> = routerOps.latestConfigDiff
+    val pinsVersion: StateFlow<Long> = routerOps.pinsVersion
     val enterpriseConnectorState: StateFlow<EnterpriseConnectorSnapshot?> = routerOps.enterpriseConnectorState
     val routerActionBusy: StateFlow<Boolean> = routerOps.routerActionBusy
 
@@ -269,6 +270,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val customPortScanOutput: StateFlow<String> = toolbox.customPortScanOutput
     val toolboxGwAudit: StateFlow<GatewayHardwareSignature?> = toolbox.toolboxGwAudit
     val browserUrl: StateFlow<String> = toolbox.browserUrl
+    val browserOpenSeq: StateFlow<Long> = toolbox.browserOpenSeq
     val pcapStats: StateFlow<PcapLiveStats> = toolbox.pcapStats
     val pcapFiles: StateFlow<List<File>> = toolbox.pcapFiles
     val domainStats: StateFlow<List<DomainTrafficStat>> = repo.domainStats
@@ -398,6 +400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun compareConfigBackups(older: ConfigBackupRecord, newer: ConfigBackupRecord) = routerOps.compareConfigBackups(older, newer)
     fun executeAiRouterAction(action: AiRouterAction, routerId: String? = null) = routerOps.executeAiRouterAction(action, routerId)
     fun listRouterPinsForActiveProfile(): Pair<List<SshKnownHostPin>, List<LanTlsCertPin>> = routerOps.listRouterPinsForActiveProfile()
+    fun saveLanTlsPin(pin: LanTlsCertPin) = routerOps.saveLanTlsPin(pin)
     fun clearRouterPin(targetKey: String, isSsh: Boolean) = routerOps.clearRouterPin(targetKey, isSsh)
     fun retrustRouterPin(routerId: String, newFingerprint: String, isSsh: Boolean = false): Boolean = routerOps.retrustRouterPin(routerId, newFingerprint, isSsh)
 
@@ -429,6 +432,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun runToolboxGatewayAudit(targetIp: String) = toolbox.runToolboxGatewayAudit(targetIp)
     fun runRawSocketTool(host: String, port: Int, isUdp: Boolean, payload: String, isHex: Boolean) = toolbox.runRawSocketTool(host, port, isUdp, payload, isHex)
     fun openInAdminBrowser(url: String) = toolbox.openInAdminBrowser(url)
+    fun syncBrowserBarUrl(url: String) = toolbox.syncBrowserBarUrl(url)
     suspend fun probeGatewayDefaultUrl(gatewayIp: String): String = toolbox.probeGatewayDefaultUrl(gatewayIp)
     fun pruneAndListPcaps() { viewModelScope.launch(Dispatchers.IO) { toolbox.pruneAndListPcaps() } }
     fun deleteUpnpMappingConfirmed(controlUrl: String, serviceType: String, externalPort: Int, protocol: String, confirmedByUser: Boolean) {

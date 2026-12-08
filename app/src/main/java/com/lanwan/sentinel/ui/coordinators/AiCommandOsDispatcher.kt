@@ -700,8 +700,8 @@ class AiCommandOsDispatcher(
                 "HOME", "DASHBOARD", "NOC" -> "HOME" to null
                 "PROTECTION", "SHIELD", "ALERTS", "IDS", "PACKETS", "FIREWALL", "DPI" -> "PROTECTION" to null
                 "DEVICES" -> "DEVICES" to null
-                "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS" -> "SETTINGS" to null
-                "AI_SOC", "AI_SIMPLE", "AI_CONSOLE", "CONSOLE", "AI_HUB", "AI_SETTINGS" -> "AI_SOC" to null
+                "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS", "AI_HUB", "AI_SETTINGS" -> "SETTINGS" to null
+                "AI_SOC", "AI_SIMPLE", "AI_CONSOLE", "CONSOLE" -> "AI_SOC" to null
                 "MODEM_BROWSER", "BROWSER" -> {
                     if (rawUrl.isNotBlank()) { resolvedUrl = rawUrl; toolbox.setBrowserUrlDirect(rawUrl) }
                     "MODEM_BROWSER" to null

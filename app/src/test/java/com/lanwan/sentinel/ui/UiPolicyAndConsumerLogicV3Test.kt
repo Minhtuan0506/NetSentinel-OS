@@ -6,17 +6,21 @@ import com.lanwan.sentinel.model.AiHubConfig
 import com.lanwan.sentinel.model.AiProviderConfig
 import com.lanwan.sentinel.model.AiProviderSlot
 import com.lanwan.sentinel.model.ConsumerNavTab
+import com.lanwan.sentinel.model.LanTlsCertPin
 import com.lanwan.sentinel.model.LocalNetworkSnapshot
 import com.lanwan.sentinel.model.RouterConnectorType
 import com.lanwan.sentinel.model.SimpleHealthStatus
+import com.lanwan.sentinel.model.VpnInspectionMode
 import com.lanwan.sentinel.ui.screens.AiDraftGuard
 import com.lanwan.sentinel.ui.screens.AiProviderDraft
 import com.lanwan.sentinel.ui.screens.ConsumerDeepLinkRouter
 import com.lanwan.sentinel.ui.screens.ConsumerHeroStateMapper
 import com.lanwan.sentinel.ui.screens.ConsumerHeroTone
+import com.lanwan.sentinel.ui.screens.ConsumerTextFormatter
 import com.lanwan.sentinel.ui.screens.RouterInputValidator
 import com.lanwan.sentinel.ui.screens.RouterProfileFormHelper
 import com.lanwan.sentinel.ui.screens.WebViewSecurityPolicy
+import com.lanwan.sentinel.ui.screens.WebViewSessionHolder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -187,10 +191,12 @@ class UiPolicyAndConsumerLogicV3Test {
         assertEquals(ConsumerNavTab.HOME, aiRoute.tab)
         assertTrue(aiRoute.openAiAssistant)
 
-        // DEVICES & SETTINGS & BROWSER
+        // DEVICES & SETTINGS & AI_HUB / AI_SETTINGS & BROWSER
         assertEquals(ConsumerNavTab.DEVICES, ConsumerDeepLinkRouter.resolve("DEVICES").tab)
         assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("SETTINGS").tab)
         assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("WAN_TOOLS").tab)
+        assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("AI_HUB").tab)
+        assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("AI_SETTINGS").tab)
         assertTrue(ConsumerDeepLinkRouter.resolve("MODEM_BROWSER").openModemBrowser)
         assertTrue(ConsumerDeepLinkRouter.resolve("BROWSER").openModemBrowser)
     }
@@ -300,5 +306,185 @@ class UiPolicyAndConsumerLogicV3Test {
         assertTrue(hubDirty)
         assertEquals("slot-claude", keptHub.activeSlotId)
         assertEquals("sk-ant-wip", keptHub.slots.first().apiKey)
+    }
+
+    @Test
+    fun aiHubSlotSelectionSurvivesEditsToNonActiveSlotsAndFallsBackWhenDeleted() {
+        val primarySlot = AiProviderSlot(
+            id = "slot-primary",
+            displayName = "NobiHome",
+            dialect = AiDialect.OPENAI_COMPAT,
+            baseUrl = "https://9r.nobihome.vn/v1",
+            apiKey = "sk-primary",
+            model = "gemini-2.5-flash"
+        )
+        val secondarySlot = AiProviderSlot(
+            id = "slot-secondary",
+            displayName = "Claude",
+            dialect = AiDialect.ANTHROPIC_NATIVE,
+            baseUrl = "https://api.anthropic.com/v1",
+            apiKey = "sk-ant-1",
+            model = "claude-sonnet-4-5"
+        )
+        val editedSecondary = secondarySlot.copy(apiKey = "sk-ant-123456")
+        val updatedHub = AiHubConfig(
+            slots = listOf(primarySlot, editedSecondary),
+            activeSlotId = "slot-primary",
+            autoFailoverEnabled = true
+        )
+
+        // Editing non-active slot-secondary MUST keep slot-secondary selected
+        assertEquals(
+            "slot-secondary",
+            AiDraftGuard.resolveSelectedSlotId("slot-secondary", updatedHub)
+        )
+
+        // Deleting currently selected slot falls back to activeSlotId (or first remaining)
+        val afterDelete = updatedHub.copy(slots = listOf(primarySlot))
+        assertEquals(
+            "slot-primary",
+            AiDraftGuard.resolveSelectedSlotId("slot-secondary", afterDelete)
+        )
+    }
+
+    @Test
+    fun retainedWebViewTabReturnPreservesActivePageWhileExplicitNavigationLoads() {
+        // Fresh session (no WebView yet) -> LOAD_URL
+        assertEquals(
+            WebViewSecurityPolicy.RetainedLoadDecision.LOAD_URL,
+            WebViewSecurityPolicy.decideRetainedInitialUrlAction(
+                initialUrl = "https://192.168.1.1",
+                hasWebView = false,
+                currentWebUrl = null,
+                lastConsumedInitialUrl = "",
+                openSeq = 0L,
+                lastConsumedOpenSeq = -1L
+            )
+        )
+
+        // Returning to Browser tab after user navigated inside router -> KEEP_EXISTING
+        assertEquals(
+            WebViewSecurityPolicy.RetainedLoadDecision.KEEP_EXISTING,
+            WebViewSecurityPolicy.decideRetainedInitialUrlAction(
+                initialUrl = "https://192.168.1.1",
+                hasWebView = true,
+                currentWebUrl = "https://192.168.1.1/cgi-bin/wireless.asp",
+                lastConsumedInitialUrl = "https://192.168.1.1",
+                openSeq = 0L,
+                lastConsumedOpenSeq = 0L
+            )
+        )
+
+        // Explicit new open request from DeviceDetailScreen (even for another URL or bumped openSeq) -> LOAD_URL
+        assertEquals(
+            WebViewSecurityPolicy.RetainedLoadDecision.LOAD_URL,
+            WebViewSecurityPolicy.decideRetainedInitialUrlAction(
+                initialUrl = "https://192.168.1.25:8443",
+                hasWebView = true,
+                currentWebUrl = "https://192.168.1.1/cgi-bin/wireless.asp",
+                lastConsumedInitialUrl = "https://192.168.1.1",
+                openSeq = 1L,
+                lastConsumedOpenSeq = 0L
+            )
+        )
+        assertEquals(
+            WebViewSecurityPolicy.RetainedLoadDecision.LOAD_URL,
+            WebViewSecurityPolicy.decideRetainedInitialUrlAction(
+                initialUrl = "https://192.168.1.1",
+                hasWebView = true,
+                currentWebUrl = "https://192.168.1.1/cgi-bin/wireless.asp",
+                lastConsumedInitialUrl = "https://192.168.1.1",
+                openSeq = 2L,
+                lastConsumedOpenSeq = 1L
+            )
+        )
+    }
+
+    @Test
+    fun shieldActivationHelperUpgradesActiveDnsGuardToFullDpiInsteadOfStopping() {
+        assertEquals(
+            ConsumerTextFormatter.ShieldActionKind.UPGRADE_MODE,
+            ConsumerTextFormatter.resolveShieldActivationAction(
+                vpnRunning = true,
+                currentMode = VpnInspectionMode.DNS_GUARD,
+                requiredMode = VpnInspectionMode.FULL_DPI
+            )
+        )
+        assertEquals(
+            ConsumerTextFormatter.ShieldActionKind.START_VPN,
+            ConsumerTextFormatter.resolveShieldActivationAction(
+                vpnRunning = false,
+                currentMode = VpnInspectionMode.DNS_GUARD,
+                requiredMode = VpnInspectionMode.FULL_DPI
+            )
+        )
+        assertEquals(
+            ConsumerTextFormatter.ShieldActionKind.NONE,
+            ConsumerTextFormatter.resolveShieldActivationAction(
+                vpnRunning = true,
+                currentMode = VpnInspectionMode.FULL_DPI,
+                requiredMode = VpnInspectionMode.FULL_DPI
+            )
+        )
+    }
+
+    @Test
+    fun tlsPinCacheIsolatesPortsAndEvictsDeletedPinsOnSync() {
+        assertEquals("192.168.1.1:443", WebViewSecurityPolicy.extractHostPortKey("https://192.168.1.1/login"))
+        assertEquals("192.168.1.1:8443", WebViewSecurityPolicy.extractHostPortKey("https://192.168.1.1:8443/manage"))
+        assertEquals("192.168.1.1:443", WebViewSecurityPolicy.normalizePinTargetKey("192.168.1.1"))
+        assertEquals("192.168.1.1:8443", WebViewSecurityPolicy.normalizePinTargetKey("192.168.1.1:8443"))
+
+        val fp443 = WebViewSecurityPolicy.sha256FingerprintHex("router-port-443".toByteArray())
+        val fp8443 = WebViewSecurityPolicy.sha256FingerprintHex("unifi-port-8443".toByteArray())
+        val holder = WebViewSessionHolder()
+        holder.syncPersistedPins(
+            pins = listOf(LanTlsCertPin("prof-1", "192.168.1.1:443", fp443)),
+            tlsShieldEnabled = true
+        )
+
+        // Port 443 proceeds; port 8443 on SAME IP MUST prompt TOFU independently
+        assertEquals(
+            WebViewSecurityPolicy.SslDecision.PROCEED,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/status",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = true,
+                approvedFingerprints = holder.approvedSslFingerprints,
+                certFingerprint = fp443
+            )
+        )
+        assertEquals(
+            WebViewSecurityPolicy.SslDecision.PROMPT_TOFU,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1:8443/login",
+                committedUrl = "https://192.168.1.1:8443/",
+                isUntrustedError = true,
+                allowSelfSignedLan = true,
+                approvedFingerprints = holder.approvedSslFingerprints,
+                certFingerprint = fp8443
+            )
+        )
+
+        // Pin deleted from Pin Manager -> syncPersistedPins evicts stale key so next hit prompts TOFU
+        holder.syncPersistedPins(pins = emptyList(), tlsShieldEnabled = true)
+        assertEquals(
+            WebViewSecurityPolicy.SslDecision.PROMPT_TOFU,
+            WebViewSecurityPolicy.evaluateSslError(
+                errorUrl = "https://192.168.1.1/status",
+                committedUrl = "https://192.168.1.1/",
+                isUntrustedError = true,
+                allowSelfSignedLan = true,
+                approvedFingerprints = holder.approvedSslFingerprints,
+                certFingerprint = fp443
+            )
+        )
+
+        // Re-adding persisted pin & toggling Shield OFF -> ON re-seeds cleanly
+        holder.syncPersistedPins(listOf(LanTlsCertPin("prof-1", "192.168.1.1:443", fp443)), tlsShieldEnabled = false)
+        assertTrue(holder.approvedSslFingerprints.isEmpty())
+        holder.syncPersistedPins(listOf(LanTlsCertPin("prof-1", "192.168.1.1:443", fp443)), tlsShieldEnabled = true)
+        assertEquals(fp443, holder.approvedSslFingerprints["192.168.1.1:443"])
     }
 }

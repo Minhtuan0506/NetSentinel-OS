@@ -103,6 +103,8 @@ class ToolboxDiagnosticsController(
     val toolboxGwAudit: StateFlow<GatewayHardwareSignature?> = _toolboxGwAudit.asStateFlow()
     private val _browserUrl = MutableStateFlow("https://192.168.1.1")
     val browserUrl: StateFlow<String> = _browserUrl.asStateFlow()
+    private val _browserOpenSeq = MutableStateFlow(0L)
+    val browserOpenSeq: StateFlow<Long> = _browserOpenSeq.asStateFlow()
     val pcapStats: StateFlow<PcapLiveStats> = NetSentinelVpnService.pcapStats
     private val _pcapFiles = MutableStateFlow<List<File>>(emptyList())
     val pcapFiles: StateFlow<List<File>> = _pcapFiles.asStateFlow()
@@ -131,8 +133,16 @@ class ToolboxDiagnosticsController(
         getJob()?.cancel(); setJob(newJob); newJob.start()
     }
 
-    fun setBrowserUrlDirect(url: String) { _browserUrl.value = url }
+    fun setBrowserUrlDirect(url: String) {
+        _browserUrl.value = url
+        _browserOpenSeq.value += 1L
+    }
     fun openInAdminBrowser(url: String) {
+        val clean = url.trim().takeIf { it.isNotBlank() } ?: return
+        _browserUrl.value = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) clean else "http://$clean"
+        _browserOpenSeq.value += 1L
+    }
+    fun syncBrowserBarUrl(url: String) {
         val clean = url.trim().takeIf { it.isNotBlank() } ?: return
         _browserUrl.value = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) clean else "http://$clean"
     }

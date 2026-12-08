@@ -64,6 +64,7 @@ import java.security.MessageDigest
 
 object WebViewSecurityPolicy {
     enum class SslDecision { PROCEED, PROMPT_TOFU, CANCEL }
+    enum class RetainedLoadDecision { KEEP_EXISTING, LOAD_URL }
 
     fun extractHost(rawUrl: String): String {
         val trimmed = rawUrl.trim()
@@ -72,6 +73,58 @@ object WebViewSecurityPolicy {
         val scheme = u.protocol.lowercase()
         if (scheme != "http" && scheme != "https") return ""
         return u.host.trim().trim('[', ']').lowercase()
+    }
+
+    fun extractHostPortKey(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return ""
+        val u = runCatching { URL(trimmed) }.getOrNull() ?: return ""
+        val scheme = u.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") return ""
+        val host = u.host.trim().trim('[', ']').lowercase()
+        if (host.isEmpty()) return ""
+        val port = when {
+            u.port in 1..65535 -> u.port
+            scheme == "https" -> 443
+            else -> 80
+        }
+        return "$host:$port"
+    }
+
+    fun normalizePinTargetKey(rawKey: String, defaultPort: Int = 443): String {
+        val clean = rawKey.trim().lowercase()
+        if (clean.isEmpty()) return ""
+        if (clean.contains("://")) return extractHostPortKey(clean)
+        val colonIdx = clean.lastIndexOf(':')
+        if (colonIdx > 0 && clean.indexOf(']') < colonIdx) {
+            val host = clean.substring(0, colonIdx).trim('[', ']')
+            val port = clean.substring(colonIdx + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
+            return if (host.isNotEmpty()) "$host:$port" else ""
+        }
+        val host = clean.trim('[', ']')
+        return if (host.isNotEmpty()) "$host:$defaultPort" else ""
+    }
+
+    fun decideRetainedInitialUrlAction(
+        initialUrl: String,
+        hasWebView: Boolean,
+        currentWebUrl: String?,
+        lastConsumedInitialUrl: String,
+        openSeq: Long,
+        lastConsumedOpenSeq: Long
+    ): RetainedLoadDecision {
+        if (initialUrl.isBlank()) return RetainedLoadDecision.KEEP_EXISTING
+        if (!hasWebView) return RetainedLoadDecision.LOAD_URL
+        val isExplicitNewRequest = openSeq > 0L && openSeq != lastConsumedOpenSeq
+        val initialUrlChanged = initialUrl != lastConsumedInitialUrl
+        if (!isExplicitNewRequest && !initialUrlChanged) {
+            return RetainedLoadDecision.KEEP_EXISTING
+        }
+        return if (isExplicitNewRequest || currentWebUrl != initialUrl) {
+            RetainedLoadDecision.LOAD_URL
+        } else {
+            RetainedLoadDecision.KEEP_EXISTING
+        }
     }
 
     fun isSafeHttpOrHttpsScheme(rawUrl: String): Boolean {
@@ -188,12 +241,19 @@ object WebViewSecurityPolicy {
     ): SslDecision {
         // Strict CA-only enforcement when TLS Trust Shield is OFF
         if (!allowSelfSignedLan) return SslDecision.CANCEL
-        val host = extractHost(errorUrl?.takeIf { it.isNotBlank() } ?: committedUrl)
+        val targetUrl = errorUrl?.takeIf { it.isNotBlank() } ?: committedUrl
+        val host = extractHost(targetUrl)
         if (!PacketCodec.isLanNonLoopbackIp(host)) return SslDecision.CANCEL
         if (!isUntrustedError) return SslDecision.CANCEL
         val cleanFp = certFingerprint.trim()
         if (cleanFp.isEmpty()) return SslDecision.CANCEL
-        val existing = approvedFingerprints[host]
+        val hostPortKey = extractHostPortKey(targetUrl)
+        val hasPortScopedEntries = approvedFingerprints.keys.any { it.startsWith("$host:") }
+        val existing = when {
+            hostPortKey.isNotEmpty() && approvedFingerprints.containsKey(hostPortKey) -> approvedFingerprints[hostPortKey]
+            hasPortScopedEntries -> null
+            else -> approvedFingerprints[host]
+        }
         if (existing != null && existing.equals(cleanFp, ignoreCase = true)) {
             return SslDecision.PROCEED
         }
@@ -211,7 +271,12 @@ object WebViewSecurityPolicy {
         onUpdatePending: (PendingSslTofuRequest?) -> Unit,
         onToast: (String) -> Unit
     ) {
-        val host = extractHost(error?.url?.takeIf { it.isNotBlank() } ?: committedUrl)
+        val targetUrl = error?.url?.takeIf { it.isNotBlank() } ?: committedUrl
+        val host = extractHost(targetUrl)
+        val targetKey = extractHostPortKey(targetUrl).ifBlank { "$host:443" }
+        val hasPortScopedEntries = approvedFingerprints.keys.any { it.startsWith("$host:") }
+        val hasExistingEntry = approvedFingerprints.containsKey(targetKey) ||
+            (!hasPortScopedEntries && approvedFingerprints.containsKey(host))
         val isUntrusted = error?.primaryError == SslError.SSL_UNTRUSTED
         val (sha256, certDetail) = extractSslCertFingerprint(error)
         when (
@@ -227,7 +292,7 @@ object WebViewSecurityPolicy {
             SslDecision.PROCEED -> handler?.proceed()
             SslDecision.PROMPT_TOFU -> {
                 if (currentPending != null &&
-                    currentPending.host.equals(host, ignoreCase = true) &&
+                    currentPending.targetKey.equals(targetKey, ignoreCase = true) &&
                     currentPending.sha256Fingerprint.equals(sha256, ignoreCase = true)
                 ) {
                     if (handler != null) {
@@ -239,10 +304,11 @@ object WebViewSecurityPolicy {
                     onUpdatePending(
                         PendingSslTofuRequest(
                             host = host,
+                            targetKey = targetKey,
                             url = error?.url ?: committedUrl,
                             sha256Fingerprint = sha256,
                             certDetail = certDetail,
-                            fingerprintChanged = approvedFingerprints.containsKey(host),
+                            fingerprintChanged = hasExistingEntry,
                             handlers = listOfNotNull(handler)
                         )
                     )
@@ -275,6 +341,8 @@ class WebViewSessionHolder {
         private set
     var urlInput by mutableStateOf("")
     var committedLoadedUrl by mutableStateOf("")
+    var lastConsumedInitialUrl by mutableStateOf("")
+    var lastConsumedOpenSeq by mutableLongStateOf(-1L)
     var loadProgress by mutableIntStateOf(100)
     var pageTitle by mutableStateOf("")
     var canGoBack by mutableStateOf(false)
@@ -291,13 +359,24 @@ class WebViewSessionHolder {
     var onToast: (String) -> Unit = {}
     var onBiometricGate: (reason: String, onAuthenticated: () -> Unit, onDenied: () -> Unit) -> Unit = { _, _, _ -> }
 
-    fun seedPersistedPins(pins: List<LanTlsCertPin>) {
+    fun syncPersistedPins(pins: List<LanTlsCertPin>, tlsShieldEnabled: Boolean) {
+        approvedSslFingerprints.clear()
+        if (!tlsShieldEnabled) return
         pins.forEach { pin ->
-            val host = pin.targetKey.substringBefore(':').trim().lowercase()
-            if (host.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
-                approvedSslFingerprints.putIfAbsent(host, pin.sha256Fingerprint)
+            val key = WebViewSecurityPolicy.normalizePinTargetKey(pin.targetKey)
+            if (key.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
+                approvedSslFingerprints[key] = pin.sha256Fingerprint
             }
         }
+    }
+
+    fun seedPersistedPins(pins: List<LanTlsCertPin>) {
+        syncPersistedPins(pins, tlsShieldEnabled = true)
+    }
+
+    fun markInitialUrlConsumed(url: String, openSeq: Long) {
+        lastConsumedInitialUrl = url
+        lastConsumedOpenSeq = openSeq
     }
 
     fun onProfileChanged(newProfileId: String) {
@@ -308,7 +387,11 @@ class WebViewSessionHolder {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    fun obtainOrAttachWebView(context: Context, initialUrlToLoad: String): WebView {
+    fun obtainOrAttachWebView(
+        context: Context,
+        initialUrlToLoad: String,
+        openSeq: Long = 0L
+    ): WebView {
         val existing = webView
         if (existing != null) {
             (existing.parent as? ViewGroup)?.removeView(existing)
@@ -428,6 +511,7 @@ class WebViewSessionHolder {
                 }
             }
             if (initialUrlToLoad.isNotBlank() && WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialUrlToLoad)) {
+                markInitialUrlConsumed(initialUrlToLoad, openSeq)
                 loadUrl(initialUrlToLoad)
             }
         }
@@ -461,6 +545,8 @@ class WebViewSessionHolder {
             }
         }
         committedLoadedUrl = ""
+        lastConsumedInitialUrl = ""
+        lastConsumedOpenSeq = -1L
         loadProgress = 100
         pageTitle = ""
         canGoBack = false
@@ -476,7 +562,8 @@ internal data class PendingSslTofuRequest(
     val sha256Fingerprint: String,
     val certDetail: String,
     val fingerprintChanged: Boolean,
-    val handlers: List<SslErrorHandler>
+    val handlers: List<SslErrorHandler>,
+    val targetKey: String = WebViewSecurityPolicy.extractHostPortKey(url).ifBlank { "$host:443" }
 )
 
 @Composable
@@ -581,6 +668,8 @@ fun AdminBrowserScreen(
     val holder = sessionHolder ?: fallbackHolder
 
     val initialUrl by vm.browserUrl.collectAsStateWithLifecycle()
+    val openSeq by vm.browserOpenSeq.collectAsStateWithLifecycle()
+    val pinsVersion by vm.pinsVersion.collectAsStateWithLifecycle()
     val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
     val devices by vm.repo.devices.collectAsStateWithLifecycle()
     val routers by vm.repo.routers.collectAsStateWithLifecycle()
@@ -611,26 +700,33 @@ fun AdminBrowserScreen(
     val uiScope = rememberCoroutineScope()
     val imeVisible = WindowInsets.isImeVisible
 
-    LaunchedEffect(activeProfileId) {
+    LaunchedEffect(activeProfileId, pinsVersion, allowSelfSignedLan) {
         holder.onProfileChanged(activeProfileId)
         val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
-        holder.seedPersistedPins(tlsPins)
-        if (holder.urlInput.isBlank() && initialUrl.isNotBlank()) {
-            holder.urlInput = initialUrl
-        }
+        holder.syncPersistedPins(tlsPins, allowSelfSignedLan)
     }
 
     LaunchedEffect(activeProfileId, localNet.gatewayIp) {
         val gw = localNet.gatewayIp.trim()
+        val effectiveTarget = holder.urlInput.ifBlank { initialUrl }
         if (gw.isNotBlank() &&
+            openSeq == 0L &&
             !localNet.transportType.equals("CELLULAR", ignoreCase = true) &&
             holder.webView == null &&
-            (holder.urlInput.isBlank() || holder.urlInput == "http://$gw" || holder.urlInput == "http://192.168.1.1")
+            (effectiveTarget.isBlank() || effectiveTarget == "http://$gw" || effectiveTarget == "http://192.168.1.1" || effectiveTarget == "https://192.168.1.1")
         ) {
             val probed = vm.probeGatewayDefaultUrl(gw)
-            if (probed.isNotBlank() && WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(probed)) {
-                holder.urlInput = probed
-                vm.openInAdminBrowser(probed)
+            if (probed.isNotBlank() && WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(probed) && openSeq == 0L) {
+                val wv = holder.webView
+                if (wv == null) {
+                    holder.urlInput = probed
+                    vm.syncBrowserBarUrl(probed)
+                } else if (holder.committedLoadedUrl.isBlank() || holder.committedLoadedUrl == holder.lastConsumedInitialUrl) {
+                    holder.urlInput = probed
+                    holder.markInitialUrlConsumed(probed, openSeq)
+                    vm.syncBrowserBarUrl(probed)
+                    if (wv.url != probed) wv.loadUrl(probed)
+                }
             }
         }
     }
@@ -657,17 +753,29 @@ fun AdminBrowserScreen(
         holder.webView?.goBack()
     }
 
-    LaunchedEffect(initialUrl, activeProfileId) {
-        if (initialUrl.isNotBlank()) {
+    LaunchedEffect(initialUrl, openSeq, activeProfileId) {
+        val wv = holder.webView
+        val currentUrl = wv?.url?.takeIf { it.isNotBlank() } ?: holder.committedLoadedUrl
+        val decision = WebViewSecurityPolicy.decideRetainedInitialUrlAction(
+            initialUrl = initialUrl,
+            hasWebView = wv != null,
+            currentWebUrl = currentUrl,
+            lastConsumedInitialUrl = holder.lastConsumedInitialUrl,
+            openSeq = openSeq,
+            lastConsumedOpenSeq = holder.lastConsumedOpenSeq
+        )
+        if (decision == WebViewSecurityPolicy.RetainedLoadDecision.LOAD_URL) {
+            if (!WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialUrl)) {
+                vm.postToast("Đã chặn URL không hợp lệ (chỉ hỗ trợ http/https)")
+                return@LaunchedEffect
+            }
             holder.urlInput = initialUrl
-            val wv = holder.webView
-            if (wv != null && wv.url != initialUrl) {
-                if (!WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialUrl)) {
-                    vm.postToast("Đã chặn URL không hợp lệ (chỉ hỗ trợ http/https)")
-                    return@LaunchedEffect
-                }
+            holder.markInitialUrlConsumed(initialUrl, openSeq)
+            if (wv != null) {
                 wv.loadUrl(initialUrl)
             }
+        } else if (wv != null && currentUrl.isNotBlank()) {
+            holder.urlInput = currentUrl
         }
     }
 
@@ -680,12 +788,10 @@ fun AdminBrowserScreen(
             if (raw.isNotBlank()) vm.postToast("Chỉ cho phép mở địa chỉ http:// hoặc https://")
             return
         }
-        val sameAsCurrent = initialUrl == full
         holder.urlInput = full
-        vm.openInAdminBrowser(full)
-        if (sameAsCurrent || holder.webView != null) {
-            holder.webView?.loadUrl(full)
-        }
+        holder.markInitialUrlConsumed(full, openSeq)
+        vm.syncBrowserBarUrl(full)
+        holder.webView?.loadUrl(full)
     }
 
     fun executeWebActionInBrowser(action: WebDomAction) {
@@ -951,6 +1057,8 @@ fun AdminBrowserScreen(
                         holder.approvedSslFingerprints.clear()
                         vm.postToast("TLS Trust Shield TẮT: chỉ chấp nhận chứng chỉ CA chuẩn")
                     } else {
+                        val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
+                        holder.syncPersistedPins(tlsPins, tlsShieldEnabled = true)
                         vm.postToast("TLS Trust Shield BẬT: hỗ trợ xác thực TOFU chứng chỉ tự ký LAN")
                         holder.webView?.reload()
                     }
@@ -1152,7 +1260,8 @@ fun AdminBrowserScreen(
                     factory = { factoryCtx ->
                         holder.obtainOrAttachWebView(
                             context = factoryCtx,
-                            initialUrlToLoad = holder.urlInput.ifBlank { initialUrl }
+                            initialUrlToLoad = holder.urlInput.ifBlank { initialUrl },
+                            openSeq = openSeq
                         )
                     },
                     onRelease = { wv ->
@@ -1283,13 +1392,14 @@ fun AdminBrowserScreen(
             req = req,
             onTrust = {
                 if (req.host.isNotBlank() && req.sha256Fingerprint.isNotBlank()) {
-                    holder.approvedSslFingerprints[req.host] = req.sha256Fingerprint
+                    val key = req.targetKey.ifBlank { WebViewSecurityPolicy.extractHostPortKey(req.url) }
+                        .ifBlank { "${req.host.lowercase()}:443" }
+                    holder.approvedSslFingerprints[key] = req.sha256Fingerprint
                     val pid = activeProfileId.ifBlank { "default" }
-                    val port = runCatching { URL(req.url).port.takeIf { pPort -> pPort > 0 } ?: 443 }.getOrDefault(443)
-                    vm.repo.vault.saveLanTlsPin(
+                    vm.saveLanTlsPin(
                         LanTlsCertPin(
                             networkProfileId = pid,
-                            targetKey = "${req.host.lowercase()}:$port",
+                            targetKey = key,
                             sha256Fingerprint = req.sha256Fingerprint,
                             firstSeenMs = System.currentTimeMillis()
                         )
@@ -1297,7 +1407,7 @@ fun AdminBrowserScreen(
                 }
                 req.handlers.forEach { it.proceed() }
                 holder.pendingSslTofu = null
-                vm.postToast("Đã tin cậy & ghim TOFU '${req.host}' cho Profile hiện tại")
+                vm.postToast("Đã tin cậy & ghim TOFU '${req.targetKey}' cho Profile hiện tại")
             },
             onCancel = {
                 req.handlers.forEach { it.cancel() }
