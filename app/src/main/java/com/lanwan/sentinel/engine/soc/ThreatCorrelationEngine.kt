@@ -127,7 +127,8 @@ object ThreatCorrelationEngine {
         mikrotikRest: MikroTikRestSnapshot? = null,
         activeProfileId: String = "",
         nowMs: Long = System.currentTimeMillis(),
-        windowMs: Long = DEFAULT_CORRELATION_WINDOW_MS
+        windowMs: Long = DEFAULT_CORRELATION_WINDOW_MS,
+        deepForensics: DeepForensicsReport? = null
     ): CorrelationReport {
         val findings = mutableListOf<CorrelatedFinding>()
         var penalty = 0
@@ -211,15 +212,28 @@ object ThreatCorrelationEngine {
         }
 
         // 2. Exposed Risky Device × Recent Non-BLOCKED Outbound WAN Traffic Correlation
+        // Map VPN virtual tunnel source IPs (10.215.0.1 / fd00:215::1) to localNet.localIp
+        val resolvedLocalIp = localNet.localIp.trim().ifBlank {
+            devices.firstOrNull { it.isLocalDevice }?.ip.orEmpty().trim()
+        }
         val outboundBySrcIp = packets
             .filter { pkt ->
                 pkt.action != PacketAction.BLOCKED &&
                     (nowMs - pkt.timestampMs) <= windowMs &&
                     (pkt.timestampMs - nowMs) <= 5L * 60_000L &&
-                    !PacketCodec.isPrivateOrLanIp(pkt.dstIp) &&
+                    !isPrivateOrLocalAddress(pkt.dstIp) &&
                     pkt.dstIp != "COLLECTOR"
             }
-            .groupBy { it.srcIp }
+            .groupBy { pkt ->
+                val rawSrc = pkt.srcIp.trim()
+                if ((rawSrc == "10.215.0.1" || rawSrc.equals("fd00:215::1", ignoreCase = true)) &&
+                    resolvedLocalIp.isNotBlank()
+                ) {
+                    resolvedLocalIp
+                } else {
+                    rawSrc
+                }
+            }
 
         val riskyDevices = devices.filter { it.riskLevel.weight >= RiskLevel.HIGH.weight }
         for (dev in riskyDevices) {
@@ -413,18 +427,24 @@ object ThreatCorrelationEngine {
             }
         }
 
-        // 11. CGNAT / Double-NAT WAN check
-        if (wan.publicIp.startsWith("100.") || PacketCodec.isPrivateOrLanIp(wan.publicIp)) {
-            val second = wan.publicIp.split(".").getOrNull(1)?.toIntOrNull() ?: -1
-            if (PacketCodec.isPrivateOrLanIp(wan.publicIp) || second in 64..127) {
-                findings += CorrelatedFinding(
-                    id = "corr-cgnat",
-                    severity = AlertSeverity.INFO,
-                    title = "Đường truyền WAN nằm sau CGNAT / Double-NAT (${wan.publicIp})",
-                    detail = "IP WAN không phải IP Public trực tiếp, có thể gây lỗi mở port VPN/Camera từ xa.",
-                    recommendedAction = "Chuyển Modem nhà mạng sang Bridge Mode hoặc yêu cầu ISP cấp Public IPv4 / dùng WireGuard về VPS."
-                )
+        // 11. CGNAT / Double-NAT WAN check (uses verified DeepForensics traceroute hop analysis)
+        val hasCgnat = deepForensics?.cgnatDetected == true
+        val hasDoubleNat = deepForensics?.doubleNatDetected == true
+        if (hasCgnat || hasDoubleNat) {
+            val natLabel = when {
+                hasCgnat && hasDoubleNat -> "CGNAT + Double-NAT"
+                hasCgnat -> "CGNAT"
+                else -> "Double-NAT"
             }
+            val natDetail = deepForensics?.natPathSummary?.takeIf { it.isNotBlank() }
+                ?: "Phát hiện lớp NAT trung gian ($natLabel) trước IP Public ${wan.publicIp}, có thể gây lỗi mở port VPN/Camera từ xa."
+            findings += CorrelatedFinding(
+                id = "corr-cgnat",
+                severity = AlertSeverity.INFO,
+                title = "Đường truyền WAN nằm sau $natLabel (${wan.publicIp})",
+                detail = natDetail,
+                recommendedAction = "Chuyển Modem nhà mạng sang Bridge Mode hoặc yêu cầu ISP cấp Public IPv4 / dùng WireGuard về VPS."
+            )
         }
 
         val score = (100 - penalty).coerceIn(10, 100)
@@ -444,6 +464,19 @@ object ThreatCorrelationEngine {
             exposedOutboundCount = exposedOutboundCount,
             fusedFromRouterCount = fusedFromRouterCount
         )
+    }
+
+    private fun isPrivateOrLocalAddress(rawIp: String): Boolean {
+        val ip = rawIp.trim()
+        if (ip.isEmpty()) return true
+        if (!ip.contains(':')) return PacketCodec.isPrivateOrLanIp(ip)
+        val lower = ip.lowercase(Locale.ROOT)
+        return lower == "::" ||
+            lower == "::1" ||
+            lower.startsWith("fe80:") ||
+            lower.startsWith("fc") ||
+            lower.startsWith("fd") ||
+            lower.startsWith("ff")
     }
 
     private fun isTrueEncryptionDowngrade(ap: WifiApRecord): Boolean {
