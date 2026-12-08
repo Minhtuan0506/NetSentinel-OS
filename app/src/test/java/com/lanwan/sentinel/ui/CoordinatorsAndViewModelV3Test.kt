@@ -1656,6 +1656,22 @@ class CoordinatorsAndViewModelV3Test {
                     dispatcher.browserAiReply.value.contains("Anthropic Failover OK")
                 )
                 assertTrue(dispatcher.browserWebActions.value.any { it.selectorOrTarget == "#apply" })
+                // Regression check: cross-slot failover MUST NOT overwrite primary Gemini slot model/dialect in Keystore!
+                val geminiAfterFailover = repo.aiHubConfig.value.slots.first { it.id == "preset-gemini" }
+                assertEquals("models/gemini-2.5-flash", geminiAfterFailover.model)
+                assertEquals(AiDialect.GEMINI_NATIVE, geminiAfterFailover.dialect)
+                assertEquals("$baseUrl/gem/v1beta", geminiAfterFailover.baseUrl)
+
+                // Regression check: updateAiConfig with unconfigured activeSlotId must target effectiveActiveSlot (Gemini) & preserve dialect
+                repo.updateAiHubConfig(hub)
+                assertTrue(repo.updateAiConfig(repo.aiConfig.value.copy(selectedModel = "gemini-2.5-pro")))
+                val hubAfterLegacyUpdate = repo.aiHubConfig.value
+                val nobiAfter = hubAfterLegacyUpdate.slots.first { it.id == "preset-nobihome" }
+                val gemAfter = hubAfterLegacyUpdate.slots.first { it.id == "preset-gemini" }
+                assertEquals("", nobiAfter.apiKey)
+                assertEquals("", nobiAfter.model)
+                assertEquals("gemini-2.5-pro", gemAfter.model)
+                assertEquals(AiDialect.GEMINI_NATIVE, gemAfter.dialect)
 
                 // 3) runAiAutopilotRequest -> Gemini Native (FAST depth over Hub)
                 repo.updateAiAdvancedSettings(repo.aiAdvancedSettings.value.copy(reasoningDepth = AiReasoningDepth.FAST))

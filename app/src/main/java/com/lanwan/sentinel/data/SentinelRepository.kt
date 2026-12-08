@@ -1273,15 +1273,27 @@ class SentinelRepository internal constructor(
             if (saved) {
                 _aiConfig.value = config
                 val curHub = _aiHubConfig.value
-                val activeId = curHub.activeSlotId
-                val nextHub = if (curHub.slots.any { it.id == activeId }) {
+                val activeExplicit = curHub.slots.firstOrNull { it.id == curHub.activeSlotId }
+                val effectiveSlot = curHub.effectiveActiveSlot()
+                val normConfigUrl = config.baseUrl.trim().trimEnd('/')
+                val targetSlotId = when {
+                    activeExplicit != null && activeExplicit.isConfigured -> activeExplicit.id
+                    activeExplicit != null && !activeExplicit.isConfigured &&
+                        activeExplicit.baseUrl.trim().trimEnd('/').equals(normConfigUrl, ignoreCase = true) &&
+                        config.apiKey.isNotBlank() -> activeExplicit.id
+                    effectiveSlot != null -> effectiveSlot.id
+                    activeExplicit != null -> activeExplicit.id
+                    else -> ""
+                }
+                val nextHub = if (targetSlotId.isNotBlank() && curHub.slots.any { it.id == targetSlotId }) {
                     val updatedSlots = curHub.slots.map {
-                        if (it.id == activeId) {
+                        if (it.id == targetSlotId) {
+                            val sameUrl = it.baseUrl.trim().trimEnd('/').equals(normConfigUrl, ignoreCase = true)
                             it.copy(
                                 baseUrl = config.baseUrl,
                                 apiKey = config.apiKey,
                                 model = config.selectedModel,
-                                dialect = AiHubMigrationHelper.inferDialect(config.baseUrl)
+                                dialect = if (sameUrl) it.dialect else AiHubMigrationHelper.inferDialect(config.baseUrl)
                             )
                         } else it
                     }

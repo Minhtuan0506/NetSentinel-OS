@@ -875,7 +875,8 @@ object AiNetworkAnalyzer {
         autoFallbackEnabled: Boolean = true,
         circuitBreaker: SlotCircuitBreaker = slotCircuitBreaker,
         nowMs: () -> Long = { System.currentTimeMillis() },
-        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> }
+        onModelSwitched: (oldModel: String, newModel: String, reason: String) -> Unit = { _, _, _ -> },
+        onSlotFailover: (fromSlot: String, toSlot: String, modelUsed: String, reason: String) -> Unit = { _, _, _, _ -> }
     ): AiCallResult = withContext(Dispatchers.IO) {
         val (enabledSlots, orderedCandidates) = orderHubCandidates(hubConfig)
         if (enabledSlots.isEmpty() || orderedCandidates.isEmpty()) {
@@ -887,7 +888,6 @@ object AiNetworkAnalyzer {
         }
 
         val primarySlot = orderedCandidates.first()
-        val primaryLabel = primarySlot.model.trim().ifBlank { defaultModelForDialect(primarySlot.dialect) }
         val attempted = mutableListOf<String>()
         val skippedOpen = mutableListOf<String>()
         var lastError = ""
@@ -917,7 +917,6 @@ object AiNetworkAnalyzer {
                 continue
             }
 
-            var intraSwitched = false
             val allowSingleSlotTransientRetry = orderedCandidates.size <= 1
             val slotRes = if (slot.dialect == AiDialect.OPENAI_COMPAT) {
                 sendChatCompletionWithAutoFallback(
@@ -933,8 +932,9 @@ object AiNetworkAnalyzer {
                     maxTokens = maxTokens,
                     autoFallbackEnabled = autoFallbackEnabled,
                     onModelSwitched = { oldM, newM, reason ->
-                        intraSwitched = true
-                        onModelSwitched(oldM, newM, reason)
+                        if (slot.id == primarySlot.id) {
+                            onModelSwitched(oldM, newM, reason)
+                        }
                     },
                     allowTransientSameModelRetry = allowSingleSlotTransientRetry
                 )
@@ -970,8 +970,8 @@ object AiNetworkAnalyzer {
             if (slotRes.success && slotRes.content.isNotBlank()) {
                 circuitBreaker.recordSuccess(slot.id)
                 val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
-                if (attempted.size > 1 && !intraSwitched && slotRes.modelUsed.isNotBlank()) {
-                    onModelSwitched(primaryLabel, slotRes.modelUsed, lastError.ifBlank { "Failover sang ${slot.displayName}" })
+                if (attempted.size > 1 && slot.id != primarySlot.id && slotRes.modelUsed.isNotBlank()) {
+                    onSlotFailover(primarySlot.id, slot.id, slotRes.modelUsed, lastError.ifBlank { "Failover sang ${slot.displayName}" })
                 }
                 return@withContext slotRes.copy(latencyMs = totalLatency)
             } else {

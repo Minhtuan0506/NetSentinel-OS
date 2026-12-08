@@ -162,9 +162,14 @@ internal class AiLiveToolExecutor(
                 val cfg = repo.aiConfig.value
                 val hub = repo.resolveEffectiveAiHubConfig()
                 if (!repo.isAiConfigured()) return@withContext false to "Chưa nhập API Key AI"
-                val targetModel = call.arg1.trim().takeIf { it.isNotBlank() && !it.equals("current", true) } ?: cfg.selectedModel
-                val res = if (hub.isConfigured && hub.effectiveActiveSlot()?.dialect != AiDialect.OPENAI_COMPAT) {
-                    AiNetworkAnalyzer.testProviderConnection(hub)
+                val explicitModel = call.arg1.trim().takeIf { it.isNotBlank() && !it.equals("current", true) }
+                val targetModel = explicitModel ?: cfg.selectedModel
+                val res = if (hub.isConfigured) {
+                    val activeId = hub.effectiveActiveSlot()?.id
+                    val effectiveHub = if (explicitModel != null && activeId != null) {
+                        hub.copy(slots = hub.slots.map { if (it.id == activeId) it.copy(model = explicitModel) else it })
+                    } else hub
+                    AiNetworkAnalyzer.testProviderConnection(effectiveHub)
                 } else {
                     AiNetworkAnalyzer.testProviderConnection(cfg.copy(selectedModel = targetModel))
                 }

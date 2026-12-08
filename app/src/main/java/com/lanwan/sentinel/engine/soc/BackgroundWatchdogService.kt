@@ -1072,7 +1072,7 @@ class BackgroundWatchdogService : Service() {
                 currentVersionCode = BuildConfig.VERSION_CODE,
                 onOtaUpdate = onOtaUpdate
             )
-            res.etag.ifBlank { currentEtag }
+            res.etag
         }
 
         /**
