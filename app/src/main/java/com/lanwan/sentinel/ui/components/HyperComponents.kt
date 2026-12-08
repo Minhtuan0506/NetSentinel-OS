@@ -1,35 +1,85 @@
 package com.lanwan.sentinel.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.*
-import androidx.compose.material3.*
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeviceUnknown
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.SettingsInputAntenna
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -39,12 +89,41 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lanwan.sentinel.model.*
+import com.lanwan.sentinel.model.AiRouterAction
+import com.lanwan.sentinel.model.AlertSeverity
+import com.lanwan.sentinel.model.DeviceCategory
+import com.lanwan.sentinel.model.RiskLevel
+import com.lanwan.sentinel.model.TrafficSample
 import com.lanwan.sentinel.ui.theme.HyperColors
+import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/**
+ * Render-layer spring press feedback (`graphicsLayer` only — zero layout-phase invalidations).
+ */
+@Composable
+fun Modifier.hyperSpringPress(
+    interactionSource: MutableInteractionSource,
+    enabled: Boolean = true,
+    pressedScale: Float = 0.96f
+): Modifier {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) pressedScale else 1f,
+        animationSpec = spring(
+            dampingRatio = 0.78f,
+            stiffness = 600f
+        ),
+        label = "hyperSpringScale"
+    )
+    return this.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
+}
 
 @Composable
 fun HyperCard(
@@ -57,17 +136,21 @@ fun HyperCard(
     val p = LocalHyperPalette.current
     val haptic = LocalHapticFeedback.current
     val shape = RoundedCornerShape(cornerRadius)
-    Surface(
-        modifier = modifier
+    val interaction = remember { MutableInteractionSource() }
+    val cardModifier = if (onClick != null) {
+        modifier
+            .hyperSpringPress(interactionSource = interaction, pressedScale = 0.985f)
             .clip(shape)
-            .then(
-                if (onClick != null) {
-                    Modifier.clickable {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onClick()
-                    }
-                } else Modifier
-            ),
+            .clickable(interactionSource = interaction, indication = null) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
+    } else {
+        modifier.clip(shape)
+    }
+
+    Surface(
+        modifier = cardModifier,
         shape = shape,
         color = p.surface,
         border = BorderStroke(1.dp, p.border),
@@ -82,8 +165,7 @@ fun HyperCard(
 
 /**
  * Standardized HyperOS 4 Primary Pill Button:
- * Consistent height, crisp text (supports optional multi-line wrapping for dynamic CTAs),
- * spring press scale & haptic feedback.
+ * Enforces >= 48dp touch targets, spring press via `graphicsLayer`, and haptic feedback.
  */
 @Composable
 fun HyperPrimaryButton(
@@ -98,14 +180,9 @@ fun HyperPrimaryButton(
 ) {
     val haptic = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.96f else 1f,
-        animationSpec = spring(stiffness = 600f),
-        label = "btnScale"
-    )
-    val baseHeight = if (compact) 40.dp else 46.dp
+    val baseHeight = if (compact) 48.dp else 50.dp
     val multiLine = maxLines > 1
+    val contentFg = if (accentColor == HyperColors.HyperAmber) Color(0xFF0B1324) else Color.White
 
     Button(
         onClick = {
@@ -115,16 +192,16 @@ fun HyperPrimaryButton(
         enabled = enabled,
         interactionSource = interaction,
         modifier = modifier
-            .then(if (multiLine) Modifier.heightIn(min = baseHeight) else Modifier.height(baseHeight))
-            .scale(scale),
+            .heightIn(min = baseHeight)
+            .hyperSpringPress(interactionSource = interaction, enabled = enabled),
         shape = RoundedCornerShape(if (compact) 14.dp else 16.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = accentColor,
-            contentColor = Color.White,
+            contentColor = contentFg,
             disabledContainerColor = accentColor.copy(alpha = 0.35f),
-            disabledContentColor = Color.White.copy(alpha = 0.7f)
+            disabledContentColor = contentFg.copy(alpha = 0.7f)
         ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = if (multiLine) 7.dp else 0.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = if (multiLine) 8.dp else 4.dp),
         elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp, pressedElevation = 0.dp)
     ) {
         if (icon != null) {
@@ -144,7 +221,7 @@ fun HyperPrimaryButton(
 }
 
 /**
- * Standardized HyperOS 4 Tonal Soft Button for secondary actions.
+ * Standardized HyperOS 4 Tonal Soft Button with AA ink/container mapping and >= 48dp touch target.
  */
 @Composable
 fun HyperTonalButton(
@@ -160,14 +237,10 @@ fun HyperTonalButton(
     val p = LocalHyperPalette.current
     val haptic = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.96f else 1f,
-        animationSpec = spring(stiffness = 600f),
-        label = "tonalScale"
-    )
-    val baseHeight = if (compact) 40.dp else 46.dp
+    val baseHeight = if (compact) 48.dp else 50.dp
     val multiLine = maxLines > 1
+    val fg = p.accessibleInk(accentColor)
+    val bg = p.containerForInk(accentColor)
 
     Button(
         onClick = {
@@ -177,16 +250,16 @@ fun HyperTonalButton(
         enabled = enabled,
         interactionSource = interaction,
         modifier = modifier
-            .then(if (multiLine) Modifier.heightIn(min = baseHeight) else Modifier.height(baseHeight))
-            .scale(scale),
+            .heightIn(min = baseHeight)
+            .hyperSpringPress(interactionSource = interaction, enabled = enabled),
         shape = RoundedCornerShape(if (compact) 14.dp else 16.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = accentColor.copy(alpha = if (p.isDark) 0.20f else 0.12f),
-            contentColor = accentColor,
+            containerColor = bg,
+            contentColor = fg,
             disabledContainerColor = p.surfaceSubtle,
             disabledContentColor = p.textMuted
         ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = if (multiLine) 7.dp else 0.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = if (multiLine) 8.dp else 4.dp),
         elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp, pressedElevation = 0.dp)
     ) {
         if (icon != null) {
@@ -216,9 +289,10 @@ fun HyperOutlineButton(
     compact: Boolean = false
 ) {
     val p = LocalHyperPalette.current
-    val fg = accentColor ?: p.textPrimary
+    val fg = accentColor?.let { p.accessibleInk(it) } ?: p.textPrimary
     val borderColor = accentColor?.copy(alpha = 0.45f) ?: p.border
     val haptic = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
 
     OutlinedButton(
         onClick = {
@@ -226,11 +300,14 @@ fun HyperOutlineButton(
             onClick()
         },
         enabled = enabled,
-        modifier = modifier.height(if (compact) 40.dp else 46.dp),
+        interactionSource = interaction,
+        modifier = modifier
+            .heightIn(min = if (compact) 48.dp else 50.dp)
+            .hyperSpringPress(interactionSource = interaction, enabled = enabled),
         shape = RoundedCornerShape(if (compact) 14.dp else 16.dp),
         border = BorderStroke(1.dp, borderColor),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = fg),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
     ) {
         if (icon != null) {
             Icon(icon, contentDescription = null, modifier = Modifier.size(if (compact) 16.dp else 18.dp))
@@ -244,6 +321,165 @@ fun HyperOutlineButton(
             softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+/**
+ * Animated rotating & pulsing scan indicator rendered on the graphicsLayer (zero layout churn).
+ */
+@Composable
+fun HyperAnimatedScanIcon(
+    scanning: Boolean,
+    modifier: Modifier = Modifier,
+    icon: ImageVector = Icons.Rounded.Radar,
+    tint: Color = LocalHyperPalette.current.blueInk,
+    size: Dp = 20.dp,
+    contentDescription: String? = null
+) {
+    if (scanning) {
+        val transition = rememberInfiniteTransition(label = "scanIconAnim")
+        val angle by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1350, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "scanRotate"
+        )
+        val pulse by transition.animateFloat(
+            initialValue = 0.92f,
+            targetValue = 1.12f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 680, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "scanPulse"
+        )
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = modifier
+                .size(size)
+                .graphicsLayer {
+                    rotationZ = angle
+                    scaleX = pulse
+                    scaleY = pulse
+                }
+        )
+    } else {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = modifier.size(size)
+        )
+    }
+}
+
+/**
+ * Clean one-shot Action Tile with directional chevron (replaces misleading "BẬT"/"TẮT" badges
+ * on actions such as LAN Scan or VPS Sync).
+ */
+@Composable
+fun HyperActionTile(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    busy: Boolean = false,
+    badgeText: String? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val p = LocalHyperPalette.current
+    val haptic = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(24.dp)
+    val ink = p.accessibleInk(accentColor)
+    val container = p.containerForInk(accentColor)
+
+    Surface(
+        modifier = modifier
+            .heightIn(min = 114.dp)
+            .hyperSpringPress(interactionSource = interaction, enabled = enabled)
+            .clip(shape)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onClick()
+            },
+        shape = shape,
+        color = p.surfaceElevated,
+        border = BorderStroke(1.dp, if (busy) ink.copy(alpha = 0.55f) else p.border),
+        shadowElevation = if (p.isDark) 0.dp else 1.5.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(container),
+                    contentAlignment = Alignment.Center
+                ) {
+                    HyperAnimatedScanIcon(
+                        scanning = busy,
+                        icon = icon,
+                        tint = ink,
+                        size = 19.dp,
+                        contentDescription = title
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (!badgeText.isNullOrBlank()) {
+                        HyperBadge(text = badgeText, color = ink)
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = p.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Column {
+                Text(
+                    text = title,
+                    color = p.textPrimary,
+                    style = HyperType.cardTitle,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    color = p.textSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 
@@ -263,12 +499,6 @@ fun HyperControlTile(
     val p = LocalHyperPalette.current
     val haptic = LocalHapticFeedback.current
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.96f else 1f,
-        animationSpec = spring(stiffness = 600f),
-        label = "tileScale"
-    )
     val bgColor by animateColorAsState(
         targetValue = if (active) accentColor else p.surface,
         animationSpec = tween(220),
@@ -280,16 +510,18 @@ fun HyperControlTile(
         label = "tileFg"
     )
     val subColor by animateColorAsState(
-        targetValue = if (active) Color.White.copy(alpha = 0.86f) else p.textSecondary,
+        targetValue = if (active) Color.White.copy(alpha = 0.88f) else p.textSecondary,
         animationSpec = tween(220),
         label = "tileSub"
     )
     val shape = RoundedCornerShape(24.dp)
+    val inactiveInk = p.accessibleInk(accentColor)
+    val inactiveContainer = p.containerForInk(accentColor)
 
     Surface(
         modifier = modifier
             .heightIn(min = 114.dp)
-            .scale(scale)
+            .hyperSpringPress(interactionSource = interaction)
             .clip(shape)
             .clickable(interactionSource = interaction, indication = null) {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -317,14 +549,14 @@ fun HyperControlTile(
                         .clip(CircleShape)
                         .background(
                             if (active) Color.White.copy(alpha = 0.22f)
-                            else accentColor.copy(alpha = 0.13f)
+                            else inactiveContainer
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = icon,
                         contentDescription = title,
-                        tint = if (active) Color.White else accentColor,
+                        tint = if (active) Color.White else inactiveInk,
                         modifier = Modifier.size(19.dp)
                     )
                 }
@@ -367,7 +599,7 @@ fun HyperControlTile(
 }
 
 /**
- * HyperOS 4 Dynamic Island-style Status Header Pill.
+ * HyperOS 4 Dynamic Island-style Status Header Pill with >= 48dp theme button & `tnum` metrics.
  */
 @Composable
 fun HyperIslandHeader(
@@ -386,7 +618,7 @@ fun HyperIslandHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -417,8 +649,9 @@ fun HyperIslandHeader(
         ) {
             Row(
                 modifier = Modifier
+                    .heightIn(min = 38.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(p.surface)
+                    .background(p.surfaceElevated)
                     .border(1.dp, p.border, RoundedCornerShape(50))
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -430,10 +663,10 @@ fun HyperIslandHeader(
                         .clip(CircleShape)
                         .background(
                             when {
-                                vpnActive -> HyperColors.HyperEmerald
+                                vpnActive -> p.emeraldInk
                                 aiAutoActive -> HyperColors.HyperIndigo
-                                collectorActive -> HyperColors.HyperBlue
-                                else -> p.textMuted.copy(alpha = 0.4f)
+                                collectorActive -> p.blueInk
+                                else -> p.textMuted
                             }
                         )
                 )
@@ -444,8 +677,8 @@ fun HyperIslandHeader(
                         collectorActive -> "SOC LIVE"
                         else -> "STANDBY"
                     },
+                    style = HyperType.codeMono,
                     color = p.textPrimary,
-                    fontFamily = FontFamily.Monospace,
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1
@@ -458,83 +691,31 @@ fun HyperIslandHeader(
                     onToggleTheme()
                 },
                 modifier = Modifier
-                    .size(36.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
-                    .background(p.surface)
+                    .background(p.surfaceElevated)
                     .border(1.dp, p.border, CircleShape)
             ) {
                 Icon(
                     imageVector = if (darkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
                     contentDescription = "Đổi giao diện Sáng/Tối",
                     tint = p.textPrimary,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
         }
     }
 }
 
+/**
+ * Upgraded to delegate directly to zero-allocation [BezierTrafficSparkline].
+ */
 @Composable
 fun HyperTrafficSparkline(
     samples: List<TrafficSample>,
     modifier: Modifier = Modifier
 ) {
-    val p = LocalHyperPalette.current
-    val linePath = remember { Path() }
-    val fillPath = remember { Path() }
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        if (w <= 0f || h <= 0f) return@Canvas
-
-        for (i in 1..3) {
-            val y = h * (i / 4f)
-            drawLine(
-                color = p.border.copy(alpha = 0.65f),
-                start = Offset(0f, y),
-                end = Offset(w, y),
-                strokeWidth = 1f
-            )
-        }
-
-        if (samples.size < 2) return@Canvas
-        val maxVal = samples.maxOf { maxOf(it.rxBytesPerSec, it.txBytesPerSec) }.coerceAtLeast(1024L).toFloat()
-        val stepX = w / (samples.size - 1).coerceAtLeast(1)
-
-        fun drawSeries(values: List<Float>, strokeColor: Color) {
-            linePath.reset()
-            fillPath.reset()
-            values.forEachIndexed { idx, v ->
-                val x = idx * stepX
-                val y = h - (v / maxVal).coerceIn(0f, 1f) * (h - 8f) - 4f
-                if (idx == 0) {
-                    linePath.moveTo(x, y)
-                    fillPath.moveTo(x, h)
-                    fillPath.lineTo(x, y)
-                } else {
-                    linePath.lineTo(x, y)
-                    fillPath.lineTo(x, y)
-                }
-            }
-            fillPath.lineTo(w, h)
-            fillPath.close()
-
-            drawPath(
-                path = fillPath,
-                brush = Brush.verticalGradient(
-                    colors = listOf(strokeColor.copy(alpha = 0.24f), Color.Transparent)
-                )
-            )
-            drawPath(
-                path = linePath,
-                color = strokeColor,
-                style = Stroke(width = 3.5f, cap = StrokeCap.Round)
-            )
-        }
-
-        drawSeries(samples.map { it.rxBytesPerSec.toFloat() }, HyperColors.HyperEmerald)
-        drawSeries(samples.map { it.txBytesPerSec.toFloat() }, HyperColors.HyperBlue)
-    }
+    BezierTrafficSparkline(samples = samples, modifier = modifier)
 }
 
 @Composable
@@ -544,15 +725,19 @@ fun HyperBadge(
     modifier: Modifier = Modifier,
     onDarkSurface: Boolean = false
 ) {
+    val p = LocalHyperPalette.current
+    val fg = if (onDarkSurface) Color.White else p.accessibleInk(color)
+    val bg = if (onDarkSurface) Color.White.copy(alpha = 0.22f) else p.containerForInk(color)
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(50))
-            .background(if (onDarkSurface) Color.White.copy(alpha = 0.20f) else color.copy(alpha = 0.14f))
+            .background(bg)
             .padding(horizontal = 9.dp, vertical = 3.5.dp)
     ) {
         Text(
             text = text,
-            color = if (onDarkSurface) Color.White else color,
+            style = HyperType.labelBadge,
+            color = fg,
             fontSize = 10.5.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -578,6 +763,7 @@ fun HyperSectionTitle(
     ) {
         Text(
             text = title,
+            style = HyperType.sectionTitle,
             color = p.textPrimary,
             fontWeight = FontWeight.Bold,
             fontSize = 15.sp,
@@ -587,18 +773,101 @@ fun HyperSectionTitle(
         )
         if (actionText != null && onAction != null) {
             Spacer(Modifier.width(8.dp))
-            Text(
-                text = actionText,
-                color = HyperColors.HyperBlue,
-                fontWeight = FontWeight.Bold,
-                fontSize = 12.5.sp,
-                maxLines = 1,
+            Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(HyperColors.HyperBlue.copy(alpha = 0.10f))
-                    .clickable(onClick = onAction)
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onAction),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = actionText,
+                    color = p.blueInk,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.blueContainer)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Single-level compact pill strip with >= 48dp interactive touch targets and spring press feedback.
+ */
+@Composable
+fun HyperSinglePillTabs(
+    tabs: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    scrollable: Boolean = tabs.size > 3
+) {
+    val p = LocalHyperPalette.current
+    val haptic = LocalHapticFeedback.current
+    val rowModifier = if (scrollable) {
+        modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+    } else {
+        modifier.fillMaxWidth()
+    }
+
+    Row(
+        modifier = rowModifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        tabs.forEachIndexed { idx, label ->
+            val selected = idx == selectedIndex
+            val interaction = remember { MutableInteractionSource() }
+            val bg by animateColorAsState(
+                targetValue = if (selected) p.blueContainer else p.surfaceSubtle,
+                animationSpec = tween(180),
+                label = "pillBg"
             )
+            val fg by animateColorAsState(
+                targetValue = if (selected) p.blueInk else p.textSecondary,
+                animationSpec = tween(180),
+                label = "pillFg"
+            )
+            val pillModifier = Modifier
+                .then(if (scrollable) Modifier.defaultMinSize(minWidth = 64.dp, minHeight = 48.dp) else Modifier.weight(1f).heightIn(min = 48.dp))
+                .hyperSpringPress(interactionSource = interaction)
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(interactionSource = interaction, indication = null) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelect(idx)
+                }
+
+            Surface(
+                modifier = pillModifier,
+                shape = RoundedCornerShape(16.dp),
+                color = bg,
+                border = BorderStroke(
+                    1.dp,
+                    if (selected) p.blueInk.copy(alpha = 0.45f) else p.border
+                )
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = label,
+                        color = fg,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
@@ -615,7 +884,7 @@ fun HyperSegmentedTabs(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(48.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(p.surfaceSubtle)
             .border(1.dp, p.border, RoundedCornerShape(16.dp))
@@ -625,12 +894,14 @@ fun HyperSegmentedTabs(
     ) {
         tabs.forEachIndexed { idx, label ->
             val selected = idx == selectedIndex
+            val interaction = remember { MutableInteractionSource() }
             Surface(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
+                    .hyperSpringPress(interactionSource = interaction, pressedScale = 0.97f)
                     .clip(RoundedCornerShape(13.dp))
-                    .clickable {
+                    .clickable(interactionSource = interaction, indication = null) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSelect(idx)
                     },
@@ -641,7 +912,7 @@ fun HyperSegmentedTabs(
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
                     Text(
                         text = label,
-                        color = if (selected) HyperColors.HyperBlue else p.textSecondary,
+                        color = if (selected) p.blueInk else p.textSecondary,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -670,25 +941,26 @@ fun HyperCapsuleBottomBar(
 ) {
     val p = LocalHyperPalette.current
     val haptic = LocalHapticFeedback.current
+    val bottomFadeBrush = remember(p.background) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.Transparent,
+                p.background.copy(alpha = 0.88f),
+                p.background.copy(alpha = 0.98f)
+            )
+        )
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        p.background.copy(alpha = 0.88f),
-                        p.background.copy(alpha = 0.98f)
-                    )
-                )
-            )
+            .background(bottomFadeBrush)
             .navigationBarsPadding()
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
             shape = RoundedCornerShape(30.dp),
-            color = p.surface.copy(alpha = 0.98f),
+            color = p.navCapsule,
             border = BorderStroke(1.dp, p.border),
             shadowElevation = if (p.isDark) 8.dp else 12.dp
         ) {
@@ -701,12 +973,15 @@ fun HyperCapsuleBottomBar(
             ) {
                 MainNavTab.entries.forEach { tab ->
                     val selected = tab == selectedTab
+                    val interaction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .hyperSpringPress(interactionSource = interaction, pressedScale = 0.94f)
                             .clip(RoundedCornerShape(22.dp))
-                            .background(if (selected) HyperColors.HyperBlue.copy(alpha = 0.14f) else Color.Transparent)
-                            .clickable {
+                            .background(if (selected) p.blueContainer else Color.Transparent)
+                            .clickable(interactionSource = interaction, indication = null) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onSelect(tab)
                             }
@@ -718,7 +993,7 @@ fun HyperCapsuleBottomBar(
                                 Icon(
                                     imageVector = tab.icon,
                                     contentDescription = tab.label,
-                                    tint = if (selected) HyperColors.HyperBlue else p.textMuted,
+                                    tint = if (selected) p.blueInk else p.textMuted,
                                     modifier = Modifier.size(22.dp)
                                 )
                                 if (tab == MainNavTab.DASHBOARD && unackedAlerts > 0) {
@@ -735,7 +1010,7 @@ fun HyperCapsuleBottomBar(
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = tab.label,
-                                color = if (selected) HyperColors.HyperBlue else p.textMuted,
+                                color = if (selected) p.blueInk else p.textMuted,
                                 fontSize = 10.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1,
@@ -825,7 +1100,7 @@ fun AiRouterActionHighImpactDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "Thiết bị đích: ${targetRouterLabel.ifBlank { action.target.labelVi }}",
-                    color = HyperColors.HyperBlue,
+                    color = p.blueInk,
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.5.sp
                 )
@@ -843,14 +1118,14 @@ fun AiRouterActionHighImpactDialog(
                     Text(
                         text = "${action.action} -> ${action.payload}",
                         color = Color(0xFFFCA5A5),
-                        fontFamily = FontFamily.Monospace,
+                        style = HyperType.codeMono,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(9.dp)
                     )
                 }
                 Text(
                     text = "⚠ Cảnh báo ảnh hưởng: ${action.safetyReason.ifBlank { "Thao tác tác động cao có thể thay đổi cấu hình mạng/bảo mật hoặc gây gián đoạn kết nối tạm thời." }}",
-                    color = HyperColors.HyperCrimson,
+                    color = p.crimsonInk,
                     fontSize = 12.sp,
                     lineHeight = 17.sp
                 )
