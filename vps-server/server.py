@@ -39,6 +39,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from urllib.parse import urlparse
 
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -89,6 +90,9 @@ _STRICT_DOMAIN_RE = re.compile(
 _SAFE_VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 _TEXT_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_TEXT_IPV6_RE = re.compile(
+    r"(?<![A-Za-z0-9:.])([0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*[0-9A-Fa-f:])(?![A-Za-z0-9:])"
+)
 _TEXT_DOMAIN_RE = re.compile(
     r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})\b"
 )
@@ -108,8 +112,61 @@ _LOCAL_NON_IOC_NETS = (
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("ff00::/8"),
 )
+_PUBLIC_DNS_RESOLVER_IPS = frozenset(
+    ipaddress.ip_address(ip)
+    for ip in (
+        "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3",
+        "8.8.8.8", "8.8.4.4",
+        "9.9.9.9", "149.112.112.112", "9.9.9.11", "149.112.112.11",
+        "208.67.222.222", "208.67.220.220", "208.67.222.123", "208.67.220.123",
+        "94.140.14.14", "94.140.15.15",
+        "4.2.2.1", "4.2.2.2", "77.88.8.8", "77.88.8.1",
+        "2606:4700:4700::1111", "2606:4700:4700::1001",
+        "2606:4700:4700::1112", "2606:4700:4700::1002",
+        "2606:4700:4700::1113", "2606:4700:4700::1003",
+        "2001:4860:4860::8888", "2001:4860:4860::8844",
+        "2620:fe::fe", "2620:fe::9",
+        "2620:119:35::35", "2620:119:53::53",
+    )
+)
 _IGNORED_DOMAIN_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".arpa", ".localhost")
-_SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+_NON_DOMAIN_FILE_EXTENSIONS = frozenset({
+    ".apk", ".json", ".py", ".html", ".htm", ".css", ".js", ".ts", ".db", ".sqlite",
+    ".txt", ".xml", ".yml", ".yaml", ".toml", ".ini", ".env", ".csv", ".md",
+    ".log", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
+    ".zip", ".gz", ".tar", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+    ".jar", ".aar", ".dex", ".so", ".dll", ".exe", ".bin", ".sh", ".bat", ".ps1",
+    ".kt", ".java", ".cpp", ".pcap", ".pcapng", ".cap", ".key", ".pem", ".crt", ".cer", ".enc",
+    ".tmp", ".bak", ".old", ".swp", ".lock", ".pid", ".conf", ".cfg",
+})
+_PUBLIC_HOST = (urlparse(PUBLIC_BASE_URL).hostname or "").strip().lower()
+_CORE_SAFE_DOMAINS = frozenset(
+    d for d in (
+        "tuannguyenminh.com",
+        "soc.tuannguyenminh.com",
+        "github.com",
+        "githubusercontent.com",
+        "google.com",
+        "googleapis.com",
+        "gstatic.com",
+        "googleusercontent.com",
+        "apple.com",
+        "icloud.com",
+        "android.com",
+        "cloudflare.com",
+        "cloudflare-dns.com",
+        "dns.google",
+        "microsoft.com",
+        "windows.com",
+        "ubuntu.com",
+        "debian.org",
+        "pypi.org",
+        "docker.com",
+        _PUBLIC_HOST,
+    ) if d
+)
+_SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "WARNING": 2, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+_IOC_ELIGIBLE_SEVERITIES = frozenset({"WARNING", "MEDIUM", "HIGH", "CRITICAL"})
 _VALID_POLICY_TYPES = {"BLOCK_IP", "BLOCK_DOMAIN", "BLOCK_PORT", "ALLOW_IP", "ALLOW_DOMAIN"}
 
 DASHBOARD_SECURITY_HEADERS = {
@@ -676,21 +733,36 @@ def _is_valid_domain_pattern(val: str) -> bool:
     return bool(_STRICT_DOMAIN_RE.match(core))
 
 
-def _is_external_ioc_ip(raw: str) -> bool:
+def _canonicalize_ioc_ip(raw: str) -> Optional[str]:
     val = (raw or "").strip()
-    if "/" in val or not _is_valid_ip_or_cidr(val):
-        return False
+    if not val or "/" in val or not _is_valid_ip_or_cidr(val):
+        return None
     addr = _parse_ip_addr(val)
     if addr is None:
-        return False
-    return not any(addr.version == net.version and addr in net for net in _LOCAL_NON_IOC_NETS)
+        return None
+    if any(addr.version == net.version and addr in net for net in _LOCAL_NON_IOC_NETS):
+        return None
+    if addr in _PUBLIC_DNS_RESOLVER_IPS:
+        return None
+    return str(addr)
+
+
+def _is_external_ioc_ip(raw: str) -> bool:
+    return _canonicalize_ioc_ip(raw) is not None
 
 
 def _is_ioc_domain(raw: str) -> bool:
     val = (raw or "").strip().lower()
     if not _is_valid_domain_pattern(val) or val.startswith("*."):
         return False
-    return not any(val == sfx.lstrip(".") or val.endswith(sfx) for sfx in _IGNORED_DOMAIN_SUFFIXES)
+    if any(val == sfx.lstrip(".") or val.endswith(sfx) for sfx in _IGNORED_DOMAIN_SUFFIXES):
+        return False
+    ext = "." + val.rsplit(".", 1)[-1]
+    if ext in _NON_DOMAIN_FILE_EXTENSIONS:
+        return False
+    if any(val == safe_dom or val.endswith("." + safe_dom) for safe_dom in _CORE_SAFE_DOMAINS):
+        return False
+    return True
 
 
 def _resolve_auth_context(token: str) -> Optional[AuthContext]:
@@ -814,7 +886,15 @@ def _extract_iocs_from_payload(data: Dict[str, Any]) -> Dict[Tuple[str, str], st
     found: Dict[Tuple[str, str], str] = {}
 
     def record(ioc_type: str, ioc_val: str, sev: str) -> None:
-        key = (ioc_type, ioc_val.strip().lower() if ioc_type == "BLOCK_DOMAIN" else ioc_val.strip())
+        if ioc_type == "BLOCK_IP":
+            canon = _canonicalize_ioc_ip(ioc_val)
+            if canon is None:
+                return
+            key = ("BLOCK_IP", canon)
+        else:
+            if not _is_ioc_domain(ioc_val):
+                return
+            key = ("BLOCK_DOMAIN", ioc_val.strip().lower())
         prev = found.get(key)
         found[key] = _max_severity(prev, sev) if prev else sev
 
@@ -825,28 +905,30 @@ def _extract_iocs_from_payload(data: Dict[str, Any]) -> Dict[Tuple[str, str], st
         sev = str(raw_alert.get("severity") or "HIGH").strip().upper()
         if sev not in _SEVERITY_RANK:
             sev = "HIGH"
+        if sev not in _IOC_ELIGIBLE_SEVERITIES:
+            continue
         for ip_key in ("sourceIp", "source_ip", "targetIp", "target_ip", "ip"):
             cand_ip = str(raw_alert.get(ip_key) or "").strip()
-            if _is_external_ioc_ip(cand_ip):
+            if cand_ip:
                 record("BLOCK_IP", cand_ip, sev)
         for dom_key in ("domain", "iocDomain", "hostname"):
             cand_dom = str(raw_alert.get(dom_key) or "").strip()
-            if _is_ioc_domain(cand_dom):
+            if cand_dom:
                 record("BLOCK_DOMAIN", cand_dom, sev)
         explicit_ioc = str(raw_alert.get("iocValue") or raw_alert.get("ioc") or "").strip()
         if explicit_ioc:
-            if _is_external_ioc_ip(explicit_ioc):
+            if _canonicalize_ioc_ip(explicit_ioc) is not None:
                 record("BLOCK_IP", explicit_ioc, sev)
             elif _is_ioc_domain(explicit_ioc):
                 record("BLOCK_DOMAIN", explicit_ioc, sev)
 
         text_blob = f"{raw_alert.get('title') or ''} {raw_alert.get('detail') or ''}"
         for ip_match in _TEXT_IPV4_RE.findall(text_blob):
-            if _is_external_ioc_ip(ip_match):
-                record("BLOCK_IP", ip_match, sev)
+            record("BLOCK_IP", ip_match, sev)
+        for ip6_match in _TEXT_IPV6_RE.findall(text_blob):
+            record("BLOCK_IP", ip6_match, sev)
         for dom_match in _TEXT_DOMAIN_RE.findall(text_blob):
-            if _is_ioc_domain(dom_match):
-                record("BLOCK_DOMAIN", dom_match, sev)
+            record("BLOCK_DOMAIN", dom_match, sev)
 
     for list_key in ("iocs", "threatIocs"):
         items = data.get(list_key) if isinstance(data.get(list_key), list) else []
@@ -856,7 +938,9 @@ def _extract_iocs_from_payload(data: Dict[str, Any]) -> Dict[Tuple[str, str], st
                 sev = str(item.get("severity") or "HIGH").strip().upper()
                 if sev not in _SEVERITY_RANK:
                     sev = "HIGH"
-                if _is_external_ioc_ip(val):
+                if sev not in _IOC_ELIGIBLE_SEVERITIES:
+                    continue
+                if _canonicalize_ioc_ip(val) is not None:
                     record("BLOCK_IP", val, sev)
                 elif _is_ioc_domain(val):
                     record("BLOCK_DOMAIN", val, sev)
@@ -1029,11 +1113,12 @@ def _insert_snapshot_sync(
                     raw_alert.get("sourceIp") or raw_alert.get("source_ip") or raw_alert.get("targetIp") or ""
                 ).strip()[:64]
                 dom_val = str(raw_alert.get("domain") or "").strip()[:253]
-                inc_key = hashlib.sha256(
-                    f"{cat}|{title.lower()}|{src_ip.lower()}|{dom_val.lower()}".encode("utf-8")
-                ).hexdigest()[:24]
                 ioc_t = "BLOCK_IP" if _is_external_ioc_ip(src_ip) else ("BLOCK_DOMAIN" if _is_ioc_domain(dom_val) else "")
-                ioc_v = src_ip if ioc_t == "BLOCK_IP" else (dom_val.lower() if ioc_t == "BLOCK_DOMAIN" else "")
+                ioc_v = (_canonicalize_ioc_ip(src_ip) or src_ip) if ioc_t == "BLOCK_IP" else (dom_val.lower() if ioc_t == "BLOCK_DOMAIN" else "")
+                canon_src = _canonicalize_ioc_ip(src_ip) or src_ip.lower()
+                inc_key = hashlib.sha256(
+                    f"{cat}|{title.lower()}|{canon_src}|{dom_val.lower()}".encode("utf-8")
+                ).hexdigest()[:24]
                 _upsert_incident(
                     conn=conn,
                     profile_id=profile_id,
@@ -1061,7 +1146,8 @@ def _insert_snapshot_sync(
                             WHEN excluded.severity = 'CRITICAL' THEN 'CRITICAL'
                             WHEN fleet_ioc_sightings.severity = 'CRITICAL' THEN 'CRITICAL'
                             WHEN excluded.severity = 'HIGH' THEN 'HIGH'
-                            ELSE fleet_ioc_sightings.severity
+                            WHEN fleet_ioc_sightings.severity = 'HIGH' THEN 'HIGH'
+                            ELSE excluded.severity
                         END,
                         last_seen_at = excluded.last_seen_at
                     """,

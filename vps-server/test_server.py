@@ -988,6 +988,127 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertIn("ALLOW_IP", html_text)
         self.assertIn("<svg", html_text)
 
+    def test_ioc_extraction_ignores_info_filenames_dns_and_canonicalizes_ipv6(self):
+        # (a) INFO/LOW alerts, filenames (NetSentinelOS.apk, config.json, app.db, trace.pcap),
+        # public DNS resolvers (8.8.8.8, 1.1.1.1, 2606:4700:4700::1111), and core safe domains
+        # MUST NOT promote into fleet_iocs or CROSS_SITE_IOC across two profiles.
+        noise_alerts = [
+            {
+                "severity": "INFO",
+                "title": "Check 198.51.100.99 and evil-info.example",
+                "detail": "Informational scan mentioning 198.51.100.99 and evil-info.example",
+                "sourceIp": "198.51.100.99",
+                "domain": "evil-info.example",
+            },
+            {
+                "severity": "LOW",
+                "title": "Low notice for low-noise.example",
+                "detail": "Mentioning 198.51.100.98",
+            },
+            {
+                "severity": "HIGH",
+                "title": "High alert referencing NetSentinelOS.apk and config.json",
+                "detail": "Files server.py, index.html, sentinel.db, trace.pcap, icon.png, payload.so, Main.kt checked via 8.8.8.8, 1.1.1.1, 2606:4700:4700::1111, and soc.tuannguyenminh.com / github.com",
+                "sourceIp": "8.8.8.8",
+            },
+            {
+                "severity": "WARNING",
+                "title": "Resolver check 1.1.1.1",
+                "detail": "Upstream 2001:4860:4860::8888 and 9.9.9.9 with update.zip",
+                "sourceIp": "1.1.1.1",
+            },
+        ]
+        for pid, sname in (("prof-noise-a", "Noise-A"), ("prof-noise-b", "Noise-B")):
+            r = self.client.post(
+                "/api/v1/sentinel/snapshots",
+                json={
+                    "agentName": "Agent-Noise",
+                    "siteName": sname,
+                    "networkProfileId": pid,
+                    "healthScore": 85,
+                    "alerts": noise_alerts,
+                },
+                headers=self.auth,
+            )
+            self.assertEqual(r.status_code, 200)
+
+        sb_noise = self.client.get("/api/v1/sentinel/sync-bundle", headers=self.auth)
+        self.assertEqual(sb_noise.status_code, 200)
+        self.assertEqual(
+            sb_noise.json()["fleetIocs"],
+            [],
+            f"Noise alerts/filenames/DNS must NOT promote fleetIocs, got: {sb_noise.json()['fleetIocs']}",
+        )
+        inc_noise = self.client.get("/api/v1/sentinel/incidents?kind=CROSS_SITE_IOC", headers=self.auth)
+        self.assertEqual(inc_noise.status_code, 200)
+        self.assertEqual(inc_noise.json()["incidents"], [])
+
+        # (b) IPv6 IOCs in non-canonical forms across two profiles MUST canonicalize and correlate into 2001:db8::1
+        r_v6_a = self.client.post(
+            "/api/v1/sentinel/snapshots",
+            json={
+                "agentName": "Agent-V6-A",
+                "siteName": "V6-Site-A",
+                "networkProfileId": "prof-v6-a",
+                "healthScore": 72,
+                "alerts": [
+                    {
+                        "severity": "WARNING",
+                        "title": "Suspicious IPv6 C2 flow",
+                        "detail": "Observed outbound handshake",
+                        "sourceIp": "2001:db8::1",
+                    },
+                    {
+                        "severity": "WARNING",
+                        "title": "Prose-only IPv6 indicator",
+                        "detail": "Matched 2001:db8::2",
+                    },
+                ],
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(r_v6_a.status_code, 200)
+
+        r_v6_b = self.client.post(
+            "/api/v1/sentinel/snapshots",
+            json={
+                "agentName": "Agent-V6-B",
+                "siteName": "V6-Site-B",
+                "networkProfileId": "prof-v6-b",
+                "healthScore": 68,
+                "alerts": [
+                    {
+                        "severity": "HIGH",
+                        "title": "Repeated IPv6 beacon",
+                        "detail": "Target 2001:0DB8:0000::0001 flagged.",
+                        "sourceIp": "2001:0DB8:0000::0001",
+                    },
+                    {
+                        "severity": "HIGH",
+                        "title": "Prose-only IPv6 C2 indicator",
+                        "detail": "Observed 2001:0DB8:0000::0002.",
+                    },
+                ],
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(r_v6_b.status_code, 200)
+
+        sb_v6 = self.client.get("/api/v1/sentinel/sync-bundle", headers=self.auth)
+        self.assertEqual(sb_v6.status_code, 200)
+        iocs = sb_v6.json()["fleetIocs"]
+        v6_iocs = sorted([x for x in iocs if x["type"] == "BLOCK_IP"], key=lambda x: x["value"])
+        self.assertEqual(len(v6_iocs), 2, f"Expected canonical IPv6 IOCs, got {v6_iocs}")
+        self.assertEqual([x["value"] for x in v6_iocs], ["2001:db8::1", "2001:db8::2"])
+        self.assertEqual(v6_iocs[0]["siteCount"], 2)
+        self.assertEqual(set(v6_iocs[0]["sites"]), {"V6-Site-A", "V6-Site-B"})
+        self.assertEqual(v6_iocs[1]["siteCount"], 2)
+
+        inc_v6 = self.client.get("/api/v1/sentinel/incidents?kind=CROSS_SITE_IOC", headers=self.auth)
+        self.assertEqual(inc_v6.status_code, 200)
+        cross_v6 = [x for x in inc_v6.json()["incidents"] if x["iocValue"] == "2001:db8::1"]
+        self.assertEqual(len(cross_v6), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
