@@ -213,6 +213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             BackgroundWatchdogService.postAlertNotification(appCtx(), title, body, notifId = notifId, expectedEpoch = epoch)
         },
         networkSnapshotProvider = { LocalNetworkInfoProvider.readSnapshot(appCtx()) },
+        scanWifi = { bssid -> WifiSpectrumAnalyzer.scanWifiEnvironment(appCtx(), bssid) },
         kernelProbe = { PrivilegedKernelBridge.probeSystemKernel(appCtx()) }
     )
 
@@ -465,7 +466,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectAiModelQuick(model: String) = aiDispatcher.selectAiModelQuick(model)
     fun wipeAllEncryptedCredentials() = aiDispatcher.wipeAllEncryptedCredentials()
     fun togglePlaybook(playbookId: String, enabled: Boolean? = null): Boolean = aiDispatcher.togglePlaybook(playbookId, enabled)
-    fun undoPlaybookRun(runId: String): Boolean = aiDispatcher.undoPlaybookRun(runId)
+    fun undoPlaybookRun(runId: String) { viewModelScope.launch { aiDispatcher.undoPlaybookRun(runId) } }
     fun buildRedactedAppStateSummary(): String = aiDispatcher.buildRedactedAppStateSummary()
     fun runAiModelDiagnosticsAndFallback() = aiDispatcher.runAiModelDiagnosticsAndFallback()
     fun isValidCurrentExecutionIdentity(sessionId: String, profileId: String, profileEpoch: Long): Boolean = aiDispatcher.isValidCurrentExecutionIdentity(sessionId, profileId, profileEpoch)

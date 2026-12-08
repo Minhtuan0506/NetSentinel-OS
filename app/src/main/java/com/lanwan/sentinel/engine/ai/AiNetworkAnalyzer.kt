@@ -257,6 +257,47 @@ object AiNetworkAnalyzer {
         return (seconds.coerceIn(0L, maxSeconds) * 1000L).coerceAtMost(MAX_RETRY_BACKOFF_MS)
     }
 
+    data class PreparedAnalysisPrompt(
+        val systemPrompt: String,
+        val userPrompt: String,
+        val historyTurns: List<Pair<String, String>>
+    )
+
+    internal fun prepareAnalysisPrompt(
+        mode: AiAnalysisMode,
+        snapshotText: String,
+        history: List<AiMessage> = emptyList(),
+        customQuestion: String = "",
+        advanced: AiAdvancedSettings = AiAdvancedSettings(),
+        appStateSummary: String = ""
+    ): PreparedAnalysisPrompt {
+        val systemPrompt = buildSystemPrompt(mode, advanced)
+        val userPrompt = buildString {
+            appendLine("=== SNAPSHOT TƯƠNG QUAN LAN / WAN / WI-FI / DPI (ĐÃ ẨN MẬT KHẨU & KEY) ===")
+            appendLine(buildBudgetedSnapshotWrapper(snapshotText, maxChars = 32_000))
+            if (appStateSummary.isNotBlank()) {
+                appendLine()
+                appendLine("=== TRẠNG THÁI ỨNG DỤNG & MODEL AI HIỆN TẠI ===")
+                appendLine(appStateSummary.take(4000))
+            }
+            if (customQuestion.isNotBlank()) {
+                appendLine()
+                appendLine("=== YÊU CẦU CỤ THỂ CỦA NGƯỜI DÙNG / QUẢN TRỊ VIÊN ===")
+                appendLine(customQuestion.trim())
+            }
+        }
+        val turnLimit = advanced.historyTurns.coerceIn(0, 16)
+        val recentTurns = if (turnLimit > 0) {
+            sanitizeAlternatingHistory(
+                history
+                    .filter { it.role == "user" || it.role == "assistant" }
+                    .takeLast(turnLimit)
+                    .map { it.role to it.content.take(1800) }
+            )
+        } else emptyList()
+        return PreparedAnalysisPrompt(systemPrompt, userPrompt, recentTurns)
+    }
+
     data class AiCallResult(
         val success: Boolean,
         val content: String,
@@ -665,37 +706,20 @@ object AiNetworkAnalyzer {
             return@withContext AiCallResult(false, "", error = "Chưa chọn Model AI. Hãy bấm 'Quét Model' trước.")
         }
 
-        val systemPrompt = buildSystemPrompt(mode, advanced)
-        val userPrompt = buildString {
-            appendLine("=== SNAPSHOT TƯƠNG QUAN LAN / WAN / WI-FI / DPI (ĐÃ ẨN MẬT KHẨU & KEY) ===")
-            appendLine(buildBudgetedSnapshotWrapper(snapshotText, maxChars = 32_000))
-            if (appStateSummary.isNotBlank()) {
-                appendLine()
-                appendLine("=== TRẠNG THÁI ỨNG DỤNG & MODEL AI HIỆN TẠI ===")
-                appendLine(appStateSummary.take(4000))
-            }
-            if (customQuestion.isNotBlank()) {
-                appendLine()
-                appendLine("=== YÊU CẦU CỤ THỂ CỦA NGƯỜI DÙNG / QUẢN TRỊ VIÊN ===")
-                appendLine(customQuestion.trim())
-            }
-        }
-
-        val turnLimit = advanced.historyTurns.coerceIn(0, 16)
-        val recentTurns = if (turnLimit > 0) {
-            sanitizeAlternatingHistory(
-                history
-                    .filter { it.role == "user" || it.role == "assistant" }
-                    .takeLast(turnLimit)
-                    .map { it.role to it.content.take(1800) }
-            )
-        } else emptyList()
+        val prepared = prepareAnalysisPrompt(
+            mode = mode,
+            snapshotText = snapshotText,
+            history = history,
+            customQuestion = customQuestion,
+            advanced = advanced,
+            appStateSummary = appStateSummary
+        )
 
         val res = sendChatCompletionWithAutoFallback(
             config = config,
-            systemPrompt = systemPrompt,
-            history = recentTurns,
-            userPrompt = userPrompt,
+            systemPrompt = prepared.systemPrompt,
+            history = prepared.historyTurns,
+            userPrompt = prepared.userPrompt,
             temperature = advanced.temperature.toDouble().coerceIn(0.0, 1.0),
             maxTokens = advanced.maxTokens.coerceIn(512, 16384),
             autoFallbackEnabled = advanced.autoFallbackEnabled,

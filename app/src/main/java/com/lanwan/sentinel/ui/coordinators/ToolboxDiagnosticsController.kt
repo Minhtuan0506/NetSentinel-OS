@@ -439,24 +439,53 @@ class ToolboxDiagnosticsController(
     }
 
     suspend fun verifyServiceControlPostState(cmd: AiAppCommand): Boolean {
-        val raw = "${cmd.payload} ${cmd.action}".uppercase()
-        fun parseBool() = when (cmd.payload.ifBlank { cmd.action }.trim().lowercase()) {
-            "true", "1", "on", "yes", "bat", "bật" -> true; "false", "0", "off", "no", "tat", "tắt" -> false; else -> null
+        val spec = cmd.payload.ifBlank { cmd.action }.trim().uppercase()
+        fun parseBool() = when (spec.lowercase()) {
+            "true", "1", "on", "yes", "bat", "bật" -> true
+            "false", "0", "off", "no", "tat", "tắt" -> false
+            else -> null
         }
         return when (cmd.target) {
             AiAppCommandTarget.APP_SET_EXPERIENCE_MODE -> MainViewModel.parseExperienceModeTarget(cmd.payload, cmd.action)?.let { repo.appMode.value == it } ?: false
-            AiAppCommandTarget.APP_THEME_CONTROL -> if (raw.contains("DARK") || raw.contains("ON")) repo.darkTheme.value else if (raw.contains("LIGHT") || raw.contains("OFF")) !repo.darkTheme.value else false
+            AiAppCommandTarget.APP_THEME_CONTROL -> when {
+                spec.contains("DARK") || spec.contains("ON") || spec.contains("TRUE") -> repo.darkTheme.value
+                spec.contains("LIGHT") || spec.contains("OFF") || spec.contains("FALSE") -> !repo.darkTheme.value
+                else -> false
+            }
             AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH -> parseBool()?.let { repo.autoProfileSwitchEnabled.value == it } ?: false
             AiAppCommandTarget.APP_AI_OBSERVER_CONTROL -> parseBool()?.let { repo.aiAutoObserver.value.enabled == it } ?: false
             AiAppCommandTarget.APP_SLA_MONITOR_CONTROL -> parseBool()?.let { _slaMonitoring.value == it } ?: false
             AiAppCommandTarget.APP_WATCHDOG_CONTROL -> parseBool()?.let { w -> repo.watchdogRunning.value == w || withTimeoutOrNull(450L) { repo.watchdogRunning.first { it == w } } != null } ?: false
             AiAppCommandTarget.APP_COLLECTOR_CONTROL -> parseBool()?.let { c -> repo.collectorRunning.value == c || withTimeoutOrNull(450L) { repo.collectorRunning.first { it == c } } != null } ?: false
-            AiAppCommandTarget.APP_DLP_THRESHOLD -> cmd.payload.ifBlank { cmd.action }.removeSuffix("MB").removeSuffix("mb").trim().toIntOrNull()?.let { repo.dlpThresholdMb.value == it } ?: false
+            AiAppCommandTarget.APP_DLP_THRESHOLD -> spec.removeSuffix("MB").trim().toIntOrNull()?.let { repo.dlpThresholdMb.value == it } ?: false
             AiAppCommandTarget.APP_VPN_CONTROL -> when {
-                raw.contains("MODE:") || raw.contains("FULL_DPI") || raw.contains("DNS_GUARD") -> repo.vpnMode.value == if (raw.contains("DNS_GUARD")) VpnInspectionMode.DNS_GUARD else VpnInspectionMode.FULL_DPI
-                raw.trim() in setOf("START", "ON") -> repo.vpnRunning.value || !vpnConsentPrepared() || withTimeoutOrNull(450L) { repo.vpnRunning.first { it } } != null
-                raw.trim() in setOf("STOP", "OFF") -> !repo.vpnRunning.value || withTimeoutOrNull(450L) { repo.vpnRunning.first { !it } } != null
-                else -> true
+                spec.startsWith("MODE:") || spec == "FULL_DPI" || spec == "DNS_GUARD" ->
+                    repo.vpnMode.value == if (spec.contains("DNS_GUARD")) VpnInspectionMode.DNS_GUARD else VpnInspectionMode.FULL_DPI
+                spec.startsWith("PCAP:") || spec.startsWith("PCAP_") -> {
+                    val wantPcap = spec.endsWith("ON") || spec.endsWith("TRUE")
+                    repo.pcapRecording.value == wantPcap || withTimeoutOrNull(450L) { repo.pcapRecording.first { it == wantPcap } } != null
+                }
+                VPN_STOP_TOKEN_REGEX.containsMatchIn(spec) ->
+                    !repo.vpnRunning.value || withTimeoutOrNull(450L) { repo.vpnRunning.first { !it } } != null
+                VPN_START_TOKEN_REGEX.containsMatchIn(spec) ->
+                    repo.vpnRunning.value || !vpnConsentPrepared() || withTimeoutOrNull(450L) { repo.vpnRunning.first { it } } != null
+                else -> false
+            }
+            AiAppCommandTarget.APP_SLA_TARGET -> {
+                val rawSpec = cmd.payload.ifBlank { cmd.action }.trim()
+                val up = rawSpec.uppercase()
+                when {
+                    up.startsWith("ADD:") -> {
+                        val parts = rawSpec.substringAfter(":").split(":", "|")
+                        val host = (if (parts.size >= 2) parts[1] else parts.getOrNull(0).orEmpty()).trim()
+                        host.isBlank() || repo.pingTargets.value.any { it.host.equals(host, ignoreCase = true) }
+                    }
+                    up.startsWith("REMOVE:") -> {
+                        val host = rawSpec.substringAfter(":").trim()
+                        host.isBlank() || repo.pingTargets.value.none { it.host.equals(host, ignoreCase = true) }
+                    }
+                    else -> false
+                }
             }
             else -> true
         }
@@ -486,6 +515,8 @@ class ToolboxDiagnosticsController(
     companion object {
         private const val MAX_CUSTOM_SLA_TARGETS = 16
         private val DEFAULT_SLA_LABELS = setOf("LAN Gateway", "Company/ISP DNS", "Cloudflare WAN", "Google WAN")
+        private val VPN_STOP_TOKEN_REGEX = Regex("""\b(?:STOP|OFF)\b""")
+        private val VPN_START_TOKEN_REGEX = Regex("""\b(?:START|ON)\b""")
 
         private suspend fun defaultTcpProbe(host: String, port: Int): Boolean = withContext(Dispatchers.IO) {
             runCatching { Socket().use { s -> s.connect(InetSocketAddress(host, port), 500); true } }.getOrDefault(false)
