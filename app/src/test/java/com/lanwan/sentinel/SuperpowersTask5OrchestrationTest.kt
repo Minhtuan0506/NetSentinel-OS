@@ -818,8 +818,8 @@ class SuperpowersTask5OrchestrationTest {
         // 5. app/build.gradle.kts version & signing externalization
         val gradleFile = resolveProjectFile("app/build.gradle.kts")
         val gradleText = gradleFile.readText()
-        assertTrue("versionCode must be 22", gradleText.contains("versionCode = 22"))
-        assertTrue("versionName must be 2.6.1-superpowers-hardened", gradleText.contains("2.6.1-superpowers-hardened"))
+        assertTrue("versionCode must be 23", gradleText.contains("versionCode = 23"))
+        assertTrue("versionName must be 3.0.0-2027-flagship", gradleText.contains("3.0.0-2027-flagship"))
         for (envKey in listOf(
             "SENTINEL_KEYSTORE_PATH",
             "SENTINEL_KEYSTORE_PASSWORD",

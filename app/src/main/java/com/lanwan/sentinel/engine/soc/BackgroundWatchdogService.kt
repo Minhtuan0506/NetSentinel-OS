@@ -1112,7 +1112,7 @@ class BackgroundWatchdogService : Service() {
                         repo.reconcileVpsRules(remoteRules, expectedEpoch = expectedEpoch)
                     }
 
-                    val iocsArr = root["fleet_iocs"] as? JsonArray
+                    val iocsArr = (root["fleetIocs"] as? JsonArray) ?: (root["fleet_iocs"] as? JsonArray)
                     if (iocsArr != null) {
                         val prevIds = repo.fleetIocs.value.map { it.id }.toSet()
                         val parsedIocs = iocsArr.mapNotNull { el ->
@@ -1127,8 +1127,13 @@ class BackgroundWatchdogService : Service() {
                             if (!SentinelRepository.isValidFirewallRuleValue(iocType, iocVal)) return@mapNotNull null
                             val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 .ifBlank { "ioc-${iocType.name}-${iocVal.lowercase()}" }
-                            val siteCount = obj["site_count"]?.jsonPrimitive?.intOrNull
-                                ?: obj["siteCount"]?.jsonPrimitive?.intOrNull ?: 2
+                            val sites = (obj["sites"] as? JsonArray)
+                                ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                                ?.take(20)
+                                .orEmpty()
+                            val siteCount = obj["siteCount"]?.jsonPrimitive?.intOrNull
+                                ?: obj["site_count"]?.jsonPrimitive?.intOrNull
+                                ?: sites.size.coerceAtLeast(2)
                             val sev = obj["severity"]?.jsonPrimitive?.contentOrNull?.let { s ->
                                 runCatching { AlertSeverity.valueOf(s.uppercase()) }.getOrNull()
                             } ?: AlertSeverity.HIGH
@@ -1137,8 +1142,10 @@ class BackgroundWatchdogService : Service() {
                                 type = iocType,
                                 value = iocVal,
                                 siteCount = siteCount,
+                                sites = sites,
                                 severity = sev,
-                                lastSeenMs = obj["last_seen_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis(),
+                                lastSeenMs = (obj["lastSeenMs"] ?: obj["last_seen_ms"])?.jsonPrimitive?.longOrNull
+                                    ?: System.currentTimeMillis(),
                                 blockedLocally = repo.autoBlockFleetIocs.value
                             )
                         }

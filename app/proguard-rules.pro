@@ -2,13 +2,25 @@
 -keep class com.jcraft.jsch.** { *; }
 -dontwarn com.jcraft.jsch.**
 
-# NetSentinel OS models, persistence & engine data classes
+# NetSentinel OS models, SQLite WAL persistence, NIO/VPN/SOC/VPS engines & ViewModel coordinators
 -keep class com.lanwan.sentinel.model.** { *; }
 -keep class com.lanwan.sentinel.data.** { *; }
 -keep class com.lanwan.sentinel.engine.** { *; }
+-keep class com.lanwan.sentinel.ui.MainViewModel {
+    public <init>(android.app.Application);
+}
+-keep class com.lanwan.sentinel.ui.coordinators.** { *; }
+-keep class com.lanwan.sentinel.ui.screens.WebViewSessionHolder { *; }
+-keepclassmembers class * extends android.database.sqlite.SQLiteOpenHelper {
+    <init>(...);
+    public void onConfigure(android.database.sqlite.SQLiteDatabase);
+    public void onCreate(android.database.sqlite.SQLiteDatabase);
+    public void onUpgrade(android.database.sqlite.SQLiteDatabase, int, int);
+    public void onOpen(android.database.sqlite.SQLiteDatabase);
+}
 
-# kotlinx.serialization generated serializers, companions, and @Serializable classes
--keepattributes *Annotation*, InnerClasses
+# kotlinx.serialization generated serializers, companions, singleton objects, and @Serializable classes
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
 -dontnote kotlinx.serialization.AnnotationsKt
 
 -keepclassmembers class kotlinx.serialization.json.** {
@@ -20,14 +32,16 @@
 -keep,includedescriptorclasses class com.lanwan.sentinel.**$$serializer { *; }
 -keepclassmembers class com.lanwan.sentinel.** {
     *** Companion;
+    *** INSTANCE;
 }
 -keepclasseswithmembers class com.lanwan.sentinel.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
 -keep @kotlinx.serialization.Serializable class * { *; }
 
-# Keep enum values()/valueOf() for JSON serialization and rememberSaveable enum savers
+# Keep enum values()/valueOf()/entries for JSON serialization and rememberSaveable enum savers
 -keepclassmembers enum com.lanwan.sentinel.** {
     public static **[] values();
     public static ** valueOf(java.lang.String);
+    public static kotlin.enums.EnumEntries getEntries();
 }
