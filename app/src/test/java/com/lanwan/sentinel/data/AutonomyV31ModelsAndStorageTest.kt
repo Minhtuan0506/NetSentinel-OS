@@ -316,15 +316,16 @@ class AutonomyV31ModelsAndStorageTest {
             val snap = store.loadSnapshot()
             val storedProposals = snap.aiProposalsByProfile[prof.id].orEmpty()
             assertEquals(1, storedProposals.size)
-            assertEquals("prop-vpn-1", storedProposals.first().id)
+            assertEquals("${prof.id}::prop-vpn-1", storedProposals.first().id)
             assertTrue(storedProposals.none { it.isHighImpact })
             assertTrue(snap.profiles.first { it.id == prof.id }.aiProposals.none { it.isHighImpact })
 
-            // Verify SentinelSqliteStore row builders strip isHighImpact and enforce owning profileId
+            // Verify SentinelSqliteStore row builders strip isHighImpact, enforce owning profileId, and scope PK id
             assertNull(SentinelSqliteStore.buildProposalRowRecord(prof.id, highImpactProposal))
             val safeRow = SentinelSqliteStore.buildProposalRowRecord("owner-prof-id", safeProposal.copy(profileId = "stale-prof"))
             assertNotNull(safeRow)
             assertEquals("owner-prof-id", safeRow!!.profileId)
+            assertEquals("owner-prof-id::prop-vpn-1", safeRow.id)
             assertTrue(safeRow.payloadJson.contains("\"profileId\":\"owner-prof-id\""))
 
             // Even if a rogue store tries to return a persisted HIGH_IMPACT proposal on load, InMemory/Repo strips it
@@ -344,7 +345,7 @@ class AutonomyV31ModelsAndStorageTest {
             // Cold-start second repository on same store -> only non-high-impact proposal survives
             val repo2 = newRepo(stateDir, vaultDir, store, kp)
             assertEquals(1, repo2.aiProposals.value.size)
-            assertEquals("prop-vpn-1", repo2.aiProposals.value.first().id)
+            assertEquals("${prof.id}::prop-vpn-1", repo2.aiProposals.value.first().id)
             assertTrue(repo2.aiProposals.value.none { it.isHighImpact })
         } finally {
             stateDir.deleteRecursively()
@@ -430,7 +431,7 @@ class AutonomyV31ModelsAndStorageTest {
                 )
             )
             assertEquals(1, repo.aiProposals.value.size)
-            assertEquals("p-stranger-1-updated", repo.aiProposals.value.first().id)
+            assertEquals("${prof.id}::p-stranger-1-updated", repo.aiProposals.value.first().id)
 
             // 2. Dismiss suppresses WARNING for <24h, escalates immediately on CRITICAL, and expires after >=24h
             assertTrue(repo.dismissAiProposal("p-stranger-1-updated", nowMs = t0 + 1_000L))
@@ -529,19 +530,22 @@ class AutonomyV31ModelsAndStorageTest {
                     nowMs = t0 + 100_000_000L
                 )
             )
-            assertEquals(listOf("p-vpn", "p-stranger-after-24h", "p-info"), repo.aiProposals.value.map { it.id })
+            assertEquals(
+                listOf("${prof.id}::p-vpn", "${prof.id}::p-stranger-after-24h", "${prof.id}::p-info"),
+                repo.aiProposals.value.map { it.id }
+            )
 
             // 3. Auto-reconciliation triggers on setVpnRunning / setVpnMode / setDeviceTrusted / addFirewallRule
             repo.setVpnMode(VpnInspectionMode.DNS_GUARD)
             repo.setVpnRunning(true)
-            assertTrue("ENABLE_VPN_SHIELD targeting FULL_DPI stays pending under DNS_GUARD", repo.aiProposals.value.any { it.id == "p-vpn" })
+            assertTrue("ENABLE_VPN_SHIELD targeting FULL_DPI stays pending under DNS_GUARD", repo.aiProposals.value.any { it.id == "${prof.id}::p-vpn" })
             repo.setVpnMode(VpnInspectionMode.FULL_DPI)
-            assertFalse("ENABLE_VPN_SHIELD auto-expires when VPN runs in matching targetMode", repo.aiProposals.value.any { it.id == "p-vpn" })
+            assertFalse("ENABLE_VPN_SHIELD auto-expires when VPN runs in matching targetMode", repo.aiProposals.value.any { it.id == "${prof.id}::p-vpn" })
 
             // Device trusted expires QUARANTINE_STRANGER
             repo.upsertDevices(listOf(NetworkDevice(ip = "192.168.1.77", mac = "AA:BB:CC:DD:EE:77", isTrusted = false)))
             repo.setDeviceTrusted("192.168.1.77", true)
-            assertFalse("QUARANTINE_STRANGER auto-expires when device is marked trusted", repo.aiProposals.value.any { it.id == "p-stranger-after-24h" })
+            assertFalse("QUARANTINE_STRANGER auto-expires when device is marked trusted", repo.aiProposals.value.any { it.id == "${prof.id}::p-stranger-after-24h" })
 
             // BLOCK_IP rule also expires QUARANTINE_STRANGER
             assertTrue(
@@ -560,7 +564,7 @@ class AutonomyV31ModelsAndStorageTest {
                 )
             )
             assertTrue(repo.addFirewallRule(RuleType.BLOCK_IP, "192.168.1.88", "Block stranger"))
-            assertFalse("QUARANTINE_STRANGER auto-expires when enabled BLOCK_IP rule matches", repo.aiProposals.value.any { it.id == "p-stranger-block" })
+            assertFalse("QUARANTINE_STRANGER auto-expires when enabled BLOCK_IP rule matches", repo.aiProposals.value.any { it.id == "${prof.id}::p-stranger-block" })
 
             // SUGGESTED_FIREWALL_RULE expires when matching rule is added
             assertTrue(
@@ -579,7 +583,7 @@ class AutonomyV31ModelsAndStorageTest {
                 )
             )
             assertTrue(repo.addFirewallRule(RuleType.BLOCK_DOMAIN, "evil-phish.vn", "Phishing"))
-            assertFalse("SUGGESTED_FIREWALL_RULE auto-expires when matching enabled rule exists", repo.aiProposals.value.any { it.id == "p-rule-sug" })
+            assertFalse("SUGGESTED_FIREWALL_RULE auto-expires when matching enabled rule exists", repo.aiProposals.value.any { it.id == "${prof.id}::p-rule-sug" })
 
             // 20-cap verification on proposals
             for (i in 1..25) {
@@ -634,11 +638,11 @@ class AutonomyV31ModelsAndStorageTest {
                 )
             }
             assertEquals(50, repo.aiAutoActions.value.size)
-            assertEquals("act-a-55", repo.aiAutoActions.value.first().id)
+            assertEquals("${profA.id}::act-a-55", repo.aiAutoActions.value.first().id)
             assertEquals(50, repo.autonomyRuntimeStatus.value.autoFixedCount24h)
 
             assertTrue(repo.markAiAutoActionUndone("act-a-55", expectedEpoch = epochA))
-            assertTrue(repo.aiAutoActions.value.first { it.id == "act-a-55" }.undone)
+            assertTrue(repo.aiAutoActions.value.first { it.id == "${profA.id}::act-a-55" }.undone)
             assertEquals(49, repo.autonomyRuntimeStatus.value.autoFixedCount24h)
 
             repo.updateActiveProfileAutonomyMeta(
@@ -712,7 +716,7 @@ class AutonomyV31ModelsAndStorageTest {
             assertNotNull(repo.switchToProfile(profA.id))
             assertEquals(50, repo.aiAutoActions.value.size)
             assertEquals(1, repo.aiProposals.value.size)
-            assertEquals("prop-a-safe", repo.aiProposals.value.first().id)
+            assertEquals("${profA.id}::prop-a-safe", repo.aiProposals.value.first().id)
             assertTrue("Stale isHighImpact proposal must be stripped on profile switch", repo.aiProposals.value.none { it.isHighImpact })
             assertEquals(1_760_100_000_000L, repo.activeProfile()?.lastAutonomousCycleMs)
             assertEquals("fp-A", repo.activeProfile()?.lastObservedFingerprint)
@@ -728,7 +732,7 @@ class AutonomyV31ModelsAndStorageTest {
 
             assertNotNull(repo.switchToProfile(profB.id))
             assertEquals(1, repo.aiAutoActions.value.size)
-            assertEquals("act-b-1", repo.aiAutoActions.value.first().id)
+            assertEquals("${profB.id}::act-b-1", repo.aiAutoActions.value.first().id)
 
             // deleteProfile removes Profile B's data from store cleanly
             assertTrue(repo.deleteProfile(profB.id))
@@ -839,6 +843,214 @@ class AutonomyV31ModelsAndStorageTest {
         // Test SentinelSqliteStore row builder helper for actions too
         val actRow = SentinelSqliteStore.buildAutoActionRowRecord("prof-fk-owner", actions60.first())
         assertEquals("prof-fk-owner", actRow.profileId)
+        assertEquals("prof-fk-owner::a-1", actRow.id)
         assertTrue(actRow.payloadJson.contains("\"profileId\":\"prof-fk-owner\""))
+    }
+
+    @Test
+    fun deterministicSameIdAcrossProfilesIsScopedAndNeverCollides() {
+        val stateDir = Files.createTempDirectory("ns_v31_pk_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v31_pk_v_").toFile()
+        try {
+            val kp = FakeVaultKeyProvider()
+            val store = InMemorySentinelStateStore()
+            val repo1 = newRepo(stateDir, vaultDir, store, kp)
+
+            val profA = repo1.createNewProfile("Profile A", bindCurrentNetwork = false)
+            val sharedActionId = "det-auto-shared"
+            val sharedProposalId = "det-prop-shared"
+            repo1.recordAiAutoAction(
+                AiAutoActionRecord(id = sharedActionId, profileId = profA.id, titleVi = "Action A")
+            )
+            assertTrue(
+                repo1.upsertAiProposal(
+                    AiRepairProposal(
+                        id = sharedProposalId,
+                        dedupKey = "DET:SHARED",
+                        profileId = profA.id,
+                        kind = AiProposalKind.OPEN_MODEM_BROWSER,
+                        titleVi = "Proposal A",
+                        reasonVi = "Reason A",
+                        actionLabelVi = "Open A"
+                    )
+                )
+            )
+
+            val profB = repo1.createNewProfile("Profile B", bindCurrentNetwork = false)
+            repo1.recordAiAutoAction(
+                AiAutoActionRecord(id = sharedActionId, profileId = profB.id, titleVi = "Action B")
+            )
+            assertTrue(
+                repo1.upsertAiProposal(
+                    AiRepairProposal(
+                        id = sharedProposalId,
+                        dedupKey = "DET:SHARED",
+                        profileId = profB.id,
+                        kind = AiProposalKind.OPEN_MODEM_BROWSER,
+                        titleVi = "Proposal B",
+                        reasonVi = "Reason B",
+                        actionLabelVi = "Open B"
+                    )
+                )
+            )
+            repo1.flushPersistenceSync()
+
+            // Both profiles survive in store without PK collision
+            val snap = store.loadSnapshot()
+            val aActs = snap.aiAutoActionsByProfile[profA.id].orEmpty()
+            val bActs = snap.aiAutoActionsByProfile[profB.id].orEmpty()
+            val aProps = snap.aiProposalsByProfile[profA.id].orEmpty()
+            val bProps = snap.aiProposalsByProfile[profB.id].orEmpty()
+            assertEquals(1, aActs.size)
+            assertEquals(1, bActs.size)
+            assertEquals(1, aProps.size)
+            assertEquals(1, bProps.size)
+            assertEquals("${profA.id}::$sharedActionId", aActs.first().id)
+            assertEquals("${profB.id}::$sharedActionId", bActs.first().id)
+            assertNotEquals(aActs.first().id, bActs.first().id)
+            assertEquals("${profA.id}::$sharedProposalId", aProps.first().id)
+            assertEquals("${profB.id}::$sharedProposalId", bProps.first().id)
+            assertNotEquals(aProps.first().id, bProps.first().id)
+
+            // SentinelSqliteStore row builders enforce distinct SQLite PKs even for identical raw caller IDs
+            val sqlActA = SentinelSqliteStore.buildAutoActionRowRecord(
+                profA.id,
+                AiAutoActionRecord(id = sharedActionId, profileId = profA.id, titleVi = "A")
+            )
+            val sqlActB = SentinelSqliteStore.buildAutoActionRowRecord(
+                profB.id,
+                AiAutoActionRecord(id = sharedActionId, profileId = profB.id, titleVi = "B")
+            )
+            assertNotEquals(sqlActA.id, sqlActB.id)
+            assertEquals("${profA.id}::$sharedActionId", sqlActA.id)
+            assertEquals("${profB.id}::$sharedActionId", sqlActB.id)
+
+            val sqlPropA = SentinelSqliteStore.buildProposalRowRecord(
+                profA.id,
+                AiRepairProposal(
+                    id = sharedProposalId,
+                    dedupKey = "K",
+                    profileId = profA.id,
+                    kind = AiProposalKind.OPEN_MODEM_BROWSER,
+                    titleVi = "A",
+                    reasonVi = "A",
+                    actionLabelVi = "A"
+                )
+            )
+            val sqlPropB = SentinelSqliteStore.buildProposalRowRecord(
+                profB.id,
+                AiRepairProposal(
+                    id = sharedProposalId,
+                    dedupKey = "K",
+                    profileId = profB.id,
+                    kind = AiProposalKind.OPEN_MODEM_BROWSER,
+                    titleVi = "B",
+                    reasonVi = "B",
+                    actionLabelVi = "B"
+                )
+            )
+            assertNotNull(sqlPropA)
+            assertNotNull(sqlPropB)
+            assertNotEquals(sqlPropA!!.id, sqlPropB!!.id)
+            assertEquals("${profA.id}::$sharedProposalId", sqlPropA.id)
+            assertEquals("${profB.id}::$sharedProposalId", sqlPropB.id)
+
+            // Reload and confirm lookup/markUndone/dismiss/resolve match cleanly with raw or scoped IDs
+            val repo2 = newRepo(stateDir, vaultDir, store, kp)
+            assertEquals(profB.id, repo2.activeProfileId.value)
+            assertTrue(repo2.markAiAutoActionUndone(sharedActionId))
+            assertTrue(repo2.aiAutoActions.value.first().undone)
+            assertTrue(repo2.dismissAiProposal(sharedProposalId))
+            assertTrue(repo2.aiProposals.value.isEmpty())
+
+            // Profile A remains completely untouched and lookup by full scoped ID works too
+            assertNotNull(repo2.switchToProfile(profA.id))
+            assertEquals(1, repo2.aiAutoActions.value.size)
+            assertFalse(repo2.aiAutoActions.value.first().undone)
+            assertEquals("Action A", repo2.aiAutoActions.value.first().titleVi)
+            assertEquals(1, repo2.aiProposals.value.size)
+            assertEquals("Proposal A", repo2.aiProposals.value.first().titleVi)
+            assertTrue(repo2.resolveAiProposal("${profA.id}::$sharedProposalId"))
+            assertTrue(repo2.aiProposals.value.isEmpty())
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun upsertAiProposalRejectsMismatchedProfileWhenActiveBlankAndBindsProfileIdUnconditionally() {
+        val stateDir = Files.createTempDirectory("ns_v31_prof_bind_").toFile()
+        val vaultDir = Files.createTempDirectory("ns_v31_prof_bind_v_").toFile()
+        try {
+            val store = InMemorySentinelStateStore()
+            val repo = newRepo(stateDir, vaultDir, store)
+            assertEquals("", repo.activeProfileId.value)
+            val epoch0 = repo.currentProfileEpoch()
+
+            // 1. Blank activeProfileId: isHighImpact with non-blank profileId MUST be rejected fail-closed
+            assertFalse(
+                "Blank activeProfileId must reject high-impact proposal carrying non-blank profileId",
+                repo.upsertAiProposal(
+                    AiRepairProposal(
+                        id = "hi-blank-active",
+                        dedupKey = "HI:BLANK",
+                        profileId = "stale-prof",
+                        kind = AiProposalKind.HIGH_RISK_ROUTER_ACTION,
+                        titleVi = "Khởi động lại",
+                        reasonVi = "Test",
+                        actionLabelVi = "OK",
+                        isHighImpact = true,
+                        sessionId = repo.sessionId,
+                        profileEpoch = epoch0
+                    )
+                )
+            )
+            assertTrue(repo.aiProposals.value.isEmpty())
+
+            // 2. Non-blank activeProfileId:
+            val prof = repo.createNewProfile("Bound Net", bindCurrentNetwork = false)
+            val epoch1 = repo.currentProfileEpoch()
+
+            // 2a. isHighImpact with mismatched profileId MUST be rejected
+            assertFalse(
+                repo.upsertAiProposal(
+                    AiRepairProposal(
+                        id = "hi-mismatch",
+                        dedupKey = "HI:MISMATCH",
+                        profileId = "other-prof",
+                        kind = AiProposalKind.HIGH_RISK_APP_COMMAND,
+                        titleVi = "Xóa dữ liệu",
+                        reasonVi = "Test",
+                        actionLabelVi = "OK",
+                        isHighImpact = true,
+                        sessionId = repo.sessionId,
+                        profileEpoch = epoch1
+                    )
+                )
+            )
+
+            // 2b. Non-high-impact proposal with mismatched profileId MUST bind unconditionally to active pid in live flow
+            assertTrue(
+                repo.upsertAiProposal(
+                    AiRepairProposal(
+                        id = "non-hi-mismatch",
+                        dedupKey = "SAFE:MISMATCH",
+                        profileId = "stale-other-prof",
+                        kind = AiProposalKind.ENABLE_VPN_SHIELD,
+                        titleVi = "Bật bảo vệ",
+                        reasonVi = "Test",
+                        actionLabelVi = "Bật",
+                        isHighImpact = false
+                    )
+                )
+            )
+            assertEquals(1, repo.aiProposals.value.size)
+            assertEquals(prof.id, repo.aiProposals.value.first().profileId)
+            assertEquals("${prof.id}::non-hi-mismatch", repo.aiProposals.value.first().id)
+        } finally {
+            stateDir.deleteRecursively()
+            vaultDir.deleteRecursively()
+        }
     }
 }

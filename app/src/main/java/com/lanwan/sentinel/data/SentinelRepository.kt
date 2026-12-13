@@ -1935,11 +1935,13 @@ class SentinelRepository internal constructor(
         synchronized(this) {
             if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return
             val pid = _activeProfileId.value
+            val rawId = record.id.trim().ifBlank { "auto-${UUID.randomUUID().toString().take(8)}" }
+            val scopedId = scopeIdToProfile(pid, rawId)
             val stamped = record.copy(
-                id = record.id.ifBlank { "auto-${UUID.randomUUID().toString().take(8)}" },
+                id = scopedId,
                 profileId = pid
             )
-            val nextList = (listOf(stamped) + _aiAutoActions.value.filterNot { it.id == stamped.id })
+            val nextList = (listOf(stamped) + _aiAutoActions.value.filterNot { matchesScopedId(it.id, rawId, pid) })
                 .sortedByDescending { it.timestampMs }
                 .take(SentinelSchemaSql.MAX_AI_AUTO_ACTIONS)
             _aiAutoActions.value = nextList
@@ -1958,16 +1960,16 @@ class SentinelRepository internal constructor(
         awaitHydratedSync()
         synchronized(this) {
             if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return false
+            val pid = _activeProfileId.value
             var found = false
             val nextList = _aiAutoActions.value.map { act ->
-                if (act.id == actionId) {
+                if (matchesScopedId(act.id, actionId, pid)) {
                     found = true
                     act.copy(undone = true)
                 } else act
             }
             if (!found) return false
             _aiAutoActions.value = nextList
-            val pid = _activeProfileId.value
             if (pid.isNotBlank()) {
                 aiAutoActionsByProfile[pid] = nextList
                 _networkProfiles.update { list ->
@@ -1996,7 +1998,11 @@ class SentinelRepository internal constructor(
             if (proposal.isHighImpact) {
                 if (proposal.sessionId.isNotBlank() && proposal.sessionId != sessionId) return false
                 if (proposal.profileEpoch > 0L && proposal.profileEpoch != currentEpoch) return false
-                if (pid.isNotBlank() && proposal.profileId.isNotBlank() && proposal.profileId != pid) return false
+                if ((pid.isBlank() && proposal.profileId.isNotBlank()) ||
+                    (pid.isNotBlank() && proposal.profileId.isNotBlank() && proposal.profileId != pid)
+                ) {
+                    return false
+                }
             }
 
             val existingSameKey = activeProfileAllProposals.firstOrNull { it.dedupKey == cleanDedup }
@@ -2008,9 +2014,11 @@ class SentinelRepository internal constructor(
                 return false
             }
 
-            val normalized = (if (proposal.isHighImpact) {
+            val rawId = proposal.id.trim().ifBlank { "prop-${UUID.randomUUID().toString().take(8)}" }
+            val scopedId = scopeIdToProfile(pid, rawId)
+            val normalized = if (proposal.isHighImpact) {
                 proposal.copy(
-                    id = proposal.id.ifBlank { "prop-${UUID.randomUUID().toString().take(8)}" },
+                    id = scopedId,
                     dedupKey = cleanDedup,
                     profileId = pid,
                     sessionId = sessionId,
@@ -2018,14 +2026,16 @@ class SentinelRepository internal constructor(
                 )
             } else {
                 proposal.copy(
-                    id = proposal.id.ifBlank { "prop-${UUID.randomUUID().toString().take(8)}" },
+                    id = scopedId,
                     dedupKey = cleanDedup,
-                    profileId = proposal.profileId.ifBlank { pid }
+                    profileId = pid
                 )
-            })
+            }
 
             val replacedNonHighImpact = existingSameKey != null && !existingSameKey.isHighImpact
-            val filtered = activeProfileAllProposals.filterNot { it.dedupKey == cleanDedup || it.id == normalized.id }
+            val filtered = activeProfileAllProposals.filterNot {
+                it.dedupKey == cleanDedup || matchesScopedId(it.id, rawId, pid)
+            }
             val nextAll = (listOf(normalized) + filtered).take(SentinelSchemaSql.MAX_AI_PROPOSALS)
             syncProposalsStateLocked(pid, nextAll, persistNonHighImpact = !normalized.isHighImpact || replacedNonHighImpact)
             return true
@@ -2040,13 +2050,14 @@ class SentinelRepository internal constructor(
         awaitHydratedSync()
         synchronized(this) {
             if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return false
-            val target = activeProfileAllProposals.firstOrNull { it.id == proposalId } ?: return false
+            val pid = _activeProfileId.value
+            val target = activeProfileAllProposals.firstOrNull { matchesScopedId(it.id, proposalId, pid) } ?: return false
             val nextAll = activeProfileAllProposals.map { prop ->
-                if (prop.id == proposalId) {
+                if (prop.id == target.id) {
                     prop.copy(status = AiProposalStatus.DISMISSED, createdAtMs = nowMs)
                 } else prop
             }
-            syncProposalsStateLocked(_activeProfileId.value, nextAll, persistNonHighImpact = !target.isHighImpact)
+            syncProposalsStateLocked(pid, nextAll, persistNonHighImpact = !target.isHighImpact)
             return true
         }
     }
@@ -2059,15 +2070,16 @@ class SentinelRepository internal constructor(
         awaitHydratedSync()
         synchronized(this) {
             if (expectedEpoch != null && expectedEpoch != profileEpochSeq.get()) return false
-            val target = activeProfileAllProposals.firstOrNull { it.id == proposalId } ?: return false
+            val pid = _activeProfileId.value
+            val target = activeProfileAllProposals.firstOrNull { matchesScopedId(it.id, proposalId, pid) } ?: return false
             val nextAll = if (status == AiProposalStatus.DISMISSED) {
                 activeProfileAllProposals.map { prop ->
-                    if (prop.id == proposalId) prop.copy(status = AiProposalStatus.DISMISSED) else prop
+                    if (prop.id == target.id) prop.copy(status = AiProposalStatus.DISMISSED) else prop
                 }
             } else {
-                activeProfileAllProposals.filterNot { it.id == proposalId }
+                activeProfileAllProposals.filterNot { it.id == target.id }
             }
-            syncProposalsStateLocked(_activeProfileId.value, nextAll, persistNonHighImpact = !target.isHighImpact)
+            syncProposalsStateLocked(pid, nextAll, persistNonHighImpact = !target.isHighImpact)
             return true
         }
     }

@@ -458,24 +458,46 @@ object SentinelSchemaSql {
     )
 }
 
+internal fun scopeIdToProfile(profileId: String, rawId: String): String {
+    val cleanRaw = rawId.trim()
+    if (profileId.isBlank() || cleanRaw.isBlank()) return cleanRaw
+    val prefix = "$profileId::"
+    return if (cleanRaw.startsWith(prefix)) cleanRaw else "$prefix$cleanRaw"
+}
+
+internal fun matchesScopedId(storedId: String, queryId: String, profileId: String): Boolean {
+    val cleanQuery = queryId.trim()
+    if (cleanQuery.isBlank()) return false
+    if (storedId == cleanQuery) return true
+    return profileId.isNotBlank() && storedId == "$profileId::$cleanQuery"
+}
+
 internal fun sanitizeAutoActionsForStorage(
     profileId: String,
     actions: List<AiAutoActionRecord>
 ): List<AiAutoActionRecord> = actions
+    .map { act ->
+        val scopedId = scopeIdToProfile(profileId, act.id)
+        if (act.profileId == profileId && act.id == scopedId) act
+        else act.copy(id = scopedId, profileId = profileId)
+    }
     .distinctBy { it.id }
     .sortedByDescending { it.timestampMs }
     .take(SentinelSchemaSql.MAX_AI_AUTO_ACTIONS)
-    .map { if (it.profileId == profileId) it else it.copy(profileId = profileId) }
 
 internal fun sanitizeProposalsForStorage(
     profileId: String,
     proposals: List<AiRepairProposal>
 ): List<AiRepairProposal> = proposals
     .filterNot { it.isHighImpact }
+    .map { prop ->
+        val scopedId = scopeIdToProfile(profileId, prop.id)
+        if (prop.profileId == profileId && prop.id == scopedId) prop
+        else prop.copy(id = scopedId, profileId = profileId)
+    }
     .distinctBy { it.id }
     .sortedByDescending { it.createdAtMs }
     .take(SentinelSchemaSql.MAX_AI_PROPOSALS)
-    .map { if (it.profileId == profileId) it else it.copy(profileId = profileId) }
 
 internal fun resolveProfileAutoActions(
     snapshot: SentinelStateSnapshot,

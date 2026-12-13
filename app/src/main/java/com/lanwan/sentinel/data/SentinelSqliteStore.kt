@@ -848,7 +848,12 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
         }
 
         internal fun buildAutoActionRowRecord(profileId: String, action: AiAutoActionRecord): AutoActionRowRecord {
-            val normalized = if (action.profileId == profileId) action else action.copy(profileId = profileId)
+            val scopedId = scopeIdToProfile(profileId, action.id)
+            val normalized = if (action.profileId == profileId && action.id == scopedId) {
+                action
+            } else {
+                action.copy(id = scopedId, profileId = profileId)
+            }
             return AutoActionRowRecord(
                 id = normalized.id,
                 profileId = profileId,
@@ -859,7 +864,12 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
 
         internal fun buildProposalRowRecord(profileId: String, proposal: AiRepairProposal): ProposalRowRecord? {
             if (proposal.isHighImpact) return null
-            val normalized = if (proposal.profileId == profileId) proposal else proposal.copy(profileId = profileId)
+            val scopedId = scopeIdToProfile(profileId, proposal.id)
+            val normalized = if (proposal.profileId == profileId && proposal.id == scopedId) {
+                proposal
+            } else {
+                proposal.copy(id = scopedId, profileId = profileId)
+            }
             return ProposalRowRecord(
                 id = normalized.id,
                 profileId = profileId,
