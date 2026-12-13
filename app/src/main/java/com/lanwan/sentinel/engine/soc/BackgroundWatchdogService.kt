@@ -166,19 +166,23 @@ class BackgroundWatchdogService : Service() {
             var timedPcapStopJob: Job? = null
             val seenBlockedPacketIds = HashSet<Long>()
             val wanOutageTracker = WanOutageTracker(requiredConsecutiveFailures = 2)
+            var lastTrackedEpoch = repo.currentProfileEpoch()
             while (isActive) {
                 try {
                     val snap = LocalNetworkInfoProvider.readSnapshot(applicationContext)
                     val switched = repo.updateLocalNetwork(snap)
-                    if (switched) {
+                    var epoch = repo.currentProfileEpoch()
+                    if (switched || epoch != lastTrackedEpoch) {
                         wanOutageTracker.reset()
+                        lastTrackedEpoch = epoch
+                    }
+                    if (switched) {
                         syncBundleEtag = ""
                         seenBlockedPacketIds.clear()
                         timedPcapStopJob?.cancel()
                         cancelAllAlertNotifications(this@BackgroundWatchdogService)
                         notifyVpnResetIfRunning(repo)
                     }
-                    var epoch = repo.currentProfileEpoch()
                     val inDoze = isDeviceInDozeIdleMode()
                     val pendingPlaybookEvents = mutableListOf<AutomationPlaybookEngine.PlaybookEvent>()
 
@@ -363,8 +367,8 @@ class BackgroundWatchdogService : Service() {
                         val gwRtt = if (!snap.transportType.equals("CELLULAR", ignoreCase = true) && snap.gatewayIp.isNotBlank()) {
                             WanMonitorEngine.pingOnce(snap.gatewayIp, timeoutSec = 1).toDouble()
                         } else -1.0
-                        val rttPrimary = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1)
-                        val rttSecondary = if (rttPrimary < 0L) WanMonitorEngine.pingOnce("8.8.8.8", timeoutSec = 1) else 0L
+                        val rttPrimary = WanMonitorEngine.pingOnce("1.1.1.1", timeoutSec = 1, allowTcpFallback = true)
+                        val rttSecondary = if (rttPrimary < 0L) WanMonitorEngine.pingOnce("8.8.8.8", timeoutSec = 1, allowTcpFallback = true) else 0L
                         val confirmedOutage = wanOutageTracker.recordProbe(rttPrimary, rttSecondary)
                         if (confirmedOutage && epoch == repo.currentProfileEpoch()) {
                             repo.addAlert(

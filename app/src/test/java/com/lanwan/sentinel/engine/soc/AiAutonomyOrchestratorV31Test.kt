@@ -1590,4 +1590,143 @@ class AiAutonomyOrchestratorV31Test {
             assertFalse("I3: second event in same tick must be skipped by cooldown", repo.rules.value.any { it.value == "198.51.100.202" })
         }
     }
+
+    @Test
+    fun publicDnsResolversActiveIspDnsAndWanOutageAlertsAreNeverAutoBlocked() = runTest {
+        withTestRepo { repo ->
+            val snap = LocalNetworkSnapshot(
+                isConnected = true,
+                transportType = "WI-FI",
+                wifiSsid = "Gate2RegressionNet",
+                wifiBssid = "aa:bb:cc:dd:ee:44",
+                localIp = "192.168.50.25",
+                gatewayIp = "192.168.50.1",
+                subnetCidr = "192.168.50.0/24",
+                dnsServers = listOf("210.245.31.220", "1.1.1.1")
+            )
+            repo.updateLocalNetwork(snap)
+            val prof = repo.activeProfile()!!
+            val epoch = repo.currentProfileEpoch()
+
+            // 1. Live Gate 2 scenario: HIGH WAN_OUTAGE alert targeting 1.1.1.1 MUST NOT emit BLOCK_IP 1.1.1.1
+            repo.addAlert(
+                severity = AlertSeverity.HIGH,
+                category = AlertCategory.WAN_OUTAGE,
+                title = "Watchdog: Mất kết nối WAN (1.1.1.1 & 8.8.8.8 không phản hồi)",
+                detail = "ICMP blocked on NAT",
+                targetIp = "1.1.1.1",
+                expectedEpoch = epoch
+            )
+            // 2. Hostile alert accidentally naming public DNS (8.8.8.8) or active ISP DNS (210.245.31.220) MUST NOT block them
+            repo.addAlert(
+                severity = AlertSeverity.CRITICAL,
+                category = AlertCategory.ATTACK_INTRUSION,
+                title = "Noisy alert with DNS target",
+                detail = "DNS resolver traffic",
+                sourceIp = "8.8.8.8",
+                targetIp = "210.245.31.220",
+                expectedEpoch = epoch
+            )
+            // 3. Genuine external attacker C2 IP MUST still be eligible for autonomous block
+            repo.addAlert(
+                severity = AlertSeverity.CRITICAL,
+                category = AlertCategory.ATTACK_INTRUSION,
+                title = "Real C2 beacon",
+                detail = "Outbound beacon to known bad C2",
+                targetIp = "203.0.113.77",
+                expectedEpoch = epoch
+            )
+
+            val offlineOutcome = AiAutonomyOrchestrator.executeCycle(
+                repo = repo,
+                ctx = AiAutonomyOrchestrator.CycleContext(
+                    trigger = AiAutonomyOrchestrator.TriggerSource.FOREGROUND_STARTUP,
+                    profileId = prof.id,
+                    profileEpoch = epoch,
+                    sessionId = repo.sessionId,
+                    allowCloudLlm = false,
+                    allowAct = true,
+                    forceRun = true,
+                    nowMs = 1_767_100_000_000L
+                )
+            )
+            assertTrue(offlineOutcome.executed)
+            val ruleVals = repo.rules.value.map { it.value }.toSet()
+            assertFalse("1.1.1.1 must NEVER be auto-blocked", "1.1.1.1" in ruleVals)
+            assertFalse("8.8.8.8 must NEVER be auto-blocked", "8.8.8.8" in ruleVals)
+            assertFalse("Active ISP DNS 210.245.31.220 must NEVER be auto-blocked", "210.245.31.220" in ruleVals)
+            assertTrue("Real external C2 IP 203.0.113.77 must still be auto-blocked", "203.0.113.77" in ruleVals)
+
+            // 4. Cloud AI or CIDR supernet overlapping public DNS (1.1.1.0/24, ::ffff:1.1.1.1, 2606:4700:4700::1111) MUST be rejected
+            repo.updateAiHubConfig(
+                AiHubConfig(
+                    slots = listOf(
+                        AiProviderSlot(
+                            id = "dns-guard-slot",
+                            displayName = "DnsGuard",
+                            baseUrl = "https://9r.nobihome.vn/v1",
+                            apiKey = "sk-test-dns-guard",
+                            model = "gpt-4o-mini",
+                            enabled = true
+                        )
+                    ),
+                    activeSlotId = "dns-guard-slot"
+                )
+            )
+            val cloudOutcome = AiAutonomyOrchestrator.executeCycle(
+                repo = repo,
+                ctx = AiAutonomyOrchestrator.CycleContext(
+                    trigger = AiAutonomyOrchestrator.TriggerSource.MANUAL_AUTOPILOT,
+                    profileId = prof.id,
+                    profileEpoch = epoch,
+                    sessionId = repo.sessionId,
+                    allowCloudLlm = true,
+                    allowAct = true,
+                    forceRun = true,
+                    nowMs = 1_767_100_060_000L
+                ),
+                deps = AiAutonomyOrchestrator.Dependencies(
+                    callCloudObserver = { _, _, _, _ ->
+                        AiNetworkAnalyzer.AiCallResult(
+                            success = true,
+                            content = """
+                                [SEVERITY:HIGH]
+                                [HEADLINE:Test DNS guard]
+                                [SUMMARY:Testing protected DNS rejection]
+                                [RULE:BLOCK_IP|1.1.1.0/24|Bad CIDR covering Cloudflare]
+                                [RULE:BLOCK_IP|::ffff:1.1.1.1|IPv4-mapped Cloudflare]
+                                [RULE:BLOCK_IP|2606:4700:4700::1111|Cloudflare IPv6]
+                                [RULE:BLOCK_IP|210.245.31.220|Active ISP DNS]
+                                [RULE:BLOCK_IP|198.51.100.88|Legit external C2]
+                            """.trimIndent()
+                        )
+                    }
+                )
+            )
+            assertTrue(cloudOutcome.executed)
+            val afterCloudVals = repo.rules.value.map { it.value }.toSet()
+            assertFalse("1.1.1.0/24 must be rejected", "1.1.1.0/24" in afterCloudVals)
+            assertFalse("::ffff:1.1.1.1 must be rejected", "::ffff:1.1.1.1" in afterCloudVals)
+            assertFalse("2606:4700:4700::1111 must be rejected", "2606:4700:4700::1111" in afterCloudVals)
+            assertFalse("210.245.31.220 must be rejected", "210.245.31.220" in afterCloudVals)
+            assertTrue("198.51.100.88 must be blocked", "198.51.100.88" in afterCloudVals)
+
+            // 5. isAllowedInAutonomyAct must reject public DNS IPs and properly pass cmd.action for port ranges
+            assertFalse(
+                AiAutonomyOrchestrator.isAllowedInAutonomyAct(
+                    AiAppCommand(target = AiAppCommandTarget.APP_FIREWALL_RULE, action = "BLOCK_IP", payload = "1.1.1.1", description = "Block CF")
+                )
+            )
+            assertFalse(
+                AiAutonomyOrchestrator.isAllowedInAutonomyAct(
+                    AiAppCommand(target = AiAppCommandTarget.APP_FIREWALL_RULE, action = "BLOCK_PORT", payload = "80-443", description = "Block web")
+                )
+            )
+            assertTrue(
+                AiAutonomyOrchestrator.isAllowedInAutonomyAct(
+                    AiAppCommand(target = AiAppCommandTarget.APP_FIREWALL_RULE, action = "BLOCK_PORT", payload = "23-25", description = "Block telnet/smtp")
+                )
+            )
+        }
+    }
 }

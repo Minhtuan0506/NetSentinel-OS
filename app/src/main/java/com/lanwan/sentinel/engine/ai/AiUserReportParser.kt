@@ -28,6 +28,18 @@ object AiUserReportParser {
         "208.67.222.222", "208.67.220.220"
     )
 
+    internal val PROTECTED_PUBLIC_DNS_IPS: Set<String> = SAFE_DNS_RESOLVERS + setOf(
+        "2606:4700:4700::1111", "2606:4700:4700::1001",
+        "2001:4860:4860::8888", "2001:4860:4860::8844",
+        "2620:fe::fe", "2620:fe::9",
+        "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"
+    )
+
+    internal fun isProtectedPublicDnsIp(rawIp: String): Boolean {
+        val clean = rawIp.trim().removePrefix("[").removeSuffix("]").substringBefore('/').lowercase()
+        return clean.isNotEmpty() && clean in PROTECTED_PUBLIC_DNS_IPS
+    }
+
     private val ALL_CONTROL_TAGS: Set<String> = setOf(
         "STATUS", "CONFIDENCE", "HEADLINE", "SUMMARY", "ISSUE", "ADVICE",
         "SEVERITY", "ACTION", "RULE", "ROUTER_CMD", "APP_CMD", "WEB_ACTION", "AI_TOOL"

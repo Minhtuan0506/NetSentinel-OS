@@ -192,7 +192,7 @@ object AiAutonomyOrchestrator {
             return false
         }
         if (cmd.target == AiAppCommandTarget.APP_FIREWALL_RULE) {
-            val (ruleType, targetVal) = parseAppFirewallRuleSpec(cmd.payload) ?: return false
+            val (ruleType, targetVal) = parseAppFirewallRuleSpec(cmd.payload, cmd.action) ?: return false
             if (ruleType !in AUTO_FIREWALL_RULE_TYPES) return false
             if (!SentinelRepository.isValidFirewallRuleValue(ruleType, targetVal)) return false
             if (ruleType == RuleType.BLOCK_PORT && containsProtectedPhonePort(targetVal, null, cmd.description)) {
@@ -202,7 +202,7 @@ object AiAutonomyOrchestrator {
                 return false
             }
             if (ruleType == RuleType.BLOCK_IP &&
-                (isIntrinsicLocalAddress(targetVal) || isBroadIpCidr(targetVal))
+                (isIntrinsicLocalAddress(targetVal) || isBroadIpCidr(targetVal) || overlapsProtectedInfrastructureIp(targetVal, null))
             ) {
                 return false
             }
@@ -2022,6 +2022,9 @@ object AiAutonomyOrchestrator {
         if (rawType == RuleType.BLOCK_PORT && containsProtectedPhonePort(cleanVal, state.deepAudit, reasonText)) {
             return RuleCandidateDecision.Reject
         }
+        if (rawType == RuleType.BLOCK_IP && overlapsProtectedInfrastructureIp(cleanVal, state.localNet)) {
+            return RuleCandidateDecision.Reject
+        }
         if (rawType == RuleType.BLOCK_IP && isBroadIpCidr(cleanVal)) {
             if (isLocalLanOrDeviceTarget(cleanVal, state.devices, state.localNet)) {
                 return RuleCandidateDecision.Reject
@@ -2098,6 +2101,45 @@ object AiAutonomyOrchestrator {
             return ParsedCidr.V6(maskIpv6Bytes(v6, prefix), prefix)
         }
         return null
+    }
+
+    private fun overlapsProtectedInfrastructureIp(
+        rawTarget: String,
+        localNet: LocalNetworkSnapshot?
+    ): Boolean {
+        val parsed = parseIpAndPrefix(rawTarget) ?: return false
+        val protectedIps = buildList {
+            addAll(AiUserReportParser.PROTECTED_PUBLIC_DNS_IPS)
+            localNet?.dnsServers?.forEach { dns ->
+                val clean = dns.trim()
+                if (clean.isNotEmpty()) add(clean)
+            }
+        }
+        for (infraIp in protectedIps) {
+            val parsedInfra = parseIpAndPrefix(infraIp) ?: continue
+            when {
+                parsed is ParsedCidr.V4 && parsedInfra is ParsedCidr.V4 -> {
+                    if (cidrsOverlapV4(parsed.network, parsed.prefix, parsedInfra.network, parsedInfra.prefix)) {
+                        return true
+                    }
+                }
+                parsed is ParsedCidr.V6 && parsedInfra is ParsedCidr.V6 -> {
+                    if (ipv6CidrsOverlap(parsed.bytes, parsed.prefix, parsedInfra.bytes, parsedInfra.prefix)) {
+                        return true
+                    }
+                }
+                parsed is ParsedCidr.V6 && parsedInfra is ParsedCidr.V4 &&
+                    ipv6CidrsOverlap(parsed.bytes, parsed.prefix, IPV4_MAPPED_PREFIX_BYTES, 96) -> {
+                    if (parsed.prefix < 96) return true
+                    val embeddedV4 = ipv4ToUint32(byteArrayOf(parsed.bytes[12], parsed.bytes[13], parsed.bytes[14], parsed.bytes[15]))
+                    val v4Prefix = (parsed.prefix - 96).coerceIn(0, 32)
+                    if (cidrsOverlapV4(embeddedV4 and ipv4Mask(v4Prefix), v4Prefix, parsedInfra.network, parsedInfra.prefix)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private fun overlapsProtectedIpRange(

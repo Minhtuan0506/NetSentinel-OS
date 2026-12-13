@@ -339,14 +339,23 @@ object OfflineRemediationEngine {
             }
         }
 
-        // 5. Security Alerts remediation (DNS Tunnel / Exfil / Attack Intrusion)
+        // 5. Security Alerts remediation (strictly hostile attack/exfil/tunnel/rogue categories; never WAN_OUTAGE or public/active DNS)
+        val blockableAlertCategories = setOf(
+            AlertCategory.ATTACK_INTRUSION,
+            AlertCategory.EXFILTRATION_DLP,
+            AlertCategory.DNS_TUNNEL,
+            AlertCategory.ROGUE_DEVICE
+        )
+        val activeDnsSet = localNet.dnsServers.map { it.trim().lowercase() }.toSet()
         for (al in alerts.filterNot { it.acknowledged }.take(8)) {
             val sevWeight = al.severity.ordinal
-            if (sevWeight >= AlertSeverity.HIGH.ordinal) {
+            if (sevWeight >= AlertSeverity.HIGH.ordinal && al.category in blockableAlertCategories) {
                 val targetVal = al.targetIp.trim()
                 if (targetVal.isNotBlank() &&
                     targetVal != localNet.gatewayIp &&
                     targetVal != localNet.localIp &&
+                    targetVal.lowercase() !in activeDnsSet &&
+                    !AiUserReportParser.isProtectedPublicDnsIp(targetVal) &&
                     !PacketCodec.isPrivateOrLanIp(targetVal)
                 ) {
                     addRuleSafe(RuleType.BLOCK_IP, targetVal, "Chặn IP đích từ cảnh báo: ${al.title.take(60)}")
@@ -355,6 +364,8 @@ object OfflineRemediationEngine {
                 if (srcVal.isNotBlank() &&
                     srcVal != localNet.gatewayIp &&
                     srcVal != localNet.localIp &&
+                    srcVal.lowercase() !in activeDnsSet &&
+                    !AiUserReportParser.isProtectedPublicDnsIp(srcVal) &&
                     !PacketCodec.isPrivateOrLanIp(srcVal)
                 ) {
                     addRuleSafe(RuleType.BLOCK_IP, srcVal, "Chặn IP nguồn nghi tấn công: ${al.title.take(60)}")
