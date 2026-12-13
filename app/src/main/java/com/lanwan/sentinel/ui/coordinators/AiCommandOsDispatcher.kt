@@ -705,18 +705,12 @@ class AiCommandOsDispatcher(
         if (rawUrl.isNotBlank() && !WebViewAiBridge.isAllowlistedBrowserUrl(rawUrl, toolbox.browserUrl.value)) return false to "Từ chối URL ngoài LAN: $rawUrl"
         val norm = rawTarget.trim().uppercase(); val parsedSub = subTabArg?.trim()?.toIntOrNull(); val isSimple = repo.appMode.value == AppExperienceMode.SIMPLE; var resolvedUrl: String? = null
         val (tab, sub) = if (isSimple) {
-            when (norm) {
-                "HOME", "DASHBOARD", "NOC" -> "HOME" to null
-                "PROTECTION", "SHIELD", "ALERTS", "IDS", "PACKETS", "FIREWALL", "DPI" -> "PROTECTION" to null
-                "DEVICES" -> "DEVICES" to null
-                "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS", "AI_HUB", "AI_SETTINGS" -> "SETTINGS" to null
-                "AI_SOC", "AI_SIMPLE", "AI_CONSOLE", "CONSOLE" -> "AI_SOC" to null
-                "MODEM_BROWSER", "BROWSER" -> {
-                    if (rawUrl.isNotBlank()) { resolvedUrl = rawUrl; toolbox.setBrowserUrlDirect(rawUrl) }
-                    "MODEM_BROWSER" to null
-                }
-                else -> return false to "Màn hình không hợp lệ: '$rawTarget'"
+            val simpleTarget = resolveSimpleAiNavTarget(norm) ?: return false to "Màn hình không hợp lệ: '$rawTarget'"
+            if (simpleTarget == "MODEM_BROWSER" && rawUrl.isNotBlank()) {
+                resolvedUrl = rawUrl
+                toolbox.setBrowserUrlDirect(rawUrl)
             }
+            simpleTarget to null
         } else {
             when (norm) {
                 "HOME", "AI_SOC", "AI_SIMPLE" -> "AI_SOC" to (parsedSub?.coerceIn(0, 2) ?: 0)
@@ -790,5 +784,19 @@ class AiCommandOsDispatcher(
             AiAppCommandTarget.APP_AI_OBSERVER_CONTROL to "AI_OBSERVER", AiAppCommandTarget.APP_SLA_MONITOR_CONTROL to "SLA_MONITOR",
             AiAppCommandTarget.APP_THEME_CONTROL to "DARK_THEME", AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH to "AUTO_PROFILE_SWITCH", AiAppCommandTarget.APP_DLP_THRESHOLD to "DLP_THRESHOLD"
         )
+
+        internal fun resolveSimpleAiNavTarget(rawTarget: String): String? =
+            when (rawTarget.trim().uppercase(java.util.Locale.ROOT)) {
+                "HOME", "DASHBOARD", "NOC", "AUTOPILOT", "PROPOSALS" -> "HOME"
+                "ALERTS", "IDS" -> "ALERTS"
+                "FIREWALL", "PACKETS" -> "FIREWALL"
+                "PROTECTION", "SHIELD", "PLAYBOOKS", "DPI" -> "PROTECTION"
+                "AI_HUB", "AI_SETTINGS" -> "AI_HUB"
+                "DEVICES", "LAN", "WIFI", "MESH" -> "DEVICES"
+                "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS", "OTA" -> "SETTINGS"
+                "AI_SOC", "AI_SIMPLE", "AI_ASK", "AI_CONSOLE", "CONSOLE" -> "AI_SOC"
+                "MODEM_BROWSER", "BROWSER" -> "MODEM_BROWSER"
+                else -> null
+            }
     }
 }

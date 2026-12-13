@@ -174,29 +174,54 @@ class UiPolicyAndConsumerLogicV3Test {
     }
 
     @Test
-    fun consumerDeepLinkRoutesAllNotificationTargetsToValid4TabDestinations() {
+    fun consumerDeepLinkRoutesAllNotificationTargetsToValid3TabDestinations() {
         // HOME mappings
-        assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve("HOME").tab)
-        assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve("DASHBOARD").tab)
-        assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve("NOC").tab)
-
-        // PROTECTION/SHIELD/FIREWALL tab mappings route to SETTINGS in 3-tab ConsumerNavTab (must NOT silently land on HOME!)
-        listOf("PROTECTION", "SHIELD", "ALERTS", "IDS", "PACKETS", "FIREWALL", "DPI").forEach { target ->
+        listOf("HOME", "DASHBOARD", "NOC", "AUTOPILOT", "PROPOSALS").forEach { target ->
             val route = ConsumerDeepLinkRouter.resolve(target)
-            assertEquals("Target '$target' must route to SETTINGS", ConsumerNavTab.SETTINGS, route.tab)
+            assertEquals("Target '$target' must route to HOME", ConsumerNavTab.HOME, route.tab)
         }
 
-        // AI_SOC / AI_SIMPLE routes to HOME + opens AI assistant panel
-        val aiRoute = ConsumerDeepLinkRouter.resolve("AI_SOC")
-        assertEquals(ConsumerNavTab.HOME, aiRoute.tab)
-        assertTrue(aiRoute.openAiAssistant)
+        // ALERTS / IDS -> HOME + openAlertsSheet
+        listOf("ALERTS", "IDS").forEach { target ->
+            val route = ConsumerDeepLinkRouter.resolve(target)
+            assertEquals("Target '$target' must route to HOME", ConsumerNavTab.HOME, route.tab)
+            assertTrue("Target '$target' must open alerts sheet", route.openAlertsSheet)
+        }
+
+        // PROTECTION/SHIELD/PLAYBOOKS/DPI -> SETTINGS + focusShield
+        listOf("PROTECTION", "SHIELD", "PLAYBOOKS", "DPI").forEach { target ->
+            val route = ConsumerDeepLinkRouter.resolve(target)
+            assertEquals("Target '$target' must route to SETTINGS", ConsumerNavTab.SETTINGS, route.tab)
+            assertTrue("Target '$target' must focus Shield card", route.focusShield)
+        }
+
+        // FIREWALL/PACKETS -> SETTINGS + openBlockedRulesSheet + focusShield
+        listOf("FIREWALL", "PACKETS").forEach { target ->
+            val route = ConsumerDeepLinkRouter.resolve(target)
+            assertEquals("Target '$target' must route to SETTINGS", ConsumerNavTab.SETTINGS, route.tab)
+            assertTrue("Target '$target' must open blocked rules sheet", route.openBlockedRulesSheet)
+            assertTrue("Target '$target' must focus Shield card", route.focusShield)
+        }
+
+        // AI_SOC / AI_SIMPLE / AI_ASK routes to HOME + opens AI assistant panel
+        listOf("AI_SOC", "AI_SIMPLE", "AI_ASK").forEach { target ->
+            val aiRoute = ConsumerDeepLinkRouter.resolve(target)
+            assertEquals(ConsumerNavTab.HOME, aiRoute.tab)
+            assertTrue(aiRoute.openAiAssistant)
+        }
 
         // DEVICES & SETTINGS & AI_HUB / AI_SETTINGS & BROWSER
-        assertEquals(ConsumerNavTab.DEVICES, ConsumerDeepLinkRouter.resolve("DEVICES").tab)
-        assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("SETTINGS").tab)
-        assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("WAN_TOOLS").tab)
-        assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("AI_HUB").tab)
-        assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve("AI_SETTINGS").tab)
+        listOf("DEVICES", "LAN", "WIFI", "MESH").forEach { target ->
+            assertEquals(ConsumerNavTab.DEVICES, ConsumerDeepLinkRouter.resolve(target).tab)
+        }
+        listOf("SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS", "OTA").forEach { target ->
+            assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve(target).tab)
+        }
+        listOf("AI_HUB", "AI_SETTINGS").forEach { target ->
+            val route = ConsumerDeepLinkRouter.resolve(target)
+            assertEquals(ConsumerNavTab.SETTINGS, route.tab)
+            assertTrue("Target '$target' must open AI key sheet", route.openAiKeySheet)
+        }
         assertTrue(ConsumerDeepLinkRouter.resolve("MODEM_BROWSER").openModemBrowser)
         assertTrue(ConsumerDeepLinkRouter.resolve("BROWSER").openModemBrowser)
     }

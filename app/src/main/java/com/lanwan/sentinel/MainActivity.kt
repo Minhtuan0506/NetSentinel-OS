@@ -47,6 +47,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.lanwan.sentinel.model.AiProposalStatus
 import com.lanwan.sentinel.model.AppExperienceMode
 import com.lanwan.sentinel.model.ConsumerNavTab
 import com.lanwan.sentinel.model.VpnInspectionMode
@@ -64,6 +65,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import java.io.File
+import java.util.Locale
 
 private data class NotificationDeepLink(
     val tabName: String,
@@ -264,6 +266,12 @@ private fun NetSentinelRoot(
     val unknownOnlineCount by remember(vm) {
         vm.repo.devices.map { list -> list.count { it.isOnline && !it.isTrusted } }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = 0)
+    val pendingProposalsCount by remember(vm) {
+        vm.aiProposals.map { list -> list.count { it.status == AiProposalStatus.PENDING } }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = 0)
+    val hasOtaUpdate by remember(vm) {
+        vm.otaUpdateInfo.map { it != null }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
 
     val webViewSessionHolder = remember(ctx) { WebViewSessionHolder() }
     DisposableEffect(webViewSessionHolder) {
@@ -277,7 +285,11 @@ private fun NetSentinelRoot(
         stateSaver = enumNameSaver(ConsumerNavTab::valueOf, ConsumerNavTab.HOME)
     ) { mutableStateOf(ConsumerNavTab.HOME) }
     var showConsumerBrowser by rememberSaveable { mutableStateOf(false) }
-    var consumerAiSheetSignal by rememberSaveable { mutableIntStateOf(0) }
+    var consumerAiQaSignal by rememberSaveable { mutableIntStateOf(0) }
+    var openAlertsSheetSignal by rememberSaveable { mutableIntStateOf(0) }
+    var openBlockedRulesSheetSignal by rememberSaveable { mutableIntStateOf(0) }
+    var openAiKeySheetSignal by rememberSaveable { mutableIntStateOf(0) }
+    var focusShieldSignal by rememberSaveable { mutableIntStateOf(0) }
     var aiModeTab by rememberSaveable { mutableIntStateOf(0) }
     var monitorSubTab by rememberSaveable { mutableIntStateOf(0) }
     var settingsSubTab by rememberSaveable { mutableIntStateOf(0) }
@@ -405,16 +417,18 @@ private fun NetSentinelRoot(
 
     fun applyTabNavigation(tabName: String, subTab: Int?, effectiveMode: AppExperienceMode) {
         selectedDeviceIp = null
-        val up = tabName.trim().uppercase()
+        val up = tabName.trim().uppercase(Locale.US)
         if (effectiveMode == AppExperienceMode.SIMPLE) {
             val target = ConsumerDeepLinkRouter.resolve(up)
             showConsumerBrowser = target.openModemBrowser
             if (!target.openModemBrowser) {
                 consumerTab = target.tab
             }
-            if (target.openAiAssistant) {
-                consumerAiSheetSignal++
-            }
+            if (target.openAiAssistant) consumerAiQaSignal++
+            if (target.openAlertsSheet) openAlertsSheetSignal++
+            if (target.openBlockedRulesSheet) openBlockedRulesSheetSignal++
+            if (target.openAiKeySheet) openAiKeySheetSignal++
+            if (target.focusShield) focusShieldSignal++
         } else {
             when (up) {
                 "AI_SOC", "HOME", "AI_SIMPLE", "PROPOSALS" -> {
@@ -581,6 +595,10 @@ private fun NetSentinelRoot(
 
     val activeDeviceIp = selectedDeviceIp
     val imeVisible = WindowInsets.isImeVisible
+    val showConsumerBottomBar = appMode == AppExperienceMode.SIMPLE &&
+        activeDeviceIp == null &&
+        !showConsumerBrowser &&
+        !imeVisible
 
     BackHandler(enabled = activeDeviceIp != null) {
         selectedDeviceIp = null
@@ -594,13 +612,31 @@ private fun NetSentinelRoot(
 
     Scaffold(
         containerColor = p.background,
+        bottomBar = {
+            if (showConsumerBottomBar) {
+                ConsumerBottomBar(
+                    selectedTab = consumerTab,
+                    unknownDevicesCount = unknownOnlineCount,
+                    pendingProposalsCount = pendingProposalsCount,
+                    hasOtaUpdate = hasOtaUpdate,
+                    onSelect = { consumerTab = it }
+                )
+            }
+        },
         snackbarHost = {
+            val isSimple = appMode == AppExperienceMode.SIMPLE
             SnackbarHost(
                 hostState = snackbarHostState,
-                modifier = Modifier
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(bottom = if (activeDeviceIp != null || imeVisible) 16.dp else 92.dp)
+                modifier = if (isSimple) {
+                    Modifier
+                        .imePadding()
+                        .padding(bottom = 12.dp)
+                } else {
+                    Modifier
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(bottom = if (activeDeviceIp != null || imeVisible) 16.dp else 92.dp)
+                }
             )
         }
     ) { innerPadding ->
@@ -624,13 +660,21 @@ private fun NetSentinelRoot(
             return@Scaffold
         }
 
-        Box(
-            modifier = Modifier
+        val contentModifier = if (appMode == AppExperienceMode.SIMPLE) {
+            Modifier
+                .fillMaxSize()
+                .background(p.background)
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .imePadding()
+        } else {
+            Modifier
                 .fillMaxSize()
                 .background(p.background)
                 .padding(top = innerPadding.calculateTopPadding())
                 .imePadding()
-        ) {
+        }
+        Box(modifier = contentModifier) {
             if (appMode == AppExperienceMode.SIMPLE) {
                 BackHandler(enabled = showConsumerBrowser) {
                     showConsumerBrowser = false
@@ -684,17 +728,18 @@ private fun NetSentinelRoot(
                                     onRequestBiometricGate = requestBiometricSimple,
                                     onInstallApk = { apk -> installDownloadedApk(apk) },
                                     onOpenDevicesTab = { consumerTab = ConsumerNavTab.DEVICES },
-                                    onOpenProtectionTab = { consumerTab = ConsumerNavTab.SETTINGS },
-                                    onOpenSettingsTab = { consumerTab = ConsumerNavTab.SETTINGS },
-                                    onOpenModemBrowser = { showConsumerBrowser = true },
+                                    onOpenModemBrowserWithUrl = { url ->
+                                        if (url.isNotBlank()) vm.openInAdminBrowser(url)
+                                        showConsumerBrowser = true
+                                    },
                                     onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) },
-                                    openAiSheetSignal = consumerAiSheetSignal
+                                    openAiQaSignal = consumerAiQaSignal,
+                                    openAlertsSheetSignal = openAlertsSheetSignal
                                 )
                                 ConsumerNavTab.DEVICES -> ConsumerDevicesScreen(
                                     vm = vm,
                                     onAskAiCheckDevice = { dev ->
                                         vm.runAiAutopilotRequest("Kiểm tra thiết bị '${dev.displayName}' (${dev.ip}, hãng ${dev.vendor}): đây là máy gì, có an toàn không hay đang dùng chùa Wi-Fi, nếu nguy hiểm thì chặn giúp mình")
-                                        consumerAiSheetSignal++
                                         consumerTab = ConsumerNavTab.HOME
                                     },
                                     onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) }
@@ -706,21 +751,14 @@ private fun NetSentinelRoot(
                                         vm.setAppExperienceMode(AppExperienceMode.IT_PRO)
                                     },
                                     onOpenModemBrowser = { showConsumerBrowser = true },
+                                    onOpenHomeTab = { consumerTab = ConsumerNavTab.HOME },
                                     onInstallApk = { apk -> installDownloadedApk(apk) },
-                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) }
+                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) },
+                                    openBlockedRulesSheetSignal = openBlockedRulesSheetSignal,
+                                    openAiKeySheetSignal = openAiKeySheetSignal,
+                                    focusShieldSignal = focusShieldSignal
                                 )
                             }
-                        }
-                    }
-
-                    if (!imeVisible) {
-                        Box(modifier = Modifier.align(Alignment.BottomCenter)) {
-                            ConsumerBottomBar(
-                                selectedTab = consumerTab,
-                                unknownDevicesCount = unknownOnlineCount,
-                                unackedAlertsCount = unackedAlerts,
-                                onSelect = { consumerTab = it }
-                            )
                         }
                     }
                 }

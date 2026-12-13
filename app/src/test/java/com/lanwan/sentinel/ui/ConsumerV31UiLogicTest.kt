@@ -1,0 +1,272 @@
+package com.lanwan.sentinel.ui
+
+import com.lanwan.sentinel.model.AiFinalUserReport
+import com.lanwan.sentinel.model.BottleneckOrigin
+import com.lanwan.sentinel.model.ConsumerNavTab
+import com.lanwan.sentinel.model.DeepForensicsReport
+import com.lanwan.sentinel.model.LocalNetworkSnapshot
+import com.lanwan.sentinel.model.MeshTopologyReport
+import com.lanwan.sentinel.model.SimpleHealthStatus
+import com.lanwan.sentinel.model.WanTelemetry
+import com.lanwan.sentinel.ui.coordinators.AiCommandOsDispatcher
+import com.lanwan.sentinel.ui.screens.ConsumerDeepLinkRouter
+import com.lanwan.sentinel.ui.screens.ConsumerHomeQaState
+import com.lanwan.sentinel.ui.screens.ConsumerUiCompactLabels
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class ConsumerV31UiLogicTest {
+
+    private fun resolveAppMainSourceDir(): File {
+        val direct = File("app/src/main/java")
+        if (direct.isDirectory) return direct
+        val inAppModule = File("src/main/java")
+        if (inAppModule.isDirectory) return inAppModule
+        error("Cannot locate app/src/main/java from cwd=${File(".").absolutePath}")
+    }
+
+    @Test
+    fun deepLinksAndShortLabelsSupport3TabUnblockAndZeroClipping() {
+        // 1. Exact 3-tab deep link targets & sheet/focus triggers
+        val firewall = ConsumerDeepLinkRouter.resolve("FIREWALL")
+        assertEquals(ConsumerNavTab.SETTINGS, firewall.tab)
+        assertTrue(firewall.openBlockedRulesSheet)
+        assertTrue(firewall.focusShield)
+        assertFalse(firewall.openAlertsSheet)
+
+        val packets = ConsumerDeepLinkRouter.resolve("PACKETS")
+        assertEquals(ConsumerNavTab.SETTINGS, packets.tab)
+        assertTrue(packets.openBlockedRulesSheet)
+        assertTrue(packets.focusShield)
+
+        val alerts = ConsumerDeepLinkRouter.resolve("ALERTS")
+        assertEquals(ConsumerNavTab.HOME, alerts.tab)
+        assertTrue(alerts.openAlertsSheet)
+        assertFalse(alerts.openBlockedRulesSheet)
+
+        val ids = ConsumerDeepLinkRouter.resolve("IDS")
+        assertEquals(ConsumerNavTab.HOME, ids.tab)
+        assertTrue(ids.openAlertsSheet)
+
+        listOf("PROTECTION", "SHIELD", "PLAYBOOKS", "DPI").forEach { t ->
+            val r = ConsumerDeepLinkRouter.resolve(t)
+            assertEquals(ConsumerNavTab.SETTINGS, r.tab)
+            assertTrue("$t must set focusShield", r.focusShield)
+            assertFalse("$t must not force openBlockedRulesSheet", r.openBlockedRulesSheet)
+        }
+
+        listOf("AI_HUB", "AI_SETTINGS").forEach { t ->
+            val r = ConsumerDeepLinkRouter.resolve(t)
+            assertEquals(ConsumerNavTab.SETTINGS, r.tab)
+            assertTrue("$t must openAiKeySheet", r.openAiKeySheet)
+        }
+
+        listOf("HOME", "DASHBOARD", "NOC", "AUTOPILOT", "PROPOSALS").forEach { t ->
+            assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve(t).tab)
+        }
+        listOf("AI_SOC", "AI_SIMPLE", "AI_ASK").forEach { t ->
+            val r = ConsumerDeepLinkRouter.resolve(t)
+            assertEquals(ConsumerNavTab.HOME, r.tab)
+            assertTrue("$t must openAiAssistant", r.openAiAssistant)
+        }
+        listOf("DEVICES", "LAN", "WIFI", "MESH").forEach { t ->
+            assertEquals(ConsumerNavTab.DEVICES, ConsumerDeepLinkRouter.resolve(t).tab)
+        }
+        listOf("SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS", "OTA").forEach { t ->
+            assertEquals(ConsumerNavTab.SETTINGS, ConsumerDeepLinkRouter.resolve(t).tab)
+        }
+        listOf("MODEM_BROWSER", "BROWSER").forEach { t ->
+            val r = ConsumerDeepLinkRouter.resolve(t)
+            assertEquals(ConsumerNavTab.HOME, r.tab)
+            assertTrue("$t must openModemBrowser", r.openModemBrowser)
+        }
+
+        // 2. Ruling 5: AiCommandOsDispatcher SIMPLE navigation target alignment
+        val expectedAlignedSet = setOf(
+            "ALERTS", "FIREWALL", "PROTECTION", "AI_HUB",
+            "DEVICES", "SETTINGS", "HOME", "MODEM_BROWSER", "AI_SOC"
+        )
+        assertEquals("ALERTS", AiCommandOsDispatcher.resolveSimpleAiNavTarget("IDS"))
+        assertEquals("FIREWALL", AiCommandOsDispatcher.resolveSimpleAiNavTarget("PACKETS"))
+        assertEquals("PROTECTION", AiCommandOsDispatcher.resolveSimpleAiNavTarget("PLAYBOOKS"))
+        assertEquals("AI_HUB", AiCommandOsDispatcher.resolveSimpleAiNavTarget("AI_SETTINGS"))
+        assertEquals("DEVICES", AiCommandOsDispatcher.resolveSimpleAiNavTarget("MESH"))
+        assertEquals("SETTINGS", AiCommandOsDispatcher.resolveSimpleAiNavTarget("OTA"))
+        assertEquals("HOME", AiCommandOsDispatcher.resolveSimpleAiNavTarget("PROPOSALS"))
+        assertEquals("MODEM_BROWSER", AiCommandOsDispatcher.resolveSimpleAiNavTarget("BROWSER"))
+        assertEquals("AI_SOC", AiCommandOsDispatcher.resolveSimpleAiNavTarget("AI_ASK"))
+        expectedAlignedSet.forEach { canonical ->
+            assertEquals(canonical, AiCommandOsDispatcher.resolveSimpleAiNavTarget(canonical))
+        }
+
+        // 3. Compact labels hard character budgets (zero clipping)
+        val connectedWifi = LocalNetworkSnapshot(isConnected = true, transportType = "WI-FI", rssiDbm = -54)
+        val disconnected = LocalNetworkSnapshot(isConnected = false)
+        val cellular = LocalNetworkSnapshot(isConnected = true, transportType = "CELLULAR")
+        val weakWifi = LocalNetworkSnapshot(isConnected = true, transportType = "WI-FI", rssiDbm = -84)
+
+        val wifiLabels = listOf(
+            ConsumerUiCompactLabels.wifiBadge(connectedWifi, null, null, busy = true),
+            ConsumerUiCompactLabels.wifiBadge(disconnected, null, null, busy = false),
+            ConsumerUiCompactLabels.wifiBadge(cellular, null, null, busy = false),
+            ConsumerUiCompactLabels.wifiBadge(
+                connectedWifi,
+                MeshTopologyReport(isMeshDetected = true, nodeCount = 3),
+                null,
+                busy = false
+            ),
+            ConsumerUiCompactLabels.wifiBadge(
+                connectedWifi,
+                null,
+                DeepForensicsReport(wifiCongestionScore = 75),
+                busy = false
+            ),
+            ConsumerUiCompactLabels.wifiBadge(weakWifi, null, null, busy = false),
+            ConsumerUiCompactLabels.wifiBadge(connectedWifi, null, null, busy = false)
+        )
+        assertEquals(
+            listOf("Đang đo...", "Chưa bật", "4G / 5G", "Mesh 3 cục", "Hơi nhiễu", "Sóng yếu", "Khỏe"),
+            wifiLabels
+        )
+        wifiLabels.forEach { label ->
+            assertTrue("wifiBadge '$label' exceeds 12 chars", label.length <= 12)
+        }
+
+        val devLabels = listOf(
+            ConsumerUiCompactLabels.devicesBadge(onlineCount = 8, strangerCount = 0),
+            ConsumerUiCompactLabels.devicesBadge(onlineCount = 8, strangerCount = 2),
+            ConsumerUiCompactLabels.devicesBadge(onlineCount = 1234, strangerCount = 0)
+        )
+        assertEquals("8 máy", devLabels[0])
+        assertEquals("2 máy lạ!", devLabels[1])
+        devLabels.forEach { label ->
+            assertTrue("devicesBadge '$label' exceeds 12 chars", label.length <= 12)
+        }
+
+        val speedLabels = listOf(
+            ConsumerUiCompactLabels.speedBadge(WanTelemetry(), connectedWifi, null, busy = true),
+            ConsumerUiCompactLabels.speedBadge(WanTelemetry(downloadMbps = 250.0), connectedWifi, null, busy = false),
+            ConsumerUiCompactLabels.speedBadge(WanTelemetry(downloadMbps = 1250.0), connectedWifi, null, busy = false),
+            ConsumerUiCompactLabels.speedBadge(WanTelemetry(), disconnected, null, busy = false),
+            ConsumerUiCompactLabels.speedBadge(
+                WanTelemetry(),
+                connectedWifi,
+                DeepForensicsReport(bottleneckOrigin = BottleneckOrigin.WAN_OFFLINE),
+                busy = false
+            ),
+            ConsumerUiCompactLabels.speedBadge(
+                WanTelemetry(),
+                connectedWifi,
+                DeepForensicsReport(bottleneckOrigin = BottleneckOrigin.HEALTHY),
+                busy = false
+            ),
+            ConsumerUiCompactLabels.speedBadge(WanTelemetry(), connectedWifi, null, busy = false)
+        )
+        assertEquals(
+            listOf("Đang đo...", "250 Mbps", "1250M", "Chưa nối", "Mất mạng", "Ổn định", "Đo tốc độ"),
+            speedLabels
+        )
+        speedLabels.forEach { label ->
+            assertTrue("speedBadge '$label' exceeds 12 chars", label.length <= 12)
+        }
+
+        // 4. Device card 2-button budget (<= 14 chars each)
+        val untrustedBtns = ConsumerUiCompactLabels.devicePrimaryButtons(isTrusted = false)
+        val trustedBtns = ConsumerUiCompactLabels.devicePrimaryButtons(isTrusted = true)
+        assertEquals("Tin cậy" to "AI kiểm tra", untrustedBtns)
+        assertEquals("Đổi tên" to "AI kiểm tra", trustedBtns)
+        listOf(untrustedBtns.first, untrustedBtns.second, trustedBtns.first, trustedBtns.second).forEach { btn ->
+            assertTrue("Device button '$btn' exceeds 14 chars", btn.length <= 14)
+        }
+
+        // 5. Jargon sanitizer strips technical acronyms cleanly
+        val rawJargon = "Đã chạy Playbooks với Full DPI, kiểm tra DPI trên VPS qua Model AI và SNMP/CIDR."
+        val cleanCopy = ConsumerUiCompactLabels.sanitizeConsumerCopy(rawJargon)
+        assertFalse(cleanCopy.contains("Playbook", ignoreCase = true))
+        assertFalse(cleanCopy.contains("DPI", ignoreCase = true))
+        assertFalse(cleanCopy.contains("VPS", ignoreCase = true))
+        assertFalse(cleanCopy.contains("Model AI", ignoreCase = true))
+        assertFalse(cleanCopy.contains("SNMP", ignoreCase = true))
+        assertFalse(cleanCopy.contains("CIDR", ignoreCase = true))
+        assertTrue(cleanCopy.contains("Tự động bảo vệ"))
+        assertTrue(cleanCopy.contains("Bảo vệ toàn diện"))
+        assertTrue(cleanCopy.contains("Lá chắn"))
+        assertTrue(cleanCopy.contains("Máy chủ"))
+        assertTrue(cleanCopy.contains("Trí tuệ AI"))
+    }
+
+    @Test
+    fun interactiveQaCardDismissalAndReappearanceOnNewUserQuestion() {
+        assertFalse(ConsumerHomeQaState.shouldShowInteractiveQaCard(null, 0L))
+        assertFalse(
+            ConsumerHomeQaState.shouldShowInteractiveQaCard(
+                AiFinalUserReport(generatedAtMs = 1000L, headline = "", plainSummary = ""),
+                0L
+            )
+        )
+
+        val firstAnswer = AiFinalUserReport(
+            generatedAtMs = 1_700_000_001_000L,
+            status = SimpleHealthStatus.AN_TOAN,
+            headline = "Mạng nhà ổn định",
+            plainSummary = "Không có thiết bị lạ."
+        )
+        assertTrue(ConsumerHomeQaState.shouldShowInteractiveQaCard(firstAnswer, 0L))
+
+        // User taps "Đóng" -> dismissedTimestampMs recorded as firstAnswer.generatedAtMs
+        val dismissedAt = firstAnswer.generatedAtMs
+        assertFalse(ConsumerHomeQaState.shouldShowInteractiveQaCard(firstAnswer, dismissedAt))
+
+        // User asks a new question -> newer generatedAtMs reappears cleanly
+        val secondAnswer = firstAnswer.copy(
+            generatedAtMs = dismissedAt + 5_000L,
+            headline = "Đã kiểm tra TV phòng khách"
+        )
+        assertTrue(ConsumerHomeQaState.shouldShowInteractiveQaCard(secondAnswer, dismissedAt))
+    }
+
+    @Test
+    fun allMainSourcesHaveZeroRawCollectAsStateAndFocusedFileLineBudgets() {
+        val mainJavaDir = resolveAppMainSourceDir()
+        val ktFiles = mainJavaDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+        assertTrue("Expected Kotlin source files under $mainJavaDir", ktFiles.isNotEmpty())
+
+        val rawCollectRegex = Regex("""\.collectAsState\(""")
+        val violations = mutableListOf<String>()
+        ktFiles.forEach { file ->
+            file.readLines().forEachIndexed { idx, line ->
+                if (rawCollectRegex.containsMatchIn(line)) {
+                    violations += "${file.name}:${idx + 1}"
+                }
+            }
+        }
+        assertTrue("Found raw .collectAsState( usages: $violations", violations.isEmpty())
+
+        val screensDir = File(mainJavaDir, "com/lanwan/sentinel/ui/screens")
+        val budgets = mapOf(
+            File(screensDir, "ConsumerSimpleScreens.kt") to 650,
+            File(screensDir, "ConsumerHomeScreen.kt") to 700,
+            File(screensDir, "ConsumerDevicesAndSettingsScreens.kt") to 700,
+            File(screensDir, "ConsumerSheets.kt") to 650,
+            File(mainJavaDir, "com/lanwan/sentinel/ui/MainViewModel.kt") to 950
+        )
+        budgets.forEach { (file, maxLines) ->
+            assertTrue("Required file missing: ${file.absolutePath}", file.isFile)
+            val count = file.readLines().size
+            assertTrue(
+                "${file.name} has $count lines, must be strictly < $maxLines",
+                count < maxLines
+            )
+        }
+
+        // Verify no legacy 4th tab ConsumerProtectionScreen remains
+        val simpleSrc = File(screensDir, "ConsumerSimpleScreens.kt").readText()
+        assertFalse(
+            "Obsolete ConsumerProtectionScreen must be removed",
+            simpleSrc.contains("fun ConsumerProtectionScreen")
+        )
+    }
+}
