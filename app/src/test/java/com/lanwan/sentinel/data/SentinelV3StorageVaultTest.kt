@@ -683,7 +683,8 @@ class SentinelV3StorageVaultTest {
             setOf(
                 "profiles", "devices", "alerts", "firewall_rules",
                 "config_backups", "ai_messages", "sla_samples", "baselines",
-                "playbooks", "playbook_runs", "domain_stats", "kv_meta"
+                "playbooks", "playbook_runs", "domain_stats",
+                "ai_auto_actions", "ai_proposals", "kv_meta"
             ),
             SentinelSchemaSql.TABLE_NAMES
         )
@@ -702,9 +703,9 @@ class SentinelV3StorageVaultTest {
             ),
             PlaybookActionType.entries.toSet()
         )
-        assertEquals(4, ConsumerNavTab.entries.size)
+        assertEquals(3, ConsumerNavTab.entries.size)
         assertEquals(
-            listOf(ConsumerNavTab.HOME, ConsumerNavTab.PROTECTION, ConsumerNavTab.DEVICES, ConsumerNavTab.SETTINGS),
+            listOf(ConsumerNavTab.HOME, ConsumerNavTab.DEVICES, ConsumerNavTab.SETTINGS),
             ConsumerNavTab.entries
         )
     }

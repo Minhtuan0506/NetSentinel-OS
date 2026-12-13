@@ -670,22 +670,11 @@ private fun NetSentinelRoot(
                                     onRequestBiometricGate = requestBiometricSimple,
                                     onInstallApk = { apk -> installDownloadedApk(apk) },
                                     onOpenDevicesTab = { consumerTab = ConsumerNavTab.DEVICES },
-                                    onOpenProtectionTab = { consumerTab = ConsumerNavTab.PROTECTION },
+                                    onOpenProtectionTab = { consumerTab = ConsumerNavTab.SETTINGS },
                                     onOpenSettingsTab = { consumerTab = ConsumerNavTab.SETTINGS },
                                     onOpenModemBrowser = { showConsumerBrowser = true },
                                     onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) },
                                     openAiSheetSignal = consumerAiSheetSignal
-                                )
-                                ConsumerNavTab.PROTECTION -> ConsumerProtectionScreen(
-                                    vm = vm,
-                                    onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) },
-                                    onAskAiExplainAlert = { alert ->
-                                        vm.runAiAutopilotRequest(
-                                            "Giải thích đơn giản giúp mình cảnh báo '${alert.title}' (${alert.category.labelVi}): có nguy hiểm không và cần xử lý gì?"
-                                        )
-                                        consumerAiSheetSignal++
-                                        consumerTab = ConsumerNavTab.HOME
-                                    }
                                 )
                                 ConsumerNavTab.DEVICES -> ConsumerDevicesScreen(
                                     vm = vm,

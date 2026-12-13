@@ -180,10 +180,10 @@ class UiPolicyAndConsumerLogicV3Test {
         assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve("DASHBOARD").tab)
         assertEquals(ConsumerNavTab.HOME, ConsumerDeepLinkRouter.resolve("NOC").tab)
 
-        // PROTECTION tab mappings (must NOT silently land on HOME!)
+        // PROTECTION/SHIELD/FIREWALL tab mappings route to SETTINGS in 3-tab ConsumerNavTab (must NOT silently land on HOME!)
         listOf("PROTECTION", "SHIELD", "ALERTS", "IDS", "PACKETS", "FIREWALL", "DPI").forEach { target ->
             val route = ConsumerDeepLinkRouter.resolve(target)
-            assertEquals("Target '$target' must route to PROTECTION", ConsumerNavTab.PROTECTION, route.tab)
+            assertEquals("Target '$target' must route to SETTINGS", ConsumerNavTab.SETTINGS, route.tab)
         }
 
         // AI_SOC / AI_SIMPLE routes to HOME + opens AI assistant panel

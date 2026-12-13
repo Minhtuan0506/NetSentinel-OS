@@ -778,14 +778,82 @@ data class OtaUpdateInfo(
 
 @Serializable
 data class AiAutoObserverConfig(
-    val enabled: Boolean = false,
+    val enabled: Boolean = true,
     val cooldownMinutes: Int = 10,
     val notifyOnHighRisk: Boolean = true,
     val aiAutoFixSafeEnabled: Boolean = true,
+    val autonomousStartupSweepEnabled: Boolean = true,
+    val userCustomizedAutonomy: Boolean = false,
     val lastObservedFingerprint: String = "",
     val lastRunEpochMs: Long = 0L,
     val lastAttemptEpochMs: Long = 0L,
     val consecutiveFailures: Int = 0
+)
+
+@Serializable
+enum class AiProposalKind {
+    HIGH_RISK_APP_COMMAND,
+    HIGH_RISK_ROUTER_ACTION,
+    ENABLE_VPN_SHIELD,
+    OPEN_MODEM_BROWSER,
+    QUARANTINE_STRANGER,
+    SUGGESTED_FIREWALL_RULE
+}
+
+@Serializable
+enum class AiProposalStatus { PENDING, APPROVED, DISMISSED, EXPIRED }
+
+@Serializable
+data class AiRepairProposal(
+    val id: String,
+    val dedupKey: String,
+    val profileId: String,
+    val kind: AiProposalKind,
+    val severity: AlertSeverity = AlertSeverity.WARNING,
+    val titleVi: String,
+    val reasonVi: String,
+    val impactVi: String = "",
+    val actionLabelVi: String,
+    val secondaryLabelVi: String = "",
+    val dismissLabelVi: String = "Bỏ qua",
+    val requiresBiometric: Boolean = false,
+    val isHighImpact: Boolean = false,
+    val targetMode: VpnInspectionMode? = null,
+    val targetUrl: String = "",
+    val targetDeviceIp: String = "",
+    val suggestedRule: AiSuggestedRule? = null,
+    val routerAction: AiRouterAction? = null,
+    val appCommand: AiAppCommand? = null,
+    val status: AiProposalStatus = AiProposalStatus.PENDING,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = 0L,
+    val sessionId: String = "",
+    val profileEpoch: Long = 0L
+)
+
+@Serializable
+data class AiAutoActionRecord(
+    val id: String,
+    val profileId: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val source: String = "AI_AUTONOMOUS",
+    val titleVi: String,
+    val detailVi: String = "",
+    val verifiedOk: Boolean = true,
+    val undoToken: String = "",
+    val undoPayload: String = "",
+    val undone: Boolean = false
+)
+
+data class AiAutonomyRuntimeStatus(
+    val active: Boolean = true,
+    val runningCycle: Boolean = false,
+    val stageLabelVi: String = "AI đang tự bảo vệ 24/7",
+    val engineMode: String = "OFFLINE_BRAIN",
+    val lastCycleAtMs: Long = 0L,
+    val lastSummaryVi: String = "",
+    val autoFixedCount24h: Int = 0,
+    val pendingProposalCount: Int = 0
 )
 
 @Serializable
@@ -1164,7 +1232,13 @@ data class NetworkProfile(
     val localFirewallRules: List<FirewallRule> = emptyList(),
     val customSlaTargets: List<PingTargetStats> = emptyList(),
     val aiCommandAuditLogs: List<AiCommandAuditEntry> = emptyList(),
-    val pendingHighRiskCommands: List<AiAppCommand> = emptyList()
+    val pendingHighRiskCommands: List<AiAppCommand> = emptyList(),
+    val lastAutonomousCycleMs: Long = 0L,
+    val lastAutonomousMode: String = "",
+    val lastAutonomousSummaryVi: String = "",
+    val lastObservedFingerprint: String = "",
+    val aiAutoActions: List<AiAutoActionRecord> = emptyList(),
+    val aiProposals: List<AiRepairProposal> = emptyList()
 )
 
 data class NetworkSwitchNotice(
@@ -1511,7 +1585,6 @@ data class FleetIocNotice(
 @Serializable
 enum class ConsumerNavTab(val labelVi: String) {
     HOME("Trang chủ"),
-    PROTECTION("Bảo vệ"),
     DEVICES("Thiết bị"),
     SETTINGS("Cài đặt")
 }

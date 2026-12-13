@@ -106,6 +106,9 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     }
 
     @Synchronized
+    override fun hasPersistedGlobalPrefs(): Boolean = getMeta(META_GLOBAL_PREFS) != null
+
+    @Synchronized
     override fun getMeta(key: String): String? {
         val db = openHelper.readableDatabase
         return db.rawQuery("SELECT v FROM kv_meta WHERE k = ?", arrayOf(key)).use { c ->
@@ -149,6 +152,8 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
             playbooks = count("playbooks"),
             playbookRuns = count("playbook_runs"),
             domainStats = count("domain_stats"),
+            aiAutoActions = count("ai_auto_actions"),
+            aiProposals = count("ai_proposals"),
             kvMeta = count("kv_meta")
         )
     }
@@ -297,6 +302,40 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
             }
         }
 
+        val aiAutoActionsByProf = LinkedHashMap<String, MutableList<AiAutoActionRecord>>()
+        db.rawQuery("SELECT profile_id, payload_json FROM ai_auto_actions ORDER BY timestamp_ms DESC", null).use { c ->
+            while (c.moveToNext()) {
+                val pid = c.getString(0)
+                val payload = c.getString(1)
+                runCatching { json.decodeFromString<AiAutoActionRecord>(payload) }.getOrNull()?.let { act ->
+                    aiAutoActionsByProf.getOrPut(pid) { mutableListOf() }.add(act)
+                }
+            }
+        }
+        val cleanActionsByProf = LinkedHashMap<String, List<AiAutoActionRecord>>()
+        aiAutoActionsByProf.forEach { (pid, list) ->
+            cleanActionsByProf[pid] = sanitizeAutoActionsForStorage(pid, list)
+        }
+
+        val aiProposalsByProf = LinkedHashMap<String, MutableList<AiRepairProposal>>()
+        db.rawQuery("SELECT profile_id, payload_json FROM ai_proposals ORDER BY created_at_ms DESC", null).use { c ->
+            while (c.moveToNext()) {
+                val pid = c.getString(0)
+                val payload = c.getString(1)
+                runCatching { json.decodeFromString<AiRepairProposal>(payload) }.getOrNull()?.let { prop ->
+                    // Fail-closed: NEVER load persisted high-impact proposals from SQLite
+                    if (!prop.isHighImpact) {
+                        aiProposalsByProf.getOrPut(pid) { mutableListOf() }.add(prop)
+                    }
+                }
+            }
+        }
+        val cleanProposalsByProf = LinkedHashMap<String, List<AiRepairProposal>>()
+        aiProposalsByProf.forEach { (pid, list) ->
+            val sanitized = sanitizeProposalsForStorage(pid, list)
+            if (sanitized.isNotEmpty()) cleanProposalsByProf[pid] = sanitized
+        }
+
         val shieldPacksByProf = LinkedHashMap<String, Set<ShieldPackId>>()
         val profiles = mutableListOf<NetworkProfile>()
 
@@ -365,7 +404,13 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
                     localFirewallRules = rulesByProf[pid].orEmpty(),
                     customSlaTargets = slaByProf[pid].orEmpty(),
                     aiCommandAuditLogs = extras.aiCommandAuditLogs,
-                    pendingHighRiskCommands = emptyList()
+                    pendingHighRiskCommands = emptyList(),
+                    lastAutonomousCycleMs = extras.lastAutonomousCycleMs,
+                    lastAutonomousMode = extras.lastAutonomousMode,
+                    lastAutonomousSummaryVi = extras.lastAutonomousSummaryVi,
+                    lastObservedFingerprint = extras.lastObservedFingerprint,
+                    aiAutoActions = cleanActionsByProf[pid].orEmpty(),
+                    aiProposals = cleanProposalsByProf[pid].orEmpty()
                 )
             }
         }
@@ -379,6 +424,8 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
             playbooksByProfile = playbooksByProf,
             playbookRunsByProfile = runsByProf,
             domainStatsByProfile = domainStatsByProf,
+            aiAutoActionsByProfile = cleanActionsByProf,
+            aiProposalsByProfile = cleanProposalsByProf,
             kvMeta = kvMeta
         )
     }
@@ -389,9 +436,9 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
         db.beginTransaction()
         try {
             for (table in listOf(
-                "domain_stats", "playbook_runs", "playbooks", "baselines",
-                "sla_samples", "ai_messages", "config_backups", "firewall_rules",
-                "alerts", "devices", "profiles", "kv_meta"
+                "ai_proposals", "ai_auto_actions", "domain_stats", "playbook_runs",
+                "playbooks", "baselines", "sla_samples", "ai_messages", "config_backups",
+                "firewall_rules", "alerts", "devices", "profiles", "kv_meta"
             )) {
                 db.delete(table, null, null)
             }
@@ -423,7 +470,11 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
                     lastDeepAuditReport = prof.lastDeepAuditReport,
                     routerExecLogs = prof.routerExecLogs,
                     customBookmarks = prof.customBookmarks,
-                    aiCommandAuditLogs = prof.aiCommandAuditLogs
+                    aiCommandAuditLogs = prof.aiCommandAuditLogs,
+                    lastAutonomousCycleMs = prof.lastAutonomousCycleMs,
+                    lastAutonomousMode = prof.lastAutonomousMode,
+                    lastAutonomousSummaryVi = prof.lastAutonomousSummaryVi,
+                    lastObservedFingerprint = prof.lastObservedFingerprint
                 )
                 val profCv = ContentValues().apply {
                     put("id", prof.id)
@@ -528,6 +579,12 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
                 snapshot.domainStatsByProfile[prof.id].orEmpty().distinctBy { it.domain }.forEach { st ->
                     insertDomainStatRow(db, prof.id, st)
                 }
+                resolveProfileAutoActions(snapshot, prof).forEach { act ->
+                    insertAiAutoActionRow(db, prof.id, act)
+                }
+                resolveProfileProposals(snapshot, prof).forEach { prop ->
+                    insertAiProposalRow(db, prof.id, prop)
+                }
             }
 
             // 3. Global firewall rules (profile_id IS NULL)
@@ -615,6 +672,29 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
         db.insertWithOnConflict("domain_stats", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
+    private fun insertAiAutoActionRow(db: SQLiteDatabase, profileId: String, action: AiAutoActionRecord) {
+        val rec = buildAutoActionRowRecord(profileId, action)
+        val cv = ContentValues().apply {
+            put("id", rec.id)
+            put("profile_id", rec.profileId)
+            put("timestamp_ms", rec.timestampMs)
+            put("payload_json", rec.payloadJson)
+        }
+        db.insertWithOnConflict("ai_auto_actions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    private fun insertAiProposalRow(db: SQLiteDatabase, profileId: String, proposal: AiRepairProposal) {
+        val rec = buildProposalRowRecord(profileId, proposal) ?: return
+        val cv = ContentValues().apply {
+            put("id", rec.id)
+            put("profile_id", rec.profileId)
+            put("dedup_key", rec.dedupKey)
+            put("created_at_ms", rec.createdAtMs)
+            put("payload_json", rec.payloadJson)
+        }
+        db.insertWithOnConflict("ai_proposals", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
     private fun profileExists(db: SQLiteDatabase, profileId: String): Boolean =
         db.rawQuery("SELECT 1 FROM profiles WHERE id = ? LIMIT 1", arrayOf(profileId)).use { it.moveToFirst() }
 
@@ -693,6 +773,36 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
         }
     }
 
+    @Synchronized
+    override fun saveAiAutoActions(profileId: String, actions: List<AiAutoActionRecord>) {
+        if (profileId.isBlank()) return
+        val db = openHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            if (!profileExists(db, profileId)) return
+            db.delete("ai_auto_actions", "profile_id = ?", arrayOf(profileId))
+            sanitizeAutoActionsForStorage(profileId, actions).forEach { insertAiAutoActionRow(db, profileId, it) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    override fun saveAiProposals(profileId: String, proposals: List<AiRepairProposal>) {
+        if (profileId.isBlank()) return
+        val db = openHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            if (!profileExists(db, profileId)) return
+            db.delete("ai_proposals", "profile_id = ?", arrayOf(profileId))
+            sanitizeProposalsForStorage(profileId, proposals).forEach { insertAiProposalRow(db, profileId, it) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     override fun close() {
         runCatching { openHelper.close() }
     }
@@ -713,11 +823,48 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
             val payloadJson: String
         )
 
+        internal data class AutoActionRowRecord(
+            val id: String,
+            val profileId: String,
+            val timestampMs: Long,
+            val payloadJson: String
+        )
+
+        internal data class ProposalRowRecord(
+            val id: String,
+            val profileId: String,
+            val dedupKey: String,
+            val createdAtMs: Long,
+            val payloadJson: String
+        )
+
         internal fun buildBaselineRowRecord(profileId: String, baseline: ProfileBaseline): BaselineRowRecord {
             val normalized = if (baseline.profileId == profileId) baseline else baseline.copy(profileId = profileId)
             return BaselineRowRecord(
                 profileId = profileId,
                 updatedAtMs = normalized.updatedAtMs,
+                payloadJson = sharedJson.encodeToString(normalized)
+            )
+        }
+
+        internal fun buildAutoActionRowRecord(profileId: String, action: AiAutoActionRecord): AutoActionRowRecord {
+            val normalized = if (action.profileId == profileId) action else action.copy(profileId = profileId)
+            return AutoActionRowRecord(
+                id = normalized.id,
+                profileId = profileId,
+                timestampMs = normalized.timestampMs,
+                payloadJson = sharedJson.encodeToString(normalized)
+            )
+        }
+
+        internal fun buildProposalRowRecord(profileId: String, proposal: AiRepairProposal): ProposalRowRecord? {
+            if (proposal.isHighImpact) return null
+            val normalized = if (proposal.profileId == profileId) proposal else proposal.copy(profileId = profileId)
+            return ProposalRowRecord(
+                id = normalized.id,
+                profileId = profileId,
+                dedupKey = normalized.dedupKey,
+                createdAtMs = normalized.createdAtMs,
                 payloadJson = sharedJson.encodeToString(normalized)
             )
         }

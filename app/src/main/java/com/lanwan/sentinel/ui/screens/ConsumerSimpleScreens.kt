@@ -363,7 +363,7 @@ object ConsumerDeepLinkRouter {
         val norm = rawTabName.orEmpty().trim().uppercase(Locale.US)
         return when (norm) {
             "PROTECTION", "SHIELD", "ALERTS", "IDS", "PACKETS", "FIREWALL", "DPI" ->
-                ConsumerNavigationTarget(tab = ConsumerNavTab.PROTECTION)
+                ConsumerNavigationTarget(tab = ConsumerNavTab.SETTINGS)
             "DEVICES" ->
                 ConsumerNavigationTarget(tab = ConsumerNavTab.DEVICES)
             "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS", "AI_HUB", "AI_SETTINGS" ->
@@ -382,7 +382,6 @@ object ConsumerDeepLinkRouter {
 
 private fun consumerTabIcon(tab: ConsumerNavTab): ImageVector = when (tab) {
     ConsumerNavTab.HOME -> Icons.Rounded.Home
-    ConsumerNavTab.PROTECTION -> Icons.Rounded.Shield
     ConsumerNavTab.DEVICES -> Icons.Rounded.Devices
     ConsumerNavTab.SETTINGS -> Icons.Rounded.Tune
 }
@@ -619,7 +618,7 @@ fun ConsumerBottomBar(
                     val selected = tab == selectedTab
                     val showRedDot = when (tab) {
                         ConsumerNavTab.DEVICES -> unknownDevicesCount > 0
-                        ConsumerNavTab.PROTECTION -> unackedAlertsCount > 0
+                        ConsumerNavTab.HOME -> unackedAlertsCount > 0
                         else -> false
                     }
                     Box(

@@ -132,7 +132,11 @@ data class ProfileExtrasPayload(
     val lastDeepAuditReport: DeepSystemAuditReport? = null,
     val routerExecLogs: List<RouterExecutionLog> = emptyList(),
     val customBookmarks: List<String> = emptyList(),
-    val aiCommandAuditLogs: List<AiCommandAuditEntry> = emptyList()
+    val aiCommandAuditLogs: List<AiCommandAuditEntry> = emptyList(),
+    val lastAutonomousCycleMs: Long = 0L,
+    val lastAutonomousMode: String = "",
+    val lastAutonomousSummaryVi: String = "",
+    val lastObservedFingerprint: String = ""
 )
 
 @Serializable
@@ -151,6 +155,7 @@ data class SentinelGlobalPrefsSnapshot(
     val vpnMode: VpnInspectionMode = VpnInspectionMode.FULL_DPI,
     val lastActiveVpnMode: VpnInspectionMode = VpnInspectionMode.FULL_DPI,
     val autoBlockFleetIocs: Boolean = false,
+    val watchdogDesiredEnabled: Boolean = true,
     val currentNetworkKey: String = "",
     val currentNetworkLabel: String = "",
     val vpsSyncRevision: Long = 0L,
@@ -167,6 +172,8 @@ data class SentinelStateSnapshot(
     val playbooksByProfile: Map<String, List<AutomationPlaybook>> = emptyMap(),
     val playbookRunsByProfile: Map<String, List<PlaybookRunRecord>> = emptyMap(),
     val domainStatsByProfile: Map<String, List<DomainTrafficStat>> = emptyMap(),
+    val aiAutoActionsByProfile: Map<String, List<AiAutoActionRecord>> = emptyMap(),
+    val aiProposalsByProfile: Map<String, List<AiRepairProposal>> = emptyMap(),
     val kvMeta: Map<String, String> = emptyMap()
 )
 
@@ -182,6 +189,8 @@ data class StoreRowCounts(
     val playbooks: Int = 0,
     val playbookRuns: Int = 0,
     val domainStats: Int = 0,
+    val aiAutoActions: Int = 0,
+    val aiProposals: Int = 0,
     val kvMeta: Int = 0
 )
 
@@ -193,6 +202,7 @@ interface SentinelStateStore {
     fun loadSnapshot(): SentinelStateSnapshot
     fun saveSnapshot(snapshot: SentinelStateSnapshot): StoreRowCounts
     fun hasAnyProfiles(): Boolean
+    fun hasPersistedGlobalPrefs(): Boolean = false
     fun rowCounts(): StoreRowCounts
     fun getMeta(key: String): String?
     fun setMeta(key: String, value: String)
@@ -201,15 +211,19 @@ interface SentinelStateStore {
     fun savePlaybooks(profileId: String, playbooks: List<AutomationPlaybook>)
     fun savePlaybookRuns(profileId: String, runs: List<PlaybookRunRecord>)
     fun saveActiveShieldPacks(profileId: String, packs: Set<ShieldPackId>)
+    fun saveAiAutoActions(profileId: String, actions: List<AiAutoActionRecord>)
+    fun saveAiProposals(profileId: String, proposals: List<AiRepairProposal>)
     fun close() {}
 }
 
 /**
- * Normalized 12-table SQLite WAL schema for NetSentinel OS v3.0.0 (`sentinel_v3.db`).
+ * Normalized 14-table SQLite WAL schema for NetSentinel OS v3.1.0 (`sentinel_v3.db`, version 2).
  */
 object SentinelSchemaSql {
     const val DATABASE_NAME = "sentinel_v3.db"
-    const val DATABASE_VERSION = 1
+    const val DATABASE_VERSION = 2
+    const val MAX_AI_AUTO_ACTIONS = 50
+    const val MAX_AI_PROPOSALS = 20
 
     const val PRAGMA_JOURNAL_MODE_WAL = "PRAGMA journal_mode=WAL;"
     const val PRAGMA_SYNCHRONOUS_NORMAL = "PRAGMA synchronous=NORMAL;"
@@ -227,6 +241,8 @@ object SentinelSchemaSql {
         "playbooks",
         "playbook_runs",
         "domain_stats",
+        "ai_auto_actions",
+        "ai_proposals",
         "kv_meta"
     )
 
@@ -383,6 +399,27 @@ object SentinelSchemaSql {
         );
     """
 
+    const val CREATE_AI_AUTO_ACTIONS_TABLE = """
+        CREATE TABLE IF NOT EXISTS ai_auto_actions (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            timestamp_ms INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+        );
+    """
+
+    const val CREATE_AI_PROPOSALS_TABLE = """
+        CREATE TABLE IF NOT EXISTS ai_proposals (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            dedup_key TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+        );
+    """
+
     const val CREATE_KV_META_TABLE = """
         CREATE TABLE IF NOT EXISTS kv_meta (
             k TEXT PRIMARY KEY NOT NULL,
@@ -402,6 +439,8 @@ object SentinelSchemaSql {
         CREATE_PLAYBOOKS_TABLE.trimIndent(),
         CREATE_PLAYBOOK_RUNS_TABLE.trimIndent(),
         CREATE_DOMAIN_STATS_TABLE.trimIndent(),
+        CREATE_AI_AUTO_ACTIONS_TABLE.trimIndent(),
+        CREATE_AI_PROPOSALS_TABLE.trimIndent(),
         CREATE_KV_META_TABLE.trimIndent()
     )
 
@@ -413,8 +452,53 @@ object SentinelSchemaSql {
         "CREATE INDEX IF NOT EXISTS idx_ai_messages_profile_ts ON ai_messages(profile_id, timestamp_ms);",
         "CREATE INDEX IF NOT EXISTS idx_sla_samples_profile_ts ON sla_samples(profile_id, timestamp_ms);",
         "CREATE INDEX IF NOT EXISTS idx_playbook_runs_profile_ts ON playbook_runs(profile_id, timestamp_ms DESC);",
-        "CREATE INDEX IF NOT EXISTS idx_domain_stats_profile_seen ON domain_stats(profile_id, last_seen_ms DESC);"
+        "CREATE INDEX IF NOT EXISTS idx_domain_stats_profile_seen ON domain_stats(profile_id, last_seen_ms DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_ai_auto_actions_prof_ts ON ai_auto_actions(profile_id, timestamp_ms DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_ai_proposals_prof_ts ON ai_proposals(profile_id, created_at_ms DESC);"
     )
+}
+
+internal fun sanitizeAutoActionsForStorage(
+    profileId: String,
+    actions: List<AiAutoActionRecord>
+): List<AiAutoActionRecord> = actions
+    .distinctBy { it.id }
+    .sortedByDescending { it.timestampMs }
+    .take(SentinelSchemaSql.MAX_AI_AUTO_ACTIONS)
+    .map { if (it.profileId == profileId) it else it.copy(profileId = profileId) }
+
+internal fun sanitizeProposalsForStorage(
+    profileId: String,
+    proposals: List<AiRepairProposal>
+): List<AiRepairProposal> = proposals
+    .filterNot { it.isHighImpact }
+    .distinctBy { it.id }
+    .sortedByDescending { it.createdAtMs }
+    .take(SentinelSchemaSql.MAX_AI_PROPOSALS)
+    .map { if (it.profileId == profileId) it else it.copy(profileId = profileId) }
+
+internal fun resolveProfileAutoActions(
+    snapshot: SentinelStateSnapshot,
+    prof: NetworkProfile
+): List<AiAutoActionRecord> {
+    val raw = if (snapshot.aiAutoActionsByProfile.containsKey(prof.id)) {
+        snapshot.aiAutoActionsByProfile[prof.id].orEmpty()
+    } else {
+        prof.aiAutoActions
+    }
+    return sanitizeAutoActionsForStorage(prof.id, raw)
+}
+
+internal fun resolveProfileProposals(
+    snapshot: SentinelStateSnapshot,
+    prof: NetworkProfile
+): List<AiRepairProposal> {
+    val raw = if (snapshot.aiProposalsByProfile.containsKey(prof.id)) {
+        snapshot.aiProposalsByProfile[prof.id].orEmpty()
+    } else {
+        prof.aiProposals
+    }
+    return sanitizeProposalsForStorage(prof.id, raw)
 }
 
 /**
@@ -474,7 +558,8 @@ object LegacyJsonMigrator {
                     val mergedLocal = (prof.localFirewallRules + extraLocal).distinctBy { it.id }
                     prof.copy(
                         localFirewallRules = mergedLocal,
-                        pendingHighRiskCommands = emptyList()
+                        pendingHighRiskCommands = emptyList(),
+                        aiProposals = prof.aiProposals.filterNot { it.isHighImpact }
                     )
                 }
             resolvedActiveProfileId = state.activeProfileId.takeIf { id -> profiles.any { it.id == id } }.orEmpty()
@@ -593,6 +678,8 @@ object LegacyJsonMigrator {
         val backups = profs.sumOf { p -> p.configBackups.distinctBy { b -> b.id }.size }
         val msgs = profs.sumOf { p -> p.aiMessages.distinctBy { m -> m.id }.size }
         val sla = profs.sumOf { p -> p.customSlaTargets.distinctBy { s -> "${s.label}::${s.host}" }.size }
+        val actions = profs.sumOf { p -> resolveProfileAutoActions(snapshot, p).size }
+        val proposals = profs.sumOf { p -> resolveProfileProposals(snapshot, p).size }
         return StoreRowCounts(
             profiles = profs.size,
             devices = devices,
@@ -605,6 +692,8 @@ object LegacyJsonMigrator {
             playbooks = snapshot.playbooksByProfile.values.sumOf { it.distinctBy { pb -> pb.id }.size },
             playbookRuns = snapshot.playbookRunsByProfile.values.sumOf { it.distinctBy { r -> r.id }.size },
             domainStats = snapshot.domainStatsByProfile.values.sumOf { it.distinctBy { d -> d.domain }.size },
+            aiAutoActions = actions,
+            aiProposals = proposals,
             kvMeta = snapshot.kvMeta.size + 1 // + globalPrefs entry
         )
     }
@@ -674,21 +763,53 @@ class InMemorySentinelStateStore : SentinelStateStore {
 
     private var currentSnapshot: SentinelStateSnapshot = SentinelStateSnapshot()
     private val meta = LinkedHashMap<String, String>()
+    private var hasSavedSnapshot: Boolean = false
+
+    private fun sanitizeSnapshot(snapshot: SentinelStateSnapshot): SentinelStateSnapshot {
+        val actionsByProf = LinkedHashMap<String, List<AiAutoActionRecord>>()
+        val proposalsByProf = LinkedHashMap<String, List<AiRepairProposal>>()
+        val cleanProfiles = snapshot.profiles.map { prof ->
+            val actions = resolveProfileAutoActions(snapshot, prof)
+            val proposals = resolveProfileProposals(snapshot, prof)
+            if (actions.isNotEmpty()) actionsByProf[prof.id] = actions
+            if (proposals.isNotEmpty()) proposalsByProf[prof.id] = proposals
+            prof.copy(
+                pendingHighRiskCommands = emptyList(),
+                aiAutoActions = actions,
+                aiProposals = proposals
+            )
+        }
+        val validIds = cleanProfiles.map { it.id }.toSet()
+        return snapshot.copy(
+            profiles = cleanProfiles,
+            activeShieldPacksByProfile = snapshot.activeShieldPacksByProfile.filterKeys { it in validIds },
+            baselinesByProfile = snapshot.baselinesByProfile.filterKeys { it in validIds },
+            playbooksByProfile = snapshot.playbooksByProfile.filterKeys { it in validIds },
+            playbookRunsByProfile = snapshot.playbookRunsByProfile.filterKeys { it in validIds },
+            domainStatsByProfile = snapshot.domainStatsByProfile.filterKeys { it in validIds },
+            aiAutoActionsByProfile = actionsByProf,
+            aiProposalsByProfile = proposalsByProf
+        )
+    }
 
     @Synchronized
     override fun loadSnapshot(): SentinelStateSnapshot =
-        currentSnapshot.copy(kvMeta = LinkedHashMap(meta))
+        sanitizeSnapshot(currentSnapshot).copy(kvMeta = LinkedHashMap(meta))
 
     @Synchronized
     override fun saveSnapshot(snapshot: SentinelStateSnapshot): StoreRowCounts {
+        hasSavedSnapshot = true
         meta.clear()
         meta.putAll(snapshot.kvMeta)
-        currentSnapshot = snapshot.copy(kvMeta = LinkedHashMap(meta))
+        currentSnapshot = sanitizeSnapshot(snapshot).copy(kvMeta = LinkedHashMap(meta))
         return rowCounts()
     }
 
     @Synchronized
     override fun hasAnyProfiles(): Boolean = currentSnapshot.profiles.isNotEmpty()
+
+    @Synchronized
+    override fun hasPersistedGlobalPrefs(): Boolean = hasSavedSnapshot || hasAnyProfiles()
 
     @Synchronized
     override fun rowCounts(): StoreRowCounts = LegacyJsonMigrator.expectedRowCounts(
@@ -736,5 +857,35 @@ class InMemorySentinelStateStore : SentinelStateStore {
         val next = LinkedHashMap(currentSnapshot.activeShieldPacksByProfile)
         next[profileId] = packs.toSet()
         currentSnapshot = currentSnapshot.copy(activeShieldPacksByProfile = next)
+    }
+
+    @Synchronized
+    override fun saveAiAutoActions(profileId: String, actions: List<AiAutoActionRecord>) {
+        if (profileId.isBlank() || currentSnapshot.profiles.none { it.id == profileId }) return
+        val sanitized = sanitizeAutoActionsForStorage(profileId, actions)
+        val nextMap = LinkedHashMap(currentSnapshot.aiAutoActionsByProfile)
+        if (sanitized.isEmpty()) nextMap.remove(profileId) else nextMap[profileId] = sanitized
+        val nextProfiles = currentSnapshot.profiles.map {
+            if (it.id == profileId) it.copy(aiAutoActions = sanitized) else it
+        }
+        currentSnapshot = currentSnapshot.copy(
+            profiles = nextProfiles,
+            aiAutoActionsByProfile = nextMap
+        )
+    }
+
+    @Synchronized
+    override fun saveAiProposals(profileId: String, proposals: List<AiRepairProposal>) {
+        if (profileId.isBlank() || currentSnapshot.profiles.none { it.id == profileId }) return
+        val sanitized = sanitizeProposalsForStorage(profileId, proposals)
+        val nextMap = LinkedHashMap(currentSnapshot.aiProposalsByProfile)
+        if (sanitized.isEmpty()) nextMap.remove(profileId) else nextMap[profileId] = sanitized
+        val nextProfiles = currentSnapshot.profiles.map {
+            if (it.id == profileId) it.copy(aiProposals = sanitized) else it
+        }
+        currentSnapshot = currentSnapshot.copy(
+            profiles = nextProfiles,
+            aiProposalsByProfile = nextMap
+        )
     }
 }
