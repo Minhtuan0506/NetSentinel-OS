@@ -1,16 +1,9 @@
 package com.lanwan.sentinel.ui.coordinators
 
-import com.lanwan.sentinel.data.SecurityConfigValidator
-import com.lanwan.sentinel.data.SentinelRepository
-import com.lanwan.sentinel.data.TofuPinStore
+import com.lanwan.sentinel.data.*
 import com.lanwan.sentinel.engine.ai.*
-import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
-import com.lanwan.sentinel.engine.mgmt.MikroTikRestClient
-import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
-import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
-import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
-import com.lanwan.sentinel.engine.soc.AutomationPlaybookEngine
-import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
+import com.lanwan.sentinel.engine.mgmt.*
+import com.lanwan.sentinel.engine.soc.*
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.isOrContainsJob
@@ -265,9 +258,7 @@ class AiCommandOsDispatcher(
                 val epoch = sweep.epoch; val aiCfg = repo.aiConfig.value; val aiHub = repo.resolveEffectiveAiHubConfig(); val autoFixOn = repo.aiAutoObserver.value.enabled && repo.aiAutoObserver.value.aiAutoFixSafeEnabled
                 if (!repo.isAiConfigured()) {
                     networkSweep.setAutopilotProgressForExternal(1f)
-                    val localReport = stampUserReportIdentity(AiUserReportParser.buildLocalFallbackUserReport(cleanReq, repo.localNetwork.value, repo.wanTelemetry.value, repo.devices.value, repo.wifiScan.value, sweep.correlation, sweep.forensicsReport, sweep.meshReport, sweep.deepAuditReport, alerts = repo.alerts.value, activePacks = repo.activeShieldPacks.value), epoch)
-                    repo.updateFinalUserReport(localReport, expectedEpoch = epoch)
-                    AutonomyExecutionSupport.enqueueProposalsFromUserReport(repo, localReport, epoch)
+                    publishOfflineFallbackReport(cleanReq, sweep, epoch)
                     networkSweep.setFullSweepStatusForExternal("Đã hoàn tất điều tra sâu trên máy"); postToast("Đã kiểm tra sâu toàn bộ mạng!"); return@launch
                 }
                 _aiBusy.value = true; _liveAiToolEvents.value = emptyList(); networkSweep.setAutopilotProgressForExternal(0.80f)
@@ -282,7 +273,7 @@ class AiCommandOsDispatcher(
                 if (epoch != repo.currentProfileEpoch()) return@launch
                 if (aiRes.success) finalizeAutopilotInvestigation(cleanReq, aiRes, sweep, adv, autoFixOn, toolsLog, startedAtMs)
                 else {
-                    repo.updateFinalUserReport(stampUserReportIdentity(AiUserReportParser.buildLocalFallbackUserReport(cleanReq, repo.localNetwork.value, repo.wanTelemetry.value, repo.devices.value, repo.wifiScan.value, sweep.correlation, sweep.forensicsReport, sweep.meshReport, sweep.deepAuditReport, true, aiRes.error.orEmpty(), repo.alerts.value, repo.activeShieldPacks.value), epoch), expectedEpoch = epoch)
+                    publishOfflineFallbackReport(cleanReq, sweep, epoch, aiFailed = true, aiError = aiRes.error.orEmpty())
                     networkSweep.setFullSweepStatusForExternal("AI tạm lỗi (${aiRes.error})"); postToast("AI tạm lỗi: ${aiRes.error}")
                 }
             } finally {
@@ -290,6 +281,12 @@ class AiCommandOsDispatcher(
             }
         }
         networkSweep.getFullSweepJobRef()?.cancel(); networkSweep.setFullSweepJobRef(newJob); newJob.start()
+    }
+
+    private fun publishOfflineFallbackReport(req: String, sweep: NetworkSweepOrchestrator.UnifiedSweepResult, epoch: Long, aiFailed: Boolean = false, aiError: String = "") {
+        val report = stampUserReportIdentity(AiUserReportParser.buildLocalFallbackUserReport(req, repo.localNetwork.value, repo.wanTelemetry.value, repo.devices.value, repo.wifiScan.value, sweep.correlation, sweep.forensicsReport, sweep.meshReport, sweep.deepAuditReport, aiFailed, aiError, repo.alerts.value, repo.activeShieldPacks.value), epoch)
+        repo.updateFinalUserReport(report, expectedEpoch = epoch)
+        AutonomyExecutionSupport.enqueueProposalsFromUserReport(repo, report, epoch)
     }
 
     private suspend fun finalizeAutopilotInvestigation(
@@ -706,24 +703,15 @@ class AiCommandOsDispatcher(
         val norm = rawTarget.trim().uppercase(); val parsedSub = subTabArg?.trim()?.toIntOrNull(); val isSimple = repo.appMode.value == AppExperienceMode.SIMPLE; var resolvedUrl: String? = null
         val (tab, sub) = if (isSimple) {
             val simpleTarget = resolveSimpleAiNavTarget(norm) ?: return false to "Màn hình không hợp lệ: '$rawTarget'"
-            if (simpleTarget == "MODEM_BROWSER" && rawUrl.isNotBlank()) {
-                resolvedUrl = rawUrl
-                toolbox.setBrowserUrlDirect(rawUrl)
-            }
+            if (simpleTarget == "MODEM_BROWSER" && rawUrl.isNotBlank()) { resolvedUrl = rawUrl; toolbox.setBrowserUrlDirect(rawUrl) }
             simpleTarget to null
         } else {
             when (norm) {
                 "HOME", "AI_SOC", "AI_SIMPLE" -> "AI_SOC" to (parsedSub?.coerceIn(0, 2) ?: 0)
-                "MODEM_BROWSER", "BROWSER" -> {
-                    if (rawUrl.isNotBlank()) { resolvedUrl = rawUrl; toolbox.setBrowserUrlDirect(rawUrl) }
-                    "BROWSER" to null
-                }
+                "MODEM_BROWSER", "BROWSER" -> { if (rawUrl.isNotBlank()) { resolvedUrl = rawUrl; toolbox.setBrowserUrlDirect(rawUrl) }; "BROWSER" to null }
                 "DEVICES" -> "DEVICES" to null
                 "SETTINGS", "AI_HUB", "AI_SETTINGS" -> "AI_SOC" to 2
-                else -> {
-                    val itProRoute = NAV_IT_PRO_ROUTES[norm] ?: return false to "Màn hình không hợp lệ: '$rawTarget'"
-                    itProRoute.first to (if (itProRoute.second >= 0) itProRoute.second else (parsedSub ?: 0))
-                }
+                else -> (NAV_IT_PRO_ROUTES[norm] ?: return false to "Màn hình không hợp lệ: '$rawTarget'").let { it.first to if (it.second >= 0) it.second else (parsedSub ?: 0) }
             }
         }
         emitUiEvent(AiUiEvent(tabName = tab, subTab = sub, browserUrl = resolvedUrl)); return true to "Đã mở $tab"
@@ -785,18 +773,16 @@ class AiCommandOsDispatcher(
             AiAppCommandTarget.APP_THEME_CONTROL to "DARK_THEME", AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH to "AUTO_PROFILE_SWITCH", AiAppCommandTarget.APP_DLP_THRESHOLD to "DLP_THRESHOLD"
         )
 
-        internal fun resolveSimpleAiNavTarget(rawTarget: String): String? =
-            when (rawTarget.trim().uppercase(java.util.Locale.ROOT)) {
-                "HOME", "DASHBOARD", "NOC", "AUTOPILOT", "PROPOSALS" -> "HOME"
-                "ALERTS", "IDS" -> "ALERTS"
-                "FIREWALL", "PACKETS" -> "FIREWALL"
-                "PROTECTION", "SHIELD", "PLAYBOOKS", "DPI" -> "PROTECTION"
-                "AI_HUB", "AI_SETTINGS" -> "AI_HUB"
-                "DEVICES", "LAN", "WIFI", "MESH" -> "DEVICES"
-                "SETTINGS", "WAN_TOOLS", "WAN", "SPEED", "TOOLBOX", "TOOLS", "OTA" -> "SETTINGS"
-                "AI_SOC", "AI_SIMPLE", "AI_ASK", "AI_CONSOLE", "CONSOLE" -> "AI_SOC"
-                "MODEM_BROWSER", "BROWSER" -> "MODEM_BROWSER"
-                else -> null
-            }
+        private val SIMPLE_NAV_TARGETS = mapOf(
+            "HOME" to "HOME", "DASHBOARD" to "HOME", "NOC" to "HOME", "AUTOPILOT" to "HOME", "PROPOSALS" to "HOME",
+            "ALERTS" to "ALERTS", "IDS" to "ALERTS", "FIREWALL" to "FIREWALL", "PACKETS" to "FIREWALL",
+            "PROTECTION" to "PROTECTION", "SHIELD" to "PROTECTION", "PLAYBOOKS" to "PROTECTION", "DPI" to "PROTECTION",
+            "AI_HUB" to "AI_HUB", "AI_SETTINGS" to "AI_HUB", "DEVICES" to "DEVICES", "LAN" to "DEVICES", "WIFI" to "DEVICES", "MESH" to "DEVICES",
+            "SETTINGS" to "SETTINGS", "WAN_TOOLS" to "SETTINGS", "WAN" to "SETTINGS", "SPEED" to "SETTINGS", "TOOLBOX" to "SETTINGS", "TOOLS" to "SETTINGS", "OTA" to "SETTINGS",
+            "AI_SOC" to "AI_SOC", "AI_SIMPLE" to "AI_SOC", "AI_ASK" to "AI_SOC", "AI_CONSOLE" to "AI_SOC", "CONSOLE" to "AI_SOC",
+            "MODEM_BROWSER" to "MODEM_BROWSER", "BROWSER" to "MODEM_BROWSER"
+        )
+
+        internal fun resolveSimpleAiNavTarget(rawTarget: String): String? = SIMPLE_NAV_TARGETS[rawTarget.trim().uppercase(java.util.Locale.ROOT)]
     }
 }

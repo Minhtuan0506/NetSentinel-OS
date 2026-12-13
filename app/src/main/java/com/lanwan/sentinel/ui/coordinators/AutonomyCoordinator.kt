@@ -6,6 +6,7 @@ import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
+import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.engine.soc.AiAutonomyOrchestrator
 import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
@@ -15,6 +16,7 @@ import com.lanwan.sentinel.ui.isOrContainsJob
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Coordinates v3.1.0 Autonomous AI Network OS lifecycle:
@@ -39,14 +41,15 @@ class AutonomyCoordinator(
     },
     private val verifyDnsHealthy: suspend () -> Boolean = { AutonomyExecutionSupport.defaultVerifyDnsHealthy(repo) },
     private val pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+    private val onNotifyVpnRulesChanged: () -> Unit = {},
     private val callCloudObserver: suspend (AiHubConfig, String, String, AiAdvancedSettings) -> AiNetworkAnalyzer.AiCallResult = { hub, snap, prompt, adv ->
         AiNetworkAnalyzer.analyzeSnapshot(hub, AiAnalysisMode.SOC_DIAGNOSIS, snap, emptyList(), prompt, adv)
     },
     private val executeConfirmedHighRiskAppCommand: suspend (AiAppCommand, Long) -> Triple<Boolean, String, String> = { cmd, ep ->
-        executeConfirmedAppCommandFallback(repo, profileCoordinator, networkSweep, routerOps, fleetSync, cmd, ep)
+        executeConfirmedAppCommandFallback(repo, profileCoordinator, networkSweep, routerOps, fleetSync, cmd, ep, onNotifyVpnRulesChanged)
     },
     private val undoPlaybookRunFn: suspend (String) -> Boolean = { runId ->
-        AutonomyExecutionSupport.undoPlaybookRunHeadless(repo, networkSweep.shieldPackManager, runId) {}
+        AutonomyExecutionSupport.undoPlaybookRunHeadless(repo, networkSweep.shieldPackManager, runId, onNotifyVpnRulesChanged)
     },
     private val selectAiModelFn: (String) -> Unit = { model ->
         model.trim().takeIf { it.isNotBlank() }?.let { m ->
@@ -55,13 +58,13 @@ class AutonomyCoordinator(
     },
     private val inDozeProvider: () -> Boolean = { false },
     private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
-    private val postToast: (String) -> Unit = {},
-    private val onNotifyVpnRulesChanged: () -> Unit = {}
+    private val postToast: (String) -> Unit = {}
 ) {
     private var startupSweepJob: Job? = null
     private var cycleJob: Job? = null
     private var proposalExecJob: Job? = null
     private val proposalExecLock = Any()
+    private val inFlightUndoIds = ConcurrentHashMap.newKeySet<String>()
 
     internal fun awaitProposalExecJob(): Job? = proposalExecJob
 
@@ -357,8 +360,10 @@ class AutonomyCoordinator(
                     val savedId = repo.rules.value.firstOrNull {
                         it.type == RuleType.BLOCK_IP && it.value.equals(ip, ignoreCase = true)
                     }?.id.orEmpty()
-                    networkSweep.shieldPackManager.rebuildIndex(repo.rules.value, repo.activeShieldPacks.value)
-                    onNotifyVpnRulesChanged()
+                    profileCoordinator.launchProfileJob {
+                        networkSweep.shieldPackManager.rebuildIndexAsync(repo.rules.value, repo.activeShieldPacks.value)
+                        onNotifyVpnRulesChanged()
+                    }
                     repo.recordAiAutoAction(
                         AiAutoActionRecord(
                             id = "",
@@ -411,8 +416,10 @@ class AutonomyCoordinator(
                     val savedId = repo.rules.value.firstOrNull {
                         it.type == sug.type && it.value.equals(sug.value.trim(), ignoreCase = true)
                     }?.id.orEmpty()
-                    networkSweep.shieldPackManager.rebuildIndex(repo.rules.value, repo.activeShieldPacks.value)
-                    onNotifyVpnRulesChanged()
+                    profileCoordinator.launchProfileJob {
+                        networkSweep.shieldPackManager.rebuildIndexAsync(repo.rules.value, repo.activeShieldPacks.value)
+                        onNotifyVpnRulesChanged()
+                    }
                     repo.recordAiAutoAction(
                         AiAutoActionRecord(
                             id = "",
@@ -516,13 +523,19 @@ class AutonomyCoordinator(
             postToast("Thiếu thông tin thao tác Router")
             return
         }
-        if (routerAct.riskLevel == CommandRiskLevel.BLOCKED) {
-            auditHighImpactRejection(active, activeProfileId, epoch, "Từ chối thao tác Router bị cấm")
+        val (liveRisk, liveReason) = RouterAutomationEngine.classifySafety(
+            routerAct.target,
+            routerAct.action,
+            routerAct.payload
+        )
+        if (routerAct.riskLevel == CommandRiskLevel.BLOCKED || liveRisk == CommandRiskLevel.BLOCKED) {
+            auditHighImpactRejection(active, activeProfileId, epoch, liveReason.ifBlank { "Từ chối thao tác Router bị cấm" })
             return
         }
         val isHighImpactRouterAct = active.isHighImpact ||
             submitted.isHighImpact ||
             routerAct.riskLevel == CommandRiskLevel.HIGH_IMPACT ||
+            liveRisk == CommandRiskLevel.HIGH_IMPACT ||
             routerAct.target in HIGH_IMPACT_ROUTER_TARGETS
         if (isHighImpactRouterAct && !MainViewModel.isValidExecutionIdentity(
                 routerAct.sessionId, routerAct.profileId, routerAct.profileEpoch, repo.sessionId, activeProfileId, epoch
@@ -611,35 +624,43 @@ class AutonomyCoordinator(
         val record = repo.aiAutoActions.value.firstOrNull {
             it.id == actionId || (pid.isNotBlank() && it.id == "$pid::$actionId")
         }
-        if (record == null || record.undone || record.undoToken.isBlank()) {
+        if (record == null || record.undone || !AutonomyExecutionSupport.isUndoableToken(record.undoToken)) {
             postToast("Không thể hoàn tác thao tác này")
             return false
         }
-        val epoch = repo.currentProfileEpoch()
-        val (ok, msg) = AutonomyExecutionSupport.performFiveTokenRollback(
-            repo = repo,
-            token = record.undoToken,
-            fallbackLabel = record.titleVi,
-            shieldPackManager = networkSweep.shieldPackManager,
-            onNotifyVpnRulesChanged = onNotifyVpnRulesChanged,
-            undoPlaybookRun = undoPlaybookRunFn,
-            selectAiModel = selectAiModelFn,
-            pinStore = pinStore,
-            actionRecordOverride = record
-        )
-        if (!ok) {
+        if (!inFlightUndoIds.add(record.id)) return false
+        return try {
+            val latest = repo.aiAutoActions.value.firstOrNull { it.id == record.id }
+            if (latest == null || latest.undone) return false
+            val epoch = repo.currentProfileEpoch()
+            val (ok, msg) = AutonomyExecutionSupport.performFiveTokenRollback(
+                repo = repo,
+                token = latest.undoToken,
+                fallbackLabel = latest.titleVi,
+                shieldPackManager = networkSweep.shieldPackManager,
+                onNotifyVpnRulesChanged = onNotifyVpnRulesChanged,
+                undoPlaybookRun = undoPlaybookRunFn,
+                selectAiModel = selectAiModelFn,
+                pinStore = pinStore,
+                actionRecordOverride = latest
+            )
+            if (!ok) {
+                postToast(msg)
+                return false
+            }
+            val marked = repo.markAiAutoActionUndone(latest.id, expectedEpoch = epoch)
             postToast(msg)
-            return false
+            marked
+        } finally {
+            inFlightUndoIds.remove(record.id)
         }
-        val marked = repo.markAiAutoActionUndone(record.id, expectedEpoch = epoch)
-        postToast(msg)
-        return marked
     }
 
     companion object {
         private val HIGH_IMPACT_ROUTER_TARGETS = setOf(
             RouterCommandTarget.MIKROTIK_ISOLATE_WAN,
-            RouterCommandTarget.SSH_CLI
+            RouterCommandTarget.SSH_CLI,
+            RouterCommandTarget.MIKROTIK_REST
         )
 
         private suspend fun executeConfirmedAppCommandFallback(
@@ -649,7 +670,8 @@ class AutonomyCoordinator(
             routerOps: RouterOpsController,
             fleetSync: FleetSyncOtaController,
             cmd: AiAppCommand,
-            epoch: Long
+            epoch: Long,
+            onNotifyVpnRulesChanged: () -> Unit = {}
         ): Triple<Boolean, String, String> = when (cmd.target) {
             AiAppCommandTarget.ROUTER_REBOOT,
             AiAppCommandTarget.ROUTER_FACTORY_RESET,
@@ -674,7 +696,7 @@ class AutonomyCoordinator(
             AiAppCommandTarget.APP_VPS_SYNC ->
                 fleetSync.executeVpsCommandByAi(cmd.payload.ifBlank { cmd.action }, true, epoch).let { Triple(it.first, it.second, "") }
             else ->
-                AutonomyExecutionSupport.executeHeadlessSafeAppCommand(repo, cmd, epoch, networkSweep.shieldPackManager) {}.let { Triple(it.first, it.second, "") }
+                AutonomyExecutionSupport.executeHeadlessSafeAppCommand(repo, cmd, epoch, networkSweep.shieldPackManager, onNotifyVpnRulesChanged)
         }
     }
 }

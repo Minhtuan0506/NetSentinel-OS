@@ -12,6 +12,7 @@ import com.lanwan.sentinel.data.VaultKeyProvider
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.dpi.ShieldPackManager
 import com.lanwan.sentinel.engine.soc.AiAutonomyOrchestrator
+import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
 import com.lanwan.sentinel.engine.soc.AutomationPlaybookEngine
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.coordinators.AiCommandOsDispatcher
@@ -1905,6 +1906,339 @@ class AutonomyWiringAndUndoV31Test {
                 assertTrue(repo2.aiProposals.value.any { it.id == storedSpoofedRtr.id })
             } finally {
                 scope2.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun finalFixWaveWiringRegressionsCoverC1I4I6I7I8I11() = runBlocking {
+        val tlsGateEntered = CompletableDeferred<Unit>()
+        val tlsGateRelease = CompletableDeferred<Unit>()
+        val mikrotikDeleteHits = AtomicInteger(0)
+        val cloudHits = AtomicInteger(0)
+
+        withLocalTlsServer(
+            handler = { req ->
+                when {
+                    req.path == "/ai/v1/chat/completions" -> {
+                        cloudHits.incrementAndGet()
+                        HttpStubResp(503, body = """{"error":{"message":"503 upstream down"}}""")
+                    }
+                    req.method == "GET" && req.path == "/rest/ip/firewall/filter" -> {
+                        if (!tlsGateEntered.isCompleted) tlsGateEntered.complete(Unit)
+                        runBlocking { tlsGateRelease.await() }
+                        HttpStubResp(200, body = """[{".id":"*55","comment":"netsentinel-auto-dbltap"}]""")
+                    }
+                    req.method == "DELETE" && req.path.startsWith("/rest/ip/firewall/filter/") -> {
+                        mikrotikDeleteHits.incrementAndGet()
+                        HttpStubResp(200, body = "{}")
+                    }
+                    else -> HttpStubResp(404, body = "{}")
+                }
+            }
+        ) { port, _ ->
+            withTestRepo { repo, _ ->
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val pinStore = InMemoryTofuPinStore()
+                try {
+                    repo.updateLocalNetwork(
+                        LocalNetworkSnapshot(
+                            isConnected = true,
+                            localIp = "192.168.1.10",
+                            subnetCidr = "192.168.1.0/24",
+                            gatewayIp = "192.168.1.1",
+                            gatewayMac = "AA:BB:CC:00:00:77",
+                            wifiSsid = "FinalFix_WiFi",
+                            transportType = "WI-FI"
+                        )
+                    )
+                    val profA = repo.activeProfile()!!
+                    val epochA = repo.currentProfileEpoch()
+                    val stack = buildStack(repo, scope, pinStore = pinStore)
+
+                    // C1: Round-trip APP_FIREWALL_RULE + DISABLE_SECURITY_SHIELD via undoAutoAction
+                    assertTrue(repo.addFirewallRule(RuleType.BLOCK_DOMAIN, "undo-rt.example", "Test", expectedEpoch = epochA))
+                    val savedRuleId = repo.rules.value.first { it.value == "undo-rt.example" }.id
+                    repo.recordAiAutoAction(
+                        AiAutoActionRecord(
+                            id = "act-fw-rt",
+                            profileId = profA.id,
+                            titleVi = "Chặn undo-rt.example",
+                            undoToken = "APP_FIREWALL_RULE_ID:$savedRuleId"
+                        ),
+                        expectedEpoch = epochA
+                    )
+                    assertTrue(stack.autonomy.undoAutoAction("act-fw-rt"))
+                    assertFalse(repo.rules.value.any { it.id == savedRuleId })
+
+                    repo.setBiometricLock(true)
+                    val hiShieldCmd = AiAppCommand(
+                        id = "cmd-shield-rt",
+                        target = AiAppCommandTarget.DISABLE_SECURITY_SHIELD,
+                        action = "DISABLE",
+                        payload = "BIOMETRIC",
+                        description = "Tắt khóa sinh trắc học",
+                        riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                        requiresExplicitConfirm = true,
+                        sessionId = repo.sessionId,
+                        profileId = profA.id,
+                        profileEpoch = epochA
+                    )
+                    repo.enqueuePendingHighRiskCommand(hiShieldCmd, expectedEpoch = epochA)
+                    assertTrue(
+                        repo.upsertAiProposal(
+                            AiRepairProposal(
+                                id = "prop-shield-rt",
+                                dedupKey = "HI_APP:SHIELD_RT",
+                                profileId = profA.id,
+                                kind = AiProposalKind.HIGH_RISK_APP_COMMAND,
+                                severity = AlertSeverity.CRITICAL,
+                                titleVi = "Tắt khóa",
+                                reasonVi = "Test",
+                                actionLabelVi = "Xác nhận",
+                                requiresBiometric = true,
+                                isHighImpact = true,
+                                appCommand = hiShieldCmd,
+                                sessionId = repo.sessionId,
+                                profileEpoch = epochA
+                            ),
+                            expectedEpoch = epochA
+                        )
+                    )
+                    stack.autonomy.approveRepairProposal(repo.aiProposals.value.first { it.dedupKey == "HI_APP:SHIELD_RT" })
+                    withTimeout(5_000L) {
+                        while (repo.biometricLockEnabled.value) delay(20L)
+                    }
+                    val shieldUndoRec = repo.aiAutoActions.value.first { it.undoToken.startsWith("DISABLE_SECURITY_SHIELD:") }
+                    assertTrue("C1: undoAutoAction must roll back DISABLE_SECURITY_SHIELD", stack.autonomy.undoAutoAction(shieldUndoRec.id))
+                    assertTrue("C1: biometricLockEnabled must be restored", repo.biometricLockEnabled.value)
+
+                    // I7: Double-tap race guard on undoAutoAction for ROUTER_ROLLBACK
+                    assertTrue(
+                        repo.saveRouterProfile(
+                            RouterProfile(
+                                id = "rtr-dbltap",
+                                name = "MikroTik DblTap",
+                                connectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+                                urlOrHost = "https://127.0.0.1:$port",
+                                username = "admin",
+                                password = "pw",
+                                allowSelfSignedLan = true,
+                                networkProfileId = profA.id
+                            )
+                        )
+                    )
+                    repo.recordAiAutoAction(
+                        AiAutoActionRecord(
+                            id = "rtr-dbltap-act",
+                            profileId = profA.id,
+                            titleVi = "Khóa cổng 23",
+                            undoToken = "ROUTER_ROLLBACK:rtr-dbltap-act",
+                            undoPayload = "DROP_PORT::rtr-dbltap::netsentinel-auto-dbltap"
+                        ),
+                        expectedEpoch = epochA
+                    )
+                    val undoJob1 = async { stack.autonomy.undoAutoAction("rtr-dbltap-act") }
+                    tlsGateEntered.await()
+                    val undoJob2 = async { stack.autonomy.undoAutoAction("rtr-dbltap-act") }
+                    assertFalse("I7: concurrent double-tap must return false immediately", undoJob2.await())
+                    tlsGateRelease.complete(Unit)
+                    assertTrue("I7: first undo must succeed", undoJob1.await())
+                    assertEquals("I7: only ONE MikroTik DELETE rollback may be sent", 1, mikrotikDeleteHits.get())
+
+                    // I6: Live classifySafety on enqueueProposalsFromUserReport + approveHighRiskRouterProposal
+                    val sneakyRestAct = AiRouterAction(
+                        id = "act-sneaky-rest",
+                        target = RouterCommandTarget.MIKROTIK_REST,
+                        action = "PATCH",
+                        payload = "/rest/ip/service/telnet::{\"disabled\":\"true\"}",
+                        description = "Mis-tagged REST",
+                        riskLevel = CommandRiskLevel.SAFE
+                    )
+                    val blockedRestAct = AiRouterAction(
+                        id = "act-blocked-rest",
+                        target = RouterCommandTarget.MIKROTIK_REST,
+                        action = "PATCH",
+                        payload = "/rest/interface/wifi/security::{\"passphrase\":\"open\"}",
+                        description = "Blocked REST path",
+                        riskLevel = CommandRiskLevel.SAFE
+                    )
+                    AutonomyExecutionSupport.enqueueProposalsFromUserReport(
+                        repo = repo,
+                        report = AiFinalUserReport(
+                            generatedAtMs = System.currentTimeMillis(),
+                            pendingActions = listOf(sneakyRestAct, blockedRestAct)
+                        ),
+                        epoch = epochA
+                    )
+                    assertFalse(
+                        "I6: blocked REST path must never be enqueued",
+                        repo.aiProposals.value.any { it.routerAction?.id == "act-blocked-rest" }
+                    )
+                    val restProp = repo.aiProposals.value.firstOrNull { it.routerAction?.id == "act-sneaky-rest" }
+                    assertNotNull("I6: MIKROTIK_REST must be enqueued", restProp)
+                    assertTrue("I6: MIKROTIK_REST must be promoted to isHighImpact=true", restProp!!.isHighImpact)
+                    assertEquals(CommandRiskLevel.HIGH_IMPACT, restProp.routerAction!!.riskLevel)
+
+                    // Also ensure mis-tagged isHighImpact=false + stale sessionId on MIKROTIK_REST still rejects fail-closed in approveRepairProposal
+                    val staleRestProp = AiRepairProposal(
+                        id = "prop-stale-rest",
+                        dedupKey = "HI_RTR:STALE_REST",
+                        profileId = profA.id,
+                        kind = AiProposalKind.HIGH_RISK_ROUTER_ACTION,
+                        severity = AlertSeverity.WARNING,
+                        titleVi = "Stale REST",
+                        reasonVi = "Mis-tagged",
+                        actionLabelVi = "Áp dụng",
+                        isHighImpact = false,
+                        routerAction = sneakyRestAct.copy(sessionId = "old-session", profileId = profA.id, profileEpoch = 1L)
+                    )
+                    assertTrue(repo.upsertAiProposal(staleRestProp, expectedEpoch = epochA))
+                    val auditCountBeforeI6 = repo.aiCommandAuditLogs.value.size
+                    stack.autonomy.approveRepairProposal(repo.aiProposals.value.first { it.dedupKey == "HI_RTR:STALE_REST" })
+                    assertEquals("I6: mis-tagged MIKROTIK_REST with stale identity must reject and audit", auditCountBeforeI6 + 1, repo.aiCommandAuditLogs.value.size)
+                    assertFalse(repo.aiCommandAuditLogs.value.first().success)
+
+                    // I11: Multi-slot Hub wipe clears ALL slots -> aiHubConfig.isConfigured == false
+                    assertTrue(
+                        repo.updateAiHubConfig(
+                            AiHubConfig(
+                                slots = listOf(
+                                    AiProviderSlot(
+                                        id = "slot-1",
+                                        displayName = "TLS Hub",
+                                        baseUrl = "https://127.0.0.1:$port/ai/v1",
+                                        apiKey = "sk-slot-1",
+                                        model = "gpt-4o-mini",
+                                        enabled = true,
+                                        priority = 0
+                                    ),
+                                    AiProviderSlot(
+                                        id = "slot-2",
+                                        displayName = "Backup Slot",
+                                        baseUrl = "https://api.openai.com/v1",
+                                        apiKey = "sk-slot-2",
+                                        model = "gpt-4o",
+                                        enabled = true,
+                                        priority = 1
+                                    )
+                                ),
+                                activeSlotId = "slot-1"
+                            )
+                        )
+                    )
+                    assertTrue(repo.aiHubConfig.value.isConfigured)
+                    assertTrue(repo.clearAllAiKeys())
+                    assertFalse("I11: clearing consumer AI keys must clear all hub slots", repo.aiHubConfig.value.isConfigured)
+                    assertFalse("I11: repo.isAiConfigured() must become false", repo.isAiConfigured())
+
+                    // I4: Cloud-AI 503 fallback in runAiAutopilotRequest must enqueue offline proposals
+                    val fallbackStack = buildStack(
+                        repo = repo,
+                        scope = scope,
+                        pinStore = pinStore,
+                        fetchWanInfo = {
+                            WanTelemetry(
+                                publicIp = "203.0.113.55",
+                                dnsIntegrityOk = false,
+                                dnsIntegrityNote = "DNS Hijack detected"
+                            )
+                        },
+                        verifyDnsIntegrity = { false to "DNS Hijack detected" },
+                        probeGatewaySig = { gw ->
+                            GatewayHardwareSignature(
+                                gatewayIp = gw,
+                                openMgmtPorts = listOf(23),
+                                probedAtMs = System.currentTimeMillis()
+                            )
+                        }
+                    )
+                    assertTrue(
+                        repo.updateAiHubConfig(
+                            AiHubConfig(
+                                slots = listOf(
+                                    AiProviderSlot(
+                                        id = "slot-503",
+                                        displayName = "Failing Hub",
+                                        baseUrl = "https://127.0.0.1:$port/ai/v1",
+                                        apiKey = "sk-503",
+                                        model = "gpt-4o-mini",
+                                        enabled = true
+                                    )
+                                ),
+                                activeSlotId = "slot-503"
+                            )
+                        )
+                    )
+                    fallbackStack.dispatcher.runAiAutopilotRequest("Kiểm tra bảo mật mạng")
+                    withTimeout(8_000L) {
+                        while (fallbackStack.networkSweep.fullSweepBusy.value ||
+                            fallbackStack.dispatcher.aiBusy.value ||
+                            cloudHits.get() == 0
+                        ) {
+                            delay(25L)
+                        }
+                    }
+                    assertNotNull("I4: fallback user report must be saved", repo.lastFinalUserReport.value)
+                    assertTrue(
+                        "I4: Cloud-AI fallback must enqueue offline proposals",
+                        repo.aiProposals.value.any {
+                            (it.kind == AiProposalKind.SUGGESTED_FIREWALL_RULE && it.suggestedRule?.value == "23") ||
+                                (it.kind == AiProposalKind.HIGH_RISK_ROUTER_ACTION && it.routerAction?.target == RouterCommandTarget.MIKROTIK_DNS_HARDEN)
+                        }
+                    )
+
+                    // I8: Stale ENABLE_VPN_SHIELD + global-rule-resolved proposals reconcile on switchToProfile
+                    repo.setVpnRunning(false)
+                    assertTrue(
+                        repo.upsertAiProposal(
+                            AiRepairProposal(
+                                id = "prop-stale-vpn",
+                                dedupKey = "VPN_SHIELD:ENABLE",
+                                profileId = profA.id,
+                                kind = AiProposalKind.ENABLE_VPN_SHIELD,
+                                severity = AlertSeverity.HIGH,
+                                titleVi = "Bật VPN",
+                                reasonVi = "Stale",
+                                actionLabelVi = "Bật",
+                                targetMode = VpnInspectionMode.FULL_DPI
+                            ),
+                            expectedEpoch = repo.currentProfileEpoch()
+                        )
+                    )
+                    assertTrue(
+                        repo.upsertAiProposal(
+                            AiRepairProposal(
+                                id = "prop-stale-global",
+                                dedupKey = "SUGGEST_RULE:BLOCK_DOMAIN:global-blocked.example",
+                                profileId = profA.id,
+                                kind = AiProposalKind.SUGGESTED_FIREWALL_RULE,
+                                severity = AlertSeverity.HIGH,
+                                titleVi = "Chặn global-blocked.example",
+                                reasonVi = "Stale global",
+                                actionLabelVi = "Chặn",
+                                suggestedRule = AiSuggestedRule(RuleType.BLOCK_DOMAIN, "global-blocked.example", "Test")
+                            ),
+                            expectedEpoch = repo.currentProfileEpoch()
+                        )
+                    )
+                    val profB = repo.createNewProfile("Profile B", bindCurrentNetwork = false)
+                    assertNotNull(repo.switchToProfile(profB.id))
+                    repo.setVpnMode(VpnInspectionMode.FULL_DPI)
+                    repo.setVpnRunning(true)
+                    assertTrue(repo.addFirewallRule(RuleType.BLOCK_DOMAIN, "global-blocked.example", "Global rule", scopeToCurrentProfile = false))
+                    assertNotNull(repo.switchToProfile(profA.id))
+                    assertFalse(
+                        "I8: stale ENABLE_VPN_SHIELD must be reconciled on profile switch",
+                        repo.aiProposals.value.any { it.kind == AiProposalKind.ENABLE_VPN_SHIELD }
+                    )
+                    assertFalse(
+                        "I8: stale global-rule proposal must be reconciled on profile switch",
+                        repo.aiProposals.value.any { it.suggestedRule?.value == "global-blocked.example" }
+                    )
+                } finally {
+                    scope.cancel()
+                }
             }
         }
     }

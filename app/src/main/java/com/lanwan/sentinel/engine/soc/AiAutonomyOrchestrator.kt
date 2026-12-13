@@ -13,6 +13,7 @@ import com.lanwan.sentinel.engine.dpi.ShieldPackManager
 import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
 import com.lanwan.sentinel.engine.mgmt.MikroTikRestClient
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
+import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.model.*
 import java.net.URI
 import java.util.UUID
@@ -82,7 +83,9 @@ object AiAutonomyOrchestrator {
         val rebuildShieldIndex: suspend (List<FirewallRule>, Set<ShieldPackId>) -> Unit = { _, _ -> },
         val onStartTimedPcap60s: suspend (Long) -> Boolean = { false },
         val onRunTargetedDeepAudit: suspend (Long) -> Unit = {},
-        val onExecuteSafeAppCommand: suspend (AiAppCommand, Long) -> Pair<Boolean, String> = { _, _ -> false to "Chưa hỗ trợ chạy nền" },
+        val onExecuteSafeAppCommand: suspend (AiAppCommand, Long) -> Triple<Boolean, String, String> = { _, _ ->
+            Triple(false, "Chưa hỗ trợ chạy nền", "")
+        },
         val onCaptureAutoBackup: suspend (RouterProfile, String, Long) -> Unit = { _, _, _ -> },
         val verifyDnsHealthy: suspend () -> Boolean = { true },
         val pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
@@ -605,12 +608,12 @@ object AiAutonomyOrchestrator {
     private suspend fun evaluateAndApplyPlaybooks(state: CycleAccumulator) {
         val repo = state.repo
         val ctx = state.ctx
-        val playbooks = repo.playbooks.value
-        if (playbooks.isEmpty()) return
 
         for (event in ctx.playbookEvents) {
+            val currentPlaybooks = repo.playbooks.value
+            if (currentPlaybooks.isEmpty()) return
             val decisions = AutomationPlaybookEngine.evaluate(
-                playbooks = playbooks,
+                playbooks = currentPlaybooks,
                 event = event,
                 vpnActive = repo.vpnRunning.value,
                 vpnMode = repo.vpnMode.value,
@@ -618,7 +621,6 @@ object AiAutonomyOrchestrator {
             )
             for (decision in decisions) {
                 if (isEpochOrProfileStale(repo, ctx)) return
-                repo.updatePlaybook(decision.playbook.copy(lastTriggeredMs = ctx.nowMs), expectedEpoch = ctx.profileEpoch)
 
                 when (decision.actionType) {
                     PlaybookActionType.TEMP_DPI_QUARANTINE_TTL -> {
@@ -666,6 +668,7 @@ object AiAutonomyOrchestrator {
                             continue
                         }
 
+                        repo.updatePlaybook(decision.playbook.copy(lastTriggeredMs = ctx.nowMs), expectedEpoch = ctx.profileEpoch)
                         val added = repo.addFirewallRule(
                             type = rule.type,
                             value = cleanVal,
@@ -678,7 +681,7 @@ object AiAutonomyOrchestrator {
                         val persistedId = if (added) {
                             state.shieldNeedsRebuild = true
                             repo.rules.value.firstOrNull {
-                                it.type == rule.type && it.value.equals(rule.value, ignoreCase = true)
+                                it.type == rule.type && it.value.equals(cleanVal, ignoreCase = true)
                             }?.id
                         } else null
 
@@ -696,7 +699,7 @@ object AiAutonomyOrchestrator {
                                     profileId = ctx.profileId,
                                     timestampMs = ctx.nowMs,
                                     source = "PLAYBOOK",
-                                    titleVi = "Playbook tự chặn ${rule.type.labelVi}: ${rule.value}",
+                                    titleVi = "Playbook tự chặn ${rule.type.labelVi}: $cleanVal",
                                     detailVi = decision.notificationBody,
                                     verifiedOk = true,
                                     undoToken = "PLAYBOOK_RUN:${runRec.id}",
@@ -717,7 +720,39 @@ object AiAutonomyOrchestrator {
                     PlaybookActionType.SHIELD_PACK_ENABLE -> {
                         val pack = decision.enablePack ?: ShieldPackId.MALWARE_C2
                         val wasEnabled = pack in repo.activeShieldPacks.value
-                        if (!wasEnabled && state.canAct) {
+                        if (!state.canAct) {
+                            if (!wasEnabled) {
+                                val cmd = AiAppCommand(
+                                    target = AiAppCommandTarget.PLAYBOOK_MANAGE,
+                                    action = "ENABLE_PACK",
+                                    payload = "ENABLE_PACK:${pack.name}",
+                                    description = decision.notificationBody,
+                                    riskLevel = CommandRiskLevel.SAFE,
+                                    sessionId = ctx.sessionId,
+                                    profileId = ctx.profileId,
+                                    profileEpoch = ctx.profileEpoch
+                                )
+                                state.upsertProposal(
+                                    AiRepairProposal(
+                                        id = "",
+                                        dedupKey = "PB_PACK:${pack.name}",
+                                        profileId = ctx.profileId,
+                                        kind = AiProposalKind.HIGH_RISK_APP_COMMAND,
+                                        severity = AlertSeverity.WARNING,
+                                        titleVi = decision.notificationTitle,
+                                        reasonVi = decision.notificationBody,
+                                        actionLabelVi = "Bật gói bảo vệ",
+                                        requiresBiometric = false,
+                                        isHighImpact = false,
+                                        appCommand = cmd,
+                                        createdAtMs = ctx.nowMs
+                                    )
+                                )
+                            }
+                            continue
+                        }
+                        repo.updatePlaybook(decision.playbook.copy(lastTriggeredMs = ctx.nowMs), expectedEpoch = ctx.profileEpoch)
+                        if (!wasEnabled) {
                             repo.setShieldPackEnabled(pack, true, expectedEpoch = ctx.profileEpoch)
                             state.shieldNeedsRebuild = true
                         }
@@ -729,7 +764,7 @@ object AiAutonomyOrchestrator {
                             nowMs = ctx.nowMs
                         )
                         repo.recordPlaybookRun(runRec, expectedEpoch = ctx.profileEpoch)
-                        if (!wasEnabled && state.canAct) {
+                        if (!wasEnabled) {
                             state.recordAutoAction(
                                 AiAutoActionRecord(
                                     id = "",
@@ -750,8 +785,15 @@ object AiAutonomyOrchestrator {
                     }
 
                     PlaybookActionType.TIMED_PCAP_60S -> {
+                        if (!state.canAct) {
+                            if (decision.needsVpnPrompt) {
+                                state.requireVpn(VpnInspectionMode.FULL_DPI)
+                            }
+                            continue
+                        }
+                        repo.updatePlaybook(decision.playbook.copy(lastTriggeredMs = ctx.nowMs), expectedEpoch = ctx.profileEpoch)
                         val vpnReady = repo.vpnRunning.value && repo.vpnMode.value == VpnInspectionMode.FULL_DPI
-                        val pcapStarted = if (state.canAct && vpnReady) {
+                        val pcapStarted = if (vpnReady) {
                             runCatchingNonCancel { state.deps.onStartTimedPcap60s(ctx.profileEpoch) }.getOrDefault(false)
                         } else {
                             false
@@ -785,9 +827,14 @@ object AiAutonomyOrchestrator {
                     }
 
                     PlaybookActionType.TARGETED_DEEP_AUDIT -> {
-                        if (state.canAct) {
-                            runCatchingNonCancel { state.deps.onRunTargetedDeepAudit(ctx.profileEpoch) }
+                        if (!state.canAct) {
+                            if (decision.needsVpnPrompt) {
+                                state.requireVpn(VpnInspectionMode.DNS_GUARD)
+                            }
+                            continue
                         }
+                        repo.updatePlaybook(decision.playbook.copy(lastTriggeredMs = ctx.nowMs), expectedEpoch = ctx.profileEpoch)
+                        runCatchingNonCancel { state.deps.onRunTargetedDeepAudit(ctx.profileEpoch) }
                         val runRec = AutomationPlaybookEngine.buildRunRecord(
                             decision = decision,
                             event = event,
@@ -795,27 +842,32 @@ object AiAutonomyOrchestrator {
                             nowMs = ctx.nowMs
                         )
                         repo.recordPlaybookRun(runRec, expectedEpoch = ctx.profileEpoch)
-                        if (state.canAct) {
-                            state.recordAutoAction(
-                                AiAutoActionRecord(
-                                    id = "",
-                                    profileId = ctx.profileId,
-                                    timestampMs = ctx.nowMs,
-                                    source = "PLAYBOOK",
-                                    titleVi = "Playbook tự kiểm toán chuyên sâu",
-                                    detailVi = decision.notificationBody,
-                                    verifiedOk = true,
-                                    undoToken = "PLAYBOOK_RUN:${runRec.id}",
-                                    undoPayload = runRec.undoPayload
-                                )
+                        state.recordAutoAction(
+                            AiAutoActionRecord(
+                                id = "",
+                                profileId = ctx.profileId,
+                                timestampMs = ctx.nowMs,
+                                source = "PLAYBOOK",
+                                titleVi = "Playbook tự kiểm toán chuyên sâu",
+                                detailVi = decision.notificationBody,
+                                verifiedOk = true,
+                                undoToken = "PLAYBOOK_RUN:${runRec.id}",
+                                undoPayload = runRec.undoPayload
                             )
-                        }
+                        )
                         if (decision.needsVpnPrompt) {
                             state.requireVpn(VpnInspectionMode.DNS_GUARD)
                         }
                     }
 
                     PlaybookActionType.NOTIFY_HIGH_PRIORITY -> {
+                        if (!state.canAct) {
+                            if (decision.needsVpnPrompt) {
+                                state.requireVpn(VpnInspectionMode.DNS_GUARD)
+                            }
+                            continue
+                        }
+                        repo.updatePlaybook(decision.playbook.copy(lastTriggeredMs = ctx.nowMs), expectedEpoch = ctx.profileEpoch)
                         val runRec = AutomationPlaybookEngine.buildRunRecord(
                             decision = decision,
                             event = event,
@@ -1210,7 +1262,7 @@ object AiAutonomyOrchestrator {
             }
 
             if (stampedCmd.target == AiAppCommandTarget.APP_FIREWALL_RULE) {
-                val parsedRule = parseAppFirewallRuleSpec(stampedCmd.payload)
+                val parsedRule = parseAppFirewallRuleSpec(stampedCmd.payload, stampedCmd.action)
                 if (parsedRule != null) {
                     when (val filter = filterAndNormalizeRuleCandidate(state, parsedRule.first, parsedRule.second, stampedCmd.description)) {
                         RuleCandidateDecision.Reject -> continue
@@ -1241,9 +1293,9 @@ object AiAutonomyOrchestrator {
             }
 
             if (state.canAct && isAllowedInAutonomyAct(stampedCmd)) {
-                val (ok, output) = runCatchingNonCancel {
+                val (ok, output, undoTok) = runCatchingNonCancel {
                     state.deps.onExecuteSafeAppCommand(stampedCmd, ctx.profileEpoch)
-                }.getOrElse { false to (it.message ?: "Lỗi chạy lệnh nền") }
+                }.getOrElse { Triple(false, it.message ?: "Lỗi chạy lệnh nền", "") }
                 if (ok) {
                     state.recordAutoAction(
                         AiAutoActionRecord(
@@ -1254,7 +1306,7 @@ object AiAutonomyOrchestrator {
                             titleVi = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(stampedCmd),
                             detailVi = output.ifBlank { stampedCmd.description },
                             verifiedOk = true,
-                            undoToken = "APP_CMD:${stampedCmd.target.name}",
+                            undoToken = undoTok.trim(),
                             undoPayload = stampedCmd.undoPayload
                         )
                     )
@@ -1292,14 +1344,11 @@ object AiAutonomyOrchestrator {
                     }
                     stampedCmd.target == AiAppCommandTarget.APP_OPEN_MODEM_BROWSER -> {
                         val rawUrl = stampedCmd.payload.trim()
-                        val lower = rawUrl.lowercase()
-                        if ((lower.startsWith("https://") || lower.startsWith("http://")) &&
-                            !rawUrl.any { it.isWhitespace() || it.isISOControl() }
-                        ) {
+                        if (isValidModemBrowserUrl(rawUrl, state.devices, state.localNet)) {
                             state.upsertProposal(
                                 AiRepairProposal(
                                     id = "",
-                                    dedupKey = "OPEN_MODEM_BROWSER:$lower",
+                                    dedupKey = "OPEN_MODEM_BROWSER:${rawUrl.lowercase()}",
                                     profileId = ctx.profileId,
                                     kind = AiProposalKind.OPEN_MODEM_BROWSER,
                                     severity = AlertSeverity.WARNING,
@@ -1413,7 +1462,7 @@ object AiAutonomyOrchestrator {
                     )
                     if (added) {
                         val savedId = repo.rules.value.firstOrNull {
-                            it.type == rType && it.value.equals(stampedAct.payload.trim(), ignoreCase = true)
+                            it.type == rType && it.value.equals(cleanVal, ignoreCase = true)
                         }?.id.orEmpty()
                         state.shieldNeedsRebuild = true
                         state.recordAutoAction(
@@ -1422,17 +1471,32 @@ object AiAutonomyOrchestrator {
                                 profileId = ctx.profileId,
                                 timestampMs = ctx.nowMs,
                                 source = "AI_AUTONOMOUS",
-                                titleVi = "Tự áp dụng luật ${rType.labelVi}: ${stampedAct.payload.trim()}",
+                                titleVi = "Tự áp dụng luật ${rType.labelVi}: $cleanVal",
                                 detailVi = stampedAct.description,
                                 verifiedOk = true,
-                                undoToken = "APP_FIREWALL_RULE_ID:$savedId",
-                                undoPayload = stampedAct.payload.trim()
+                                undoToken = if (savedId.isNotBlank()) "APP_FIREWALL_RULE_ID:$savedId" else "APP_FIREWALL_RULE:$cleanVal",
+                                undoPayload = cleanVal
                             )
                         )
                     }
                     state.requireVpn(
                         if (rType == RuleType.BLOCK_DOMAIN) VpnInspectionMode.DNS_GUARD
                         else VpnInspectionMode.FULL_DPI
+                    )
+                } else {
+                    state.upsertProposal(
+                        AiRepairProposal(
+                            id = "",
+                            dedupKey = "SUGGEST_RULE:${rType.name}:${cleanVal.lowercase()}",
+                            profileId = ctx.profileId,
+                            kind = AiProposalKind.SUGGESTED_FIREWALL_RULE,
+                            severity = AlertSeverity.HIGH,
+                            titleVi = "Đề xuất chặn ${rType.labelVi}: $cleanVal",
+                            reasonVi = stampedAct.description,
+                            actionLabelVi = "Chặn ngay",
+                            suggestedRule = AiSuggestedRule(rType, cleanVal, stampedAct.description),
+                            createdAtMs = ctx.nowMs
+                        )
                     )
                 }
                 continue
@@ -1736,6 +1800,11 @@ object AiAutonomyOrchestrator {
                 )
                 continue
             }
+            if (prop.kind == AiProposalKind.OPEN_MODEM_BROWSER &&
+                !isValidModemBrowserUrl(prop.targetUrl, state.devices, state.localNet)
+            ) {
+                continue
+            }
             state.upsertProposal(prop)
         }
 
@@ -1843,21 +1912,54 @@ object AiAutonomyOrchestrator {
         state.requireVpn(VpnInspectionMode.DNS_GUARD)
     }
 
-    private fun parseAppFirewallRuleSpec(rawPayload: String): Pair<RuleType, String>? {
+    internal fun isValidModemBrowserUrl(
+        rawUrl: String,
+        devices: List<NetworkDevice>,
+        localNet: LocalNetworkSnapshot
+    ): Boolean {
+        val clean = rawUrl.trim()
+        val lower = clean.lowercase()
+        if ((!lower.startsWith("https://") && !lower.startsWith("http://")) ||
+            clean.any { it.isWhitespace() || it.isISOControl() }
+        ) {
+            return false
+        }
+        val parsedUri = runCatching { URI(clean) }.getOrNull() ?: return false
+        val host = parsedUri.host?.trim()?.trim('[', ']') ?: return false
+        if (host.isBlank() || parsedUri.rawUserInfo != null) return false
+        val lowerHost = host.lowercase()
+        val isLoopback = lowerHost == "localhost" ||
+            lowerHost.endsWith(".localhost") ||
+            lowerHost.startsWith("127.") ||
+            lowerHost.startsWith("0.") ||
+            lowerHost == "::1" ||
+            lowerHost == "::"
+        if (isLoopback) return false
+        return WebViewAiBridge.isAllowlistedBrowserUrl(clean, "") ||
+            isLocalLanOrDeviceTarget(host, devices, localNet)
+    }
+
+    internal fun parseAppFirewallRuleSpec(rawPayload: String, fallbackAction: String = ""): Pair<RuleType, String>? {
         val clean = rawPayload.trim()
         if (clean.isEmpty()) return null
         val typePart = clean.substringBefore("::", "").trim().uppercase()
         val valPart = clean.substringAfter("::", "").trim()
         val (resolvedType, resolvedVal) = if (valPart.isNotEmpty() && typePart.isNotEmpty()) {
             val parsedType = when (typePart) {
-                "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
-                "BLOCK_PORT" -> RuleType.BLOCK_PORT
-                "BLOCK_IP" -> RuleType.BLOCK_IP
+                "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
+                "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
+                "BLOCK_IP", "IP" -> RuleType.BLOCK_IP
                 else -> return null
             }
             parsedType to valPart
         } else {
-            val inferredType = when {
+            val actionType = when (fallbackAction.trim().uppercase()) {
+                "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
+                "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
+                "BLOCK_IP", "IP" -> RuleType.BLOCK_IP
+                else -> null
+            }
+            val inferredType = actionType ?: when {
                 clean.toIntOrNull() != null -> RuleType.BLOCK_PORT
                 PacketCodec.parseIpv4Bytes(clean.substringBefore('/')) != null || clean.contains(':') -> RuleType.BLOCK_IP
                 else -> RuleType.BLOCK_DOMAIN

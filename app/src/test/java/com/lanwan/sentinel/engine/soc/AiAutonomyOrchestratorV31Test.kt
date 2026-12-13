@@ -9,6 +9,7 @@ import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.data.VaultKeyProvider
 import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
+import com.lanwan.sentinel.engine.dpi.ShieldPackManager
 import com.lanwan.sentinel.engine.mgmt.MikroTikRestClient
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.model.*
@@ -676,7 +677,7 @@ class AiAutonomyOrchestratorV31Test {
                     deps = AiAutonomyOrchestrator.Dependencies(
                         onExecuteSafeAppCommand = { _, _ ->
                             executedSafeAppCount.incrementAndGet()
-                            true to "OK"
+                            Triple(true, "OK", "")
                         }
                     )
                 )
@@ -1391,6 +1392,202 @@ class AiAutonomyOrchestratorV31Test {
 
             // Interactive user Q&A report MUST remain completely untouched
             assertEquals(preservedReport, repo.lastFinalUserReport.value)
+        }
+    }
+
+    @Test
+    fun finalFixWaveOrchestratorRegressionsCoverI1I2I3I5AndC1Tokens() = runTest {
+        withTestRepo { repo ->
+            repo.updateLocalNetwork(
+                LocalNetworkSnapshot(
+                    isConnected = true,
+                    localIp = "192.168.1.10",
+                    subnetCidr = "192.168.1.0/24",
+                    gatewayIp = "192.168.1.1",
+                    gatewayMac = "AA:BB:CC:00:00:99",
+                    wifiSsid = "Regression_WiFi",
+                    transportType = "WI-FI"
+                )
+            )
+            val prof = repo.activeProfile()!!
+            val epoch = repo.currentProfileEpoch()
+            repo.updateAiHubConfig(
+                AiHubConfig(
+                    slots = listOf(
+                        AiProviderSlot(
+                            id = "reg-slot",
+                            displayName = "Reg",
+                            baseUrl = "https://9r.nobihome.vn/v1",
+                            apiKey = "sk-reg",
+                            model = "gpt-4o-mini",
+                            enabled = true
+                        )
+                    ),
+                    activeSlotId = "reg-slot"
+                )
+            )
+            repo.updateAiConfig(
+                repo.aiConfig.value.copy(
+                    selectedModel = "gpt-4o-mini",
+                    availableModels = listOf("gpt-4o-mini", "gpt-4o")
+                )
+            )
+
+            // I1 + I5: Read-only LOCAL_DPI_RULE emits normalized SUGGESTED_FIREWALL_RULE; Stage 4C & 5A reject external/userinfo/loopback URLs
+            val cloudReplyReadOnly = """
+                [SEVERITY:WARNING]
+                [HEADLINE:Phát hiện tên miền xấu và liên kết Modem]
+                [ACTION:Kiểm tra đề xuất]
+                [ROUTER_CMD:LOCAL_DPI_RULE|BLOCK_DOMAIN|  phish-norm.example  |Chặn domain lừa đảo|Gỡ luật]
+                [APP_CMD:APP_OPEN_MODEM_BROWSER|OPEN|https://evil.com/phish|Mở URL ngoài|]
+                [APP_CMD:APP_OPEN_MODEM_BROWSER|OPEN|https://evil.com@192.168.1.1|UserInfo bypass|]
+                [APP_CMD:APP_OPEN_MODEM_BROWSER|OPEN|https://@192.168.1.1|Empty userInfo bypass|]
+                [APP_CMD:APP_OPEN_MODEM_BROWSER|OPEN|http://127.0.0.1:8080|Loopback bypass|]
+                [APP_CMD:APP_OPEN_MODEM_BROWSER|OPEN|https://192.168.1.1|Mở Modem IP|]
+                [APP_CMD:APP_OPEN_MODEM_BROWSER|OPEN|http://router.local/admin|Mở Modem .local|]
+                [PROPOSAL:OPEN_MODEM_BROWSER|WARNING|Bad External|External|Mở|https://evil.com/bad]
+                [PROPOSAL:OPEN_MODEM_BROWSER|WARNING|Bad UserInfo|UserInfo|Mở|https://user@192.168.1.1]
+            """.trimIndent()
+
+            // I3 (Read-only): Playbooks MUST NOT burn cooldown or write phantom PlaybookRunRecord when allowAct = false
+            repo.playbooks.value.forEach { pb ->
+                assertTrue(repo.setPlaybookEnabled(pb.id, true, expectedEpoch = epoch))
+            }
+            val readOnlyOutcome = AiAutonomyOrchestrator.executeCycle(
+                repo = repo,
+                ctx = AiAutonomyOrchestrator.CycleContext(
+                    trigger = AiAutonomyOrchestrator.TriggerSource.MANUAL_AUTOPILOT,
+                    profileId = prof.id,
+                    profileEpoch = epoch,
+                    sessionId = repo.sessionId,
+                    allowCloudLlm = true,
+                    allowAct = false,
+                    nowMs = 1_767_000_000_000L,
+                    playbookEvents = listOf(
+                        AutomationPlaybookEngine.PlaybookEvent(prof.id, PlaybookTriggerType.MESH_OR_AUDIT_CRITICAL, summary = "Critical audit"),
+                        AutomationPlaybookEngine.PlaybookEvent(prof.id, PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS, targetIp = "198.51.100.88", summary = "Rogue external"),
+                        AutomationPlaybookEngine.PlaybookEvent(prof.id, PlaybookTriggerType.DNS_OR_PROXY_HIJACK, summary = "DNS hijack")
+                    )
+                ),
+                deps = AiAutonomyOrchestrator.Dependencies(
+                    callCloudObserver = { _, _, _, _ -> AiNetworkAnalyzer.AiCallResult(true, cloudReplyReadOnly, "gpt-4o-mini") }
+                )
+            )
+            assertTrue(readOnlyOutcome.executed)
+            assertTrue("I1: read-only LOCAL_DPI_RULE must emit normalized SUGGESTED_FIREWALL_RULE", repo.aiProposals.value.any {
+                it.kind == AiProposalKind.SUGGESTED_FIREWALL_RULE && it.suggestedRule?.value == "phish-norm.example"
+            })
+            assertFalse("I1: read-only LOCAL_DPI_RULE must not auto-add rule", repo.rules.value.any { it.value == "phish-norm.example" })
+            assertTrue("I3: read-only mode must not write phantom playbook runs", repo.playbookRuns.value.isEmpty())
+            assertTrue("I3: read-only mode must not burn playbook lastTriggeredMs", repo.playbooks.value.all { it.lastTriggeredMs == 0L })
+            assertFalse("I3: read-only mode must not auto-enable MALWARE_C2 pack", ShieldPackId.MALWARE_C2 in repo.activeShieldPacks.value)
+            assertTrue("I3: read-only SHIELD_PACK_ENABLE must emit proposal", repo.aiProposals.value.any { it.dedupKey == "PB_PACK:MALWARE_C2" })
+            val browserUrls = repo.aiProposals.value.filter { it.kind == AiProposalKind.OPEN_MODEM_BROWSER }.map { it.targetUrl }
+            assertTrue("I5: 192.168.1.1 allowed", "https://192.168.1.1" in browserUrls)
+            assertTrue("I5: router.local allowed", "http://router.local/admin" in browserUrls)
+            assertFalse("I5: external URL rejected", browserUrls.any { it.contains("evil.com") })
+            assertFalse("I5: loopback URL rejected", browserUrls.any { it.contains("127.0.0.1") })
+
+            // I1 (Active): untrimmed LOCAL_DPI_RULE records cleanVal + real APP_FIREWALL_RULE_ID undoToken
+            val cloudReplyActive = """
+                [SEVERITY:WARNING]
+                [HEADLINE:Chặn C2 và chuyển Model]
+                [ACTION:Tự xử lý]
+                [ROUTER_CMD:LOCAL_DPI_RULE|BLOCK_DOMAIN|  c2-norm.example  |Chặn C2 untrimmed|Gỡ luật]
+                [APP_CMD:AI_MODEL_SELECT|SELECT|gpt-4o|Chuyển sang gpt-4o|]
+                [APP_CMD:APP_VPS_SYNC|TEST_HEALTH|TEST_HEALTH|Kiểm tra VPS|]
+            """.trimIndent()
+            val activeOutcome = AiAutonomyOrchestrator.executeCycle(
+                repo = repo,
+                ctx = AiAutonomyOrchestrator.CycleContext(
+                    trigger = AiAutonomyOrchestrator.TriggerSource.MANUAL_AUTOPILOT,
+                    profileId = prof.id,
+                    profileEpoch = epoch,
+                    sessionId = repo.sessionId,
+                    allowCloudLlm = true,
+                    allowAct = true,
+                    nowMs = 1_767_000_010_000L
+                ),
+                deps = AiAutonomyOrchestrator.Dependencies(
+                    callCloudObserver = { _, _, _, _ -> AiNetworkAnalyzer.AiCallResult(true, cloudReplyActive, "gpt-4o-mini") },
+                    onExecuteSafeAppCommand = { cmd, ep ->
+                        AutonomyExecutionSupport.executeHeadlessSafeAppCommand(repo, cmd, ep, ShieldPackManager.fromContext(null)) {}
+                    }
+                )
+            )
+            assertTrue(activeOutcome.executed)
+            val c2Rule = repo.rules.value.firstOrNull { it.type == RuleType.BLOCK_DOMAIN && it.value == "c2-norm.example" }
+            assertNotNull("I1: normalized c2-norm.example rule must exist", c2Rule)
+            val c2Action = repo.aiAutoActions.value.firstOrNull { it.undoPayload == "c2-norm.example" }
+            assertNotNull("I1: action must record normalized undoPayload", c2Action)
+            assertEquals("APP_FIREWALL_RULE_ID:${c2Rule!!.id}", c2Action!!.undoToken)
+            assertTrue("I1: titleVi must use normalized cleanVal", c2Action.titleVi.contains("c2-norm.example"))
+            val modelAction = repo.aiAutoActions.value.firstOrNull { it.undoToken == "AI_MODEL_SELECT:gpt-4o-mini" }
+            assertNotNull("C1: AI_MODEL_SELECT must persist real AI_MODEL_SELECT:<prev> token", modelAction)
+            assertTrue("C1: never emit broken APP_CMD:<target> token", repo.aiAutoActions.value.none { it.undoToken.startsWith("APP_CMD:") })
+
+            // I2 + C1: Headless APP_FIREWALL_RULE bare domain & bare port + DLP/ProfileSwitch/SLA/PlaybookManage round-trip undo
+            val spm = ShieldPackManager.fromContext(null)
+            val domainCmd = AiAppCommand(target = AiAppCommandTarget.APP_FIREWALL_RULE, action = "ADD", payload = "bare-evil.example", description = "Block bare domain")
+            val portCmd = AiAppCommand(target = AiAppCommandTarget.APP_FIREWALL_RULE, action = "ADD", payload = "4444", description = "Block bare port")
+            val domRes = AutonomyExecutionSupport.executeHeadlessSafeAppCommand(repo, domainCmd, epoch, spm) {}
+            val portRes = AutonomyExecutionSupport.executeHeadlessSafeAppCommand(repo, portCmd, epoch, spm) {}
+            assertTrue("I2: bare domain must succeed", domRes.first)
+            assertTrue("I2: bare domain must classify as BLOCK_DOMAIN", repo.rules.value.any { it.type == RuleType.BLOCK_DOMAIN && it.value == "bare-evil.example" })
+            assertTrue("I2: bare domain must emit APP_FIREWALL_RULE_ID token", domRes.third.startsWith("APP_FIREWALL_RULE_ID:"))
+            assertTrue("I2: bare port must succeed", portRes.first)
+            assertTrue("I2: bare port must classify as BLOCK_PORT", repo.rules.value.any { it.type == RuleType.BLOCK_PORT && it.value == "4444" })
+            assertTrue("I2: bare port must emit APP_FIREWALL_RULE_ID token", portRes.third.startsWith("APP_FIREWALL_RULE_ID:"))
+
+            val prevDlp = repo.dlpThresholdMb.value
+            val dlpRes = AutonomyExecutionSupport.executeHeadlessSafeAppCommand(
+                repo, AiAppCommand(target = AiAppCommandTarget.APP_DLP_THRESHOLD, action = "SET", payload = "150", description = "Set DLP"), epoch, spm
+            ) {}
+            assertTrue(dlpRes.first)
+            assertEquals("APP_DLP_THRESHOLD:$prevDlp", dlpRes.third)
+            assertTrue(AutonomyExecutionSupport.isUndoableToken(dlpRes.third))
+            assertTrue(AutonomyExecutionSupport.performFiveTokenRollback(repo, dlpRes.third, "", spm, {}, { false }, {}).first)
+            assertEquals(prevDlp, repo.dlpThresholdMb.value)
+
+            val slaRes = AutonomyExecutionSupport.executeHeadlessSafeAppCommand(
+                repo, AiAppCommand(target = AiAppCommandTarget.APP_SLA_TARGET, action = "ADD", payload = "ADD:Quad9:9.9.9.9", description = "Add SLA"), epoch, spm
+            ) {}
+            assertTrue(slaRes.first)
+            assertEquals("APP_SLA_TARGET:REMOVE:9.9.9.9", slaRes.third)
+            assertTrue(AutonomyExecutionSupport.isUndoableToken(slaRes.third))
+            assertTrue(AutonomyExecutionSupport.performFiveTokenRollback(repo, slaRes.third, "", spm, {}, { false }, {}).first)
+            assertFalse(repo.pingTargets.value.any { it.host == "9.9.9.9" })
+
+            val pbToggleRes = AutonomyExecutionSupport.executeHeadlessSafeAppCommand(
+                repo, AiAppCommand(target = AiAppCommandTarget.PLAYBOOK_MANAGE, action = "DISABLE", payload = "pb-rogue-off-hours", description = "Disable pb"), epoch, spm
+            ) {}
+            assertTrue(pbToggleRes.first)
+            assertEquals("PLAYBOOK_MANAGE:ENABLE:pb-rogue-off-hours", pbToggleRes.third)
+            assertTrue(AutonomyExecutionSupport.performFiveTokenRollback(repo, pbToggleRes.third, "", spm, {}, { false }, {}).first)
+            assertTrue(repo.playbooks.value.first { it.id == "pb-rogue-off-hours" }.enabled)
+
+            // I3 (Same-tick multi-event cooldown): second ROGUE_DEVICE_OFF_HOURS event in same tick MUST respect fresh lastTriggeredMs
+            val runsBefore = repo.playbookRuns.value.size
+            val multiTickOutcome = AiAutonomyOrchestrator.executeCycle(
+                repo = repo,
+                ctx = AiAutonomyOrchestrator.CycleContext(
+                    trigger = AiAutonomyOrchestrator.TriggerSource.WATCHDOG_TICK,
+                    profileId = prof.id,
+                    profileEpoch = epoch,
+                    sessionId = repo.sessionId,
+                    allowCloudLlm = false,
+                    allowAct = true,
+                    nowMs = 1_767_000_020_000L,
+                    playbookEvents = listOf(
+                        AutomationPlaybookEngine.PlaybookEvent(prof.id, PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS, targetIp = "198.51.100.201", summary = "First event"),
+                        AutomationPlaybookEngine.PlaybookEvent(prof.id, PlaybookTriggerType.ROGUE_DEVICE_OFF_HOURS, targetIp = "198.51.100.202", summary = "Second event same tick")
+                    )
+                )
+            )
+            assertTrue(multiTickOutcome.executed)
+            assertEquals("I3: same-tick cooldown must permit only 1 playbook run", runsBefore + 1, repo.playbookRuns.value.size)
+            assertTrue(repo.rules.value.any { it.value == "198.51.100.201" })
+            assertFalse("I3: second event in same tick must be skipped by cooldown", repo.rules.value.any { it.value == "198.51.100.202" })
         }
     }
 }

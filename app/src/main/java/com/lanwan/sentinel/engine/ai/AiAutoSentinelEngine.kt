@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.ai
 
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
+import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
 import com.lanwan.sentinel.model.*
 import java.security.MessageDigest
 
@@ -314,11 +315,26 @@ object AiAutoSentinelEngine {
                     val lower = rawPayload.lowercase()
                     val validScheme = lower.startsWith("https://") || lower.startsWith("http://")
                     val parsedUri = runCatching { java.net.URI(rawPayload) }.getOrNull()
+                    val host = parsedUri?.host?.trim()?.trim('[', ']')?.lowercase().orEmpty()
+                    val isLoopback = host == "localhost" ||
+                        host.endsWith(".localhost") ||
+                        host.startsWith("127.") ||
+                        host.startsWith("0.") ||
+                        host == "::1" ||
+                        host == "::"
+                    val isLanUrl = host.isNotEmpty() && !isLoopback && (
+                        WebViewAiBridge.isAllowlistedBrowserUrl(rawPayload, "") ||
+                            host.endsWith(".local") ||
+                            host.endsWith(".lan") ||
+                            host.endsWith(".home.arpa") ||
+                            host.endsWith(".internal")
+                        )
                     if (!validScheme ||
                         rawPayload.any { it.isWhitespace() || it.isISOControl() } ||
                         parsedUri == null ||
                         parsedUri.host.isNullOrBlank() ||
-                        parsedUri.userInfo != null
+                        parsedUri.rawUserInfo != null ||
+                        !isLanUrl
                     ) {
                         continue
                     }

@@ -10,6 +10,7 @@ import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.UpnpIgdAuditor
 import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
 import com.lanwan.sentinel.engine.mgmt.MikroTikRestClient
+import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.*
@@ -38,6 +39,22 @@ internal object AutonomyExecutionSupport {
         "AI_MODEL_SELECT",
         "ROUTER_ROLLBACK"
     )
+
+    val SUPPORTED_UNDO_KEYS = FIVE_TOKEN_UNDO_KEYS + setOf(
+        "DISABLE_SECURITY_SHIELD",
+        "APP_DLP_THRESHOLD",
+        "APP_AUTO_PROFILE_SWITCH",
+        "APP_SLA_TARGET",
+        "PLAYBOOK_MANAGE"
+    )
+
+    fun isUndoableToken(token: String): Boolean {
+        val clean = token.trim()
+        if (clean.isEmpty()) return false
+        val key = clean.substringBefore(':').trim()
+        if (key !in SUPPORTED_UNDO_KEYS) return false
+        return clean.substringAfter(':', "").trim().isNotEmpty()
+    }
 
     suspend fun runStandaloneForegroundCycle(
         repo: SentinelRepository,
@@ -128,6 +145,76 @@ internal object AutonomyExecutionSupport {
                 epoch = epoch,
                 recordOverride = actionRecordOverride
             )
+
+            "DISABLE_SECURITY_SHIELD" -> {
+                val mode = arg.trim().uppercase()
+                when (mode) {
+                    "ALL" -> {
+                        repo.setFlagSecure(true)
+                        repo.setBiometricLock(true)
+                    }
+                    "BIOMETRIC" -> repo.setBiometricLock(true)
+                    "FLAG_SECURE" -> repo.setFlagSecure(true)
+                    else -> return false to "Không hỗ trợ hoàn tác lá chắn '$arg'"
+                }
+                true to "Đã bật lại lá chắn bảo mật ($mode)"
+            }
+
+            "APP_DLP_THRESHOLD" -> {
+                val mb = arg.trim().toIntOrNull()?.takeIf { it in 1..2048 }
+                    ?: return false to "Ngưỡng DLP hoàn tác không hợp lệ '$arg'"
+                repo.setDlpThresholdMb(mb)
+                true to "Đã hoàn tác ngưỡng DLP về $mb MB"
+            }
+
+            "APP_AUTO_PROFILE_SWITCH" -> {
+                val wantOn = when (arg.trim().uppercase()) {
+                    "ON", "START", "TRUE", "1", "ENABLE" -> true
+                    "OFF", "STOP", "FALSE", "0", "DISABLE" -> false
+                    else -> return false to "Trạng thái tự chuyển Profile hoàn tác không hợp lệ '$arg'"
+                }
+                repo.setAutoProfileSwitch(wantOn)
+                true to "Đã hoàn tác tự động chuyển Profile = $wantOn"
+            }
+
+            "APP_SLA_TARGET" -> {
+                val res = executeHeadlessSlaTarget(
+                    repo = repo,
+                    cmd = AiAppCommand(
+                        target = AiAppCommandTarget.APP_SLA_TARGET,
+                        action = "RESTORE",
+                        payload = arg,
+                        description = "Hoàn tác mục tiêu SLA"
+                    ),
+                    epoch = epoch
+                )
+                res.first to res.second
+            }
+
+            "PLAYBOOK_MANAGE" -> {
+                val op = arg.substringBefore(':').trim().uppercase()
+                val targetArg = arg.substringAfter(':', "").trim()
+                when (op) {
+                    "ENABLE", "ON", "DISABLE", "OFF" -> {
+                        val pb = repo.playbooks.value.firstOrNull {
+                            it.id.equals(targetArg, ignoreCase = true) || it.triggerType.name.equals(targetArg, ignoreCase = true)
+                        } ?: return false to "Không thấy Playbook '$targetArg'"
+                        val next = op == "ENABLE" || op == "ON"
+                        val ok = repo.setPlaybookEnabled(pb.id, next, expectedEpoch = epoch)
+                        ok to if (ok) "Đã hoàn tác ${if (next) "bật" else "tắt"} '${pb.name}'" else "Không thể hoàn tác Playbook"
+                    }
+                    "ENABLE_PACK", "DISABLE_PACK" -> {
+                        val pack = ShieldPackId.entries.firstOrNull { it.name.equals(targetArg, ignoreCase = true) }
+                            ?: return false to "Không thấy Pack '$targetArg'"
+                        val en = op == "ENABLE_PACK"
+                        repo.setShieldPackEnabled(pack, en, expectedEpoch = epoch)
+                        shieldPackManager.rebuildIndexAsync(repo.rules.value, repo.activeShieldPacks.value)
+                        onNotifyVpnRulesChanged()
+                        true to "Đã hoàn tác Pack ${pack.labelVi}=$en"
+                    }
+                    else -> false to "Không hỗ trợ hoàn tác Playbook '$arg'"
+                }
+            }
 
             else -> false to "Không hỗ trợ hoàn tác '${fallbackLabel.ifBlank { cmdKey }}'"
         }
@@ -283,29 +370,32 @@ internal object AutonomyExecutionSupport {
         epoch: Long,
         shieldPackManager: ShieldPackManager,
         onNotifyVpnRulesChanged: () -> Unit
-    ): Pair<Boolean, String> {
-        if (epoch != repo.currentProfileEpoch()) return false to "Profile mạng đã thay đổi"
-        if (!AiAutonomyOrchestrator.isAllowedInAutonomyAct(cmd)) return false to "Lệnh không thuộc phạm vi chạy nền an toàn"
+    ): Triple<Boolean, String, String> {
+        if (epoch != repo.currentProfileEpoch()) return Triple(false, "Profile mạng đã thay đổi", "")
+        if (!AiAutonomyOrchestrator.isAllowedInAutonomyAct(cmd)) return Triple(false, "Lệnh không thuộc phạm vi chạy nền an toàn", "")
 
         return when (cmd.target) {
             AiAppCommandTarget.AI_MODEL_SELECT -> {
                 val m = cmd.payload.trim().ifBlank { cmd.action.trim() }
                 val cfg = repo.aiConfig.value
+                val prev = cfg.selectedModel
                 when {
-                    m.isBlank() -> false to "Thiếu tên Model AI"
-                    cfg.availableModels.isNotEmpty() && m !in cfg.availableModels -> false to "Model '$m' không khả dụng"
+                    m.isBlank() -> Triple(false, "Thiếu tên Model AI", "")
+                    cfg.availableModels.isNotEmpty() && m !in cfg.availableModels -> Triple(false, "Model '$m' không khả dụng", "")
                     else -> {
                         repo.updateAiConfig(cfg.copy(selectedModel = m, availableModels = (listOf(m) + cfg.availableModels).distinct()))
-                        true to "Đã chuyển sang Model AI '$m'"
+                        val undo = if (prev.isNotBlank() && prev != m) "AI_MODEL_SELECT:$prev" else ""
+                        Triple(true, "Đã chuyển sang Model AI '$m'", undo)
                     }
                 }
             }
 
             AiAppCommandTarget.AI_MODEL_AUTO_FALLBACK -> {
                 val cfg = repo.aiConfig.value
+                val prev = cfg.selectedModel
                 val hub = repo.resolveEffectiveAiHubConfig()
                 val slot = hub.effectiveActiveSlot()
-                if (!repo.isAiConfigured()) return false to "Chưa cấu hình API Key AI"
+                if (!repo.isAiConfigured()) return Triple(false, "Chưa cấu hình API Key AI", "")
                 val fb = if (slot != null && slot.dialect != AiDialect.OPENAI_COMPAT) {
                     AiNetworkAnalyzer.probeAndSelectWorkingModel(slot)
                 } else {
@@ -321,17 +411,19 @@ internal object AutonomyExecutionSupport {
                             lastTestStatus = "Auto-Fallback OK (${fb.latencyMs}ms • ${fb.selectedModel})"
                         )
                     )
-                    true to "Đã dò & chọn Model khỏe nhất: ${fb.selectedModel}"
+                    val undo = if (prev.isNotBlank() && prev != fb.selectedModel) "AI_MODEL_SELECT:$prev" else ""
+                    Triple(true, "Đã dò & chọn Model khỏe nhất: ${fb.selectedModel}", undo)
                 } else {
-                    false to fb.error.ifBlank { "Không tìm thấy Model khả dụng" }
+                    Triple(false, fb.error.ifBlank { "Không tìm thấy Model khả dụng" }, "")
                 }
             }
 
             AiAppCommandTarget.APP_DLP_THRESHOLD -> {
                 val mb = cmd.payload.removeSuffix("MB").removeSuffix("mb").trim().toIntOrNull()?.takeIf { it in 1..2048 }
-                    ?: return false to "Ngưỡng DLP phải trong 1..2048 MB"
+                    ?: return Triple(false, "Ngưỡng DLP phải trong 1..2048 MB", "")
+                val prevMb = repo.dlpThresholdMb.value
                 repo.setDlpThresholdMb(mb)
-                true to "Đã đặt ngưỡng DLP = $mb MB"
+                Triple(true, "Đã đặt ngưỡng DLP = $mb MB", if (prevMb != mb) "APP_DLP_THRESHOLD:$prevMb" else "")
             }
 
             AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH -> {
@@ -339,9 +431,11 @@ internal object AutonomyExecutionSupport {
                     "ON", "START", "TRUE", "1", "ENABLE" -> true
                     "OFF", "STOP", "FALSE", "0", "DISABLE" -> false
                     else -> null
-                } ?: return false to "AUTO_PROFILE_SWITCH cần ON/OFF"
+                } ?: return Triple(false, "AUTO_PROFILE_SWITCH cần ON/OFF", "")
+                val prev = repo.autoProfileSwitchEnabled.value
                 repo.setAutoProfileSwitch(wantOn)
-                true to "Tự động chuyển Profile = $wantOn"
+                val undo = if (prev != wantOn) "APP_AUTO_PROFILE_SWITCH:${if (prev) "ON" else "OFF"}" else ""
+                Triple(true, "Tự động chuyển Profile = $wantOn", undo)
             }
 
             AiAppCommandTarget.APP_SLA_TARGET -> executeHeadlessSlaTarget(repo, cmd, epoch)
@@ -352,34 +446,39 @@ internal object AutonomyExecutionSupport {
                     "ENABLE", "ON", "DISABLE", "OFF", "TOGGLE" -> {
                         val pb = repo.playbooks.value.firstOrNull {
                             it.id.equals(arg, ignoreCase = true) || it.triggerType.name.equals(arg, ignoreCase = true)
-                        } ?: return false to "Không thấy Playbook '$arg'"
-                        val next = when (op) { "ENABLE", "ON" -> true; "DISABLE", "OFF" -> false; else -> !pb.enabled }
-                        repo.setPlaybookEnabled(pb.id, next, expectedEpoch = epoch) to "Đã ${if (next) "bật" else "tắt"} '${pb.name}'"
+                        } ?: return Triple(false, "Không thấy Playbook '$arg'", "")
+                        val prev = pb.enabled
+                        val next = when (op) { "ENABLE", "ON" -> true; "DISABLE", "OFF" -> false; else -> !prev }
+                        val ok = repo.setPlaybookEnabled(pb.id, next, expectedEpoch = epoch)
+                        val undo = if (ok && prev != next) "PLAYBOOK_MANAGE:${if (next) "DISABLE" else "ENABLE"}:${pb.id}" else ""
+                        Triple(ok, "Đã ${if (next) "bật" else "tắt"} '${pb.name}'", undo)
                     }
 
                     "ENABLE_PACK", "DISABLE_PACK", "SHIELD_PACK" -> {
                         val pack = ShieldPackId.entries.firstOrNull { it.name.equals(arg, ignoreCase = true) }
-                            ?: return false to "Không thấy Pack '$arg'"
+                            ?: return Triple(false, "Không thấy Pack '$arg'", "")
+                        val wasOn = pack in repo.activeShieldPacks.value
                         val en = op != "DISABLE_PACK"
                         repo.setShieldPackEnabled(pack, en, expectedEpoch = epoch)
                         shieldPackManager.rebuildIndexAsync(repo.rules.value, repo.activeShieldPacks.value)
                         onNotifyVpnRulesChanged()
-                        true to "Pack ${pack.labelVi}=$en"
+                        val undo = if (wasOn != en) "PLAYBOOK_MANAGE:${if (en) "DISABLE_PACK" else "ENABLE_PACK"}:${pack.name}" else ""
+                        Triple(true, "Pack ${pack.labelVi}=$en", undo)
                     }
 
                     "UNDO" -> {
                         val ok = undoPlaybookRunHeadless(repo, shieldPackManager, arg, onNotifyVpnRulesChanged)
-                        ok to if (ok) "Đã hoàn tác Playbook $arg" else "Không thể hoàn tác $arg"
+                        Triple(ok, if (ok) "Đã hoàn tác Playbook $arg" else "Không thể hoàn tác $arg", "")
                     }
 
-                    else -> false to "Thao tác Playbook nền không được hỗ trợ"
+                    else -> Triple(false, "Thao tác Playbook nền không được hỗ trợ", "")
                 }
             }
 
             AiAppCommandTarget.APP_VPS_SYNC -> {
                 val cfg = repo.vpsConfig.value
                 when (cmd.payload.ifBlank { cmd.action }.trim().uppercase()) {
-                    "TEST_HEALTH", "HEALTH", "TEST" -> VpsSyncClient.testHealth(cfg).let { it.ok to it.message }
+                    "TEST_HEALTH", "HEALTH", "TEST" -> VpsSyncClient.testHealth(cfg).let { Triple(it.ok, it.message, "") }
                     "PUSH_SNAPSHOT", "PUSH", "SYNC" -> {
                         val corr = repo.recomputeCorrelation(expectedEpoch = epoch)
                         VpsSyncClient.pushRedactedTelemetry(
@@ -387,34 +486,35 @@ internal object AutonomyExecutionSupport {
                             wan = repo.wanTelemetry.value, correlation = corr, devices = repo.devices.value,
                             alerts = repo.alerts.value, wifiScan = repo.wifiScan.value,
                             networkProfileId = repo.activeProfileId.value, networkKey = repo.currentNetworkKey.value
-                        ).let { it.ok to it.message }
+                        ).let { Triple(it.ok, it.message, "") }
                     }
-                    else -> false to "APP_VPS_SYNC nền chỉ hỗ trợ TEST_HEALTH / PUSH_SNAPSHOT"
+                    else -> Triple(false, "APP_VPS_SYNC nền chỉ hỗ trợ TEST_HEALTH / PUSH_SNAPSHOT", "")
                 }
             }
 
             AiAppCommandTarget.APP_FIREWALL_RULE -> {
-                val raw = cmd.payload.trim()
-                val typeStr = raw.substringBefore("::", cmd.action).trim().uppercase()
-                val valStr = raw.substringAfter("::", raw).trim()
-                val rType = when (typeStr) {
-                    "BLOCK_DOMAIN", "DOMAIN" -> RuleType.BLOCK_DOMAIN
-                    "BLOCK_PORT", "PORT" -> RuleType.BLOCK_PORT
-                    else -> RuleType.BLOCK_IP
-                }
-                val added = repo.addFirewallRule(rType, valStr, "[AI Tự động] ${cmd.description}", expectedEpoch = epoch, origin = "AI_AUTONOMOUS")
+                val (rType, parsedVal) = AiAutonomyOrchestrator.parseAppFirewallRuleSpec(cmd.payload, cmd.action)
+                    ?: return Triple(false, "Định dạng luật tường lửa không hợp lệ", "")
+                val cleanVal = parsedVal.trim()
+                val added = repo.addFirewallRule(rType, cleanVal, "[AI Tự động] ${cmd.description}", expectedEpoch = epoch, origin = "AI_AUTONOMOUS")
                 if (added) {
+                    val savedId = repo.rules.value.firstOrNull {
+                        it.type == rType && it.value.equals(cleanVal, ignoreCase = true)
+                    }?.id.orEmpty()
                     shieldPackManager.rebuildIndexAsync(repo.rules.value, repo.activeShieldPacks.value)
                     onNotifyVpnRulesChanged()
+                    val undo = if (savedId.isNotBlank()) "APP_FIREWALL_RULE_ID:$savedId" else "APP_FIREWALL_RULE:$cleanVal"
+                    Triple(true, "Đã bật luật $cleanVal", undo)
+                } else {
+                    Triple(false, "Luật '$cleanVal' không hợp lệ hoặc đã có", "")
                 }
-                added to if (added) "Đã bật luật $valStr" else "Luật '$valStr' không hợp lệ hoặc đã có"
             }
 
-            else -> false to "Lệnh không hỗ trợ chạy nền"
+            else -> Triple(false, "Lệnh không hỗ trợ chạy nền", "")
         }
     }
 
-    private fun executeHeadlessSlaTarget(repo: SentinelRepository, cmd: AiAppCommand, epoch: Long): Pair<Boolean, String> {
+    private fun executeHeadlessSlaTarget(repo: SentinelRepository, cmd: AiAppCommand, epoch: Long): Triple<Boolean, String, String> {
         val clean = cmd.payload.ifBlank { cmd.action }.trim()
         val up = clean.uppercase()
         return when {
@@ -424,27 +524,29 @@ internal object AutonomyExecutionSupport {
                 val host = (if (parts.size >= 2) parts[1] else parts.getOrNull(0).orEmpty()).trim()
                 when {
                     host.isBlank() || host.startsWith("-") || host.any { it.isWhitespace() || it in ";|&`$" } ->
-                        false to "Host SLA không hợp lệ"
+                        Triple(false, "Host SLA không hợp lệ", "")
                     repo.pingTargets.value.any { it.host.equals(host, ignoreCase = true) } ->
-                        true to "SLA '$host' đã có"
+                        Triple(true, "SLA '$host' đã có", "")
                     else -> {
                         repo.updatePingTargets(repo.pingTargets.value + PingTargetStats(label.ifBlank { host }, host), expectedEpoch = epoch)
-                        true to "Đã thêm mục tiêu SLA: $host"
+                        Triple(true, "Đã thêm mục tiêu SLA: $host", "APP_SLA_TARGET:REMOVE:$host")
                     }
                 }
             }
 
             up.startsWith("REMOVE:") -> {
                 val host = clean.substringAfter(":").trim()
-                val next = repo.pingTargets.value.filterNot { it.host.equals(host, ignoreCase = true) }
-                if (next.size == repo.pingTargets.value.size) false to "Không thấy SLA '$host'"
-                else {
+                val existing = repo.pingTargets.value.firstOrNull { it.host.equals(host, ignoreCase = true) }
+                if (existing == null) {
+                    Triple(false, "Không thấy SLA '$host'", "")
+                } else {
+                    val next = repo.pingTargets.value.filterNot { it.host.equals(host, ignoreCase = true) }
                     repo.updatePingTargets(next, expectedEpoch = epoch)
-                    true to "Đã xóa mục tiêu SLA: $host"
+                    Triple(true, "Đã xóa mục tiêu SLA: ${existing.host}", "APP_SLA_TARGET:ADD:${existing.label}:${existing.host}")
                 }
             }
 
-            else -> false to "Cú pháp SLA cần ADD: hoặc REMOVE:"
+            else -> Triple(false, "Cú pháp SLA cần ADD: hoặc REMOVE:", "")
         }
     }
 
@@ -497,19 +599,29 @@ internal object AutonomyExecutionSupport {
         }
 
         for (act in report.pendingActions) {
-            if (act.riskLevel == CommandRiskLevel.BLOCKED) continue
+            val (liveRisk, liveReason) = RouterAutomationEngine.classifySafety(act.target, act.action, act.payload)
+            if (act.riskLevel == CommandRiskLevel.BLOCKED || liveRisk == CommandRiskLevel.BLOCKED) continue
             val isHighImpact = act.riskLevel == CommandRiskLevel.HIGH_IMPACT ||
+                liveRisk == CommandRiskLevel.HIGH_IMPACT ||
                 act.target == RouterCommandTarget.MIKROTIK_ISOLATE_WAN ||
-                act.target == RouterCommandTarget.SSH_CLI
+                act.target == RouterCommandTarget.SSH_CLI ||
+                act.target == RouterCommandTarget.MIKROTIK_REST
+            val stampedAct = act.copy(
+                riskLevel = if (isHighImpact) CommandRiskLevel.HIGH_IMPACT else liveRisk,
+                safetyReason = act.safetyReason.ifBlank { liveReason },
+                sessionId = repo.sessionId,
+                profileId = profileId,
+                profileEpoch = epoch
+            )
             repo.upsertAiProposal(
                 AiRepairProposal(
                     id = "", dedupKey = "HI_RTR:${act.target.name}:${act.payload.lowercase()}", profileId = profileId,
                     kind = AiProposalKind.HIGH_RISK_ROUTER_ACTION,
                     severity = if (isHighImpact) AlertSeverity.HIGH else AlertSeverity.WARNING,
-                    titleVi = AiUserReportParser.toPlainVietnameseActionLabel(act), reasonVi = act.description,
-                    impactVi = act.safetyReason, actionLabelVi = if (isHighImpact) "Xác nhận chạy" else "Áp dụng",
+                    titleVi = AiUserReportParser.toPlainVietnameseActionLabel(stampedAct), reasonVi = act.description,
+                    impactVi = stampedAct.safetyReason, actionLabelVi = if (isHighImpact) "Xác nhận chạy" else "Áp dụng",
                     requiresBiometric = isHighImpact, isHighImpact = isHighImpact,
-                    routerAction = act.copy(sessionId = repo.sessionId, profileId = profileId, profileEpoch = epoch),
+                    routerAction = stampedAct,
                     sessionId = if (isHighImpact) repo.sessionId else "",
                     profileEpoch = if (isHighImpact) epoch else 0L, createdAtMs = nowMs
                 ),

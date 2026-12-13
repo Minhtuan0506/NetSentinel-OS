@@ -1094,6 +1094,7 @@ class SentinelRepository internal constructor(
         globalRules = globalRules.map { it.copy(hitCount = 0L) }
         refreshAutonomyRuntimeCountsLocked()
         refreshCombinedRulesLocked()
+        reconcileResolvedProposalsLocked(persistIfChanged = false)
         clearTransientSensorsLocked()
     }
 
@@ -1165,6 +1166,7 @@ class SentinelRepository internal constructor(
         activeLastObservedFingerprint = profile.lastObservedFingerprint
         refreshAutonomyRuntimeCountsLocked()
         refreshCombinedRulesLocked()
+        reconcileResolvedProposalsLocked(persistIfChanged = false)
         clearTransientSensorsLocked()
     }
 
@@ -1561,6 +1563,22 @@ class SentinelRepository internal constructor(
                 _aiConfig.value = AiHubMigrationHelper.toLegacyConfig(config, _aiConfig.value)
             }
             return saved
+        }
+    }
+
+    fun clearAllAiKeys(defaultBaseUrl: String = AiProviderConfig.DEFAULT_AI_BASE_URL): Boolean {
+        awaitHydratedSync()
+        synchronized(this) {
+            val clearedHub = _aiHubConfig.value.let { curHub ->
+                curHub.copy(slots = curHub.slots.map { it.copy(apiKey = "") })
+            }
+            val hubSaved = if (clearedHub.slots.isNotEmpty()) vault.saveAiHubConfig(clearedHub) else true
+            if (!hubSaved) return false
+            val legacyCleared = AiProviderConfig(baseUrl = defaultBaseUrl)
+            if (!vault.saveAiProvider(legacyCleared)) return false
+            _aiHubConfig.value = clearedHub
+            _aiConfig.value = legacyCleared
+            return true
         }
     }
 

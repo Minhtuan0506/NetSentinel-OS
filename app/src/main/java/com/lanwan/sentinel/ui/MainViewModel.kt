@@ -498,6 +498,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleAiAutoFixSafe(enabled: Boolean) = aiDispatcher.toggleAiAutoFixSafe(enabled)
     fun updateAiAdvancedSettings(settings: AiAdvancedSettings) = aiDispatcher.updateAiAdvancedSettings(settings)
     fun selectAiModelQuick(model: String) = aiDispatcher.selectAiModelQuick(model)
+    fun clearConsumerAiKeys(defaultBaseUrl: String = AiProviderConfig.DEFAULT_AI_BASE_URL): Boolean = repo.clearAllAiKeys(defaultBaseUrl)
     fun wipeAllEncryptedCredentials() = aiDispatcher.wipeAllEncryptedCredentials()
     fun togglePlaybook(playbookId: String, enabled: Boolean? = null): Boolean = aiDispatcher.togglePlaybook(playbookId, enabled)
     fun undoPlaybookRun(runId: String) { viewModelScope.launch { aiDispatcher.undoPlaybookRun(runId) } }
