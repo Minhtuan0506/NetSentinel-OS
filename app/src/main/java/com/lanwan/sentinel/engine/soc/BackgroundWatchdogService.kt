@@ -735,6 +735,7 @@ class BackgroundWatchdogService : Service() {
         private val sharedNotifSeq = AtomicInteger(5600)
         private val alertNotifLock = Any()
         private val alertCooldownTracker = AlertCooldownTracker(ALERT_COOLDOWN_MS)
+        private val postedProfileAlertIds = HashSet<Int>()
 
         internal fun playbookNotifIdFor(playbookId: String): Int {
             val offset = when (playbookId) {
@@ -866,23 +867,34 @@ class BackgroundWatchdogService : Service() {
         fun cancelAllAlertNotifications(context: Context) {
             synchronized(alertNotifLock) {
                 alertCooldownTracker.clear()
+                val postedIds = postedProfileAlertIds.toList()
+                postedProfileAlertIds.clear()
                 runCatching {
                     val nm = context.getSystemService(NotificationManager::class.java) ?: return
-                    for (id in listOf(
-                        NOTIF_WAN_OUTAGE, NOTIF_ROUTER_TELNET, NOTIF_EVIL_TWIN, NOTIF_AI_GUARDIAN,
-                        NOTIF_AUTOPILOT_ALERT, NOTIF_TLS_DRIFT, NOTIF_SYSTEM_PROXY,
-                        NOTIF_ARP_SPOOF, NOTIF_BASELINE_ANOMALY, NOTIF_PLAYBOOK_ACTION
-                    ) + (NOTIF_PLAYBOOK_ACTION..(NOTIF_PLAYBOOK_ACTION + 255))) {
-                        nm.cancel(NOTIF_TAG_PROFILE_ALERT, id)
-                        nm.cancel(id)
+                    val cancelled = HashSet<Pair<String?, Int>>()
+                    for (id in postedIds) {
+                        if (cancelled.add(NOTIF_TAG_PROFILE_ALERT to id)) {
+                            nm.cancel(NOTIF_TAG_PROFILE_ALERT, id)
+                        }
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         nm.activeNotifications?.forEach { sbn ->
                             val isAlertChannel = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                                 sbn.notification?.channelId == SentinelApplication.CHANNEL_ALERTS
                             if (sbn.tag == NOTIF_TAG_PROFILE_ALERT || isAlertChannel) {
-                                if (sbn.tag != null) nm.cancel(sbn.tag, sbn.id) else nm.cancel(sbn.id)
+                                if (cancelled.add(sbn.tag to sbn.id)) {
+                                    if (sbn.tag != null) nm.cancel(sbn.tag, sbn.id) else nm.cancel(sbn.id)
+                                }
                             }
+                        }
+                    } else {
+                        for (id in listOf(
+                            NOTIF_WAN_OUTAGE, NOTIF_ROUTER_TELNET, NOTIF_EVIL_TWIN, NOTIF_AI_GUARDIAN,
+                            NOTIF_AUTOPILOT_ALERT, NOTIF_TLS_DRIFT, NOTIF_SYSTEM_PROXY,
+                            NOTIF_ARP_SPOOF, NOTIF_BASELINE_ANOMALY, NOTIF_PLAYBOOK_ACTION
+                        )) {
+                            nm.cancel(NOTIF_TAG_PROFILE_ALERT, id)
+                            nm.cancel(id)
                         }
                     }
                 }
@@ -935,6 +947,7 @@ class BackgroundWatchdogService : Service() {
                         .setAutoCancel(true)
                         .setContentIntent(openIntent)
                         .build()
+                    postedProfileAlertIds.add(notifId)
                     nm.notify(NOTIF_TAG_PROFILE_ALERT, notifId, notif)
                 }
             }
