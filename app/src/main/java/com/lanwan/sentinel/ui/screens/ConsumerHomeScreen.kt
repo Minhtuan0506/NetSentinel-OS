@@ -234,6 +234,8 @@ fun ConsumerHomeScreen(
                     hasMatchingRouter = hasMatchingRouter,
                     routerActionBusy = routerActionBusy || appCommandBusy,
                     showTechDetails = showTechDetails,
+                    isActionValid = { vm.isValidCurrentExecutionIdentity(it) },
+                    isCommandValid = { vm.isValidCurrentExecutionIdentity(it) },
                     onClose = { dismissedReportMs = report.generatedAtMs },
                     onToggleTechDetails = { showTechDetails = !showTechDetails },
                     onApproveAction = { act ->
@@ -403,15 +405,15 @@ private fun ConsumerHeroBlock(
     val heroBrush = when (heroState.tone) {
         ConsumerHeroTone.DISCONNECTED_SLATE -> Brush.linearGradient(listOf(Color(0xFF475569), Color(0xFF334155)))
         ConsumerHeroTone.CRITICAL_RED -> Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFF991B1B)))
-        ConsumerHeroTone.CAUTION_AMBER -> Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
-        ConsumerHeroTone.SAFE_EMERALD -> Brush.linearGradient(listOf(Color(0xFF059669), Color(0xFF047857)))
+        ConsumerHeroTone.CAUTION_AMBER -> Brush.linearGradient(ConsumerHeroPalette.cautionStops)
+        ConsumerHeroTone.SAFE_EMERALD -> Brush.linearGradient(ConsumerHeroPalette.safeStops)
         ConsumerHeroTone.HEALTHY_BLUE -> Brush.linearGradient(listOf(Color(0xFF0A66FF), Color(0xFF2563EB)))
     }
     val dotScale by rememberInfiniteTransition(label = "heroStatusPulse").animateFloat(
         initialValue = 0.85f, targetValue = if (autonomyEnabled || isChecking) 1.25f else 0.85f,
         animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "pulseDot"
     )
-    val pillLabel = when { isChecking -> "● Đang kiểm tra..."; !autonomyEnabled -> "○ Tự động đang tắt"; else -> "● AI Tự động 24/7" }
+    val pillLabel = ConsumerHeroPalette.statusPillText(isChecking, autonomyEnabled)
     val rawSummary = if (strangerCount > 0 || !isConnected || heroState.tone == ConsumerHeroTone.CRITICAL_RED) heroState.subtitle
     else autonomyStatus.lastSummaryVi.ifBlank { heroState.subtitle }
 
@@ -473,7 +475,7 @@ private fun HeroInlineMetric(label: String, value: String, modifier: Modifier = 
         modifier = modifier.defaultMinSize(minHeight = 48.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
     ) {
-        Text(label, color = Color.White.copy(alpha = 0.80f), fontSize = 11.sp, maxLines = 1)
+        Text(label, color = Color.White.copy(alpha = 0.90f), fontSize = 11.sp, maxLines = 1)
         Text(value, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -519,6 +521,8 @@ private fun ConsumerInteractiveQaCard(
     hasMatchingRouter: Boolean,
     routerActionBusy: Boolean,
     showTechDetails: Boolean,
+    isActionValid: (AiRouterAction) -> Boolean,
+    isCommandValid: (AiAppCommand) -> Boolean,
     onClose: () -> Unit,
     onToggleTechDetails: () -> Unit,
     onApproveAction: (AiRouterAction) -> Unit,
@@ -594,11 +598,21 @@ private fun ConsumerInteractiveQaCard(
             Spacer(Modifier.height(10.dp))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 safePendingAppCmds.forEach { cmd ->
-                    HyperPrimaryButton(ConsumerUiCompactLabels.sanitizeConsumerCopy(AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)), compact = true, maxLines = 2, enabled = !routerActionBusy, modifier = Modifier.fillMaxWidth(), onClick = { onExecuteAppCommand(cmd) })
+                    val cmdValid = isCommandValid(cmd)
+                    val label = ConsumerHomeQaState.actionButtonLabel(
+                        ConsumerUiCompactLabels.sanitizeConsumerCopy(AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)),
+                        cmdValid
+                    )
+                    HyperPrimaryButton(label, compact = true, maxLines = 2, enabled = !routerActionBusy && cmdValid, modifier = Modifier.fillMaxWidth(), onClick = { onExecuteAppCommand(cmd) })
                 }
                 executablePending.forEach { act ->
-                    val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasMatchingRouter
-                    HyperPrimaryButton(ConsumerUiCompactLabels.sanitizeConsumerCopy(AiUserReportParser.toPlainVietnameseActionLabel(act)), compact = true, maxLines = 2, enabled = !routerActionBusy && canRun, modifier = Modifier.fillMaxWidth(), onClick = { onApproveAction(act) })
+                    val actValid = isActionValid(act)
+                    val canRun = actValid && (act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasMatchingRouter)
+                    val label = ConsumerHomeQaState.actionButtonLabel(
+                        ConsumerUiCompactLabels.sanitizeConsumerCopy(AiUserReportParser.toPlainVietnameseActionLabel(act)),
+                        actValid
+                    )
+                    HyperPrimaryButton(label, compact = true, maxLines = 2, enabled = !routerActionBusy && canRun, modifier = Modifier.fillMaxWidth(), onClick = { onApproveAction(act) })
                 }
                 report.pendingRules.forEach { r ->
                     HyperTonalButton("Chặn ${r.value}", accentColor = HyperColors.HyperCrimson, compact = true, maxLines = 2, modifier = Modifier.fillMaxWidth(), onClick = { onApproveRule(r) })

@@ -81,11 +81,8 @@ object ItProAutonomyStatusFormatter {
     fun requiresBiometricConfirmation(proposal: AiRepairProposal, bioLock: Boolean): Boolean =
         bioLock && (proposal.isHighImpact || proposal.requiresBiometric)
 
-    fun isUndoableAction(action: AiAutoActionRecord): Boolean {
-        if (action.undone) return false
-        val key = action.undoToken.substringBefore(':').trim()
-        return key.isNotBlank() && key in AutonomyExecutionSupport.FIVE_TOKEN_UNDO_KEYS
-    }
+    fun isUndoableAction(action: AiAutoActionRecord): Boolean =
+        !action.undone && AutonomyExecutionSupport.isUndoableToken(action.undoToken)
 }
 
 @Composable

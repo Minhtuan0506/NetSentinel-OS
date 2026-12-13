@@ -1,5 +1,8 @@
 package com.lanwan.sentinel.ui
 
+import androidx.compose.ui.graphics.Color
+import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
+import com.lanwan.sentinel.model.AiAutoActionRecord
 import com.lanwan.sentinel.model.AiFinalUserReport
 import com.lanwan.sentinel.model.BottleneckOrigin
 import com.lanwan.sentinel.model.ConsumerNavTab
@@ -11,8 +14,11 @@ import com.lanwan.sentinel.model.WanTelemetry
 import com.lanwan.sentinel.ui.coordinators.AiCommandOsDispatcher
 import com.lanwan.sentinel.ui.screens.ConsumerDeepLinkRouter
 import com.lanwan.sentinel.ui.screens.ConsumerDeepLinkSignalGate
+import com.lanwan.sentinel.ui.screens.ConsumerHeroPalette
 import com.lanwan.sentinel.ui.screens.ConsumerHomeQaState
 import com.lanwan.sentinel.ui.screens.ConsumerUiCompactLabels
+import com.lanwan.sentinel.ui.screens.ItProAutonomyStatusFormatter
+import com.lanwan.sentinel.ui.theme.WcagContrast
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -321,5 +327,75 @@ class ConsumerV31UiLogicTest {
         if (ConsumerDeepLinkSignalGate.consumeIfPending(alertsSignal) { alertsSignal = 0 }) alertsOpens++
         assertEquals(2, alertsOpens)
         assertEquals(0, alertsSignal)
+    }
+
+    @Test
+    fun finalFixWaveConsumerUiAndContrastRegressionsCoverC1I9I10I11() {
+        val mainJavaDir = resolveAppMainSourceDir()
+        val screensDir = File(mainJavaDir, "com/lanwan/sentinel/ui/screens")
+
+        // C1: Unsupported tokens (APP_CMD:..., blank, missing arg) NEVER show Undo; all real tokens allowed
+        listOf("", "   ", "APP_CMD:APP_DLP_THRESHOLD", "APP_FIREWALL_RULE_ID:", "UNKNOWN_TOKEN:123").forEach { badTok ->
+            assertFalse("Token '$badTok' must not be undoable", AutonomyExecutionSupport.isUndoableToken(badTok))
+            assertFalse(
+                "IT Pro formatter must reject '$badTok'",
+                ItProAutonomyStatusFormatter.isUndoableAction(AiAutoActionRecord(id = "a", profileId = "p1", titleVi = "Test", undoToken = badTok))
+            )
+        }
+        listOf(
+            "APP_FIREWALL_RULE_ID:rule-1",
+            "APP_FIREWALL_RULE:evil.example",
+            "PACK_ENABLE:MALWARE_C2",
+            "PLAYBOOK_RUN:pbrun-1",
+            "AI_MODEL_SELECT:gpt-4o-mini",
+            "ROUTER_ROLLBACK:rtr-1",
+            "DISABLE_SECURITY_SHIELD:ALL",
+            "APP_DLP_THRESHOLD:100",
+            "APP_AUTO_PROFILE_SWITCH:OFF",
+            "APP_SLA_TARGET:REMOVE:1.1.1.1",
+            "PLAYBOOK_MANAGE:DISABLE:pb-1"
+        ).forEach { goodTok ->
+            assertTrue("Token '$goodTok' must be undoable", AutonomyExecutionSupport.isUndoableToken(goodTok))
+            assertTrue(
+                "IT Pro formatter must allow '$goodTok'",
+                ItProAutonomyStatusFormatter.isUndoableAction(AiAutoActionRecord(id = "a", profileId = "p1", titleVi = "Test", undoToken = goodTok))
+            )
+        }
+        val sheetsSrc = File(screensDir, "ConsumerSheets.kt").readText()
+        assertTrue(
+            "ConsumerSheets must gate Hoàn tác using AutonomyExecutionSupport.isUndoableToken",
+            sheetsSrc.contains("AutonomyExecutionSupport.isUndoableToken(action.undoToken)")
+        )
+
+        // I9: Stale Q&A session action buttons show explicit stale copy and disable in ConsumerHomeScreen
+        assertEquals("Chạy lệnh", ConsumerHomeQaState.actionButtonLabel("Chạy lệnh", identityValid = true))
+        assertEquals("Phiên cũ — quét lại để chạy", ConsumerHomeQaState.actionButtonLabel("Chạy lệnh", identityValid = false))
+        val homeSrc = File(screensDir, "ConsumerHomeScreen.kt").readText()
+        assertTrue(homeSrc.contains("isActionValid = { vm.isValidCurrentExecutionIdentity(it) }"))
+        assertTrue(homeSrc.contains("isCommandValid = { vm.isValidCurrentExecutionIdentity(it) }"))
+
+        // I10: Zero double dot in pillLabel AND WCAG 2.1 AA (>= 4.5:1) on CAUTION_AMBER & SAFE_EMERALD hero stops
+        listOf(
+            ConsumerHeroPalette.statusPillText(isChecking = true, autonomyEnabled = true),
+            ConsumerHeroPalette.statusPillText(isChecking = false, autonomyEnabled = false),
+            ConsumerHeroPalette.statusPillText(isChecking = false, autonomyEnabled = true)
+        ).forEach { label ->
+            assertFalse("Hero pill '$label' must not have leading bullet", label.startsWith("●") || label.startsWith("○"))
+        }
+        ConsumerHeroPalette.cautionStops.forEach { stop ->
+            val ratio = WcagContrast.contrastRatio(Color.White, stop)
+            assertTrue("CAUTION_AMBER stop $stop contrast $ratio < 4.5", ratio >= 4.5)
+        }
+        ConsumerHeroPalette.safeStops.forEach { stop ->
+            val ratio = WcagContrast.contrastRatio(Color.White, stop)
+            assertTrue("SAFE_EMERALD stop $stop contrast $ratio < 4.5", ratio >= 4.5)
+        }
+
+        // I11: Multi-slot clearConsumerAiKeys, 48dp Model Picker touch target, and fullSweepBusy guard in Detail Sheet
+        assertTrue(sheetsSrc.contains("vm.clearConsumerAiKeys("))
+        assertTrue(sheetsSrc.contains("defaultMinSize(minHeight = 48.dp)"))
+        assertTrue(sheetsSrc.contains("enabled = !fullSweepBusy"))
+        val devSettingsSrc = File(screensDir, "ConsumerDevicesAndSettingsScreens.kt").readText()
+        assertTrue(devSettingsSrc.contains("fullSweepBusy = fullSweepBusy"))
     }
 }

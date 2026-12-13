@@ -259,6 +259,7 @@ fun ConsumerDevicesScreen(
             vm = vm,
             vpnRunning = vpnRunning,
             vpnMode = vpnMode,
+            fullSweepBusy = fullSweepBusy,
             onRequestRename = {
                 inspectedDeviceIp = null
                 renamingDevice = dev

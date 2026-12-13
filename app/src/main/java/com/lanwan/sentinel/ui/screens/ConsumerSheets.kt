@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
@@ -78,7 +79,7 @@ internal fun ConsumerAutoActionRow(
             Text(sub, color = p.textSecondary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(8.dp))
-        if (!action.undone && action.undoToken.isNotBlank()) {
+        if (!action.undone && AutonomyExecutionSupport.isUndoableToken(action.undoToken)) {
             HyperTonalButton(text = "Hoàn tác", icon = Icons.AutoMirrored.Rounded.Undo, accentColor = HyperColors.HyperAmber, compact = true, onClick = onUndo)
         } else if (action.undone) {
             HyperBadge("Đã hoàn tác", p.textMuted)
@@ -186,6 +187,7 @@ fun ConsumerDeviceDetailSheet(
     vm: MainViewModel,
     vpnRunning: Boolean,
     vpnMode: VpnInspectionMode,
+    fullSweepBusy: Boolean = false,
     onRequestRename: () -> Unit,
     onAskAiCheck: () -> Unit,
     onToggleVpnRequest: (VpnInspectionMode) -> Unit,
@@ -240,7 +242,7 @@ fun ConsumerDeviceDetailSheet(
             )
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            HyperPrimaryButton(text = "AI kiểm tra", icon = Icons.Rounded.AutoAwesome, compact = true, modifier = Modifier.weight(1f), onClick = onAskAiCheck)
+            HyperPrimaryButton(text = "AI kiểm tra", icon = Icons.Rounded.AutoAwesome, compact = true, enabled = !fullSweepBusy, modifier = Modifier.weight(1f), onClick = onAskAiCheck)
             if (!dev.isLocalDevice && !dev.isGateway) {
                 HyperTonalButton(
                     text = "Chặn máy này",
@@ -405,9 +407,14 @@ fun ConsumerAiKeySheet(vm: MainViewModel, onDismiss: () -> Unit) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = if (selected) p.blueContainer else p.surfaceSubtle,
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { vm.selectAiModelQuick(m); showModelPicker = false }
+                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).clip(RoundedCornerShape(12.dp)).clickable { vm.selectAiModelQuick(m); showModelPicker = false }
                         ) {
-                            Text(m, color = if (selected) p.blueInk else p.textPrimary, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                            Box(
+                                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                Text(m, color = if (selected) p.blueInk else p.textPrimary, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, fontSize = 13.sp)
+                            }
                         }
                     }
                 }
@@ -429,7 +436,7 @@ fun ConsumerAiKeySheet(vm: MainViewModel, onDismiss: () -> Unit) {
                     onClick = {
                         confirmClearAiKey = false
                         val nextUrl = providerDraft.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }
-                        if (vm.repo.updateAiConfig(AiProviderConfig(baseUrl = nextUrl))) {
+                        if (vm.clearConsumerAiKeys(nextUrl)) {
                             providerDraft = AiProviderDraft(nextUrl, "", ""); providerDirty = false
                             vm.postToast("Đã xóa khóa AI khỏi bộ nhớ mã hóa")
                         } else {

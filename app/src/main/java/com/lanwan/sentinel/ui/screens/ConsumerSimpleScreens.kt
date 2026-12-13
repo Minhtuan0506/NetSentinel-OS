@@ -272,6 +272,16 @@ object ConsumerUiCompactLabels {
 
 enum class ConsumerHeroTone { DISCONNECTED_SLATE, CRITICAL_RED, CAUTION_AMBER, SAFE_EMERALD, HEALTHY_BLUE }
 
+internal object ConsumerHeroPalette {
+    val cautionStops = listOf(Color(0xFFB45309), Color(0xFF92400E))
+    val safeStops = listOf(Color(0xFF047857), Color(0xFF065F46))
+    fun statusPillText(isChecking: Boolean, autonomyEnabled: Boolean): String = when {
+        isChecking -> "Đang kiểm tra..."
+        !autonomyEnabled -> "Tự động đang tắt"
+        else -> "AI Tự động 24/7"
+    }
+}
+
 data class ConsumerHeroUiState(val tone: ConsumerHeroTone, val title: String, val subtitle: String, val score: Int)
 
 /** Unified Consumer Hero card color/title/status state machine. */
@@ -353,6 +363,9 @@ object ConsumerDeepLinkRouter {
 object ConsumerHomeQaState {
     fun shouldShowInteractiveQaCard(report: AiFinalUserReport?, dismissedTimestampMs: Long): Boolean =
         report != null && report.generatedAtMs > dismissedTimestampMs && (report.headline.isNotBlank() || report.plainSummary.isNotBlank())
+
+    fun actionButtonLabel(baseLabel: String, identityValid: Boolean): String =
+        if (identityValid) baseLabel else "Phiên cũ — quét lại để chạy"
 }
 
 object ConsumerDeepLinkSignalGate {
