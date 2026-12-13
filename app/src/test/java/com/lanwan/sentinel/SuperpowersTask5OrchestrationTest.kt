@@ -818,8 +818,8 @@ class SuperpowersTask5OrchestrationTest {
         // 5. app/build.gradle.kts version & signing externalization
         val gradleFile = resolveProjectFile("app/build.gradle.kts")
         val gradleText = gradleFile.readText()
-        assertTrue("versionCode must be 23", gradleText.contains("versionCode = 23"))
-        assertTrue("versionName must be 3.0.0-2027-flagship", gradleText.contains("3.0.0-2027-flagship"))
+        assertTrue("versionCode must be 24", gradleText.contains("versionCode = 24"))
+        assertTrue("versionName must be 3.1.0-autonomous-ai-os", gradleText.contains("3.1.0-autonomous-ai-os"))
         for (envKey in listOf(
             "SENTINEL_KEYSTORE_PATH",
             "SENTINEL_KEYSTORE_PASSWORD",
@@ -839,7 +839,15 @@ class SuperpowersTask5OrchestrationTest {
             "com.lanwan.sentinel.engine.**",
             "com.jcraft.jsch.**",
             "\$\$serializer",
-            "Companion"
+            "Companion",
+            "AiRepairProposal",
+            "AiAutoActionRecord",
+            "AiAutonomyRuntimeStatus",
+            "AiAutonomyOrchestrator",
+            "AutonomyCoordinator",
+            "AutonomyExecutionSupport",
+            "ConsumerDeepLinkRouter",
+            "ConsumerUiCompactLabels"
         )) {
             assertTrue("proguard-rules.pro must include $ruleFragment", pgText.contains(ruleFragment))
         }

@@ -45,3 +45,17 @@
     public static ** valueOf(java.lang.String);
     public static kotlin.enums.EnumEntries getEntries();
 }
+
+# NetSentinel OS v3.1.0 Autonomous AI OS classes, coordinators, deep-link helpers & serializers
+-keep class com.lanwan.sentinel.model.AiRepairProposal { *; }
+-keep,includedescriptorclasses class com.lanwan.sentinel.model.AiRepairProposal$$serializer { *; }
+-keep class com.lanwan.sentinel.model.AiAutoActionRecord { *; }
+-keep,includedescriptorclasses class com.lanwan.sentinel.model.AiAutoActionRecord$$serializer { *; }
+-keep class com.lanwan.sentinel.model.AiAutonomyRuntimeStatus { *; }
+-keep class com.lanwan.sentinel.engine.soc.AiAutonomyOrchestrator { *; }
+-keep class com.lanwan.sentinel.engine.soc.AiAutonomyOrchestrator$* { *; }
+-keep class com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport { *; }
+-keep class com.lanwan.sentinel.ui.coordinators.AutonomyCoordinator { *; }
+-keep class com.lanwan.sentinel.ui.coordinators.AutonomyCoordinator$* { *; }
+-keep class com.lanwan.sentinel.ui.screens.ConsumerDeepLinkRouter { *; }
+-keep class com.lanwan.sentinel.ui.screens.ConsumerUiCompactLabels { *; }

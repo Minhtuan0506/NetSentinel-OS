@@ -67,8 +67,10 @@ class VpsSocServerTestSuite(unittest.TestCase):
         body = r.json()
         self.assertEqual(body["status"], "ok")
         self.assertEqual(body["serverVersion"], "3.0.0")
-        self.assertEqual(body["latestVersion"], "3.0.0-2027-flagship")
-        # Hardened v3.0.0: when APK is missing, never advertise an uninstallable update (versionCode=0, sha256="")
+        self.assertEqual(self.srv.DEFAULT_VERSION_CODE, 24)
+        self.assertEqual(self.srv.DEFAULT_VERSION_NAME, "3.1.0-autonomous-ai-os")
+        self.assertEqual(body["latestVersion"], "3.1.0-autonomous-ai-os")
+        # Hardened v3.0.0+: when APK is missing, never advertise an uninstallable update (versionCode=0, sha256="")
         self.assertEqual(body["latestVersionCode"], 0)
         self.assertFalse(body["apkAvailable"])
 
@@ -78,12 +80,20 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(mj["versionCode"], 0)
         self.assertEqual(mj["sha256"], "")
         self.assertFalse(mj["apkAvailable"])
-        self.assertEqual(mj["versionName"], "3.0.0-2027-flagship")
+        self.assertEqual(mj["versionName"], "3.1.0-autonomous-ai-os")
         self.assertEqual(mj["apkUrl"], "https://soc.example.test/downloads/NetSentinelOS.apk")
         self.assertTrue(isinstance(mj.get("releaseNotes"), str) and mj["releaseNotes"].strip())
         self.assertTrue(isinstance(mj.get("changelog"), str) and mj["changelog"].strip())
         self.assertEqual(mj["releaseNotes"], mj["changelog"])
-        self.assertIn("v3.0.0-2027-flagship", mj["releaseNotes"])
+        self.assertIn("v3.1.0-autonomous-ai-os", mj["releaseNotes"])
+
+        # When APK exists without release.json, defaults report versionCode=24 and versionName="3.1.0-autonomous-ai-os"
+        apk_bytes = b"PK\x03\x04DefaultMetaCheck" * 64
+        (self.data_dir / "NetSentinelOS.apk").write_bytes(apk_bytes)
+        m_present = self.client.get("/api/v1/sentinel/update.json").json()
+        self.assertTrue(m_present["apkAvailable"])
+        self.assertEqual(m_present["versionCode"], 24)
+        self.assertEqual(m_present["versionName"], "3.1.0-autonomous-ai-os")
 
     def test_02_apk_sha256_cache_and_invalidation(self):
         apk_path = self.data_dir / "NetSentinelOS.apk"

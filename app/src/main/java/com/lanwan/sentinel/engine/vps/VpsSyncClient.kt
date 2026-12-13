@@ -24,7 +24,7 @@ import java.time.Instant
  */
 object VpsSyncClient {
 
-    private const val CLIENT_VERSION = "3.0.0"
+    private const val CLIENT_VERSION = "3.1.0"
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 15_000
     private const val MAX_RESPONSE_BYTES = 256 * 1024

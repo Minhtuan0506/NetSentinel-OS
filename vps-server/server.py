@@ -47,8 +47,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 SERVER_VERSION = "3.0.0"
-DEFAULT_VERSION_CODE = 23
-DEFAULT_VERSION_NAME = "3.0.0-2027-flagship"
+DEFAULT_VERSION_CODE = 24
+DEFAULT_VERSION_NAME = "3.1.0-autonomous-ai-os"
 
 DATA_DIR = Path(os.getenv("SENTINEL_DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -605,8 +605,8 @@ def compute_apk_sha256() -> str:
 
 def load_release_meta() -> Dict[str, Any]:
     notes = (
-        f"v{DEFAULT_VERSION_NAME}: Nâng cấp Dual-Stack IPv4/IPv6 NIO VPN, QUIC Initial SNI & JA4, "
-        "1-Tap Offline Shield Packs, Playbook tự động hoàn tác, Multi-Provider Streaming AI & VPS SOC Fleet Console v3."
+        f"v{DEFAULT_VERSION_NAME}: Autonomous AI Network OS 24/7, 3-Tab Consumer UI, "
+        "Unified 5-Stage Autonomy Orchestrator, SQLite WAL Persistence & VPS SOC Fleet Console v3."
     )
     default_meta: Dict[str, Any] = {
         "versionCode": DEFAULT_VERSION_CODE,
