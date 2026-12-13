@@ -6,6 +6,8 @@ import com.lanwan.sentinel.data.InMemorySentinelStateStore
 import com.lanwan.sentinel.data.InMemoryTofuPinStore
 import com.lanwan.sentinel.data.SentinelFastPrefs
 import com.lanwan.sentinel.data.SentinelRepository
+import com.lanwan.sentinel.data.SentinelStateSnapshot
+import com.lanwan.sentinel.data.SentinelStateStore
 import com.lanwan.sentinel.data.VaultKeyProvider
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.dpi.ShieldPackManager
@@ -48,7 +50,9 @@ import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -93,6 +97,18 @@ class AutonomyWiringAndUndoV31Test {
         @Synchronized override fun hasSavedValues(): Boolean = true
         @Synchronized override fun read(): FastPrefsSnapshot = current
         @Synchronized override fun write(snapshot: FastPrefsSnapshot) { current = snapshot }
+    }
+
+    private class DelayedLoadStateStore(
+        private val delegate: SentinelStateStore,
+        val loadEntered: CountDownLatch = CountDownLatch(1),
+        val releaseLoad: CountDownLatch = CountDownLatch(1)
+    ) : SentinelStateStore by delegate {
+        override fun loadSnapshot(): SentinelStateSnapshot {
+            loadEntered.countDown()
+            releaseLoad.await(5, TimeUnit.SECONDS)
+            return delegate.loadSnapshot()
+        }
     }
 
     private data class RecordedHttpReq(
@@ -1383,6 +1399,512 @@ class AutonomyWiringAndUndoV31Test {
                 assertTrue(repo.aiProposals.value.none { it.id == storedRuleProp.id })
             } finally {
                 scope.cancel()
+            }
+        }
+    }
+
+    // ==================== TEST 7 (Fix Round 1 • Important #1) ====================
+
+    @Test
+    fun coldStartPreHydrationOnAppForegroundedRespectsPersistedOptOutsAndNeverForceStartsWatchdog() = runBlocking {
+        // Subcase A: watchdogDesiredEnabled = false persisted on disk, aiAutoObserver.enabled = true
+        val storeA = InMemorySentinelStateStore()
+        withTestRepo(storeA) { seedA, _ ->
+            seedA.setWatchdogDesiredEnabled(false)
+            seedA.updateAiAutoObserver(AiAutoObserverConfig(enabled = true, autonomousStartupSweepEnabled = true))
+            seedA.flushPersistenceSync()
+        }
+        val stateDirA = Files.createTempDirectory("ns_v31_coldA_state_").toFile()
+        val vaultDirA = Files.createTempDirectory("ns_v31_coldA_vault_").toFile()
+        val scopeA = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val delayedA = DelayedLoadStateStore(storeA)
+            val repoColdA = SentinelRepository(
+                stateDir = stateDirA,
+                vault = CredentialVault(vaultDirProvider = { vaultDirA }, keyProvider = FakeVaultKeyProvider()),
+                stateStore = delayedA,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            assertTrue("Repo must start hydration loadSnapshot()", delayedA.loadEntered.await(5, TimeUnit.SECONDS))
+            assertFalse("Repo must still be unhydrated before release", repoColdA.isHydrated.value)
+
+            val stackA = buildStack(repoColdA, scopeA)
+            stackA.autonomy.onAppForegrounded()
+            stackA.autonomy.onAppForegrounded()
+            assertEquals("Pre-hydration onAppForegrounded must NOT force-start Watchdog", 0, stackA.watchdogStartCalls.get())
+
+            delayedA.releaseLoad.countDown()
+            repoColdA.awaitHydrated()
+            delay(250L)
+
+            assertFalse(repoColdA.watchdogDesiredEnabled.value)
+            assertEquals("Post-hydration must honor persisted watchdogDesiredEnabled=false", 0, stackA.watchdogStartCalls.get())
+            assertFalse(repoColdA.watchdogRunning.value)
+        } finally {
+            scopeA.cancel()
+            stateDirA.deleteRecursively()
+            vaultDirA.deleteRecursively()
+        }
+
+        // Subcase B: aiAutoObserver.enabled = false persisted on disk, watchdogDesiredEnabled = true
+        val storeB = InMemorySentinelStateStore()
+        withTestRepo(storeB) { seedB, _ ->
+            seedB.setWatchdogDesiredEnabled(true)
+            seedB.updateAiAutoObserver(AiAutoObserverConfig(enabled = false, autonomousStartupSweepEnabled = true))
+            seedB.flushPersistenceSync()
+        }
+        val stateDirB = Files.createTempDirectory("ns_v31_coldB_state_").toFile()
+        val vaultDirB = Files.createTempDirectory("ns_v31_coldB_vault_").toFile()
+        val scopeB = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val delayedB = DelayedLoadStateStore(storeB)
+            val repoColdB = SentinelRepository(
+                stateDir = stateDirB,
+                vault = CredentialVault(vaultDirProvider = { vaultDirB }, keyProvider = FakeVaultKeyProvider()),
+                stateStore = delayedB,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            assertTrue(delayedB.loadEntered.await(5, TimeUnit.SECONDS))
+            assertFalse(repoColdB.isHydrated.value)
+
+            val stackB = buildStack(repoColdB, scopeB)
+            stackB.autonomy.onAppForegrounded()
+            assertEquals("Pre-hydration onAppForegrounded must NOT start Watchdog when Observer opted out", 0, stackB.watchdogStartCalls.get())
+
+            delayedB.releaseLoad.countDown()
+            repoColdB.awaitHydrated()
+            delay(250L)
+
+            assertFalse(repoColdB.aiAutoObserver.value.enabled)
+            assertEquals(0, stackB.watchdogStartCalls.get())
+            assertNull(repoColdB.aiExecutiveVerdict.value)
+        } finally {
+            scopeB.cancel()
+            stateDirB.deleteRecursively()
+            vaultDirB.deleteRecursively()
+        }
+
+        // Subcase C: Both enabled = true -> Watchdog starts ONCE post-hydration (never pre-hydration)
+        val storeC = InMemorySentinelStateStore()
+        withTestRepo(storeC) { seedC, _ ->
+            seedC.setWatchdogDesiredEnabled(true)
+            seedC.updateAiAutoObserver(AiAutoObserverConfig(enabled = true, autonomousStartupSweepEnabled = true))
+            seedC.flushPersistenceSync()
+        }
+        val stateDirC = Files.createTempDirectory("ns_v31_coldC_state_").toFile()
+        val vaultDirC = Files.createTempDirectory("ns_v31_coldC_vault_").toFile()
+        val scopeC = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val delayedC = DelayedLoadStateStore(storeC)
+            val repoColdC = SentinelRepository(
+                stateDir = stateDirC,
+                vault = CredentialVault(vaultDirProvider = { vaultDirC }, keyProvider = FakeVaultKeyProvider()),
+                stateStore = delayedC,
+                fastPrefs = InMemoryFastPrefs()
+            )
+            assertTrue(delayedC.loadEntered.await(5, TimeUnit.SECONDS))
+            assertFalse(repoColdC.isHydrated.value)
+
+            val stackC = buildStack(repoColdC, scopeC)
+            stackC.autonomy.onAppForegrounded()
+            assertEquals(0, stackC.watchdogStartCalls.get())
+
+            delayedC.releaseLoad.countDown()
+            withTimeout(5_000L) {
+                while (stackC.watchdogStartCalls.get() == 0) {
+                    delay(20L)
+                }
+            }
+            assertEquals(1, stackC.watchdogStartCalls.get())
+            assertTrue(repoColdC.watchdogRunning.value)
+        } finally {
+            scopeC.cancel()
+            stateDirC.deleteRecursively()
+            vaultDirC.deleteRecursively()
+        }
+    }
+
+    // ==================== TEST 8 (Fix Round 1 • Important #2) ====================
+
+    @Test
+    fun persistedNonHighImpactProposalsReStampAfterRestartWhileDoubleTapAndHighImpactStayGuarded() = runBlocking {
+        // Part A: Rapid double-tap on HIGH_RISK_APP_COMMAND and HIGH_RISK_ROUTER_ACTION executes at most ONCE
+        val appCmdEntered = CompletableDeferred<Unit>()
+        val appCmdRelease = CompletableDeferred<Unit>()
+        val appCmdExecCount = AtomicInteger(0)
+
+        val routerPutEntered = CountDownLatch(1)
+        val routerPutRelease = CountDownLatch(1)
+        val routerPutExecCount = AtomicInteger(0)
+
+        withLocalTlsServer(
+            handler = { req ->
+                when {
+                    req.method == "PUT" && req.path == "/rest/ip/firewall/filter" -> {
+                        routerPutExecCount.incrementAndGet()
+                        routerPutEntered.countDown()
+                        routerPutRelease.await(5, TimeUnit.SECONDS)
+                        HttpStubResp(
+                            201,
+                            body = """{".id":"*55","chain":"input","protocol":"tcp","dst-port":"23","action":"drop","comment":"ai-drop"}"""
+                        )
+                    }
+                    req.method == "GET" && req.path == "/rest/ip/firewall/filter" -> HttpStubResp(200, body = "[]")
+                    else -> HttpStubResp(200, body = "{}")
+                }
+            }
+        ) { port, _ ->
+            withTestRepo { repo, _ ->
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    repo.updateLocalNetwork(
+                        LocalNetworkSnapshot(
+                            isConnected = true,
+                            localIp = "192.168.1.10",
+                            subnetCidr = "192.168.1.0/24",
+                            gatewayIp = "192.168.1.1",
+                            gatewayMac = "AA:BB:CC:00:00:77",
+                            wifiSsid = "DoubleTap_WiFi",
+                            transportType = "WI-FI"
+                        )
+                    )
+                    val prof = repo.activeProfile()!!
+                    val epoch = repo.currentProfileEpoch()
+                    val pinStore = InMemoryTofuPinStore()
+                    assertTrue(
+                        repo.saveRouterProfile(
+                            RouterProfile(
+                                id = "rtr-dt-mk",
+                                name = "MikroTik DoubleTap",
+                                connectorType = RouterConnectorType.MIKROTIK_REST_HTTPS,
+                                urlOrHost = "https://127.0.0.1:$port",
+                                port = port,
+                                username = "admin",
+                                password = "pw",
+                                allowSelfSignedLan = true,
+                                networkProfileId = prof.id
+                            ),
+                            expectedEpoch = epoch
+                        )
+                    )
+
+                    val stack = buildStack(repo, scope, pinStore = pinStore)
+                    val gatedAutonomy = AutonomyCoordinator(
+                        repo = repo,
+                        scope = scope,
+                        profileCoordinator = stack.profileCoord,
+                        networkSweep = stack.networkSweep,
+                        routerOps = stack.routerOps,
+                        toolbox = stack.toolbox,
+                        fleetSync = stack.fleetSync,
+                        pinStore = pinStore,
+                        executeConfirmedHighRiskAppCommand = { cmd, ep ->
+                            appCmdExecCount.incrementAndGet()
+                            appCmdEntered.complete(Unit)
+                            appCmdRelease.await()
+                            stack.dispatcher.executeConfirmedHighRiskCommand(cmd, ep)
+                        }
+                    )
+
+                    val appCmd = AiAppCommand(
+                        id = "cmd-dt-1",
+                        target = AiAppCommandTarget.APP_FIREWALL_RULE,
+                        action = "BLOCK_DOMAIN",
+                        payload = "doubletap-app.example",
+                        description = "Chặn domain double tap",
+                        riskLevel = CommandRiskLevel.MODERATE,
+                        requiresExplicitConfirm = false,
+                        sessionId = repo.sessionId,
+                        profileId = prof.id,
+                        profileEpoch = epoch
+                    )
+                    val appProp = AiRepairProposal(
+                        id = "prop-dt-app",
+                        dedupKey = "APP:DT",
+                        profileId = prof.id,
+                        kind = AiProposalKind.HIGH_RISK_APP_COMMAND,
+                        severity = AlertSeverity.WARNING,
+                        titleVi = "Áp dụng luật double-tap",
+                        reasonVi = "Test",
+                        actionLabelVi = "Áp dụng",
+                        isHighImpact = false,
+                        appCommand = appCmd
+                    )
+                    assertTrue(repo.upsertAiProposal(appProp, expectedEpoch = epoch))
+                    val storedApp = repo.aiProposals.value.first { it.dedupKey == "APP:DT" }
+
+                    // Rapid double-tap while first execution is suspended
+                    gatedAutonomy.approveRepairProposal(storedApp)
+                    withTimeout(5_000L) { appCmdEntered.await() }
+                    gatedAutonomy.approveRepairProposal(storedApp)
+                    delay(80L)
+                    assertEquals("Double-tap must execute app command at most ONCE", 1, appCmdExecCount.get())
+                    appCmdRelease.complete(Unit)
+                    gatedAutonomy.awaitProposalExecJob()?.join()
+                    assertTrue(repo.aiProposals.value.none { it.id == storedApp.id })
+                    assertEquals(1, appCmdExecCount.get())
+                    assertTrue(repo.rules.value.any { it.value == "doubletap-app.example" })
+
+                    // Rapid double-tap on HIGH_RISK_ROUTER_ACTION over real SSLServerSocket
+                    val rtrAct = AiRouterAction(
+                        id = "act-dt-rtr",
+                        target = RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT,
+                        action = "ADD",
+                        payload = "tcp:23:input",
+                        description = "Tắt Telnet double tap",
+                        riskLevel = CommandRiskLevel.MODERATE,
+                        sessionId = repo.sessionId,
+                        profileId = prof.id,
+                        profileEpoch = epoch
+                    )
+                    val rtrProp = AiRepairProposal(
+                        id = "prop-dt-rtr",
+                        dedupKey = "RTR:DT",
+                        profileId = prof.id,
+                        kind = AiProposalKind.HIGH_RISK_ROUTER_ACTION,
+                        severity = AlertSeverity.HIGH,
+                        titleVi = "Tắt Telnet 23",
+                        reasonVi = "Test",
+                        actionLabelVi = "Áp dụng",
+                        isHighImpact = false,
+                        routerAction = rtrAct
+                    )
+                    assertTrue(repo.upsertAiProposal(rtrProp, expectedEpoch = epoch))
+                    val storedRtr = repo.aiProposals.value.first { it.dedupKey == "RTR:DT" }
+
+                    gatedAutonomy.approveRepairProposal(storedRtr)
+                    assertTrue(routerPutEntered.await(5, TimeUnit.SECONDS))
+                    gatedAutonomy.approveRepairProposal(storedRtr)
+                    delay(80L)
+                    assertEquals("Double-tap must execute router action at most ONCE", 1, routerPutExecCount.get())
+                    routerPutRelease.countDown()
+                    withTimeout(5_000L) {
+                        while (repo.aiProposals.value.any { it.id == storedRtr.id }) delay(20L)
+                    }
+                    assertEquals(1, routerPutExecCount.get())
+                } finally {
+                    routerPutRelease.countDown()
+                    scope.cancel()
+                }
+            }
+        }
+
+        // Part B: Persisted non-high-impact proposals succeed after simulated restart, while high-impact stays fail-closed
+        val sharedStore = InMemorySentinelStateStore()
+        lateinit var oldSessionId: String
+        var oldEpoch = 0L
+        lateinit var savedProfId: String
+        lateinit var oldHiSnapshot: AiRepairProposal
+
+        withTestRepo(sharedStore) { repo1, _ ->
+            repo1.updateLocalNetwork(
+                LocalNetworkSnapshot(
+                    isConnected = true,
+                    localIp = "192.168.1.10",
+                    subnetCidr = "192.168.1.0/24",
+                    gatewayIp = "192.168.1.1",
+                    gatewayMac = "AA:BB:CC:00:00:88",
+                    wifiSsid = "RestartPersist_WiFi",
+                    transportType = "WI-FI"
+                )
+            )
+            savedProfId = repo1.activeProfileId.value
+            oldSessionId = repo1.sessionId
+            oldEpoch = repo1.currentProfileEpoch()
+            repo1.setBiometricLock(true)
+
+            val nonHiApp = AiRepairProposal(
+                id = "prop-persist-app",
+                dedupKey = "PERSIST_APP:NON_HI",
+                profileId = savedProfId,
+                kind = AiProposalKind.HIGH_RISK_APP_COMMAND,
+                severity = AlertSeverity.WARNING,
+                titleVi = "Luật chặn từ phiên trước",
+                reasonVi = "Non high-impact persisted",
+                actionLabelVi = "Áp dụng",
+                isHighImpact = false,
+                appCommand = AiAppCommand(
+                    id = "cmd-persist-nonhi",
+                    target = AiAppCommandTarget.APP_FIREWALL_RULE,
+                    action = "BLOCK_DOMAIN",
+                    payload = "persisted-app-nonhi.example",
+                    description = "Chặn domain persisted",
+                    riskLevel = CommandRiskLevel.MODERATE,
+                    requiresExplicitConfirm = false,
+                    sessionId = oldSessionId,
+                    profileId = savedProfId,
+                    profileEpoch = oldEpoch
+                ),
+                sessionId = oldSessionId,
+                profileEpoch = oldEpoch
+            )
+            val nonHiRtr = AiRepairProposal(
+                id = "prop-persist-rtr",
+                dedupKey = "PERSIST_RTR:NON_HI",
+                profileId = savedProfId,
+                kind = AiProposalKind.HIGH_RISK_ROUTER_ACTION,
+                severity = AlertSeverity.WARNING,
+                titleVi = "Luật DPI từ Router action phiên trước",
+                reasonVi = "Non high-impact router persisted",
+                actionLabelVi = "Áp dụng",
+                isHighImpact = false,
+                routerAction = AiRouterAction(
+                    id = "act-persist-nonhi",
+                    target = RouterCommandTarget.LOCAL_DPI_RULE,
+                    action = "BLOCK_DOMAIN",
+                    payload = "persisted-rtr-nonhi.example",
+                    description = "Luật DPI persisted",
+                    riskLevel = CommandRiskLevel.MODERATE,
+                    sessionId = oldSessionId,
+                    profileId = savedProfId,
+                    profileEpoch = oldEpoch
+                ),
+                sessionId = oldSessionId,
+                profileEpoch = oldEpoch
+            )
+            val oldHiCmd = AiAppCommand(
+                id = "cmd-stale-hi",
+                target = AiAppCommandTarget.DISABLE_SECURITY_SHIELD,
+                action = "DISABLE",
+                payload = "BIOMETRIC",
+                description = "Tắt khóa cũ",
+                riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                requiresExplicitConfirm = true,
+                sessionId = oldSessionId,
+                profileId = savedProfId,
+                profileEpoch = oldEpoch
+            )
+            val hiPropBeforeRestart = AiRepairProposal(
+                id = "prop-stale-hi-app",
+                dedupKey = "STALE_HI:APP",
+                profileId = savedProfId,
+                kind = AiProposalKind.HIGH_RISK_APP_COMMAND,
+                severity = AlertSeverity.CRITICAL,
+                titleVi = "Tắt khóa bảo mật cũ",
+                reasonVi = "Stale high impact",
+                actionLabelVi = "Xác nhận",
+                requiresBiometric = true,
+                isHighImpact = true,
+                appCommand = oldHiCmd,
+                sessionId = oldSessionId,
+                profileEpoch = oldEpoch
+            )
+            assertTrue(repo1.upsertAiProposal(nonHiApp, expectedEpoch = oldEpoch))
+            assertTrue(repo1.upsertAiProposal(nonHiRtr, expectedEpoch = oldEpoch))
+            assertTrue(repo1.upsertAiProposal(hiPropBeforeRestart, expectedEpoch = oldEpoch))
+            repo1.flushPersistenceSync()
+            oldHiSnapshot = repo1.aiProposals.value.first { it.dedupKey == "STALE_HI:APP" }
+        }
+
+        // Simulate app restart onto same state store -> new sessionId & new profileEpoch
+        withTestRepo(sharedStore) { repo2, _ ->
+            val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                assertNotEquals(oldSessionId, repo2.sessionId)
+                val newEpoch = repo2.currentProfileEpoch()
+                val stack2 = buildStack(repo2, scope2)
+
+                val reloadedApp = repo2.aiProposals.value.firstOrNull { it.dedupKey == "PERSIST_APP:NON_HI" }
+                val reloadedRtr = repo2.aiProposals.value.firstOrNull { it.dedupKey == "PERSIST_RTR:NON_HI" }
+                assertNotNull(reloadedApp)
+                assertNotNull(reloadedRtr)
+
+                stack2.autonomy.approveRepairProposal(reloadedApp!!)
+                withTimeout(5_000L) {
+                    while (repo2.aiProposals.value.any { it.id == reloadedApp.id }) delay(20L)
+                }
+                assertTrue(repo2.rules.value.any { it.type == RuleType.BLOCK_DOMAIN && it.value == "persisted-app-nonhi.example" })
+                assertTrue(repo2.aiAutoActions.value.any { it.source == "USER_APPROVED" && it.undoPayload == "persisted-app-nonhi.example" })
+
+                stack2.autonomy.approveRepairProposal(reloadedRtr!!)
+                withTimeout(5_000L) {
+                    while (repo2.aiProposals.value.any { it.id == reloadedRtr.id }) delay(20L)
+                }
+                assertTrue(repo2.rules.value.any { it.type == RuleType.BLOCK_DOMAIN && it.value == "persisted-rtr-nonhi.example" })
+
+                // Even if an isHighImpact=true proposal existed in oldSessionId, restart strips it and approving old snapshot OR re-upserting stale identity rejects fail-closed!
+                assertTrue(repo2.aiProposals.value.none { it.dedupKey == "STALE_HI:APP" })
+                assertFalse(repo2.upsertAiProposal(oldHiSnapshot, expectedEpoch = newEpoch))
+                val auditsBefore = repo2.aiCommandAuditLogs.value.size
+                stack2.autonomy.approveRepairProposal(oldHiSnapshot)
+                assertTrue(repo2.biometricLockEnabled.value)
+                assertEquals(auditsBefore + 1, repo2.aiCommandAuditLogs.value.size)
+                assertFalse(repo2.aiCommandAuditLogs.value.first().success)
+
+                // Active high-impact proposal queued in repo2 becomes strictly rejected if profile epoch advances (profile switch away & back)
+                val epochHiCmd = oldHiSnapshot.appCommand!!.copy(
+                    id = "cmd-epoch-hi",
+                    sessionId = repo2.sessionId,
+                    profileId = savedProfId,
+                    profileEpoch = newEpoch
+                )
+                val epochHiProp = oldHiSnapshot.copy(
+                    id = "prop-epoch-hi",
+                    dedupKey = "EPOCH_HI:APP",
+                    appCommand = epochHiCmd,
+                    sessionId = repo2.sessionId,
+                    profileId = savedProfId,
+                    profileEpoch = newEpoch
+                )
+                assertTrue(repo2.upsertAiProposal(epochHiProp, expectedEpoch = newEpoch))
+                val storedEpochHi = repo2.aiProposals.value.first { it.dedupKey == "EPOCH_HI:APP" }
+                val otherProf = repo2.createNewProfile("Other Net", bindCurrentNetwork = false)
+                assertNotNull(repo2.switchToProfile(otherProf.id))
+                assertNotNull(repo2.switchToProfile(savedProfId))
+                assertTrue(repo2.currentProfileEpoch() > newEpoch)
+                stack2.autonomy.approveRepairProposal(storedEpochHi)
+                assertTrue(repo2.biometricLockEnabled.value)
+                assertEquals(auditsBefore + 2, repo2.aiCommandAuditLogs.value.size)
+                assertFalse(repo2.aiCommandAuditLogs.value.first().success)
+
+                // Sneaky proposal claiming isHighImpact=false while inner target requires explicit confirm MUST ALSO reject fail-closed!
+                val spoofedNonHiApp = oldHiSnapshot.copy(
+                    id = "prop-spoofed-nonhi",
+                    dedupKey = "SPOOFED_HI:APP",
+                    isHighImpact = false,
+                    sessionId = repo2.sessionId,
+                    profileEpoch = repo2.currentProfileEpoch()
+                )
+                assertTrue(repo2.upsertAiProposal(spoofedNonHiApp, expectedEpoch = repo2.currentProfileEpoch()))
+                val storedSpoofed = repo2.aiProposals.value.first { it.dedupKey == "SPOOFED_HI:APP" }
+                stack2.autonomy.approveRepairProposal(storedSpoofed)
+                assertTrue(repo2.biometricLockEnabled.value)
+                assertEquals(auditsBefore + 3, repo2.aiCommandAuditLogs.value.size)
+                assertFalse(repo2.aiCommandAuditLogs.value.first().success)
+
+                // Sneaky router proposal claiming isHighImpact=false while inner target is MIKROTIK_ISOLATE_WAN MUST ALSO reject fail-closed!
+                val spoofedHiRouter = AiRepairProposal(
+                    id = "prop-spoofed-rtr",
+                    dedupKey = "SPOOFED_HI:RTR",
+                    profileId = repo2.activeProfileId.value,
+                    kind = AiProposalKind.HIGH_RISK_ROUTER_ACTION,
+                    severity = AlertSeverity.CRITICAL,
+                    titleVi = "Cô lập WAN giả mạo",
+                    reasonVi = "Spoofed non-high-impact",
+                    actionLabelVi = "Áp dụng",
+                    isHighImpact = false,
+                    routerAction = AiRouterAction(
+                        id = "act-spoofed-iso",
+                        target = RouterCommandTarget.MIKROTIK_ISOLATE_WAN,
+                        action = "ISOLATE",
+                        payload = "",
+                        description = "Cô lập WAN cũ",
+                        riskLevel = CommandRiskLevel.HIGH_IMPACT,
+                        sessionId = oldSessionId,
+                        profileId = savedProfId,
+                        profileEpoch = oldEpoch
+                    ),
+                    sessionId = repo2.sessionId,
+                    profileEpoch = repo2.currentProfileEpoch()
+                )
+                assertTrue(repo2.upsertAiProposal(spoofedHiRouter, expectedEpoch = repo2.currentProfileEpoch()))
+                val storedSpoofedRtr = repo2.aiProposals.value.first { it.dedupKey == "SPOOFED_HI:RTR" }
+                stack2.autonomy.approveRepairProposal(storedSpoofedRtr)
+                assertEquals(auditsBefore + 4, repo2.aiCommandAuditLogs.value.size)
+                assertFalse(repo2.aiCommandAuditLogs.value.first().success)
+                assertTrue(repo2.aiProposals.value.any { it.id == storedSpoofedRtr.id })
+            } finally {
+                scope2.cancel()
             }
         }
     }

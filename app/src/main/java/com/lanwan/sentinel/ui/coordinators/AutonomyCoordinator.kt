@@ -61,6 +61,9 @@ class AutonomyCoordinator(
     private var startupSweepJob: Job? = null
     private var cycleJob: Job? = null
     private var proposalExecJob: Job? = null
+    private val proposalExecLock = Any()
+
+    internal fun awaitProposalExecJob(): Job? = proposalExecJob
 
     fun cancelForProfileTransition(callerJob: Job?) {
         if (!startupSweepJob.isOrContainsJob(callerJob)) { startupSweepJob?.cancel(); startupSweepJob = null }
@@ -108,17 +111,25 @@ class AutonomyCoordinator(
     }
 
     fun onAppForegrounded() {
-        val obs = repo.aiAutoObserver.value
-        if (obs.enabled && repo.watchdogDesiredEnabled.value && !repo.watchdogRunning.value) {
-            startWatchdogSafely()
+        val hydratedNow = repo.isHydrated.value
+        if (hydratedNow) {
+            val obs = repo.aiAutoObserver.value
+            if (obs.enabled && repo.watchdogDesiredEnabled.value && !repo.watchdogRunning.value) {
+                startWatchdogSafely()
+            }
+            if (!obs.enabled || !obs.autonomousStartupSweepEnabled) return
         }
-        if (obs.enabled && obs.autonomousStartupSweepEnabled) {
-            if (startupSweepJob?.isActive == true) return
-            startupSweepJob = scope.launch(Dispatchers.IO) {
-                repo.awaitHydrated()
+        if (startupSweepJob?.isActive == true) return
+        startupSweepJob = scope.launch(Dispatchers.IO) {
+            repo.awaitHydrated()
+            val latestObs = repo.aiAutoObserver.value
+            if (!hydratedNow && latestObs.enabled && repo.watchdogDesiredEnabled.value && !repo.watchdogRunning.value) {
+                startWatchdogSafely()
+            }
+            if (latestObs.enabled && latestObs.autonomousStartupSweepEnabled) {
                 profileCoordinator.awaitPendingNetworkRefresh()
-                val latestObs = repo.aiAutoObserver.value
-                if (latestObs.enabled && latestObs.autonomousStartupSweepEnabled) {
+                val postRefreshObs = repo.aiAutoObserver.value
+                if (postRefreshObs.enabled && postRefreshObs.autonomousStartupSweepEnabled) {
                     runAutonomousCycleIfDue(AiAutonomyOrchestrator.TriggerSource.FOREGROUND_STARTUP, forceRun = false)
                 }
             }
@@ -436,8 +447,19 @@ class AutonomyCoordinator(
             postToast("Thiếu thông tin lệnh ứng dụng")
             return
         }
+        val cls = AiCommandOsEngine.classifyAppCommand(cmd.target, cmd.action, cmd.payload)
+        if (cls.riskLevel == CommandRiskLevel.BLOCKED) {
+            auditHighImpactRejection(active, activeProfileId, epoch, cls.safetyReason)
+            return
+        }
+        val isHighImpactCmd = active.isHighImpact ||
+            submitted.isHighImpact ||
+            cmd.requiresExplicitConfirm ||
+            cmd.riskLevel == CommandRiskLevel.HIGH_IMPACT ||
+            cls.requiresExplicitConfirm ||
+            cls.riskLevel == CommandRiskLevel.HIGH_IMPACT
         val queued = repo.pendingHighRiskCommands.value.firstOrNull { it.id == cmd.id }
-        if (active.isHighImpact) {
+        if (isHighImpactCmd) {
             val cmdIdentityOk = MainViewModel.isValidExecutionIdentity(
                 cmd.sessionId, cmd.profileId, cmd.profileEpoch, repo.sessionId, activeProfileId, epoch
             )
@@ -449,29 +471,38 @@ class AutonomyCoordinator(
                 return
             }
         }
-        proposalExecJob = profileCoordinator.launchProfileJob { runEpoch ->
-            if (queued != null) {
-                repo.removePendingHighRiskCommand(cmd.id, expectedEpoch = runEpoch)
+        synchronized(proposalExecLock) {
+            if (proposalExecJob?.isActive == true) return
+            proposalExecJob = profileCoordinator.launchProfileJob { runEpoch ->
+                val currentProfileId = repo.activeProfileId.value
+                val effectiveCmd = if (isHighImpactCmd) {
+                    cmd
+                } else {
+                    cmd.copy(sessionId = repo.sessionId, profileId = currentProfileId, profileEpoch = runEpoch)
+                }
+                if (queued != null) {
+                    repo.removePendingHighRiskCommand(effectiveCmd.id, expectedEpoch = runEpoch)
+                }
+                val (ok, msg, undoTok) = executeConfirmedHighRiskAppCommand(effectiveCmd, runEpoch)
+                if (ok && runEpoch == repo.currentProfileEpoch()) {
+                    repo.recordAiAutoAction(
+                        AiAutoActionRecord(
+                            id = "",
+                            profileId = currentProfileId,
+                            timestampMs = nowMsProvider(),
+                            source = "USER_APPROVED",
+                            titleVi = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(effectiveCmd),
+                            detailVi = msg,
+                            verifiedOk = true,
+                            undoToken = undoTok,
+                            undoPayload = effectiveCmd.payload
+                        ),
+                        expectedEpoch = runEpoch
+                    )
+                    repo.resolveAiProposal(active.id, AiProposalStatus.APPROVED, expectedEpoch = runEpoch)
+                }
+                postToast(msg)
             }
-            val (ok, msg, undoTok) = executeConfirmedHighRiskAppCommand(cmd, runEpoch)
-            if (ok && runEpoch == repo.currentProfileEpoch()) {
-                repo.recordAiAutoAction(
-                    AiAutoActionRecord(
-                        id = "",
-                        profileId = activeProfileId,
-                        timestampMs = nowMsProvider(),
-                        source = "USER_APPROVED",
-                        titleVi = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd),
-                        detailVi = msg,
-                        verifiedOk = true,
-                        undoToken = undoTok,
-                        undoPayload = cmd.payload
-                    ),
-                    expectedEpoch = runEpoch
-                )
-                repo.resolveAiProposal(active.id, AiProposalStatus.APPROVED, expectedEpoch = runEpoch)
-            }
-            postToast(msg)
         }
     }
 
@@ -485,40 +516,58 @@ class AutonomyCoordinator(
             postToast("Thiếu thông tin thao tác Router")
             return
         }
-        if (active.isHighImpact && !MainViewModel.isValidExecutionIdentity(
+        if (routerAct.riskLevel == CommandRiskLevel.BLOCKED) {
+            auditHighImpactRejection(active, activeProfileId, epoch, "Từ chối thao tác Router bị cấm")
+            return
+        }
+        val isHighImpactRouterAct = active.isHighImpact ||
+            submitted.isHighImpact ||
+            routerAct.riskLevel == CommandRiskLevel.HIGH_IMPACT ||
+            routerAct.target in HIGH_IMPACT_ROUTER_TARGETS
+        if (isHighImpactRouterAct && !MainViewModel.isValidExecutionIdentity(
                 routerAct.sessionId, routerAct.profileId, routerAct.profileEpoch, repo.sessionId, activeProfileId, epoch
             )
         ) {
             auditHighImpactRejection(active, activeProfileId, epoch, "Từ chối lệnh Router rủi ro cao: sai danh tính phiên/Profile")
             return
         }
-        proposalExecJob = profileCoordinator.launchProfileJob { runEpoch ->
-            withTimeoutOrNull(15_000L) {
-                routerOps.routerActionBusy.first { !it }
-            }
-            val prevTopLogId = repo.routerExecLogs.value.firstOrNull()?.id
-            routerOps.executeAiRouterAction(routerAct)
-            withTimeoutOrNull(15_000L) {
-                routerOps.awaitableRouterActionJob()?.join()
-            }
-            val latestLog = repo.routerExecLogs.value.firstOrNull()
-            val succeeded = latestLog != null && latestLog.id != prevTopLogId && latestLog.success
-            if (succeeded && runEpoch == repo.currentProfileEpoch()) {
-                repo.recordAiAutoAction(
-                    AiAutoActionRecord(
-                        id = "",
-                        profileId = activeProfileId,
-                        timestampMs = nowMsProvider(),
-                        source = "USER_APPROVED",
-                        titleVi = AiUserReportParser.toPlainVietnameseActionLabel(routerAct),
-                        detailVi = latestLog!!.output,
-                        verifiedOk = true,
-                        undoToken = "",
-                        undoPayload = "${routerAct.target.name}::${routerAct.payload}"
-                    ),
-                    expectedEpoch = runEpoch
-                )
-                repo.resolveAiProposal(active.id, AiProposalStatus.APPROVED, expectedEpoch = runEpoch)
+        synchronized(proposalExecLock) {
+            if (proposalExecJob?.isActive == true) return
+            proposalExecJob = profileCoordinator.launchProfileJob { runEpoch ->
+                withTimeoutOrNull(15_000L) {
+                    routerOps.routerActionBusy.first { !it }
+                }
+                if (runEpoch != repo.currentProfileEpoch()) return@launchProfileJob
+                val currentProfileId = repo.activeProfileId.value
+                val effectiveAct = if (isHighImpactRouterAct) {
+                    routerAct
+                } else {
+                    routerAct.copy(sessionId = repo.sessionId, profileId = currentProfileId, profileEpoch = runEpoch)
+                }
+                val prevTopLogId = repo.routerExecLogs.value.firstOrNull()?.id
+                routerOps.executeAiRouterAction(effectiveAct)
+                withTimeoutOrNull(15_000L) {
+                    routerOps.awaitableRouterActionJob()?.join()
+                }
+                val latestLog = repo.routerExecLogs.value.firstOrNull()
+                val succeeded = latestLog != null && latestLog.id != prevTopLogId && latestLog.success
+                if (succeeded && runEpoch == repo.currentProfileEpoch()) {
+                    repo.recordAiAutoAction(
+                        AiAutoActionRecord(
+                            id = "",
+                            profileId = currentProfileId,
+                            timestampMs = nowMsProvider(),
+                            source = "USER_APPROVED",
+                            titleVi = AiUserReportParser.toPlainVietnameseActionLabel(effectiveAct),
+                            detailVi = latestLog!!.output,
+                            verifiedOk = true,
+                            undoToken = "",
+                            undoPayload = "${effectiveAct.target.name}::${effectiveAct.payload}"
+                        ),
+                        expectedEpoch = runEpoch
+                    )
+                    repo.resolveAiProposal(active.id, AiProposalStatus.APPROVED, expectedEpoch = runEpoch)
+                }
             }
         }
     }
@@ -588,6 +637,11 @@ class AutonomyCoordinator(
     }
 
     companion object {
+        private val HIGH_IMPACT_ROUTER_TARGETS = setOf(
+            RouterCommandTarget.MIKROTIK_ISOLATE_WAN,
+            RouterCommandTarget.SSH_CLI
+        )
+
         private suspend fun executeConfirmedAppCommandFallback(
             repo: SentinelRepository,
             profileCoordinator: ProfileLifecycleCoordinator,
