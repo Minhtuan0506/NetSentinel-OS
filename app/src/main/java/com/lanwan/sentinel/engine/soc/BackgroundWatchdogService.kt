@@ -19,17 +19,17 @@ import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.data.SentinelRepository
-import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
-import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.OfflineRemediationEngine
 import com.lanwan.sentinel.engine.dpi.NetSentinelVpnService
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.dpi.ShieldPackManager
 import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.LocalNetworkInfoProvider
 import com.lanwan.sentinel.engine.lan.PrivilegedKernelBridge
-import com.lanwan.sentinel.engine.lan.UpnpIgdAuditor
 import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
+import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
+import com.lanwan.sentinel.engine.mgmt.SshClientManager
 import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.*
@@ -100,6 +100,7 @@ class BackgroundWatchdogService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val shieldPackManager: ShieldPackManager by lazy { ShieldPackManager.fromContext(applicationContext) }
     private var loopJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -516,320 +517,98 @@ class BackgroundWatchdogService : Service() {
                             )
                         }
 
-                        // Evaluate proactive Playbooks (NEVER silently start/restart VPN when OFF!)
-                        if (!inDoze && pendingPlaybookEvents.isNotEmpty() && epoch == repo.currentProfileEpoch()) {
-                            val vpnActive = repo.vpnRunning.value
-                            val vpnMode = repo.vpnMode.value
-                            val nowMs = System.currentTimeMillis()
-                            var targetedAuditRanThisTick = false
-                            var lastTargetedAuditSummary = ""
-                            for (ev in pendingPlaybookEvents.distinctBy { it.triggerType to it.targetIp }) {
-                                val decisions = AutomationPlaybookEngine.evaluate(
-                                    playbooks = repo.playbooks.value,
-                                    event = ev,
-                                    vpnActive = vpnActive,
-                                    vpnMode = vpnMode,
-                                    nowMs = nowMs
-                                )
-                                for (dec in decisions) {
-                                    if (epoch != repo.currentProfileEpoch()) break
-                                    var persistedRuleId: String? = null
-                                    if (dec.suggestedRule != null) {
-                                        val r = dec.suggestedRule
-                                        val added = repo.addFirewallRule(
-                                            type = r.type,
-                                            value = r.value,
-                                            description = r.description,
-                                            expectedEpoch = epoch,
-                                            origin = "PLAYBOOK",
-                                            expiresAtEpochMs = r.expiresAtEpochMs
-                                        )
-                                        if (added) {
-                                            persistedRuleId = repo.rules.value.firstOrNull {
-                                                it.type == r.type && it.value.equals(r.value, ignoreCase = true)
-                                            }?.id
-                                        }
-                                    }
-                                    var packWasOn = false
-                                    if (dec.enablePack != null) {
-                                        packWasOn = dec.enablePack in repo.activeShieldPacks.value
-                                        if (!packWasOn) {
-                                            repo.setShieldPackEnabled(dec.enablePack, true, expectedEpoch = epoch)
-                                        }
-                                    }
-                                    var pcapStarted = false
-                                    if (dec.actionType == PlaybookActionType.TIMED_PCAP_60S &&
-                                        vpnActive &&
-                                        vpnMode == VpnInspectionMode.FULL_DPI &&
-                                        !repo.pcapRecording.value
-                                    ) {
-                                        pcapStarted = runCatching {
-                                            val pcapIntent = Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
+                        // Unified v3.1 Autonomous AI OS Cycle (subsumes Playbook evaluation & AI Guardian; NEVER touches lastFinalUserReport)
+                        if (epoch == repo.currentProfileEpoch()) {
+                            val deps = AiAutonomyOrchestrator.Dependencies(
+                                rebuildShieldIndex = { rules, packs ->
+                                    shieldPackManager.rebuildIndexAsync(rules, packs)
+                                    notifyVpnResetIfRunning(repo)
+                                },
+                                onStartTimedPcap60s = { captureEpoch ->
+                                    if (repo.vpnRunning.value && repo.vpnMode.value == VpnInspectionMode.FULL_DPI && !repo.pcapRecording.value) {
+                                        val started = runCatching {
+                                            startService(Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
                                                 action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
-                                            }
-                                            startService(pcapIntent)
+                                            })
                                             true
                                         }.getOrDefault(false)
-                                        if (pcapStarted) {
-                                            val captureEpoch = epoch
+                                        if (started) {
                                             timedPcapStopJob?.cancel()
                                             timedPcapStopJob = scope.launch {
                                                 delay(60_000L)
                                                 if (repo.vpnRunning.value && repo.pcapRecording.value && captureEpoch == repo.currentProfileEpoch()) {
                                                     runCatching {
-                                                        startService(
-                                                            Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
-                                                                action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
-                                                            }
-                                                        )
+                                                        startService(Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
+                                                            action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
+                                                        })
                                                     }
                                                 }
                                             }
                                         }
-                                    }
-
-                                    var effectiveDecision = dec
-                                    if (dec.actionType == PlaybookActionType.TARGETED_DEEP_AUDIT && epoch == repo.currentProfileEpoch()) {
-                                        if (!targetedAuditRanThisTick) {
-                                            targetedAuditRanThisTick = true
-                                            val isCellular = snap.transportType.equals("CELLULAR", ignoreCase = true)
-                                            val forensicsPair = withTimeoutOrNull(12_000L) {
-                                                DeepNetworkForensicsEngine.runDeepForensics(
-                                                    localNet = snap,
-                                                    wan = repo.wanTelemetry.value,
-                                                    wifiScan = repo.wifiScan.value,
-                                                    devices = repo.devices.value,
-                                                    vpnRunning = vpnActive
-                                                )
-                                            }
-                                            val upnpProbe = if (!isCellular && snap.gatewayIp.isNotBlank()) {
-                                                withTimeoutOrNull(3_000L) {
-                                                    UpnpIgdAuditor.auditGatewayUpnpIgd(snap.gatewayIp)
-                                                }
-                                            } else null
-                                            if (epoch != repo.currentProfileEpoch()) break
-                                            if (forensicsPair != null) {
-                                                val (forensicsRes, auditedDevs) = forensicsPair
-                                                if (auditedDevs.isNotEmpty()) {
-                                                    repo.upsertDevices(auditedDevs, markMissingOffline = false, expectedEpoch = epoch)
-                                                }
-                                                repo.updateForensicsReport(forensicsRes, expectedEpoch = epoch)
-                                            }
-                                            val existingDeepAudit = repo.lastDeepAuditReport.value
-                                            val updatedDeepAudit = if (upnpProbe != null) {
-                                                existingDeepAudit?.copy(
-                                                    auditedAtMs = maxOf(existingDeepAudit.auditedAtMs, upnpProbe.auditedAtMs),
-                                                    upnpIgdReport = upnpProbe
-                                                ) ?: DeepSystemAuditReport(
-                                                    auditedAtMs = upnpProbe.auditedAtMs,
-                                                    upnpIgdReport = upnpProbe
-                                                )
-                                            } else existingDeepAudit
-                                            if (upnpProbe != null && epoch == repo.currentProfileEpoch()) {
-                                                repo.updateDeepAuditReport(updatedDeepAudit, expectedEpoch = epoch)
-                                            }
-                                            val auditCorr = repo.recomputeCorrelation(expectedEpoch = epoch)
-                                            if (epoch == repo.currentProfileEpoch()) {
-                                                val matchedRouterId = repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
-                                                val auditReport = buildTargetedAuditReportStamped(
-                                                    userRequest = "Playbook Audit: ${dec.playbook.name}",
-                                                    localNet = snap,
-                                                    wan = repo.wanTelemetry.value,
-                                                    devices = repo.devices.value,
-                                                    alerts = repo.alerts.value,
-                                                    wifiScan = repo.wifiScan.value,
-                                                    correlation = auditCorr,
-                                                    forensics = repo.lastForensicsReport.value,
-                                                    meshReport = repo.lastMeshReport.value,
-                                                    deepAudit = updatedDeepAudit,
-                                                    activePacks = repo.activeShieldPacks.value,
-                                                    sessionId = repo.sessionId,
-                                                    profileId = ev.profileId.ifBlank { activePid },
-                                                    profileEpoch = epoch,
-                                                    primaryRouterId = matchedRouterId
-                                                )
-                                                repo.updateFinalUserReport(auditReport, expectedEpoch = epoch)
-                                                lastTargetedAuditSummary = "Kiểm toán mục tiêu hoàn tất: ${auditReport.headline} (${auditReport.foundIssues.size} vấn đề, ${auditReport.pendingRules.size} luật, ${auditReport.pendingActions.size} đề xuất)."
-                                            }
-                                        }
-                                        if (lastTargetedAuditSummary.isNotBlank()) {
-                                            effectiveDecision = dec.copy(
-                                                notificationBody = "${dec.notificationBody} $lastTargetedAuditSummary".trim()
-                                            )
+                                        started
+                                    } else false
+                                },
+                                onRunTargetedDeepAudit = { auditEpoch ->
+                                    AutonomyExecutionSupport.runHeadlessTargetedDeepAudit(repo, auditEpoch)
+                                },
+                                onExecuteSafeAppCommand = { cmd, cmdEpoch ->
+                                    AutonomyExecutionSupport.executeHeadlessSafeAppCommand(
+                                        repo = repo,
+                                        cmd = cmd,
+                                        epoch = cmdEpoch,
+                                        shieldPackManager = shieldPackManager,
+                                        onNotifyVpnRulesChanged = { notifyVpnResetIfRunning(repo) }
+                                    )
+                                },
+                                onCaptureAutoBackup = { router, note, backupEpoch ->
+                                    if (repo.aiAdvancedSettings.value.autoBackupBeforeRouterWrite && backupEpoch == repo.currentProfileEpoch()) {
+                                        val hostOnly = RouterAutomationEngine.extractHostFromUrlOrHost(router.urlOrHost)
+                                        val profId = router.networkProfileId.ifBlank { repo.activeProfileId.value }.ifBlank { "default" }
+                                        val sshPort = if (router.connectorType == RouterConnectorType.SSH_CLI || router.connectorType == RouterConnectorType.OPENWRT_SSH) {
+                                            router.port.takeIf { it in 1..65535 } ?: 22
+                                        } else 22
+                                        val exportCmd = if (router.connectorType == RouterConnectorType.OPENWRT_SSH) "uci export" else "/export terse"
+                                        val cfg = runCatching {
+                                            SshClientManager.executeCommand(hostOnly, sshPort, router.username, router.password, exportCmd, networkProfileId = profId, timeoutMs = 3_000).getOrNull()
+                                        }.getOrNull()
+                                        if (!cfg.isNullOrBlank()) {
+                                            repo.addConfigBackup(hostOnly, router.name, note, cfg, expectedEpoch = backupEpoch)
                                         }
                                     }
-
-                                    repo.updatePlaybook(dec.playbook.copy(lastTriggeredMs = nowMs), expectedEpoch = epoch)
-                                    val runRec = AutomationPlaybookEngine.buildRunRecord(
-                                        decision = effectiveDecision,
-                                        event = ev,
-                                        persistedRuleId = persistedRuleId,
-                                        packWasAlreadyEnabled = packWasOn,
-                                        pcapStarted = pcapStarted,
-                                        nowMs = nowMs
-                                    )
-                                    repo.recordPlaybookRun(runRec, expectedEpoch = epoch)
-                                    postAlertNotification(
-                                        this@BackgroundWatchdogService,
-                                        effectiveDecision.notificationTitle,
-                                        effectiveDecision.notificationBody,
-                                        playbookNotifIdFor(dec.playbook.id),
-                                        expectedEpoch = epoch,
-                                        notifKey = "PB_${dec.playbook.id}",
-                                        targetTab = if (effectiveDecision.needsVpnPrompt) {
-                                            "PROTECTION"
-                                        } else if (effectiveDecision.actionType == PlaybookActionType.TARGETED_DEEP_AUDIT) {
-                                            "AI_SOC"
-                                        } else ""
-                                    )
-                                }
-                            }
-                        }
-
-                        // Autonomous AI Guardian Whole-Network Observer (Important #9: includes meshReport & deepAudit)
-                        val observerCfg = repo.aiAutoObserver.value
-                        val aiCfg = repo.aiConfig.value
-                        val aiHub = repo.resolveEffectiveAiHubConfig()
-                        val latestForensics = repo.lastForensicsReport.value
-                        val fp = AiAutoSentinelEngine.computePostureFingerprint(
-                            localNet = snap,
-                            devices = repo.devices.value,
-                            alerts = repo.alerts.value,
-                            correlation = corr,
-                            dlpStats = repo.dlpStats.value,
-                            wan = repo.wanTelemetry.value,
-                            forensics = latestForensics,
-                            meshReport = meshReport,
-                            deepAudit = deepAudit
-                        )
-                        if (!inDoze && AiAutoSentinelEngine.shouldTriggerAutoAnalysis(
-                                observerCfg = observerCfg,
-                                aiCfg = aiCfg,
-                                currentFingerprint = fp,
-                                correlation = corr,
-                                isConnected = snap.isConnected,
-                                aiHub = aiHub
+                                },
+                                verifyDnsHealthy = { AutonomyExecutionSupport.defaultVerifyDnsHealthy(repo) },
+                                pinStore = LanTlsPinning.defaultPinStore
                             )
-                        ) {
-                            val riskyPkts = repo.packets.value.filter {
-                                it.action != PacketAction.ALLOWED ||
-                                    it.risk.weight >= RiskLevel.MEDIUM.weight ||
-                                    it.protocol == PacketProtocol.SYSLOG
-                            }
-                            val redacted = AiNetworkAnalyzer.buildRedactedSnapshot(
-                                siteName = repo.activeSite()?.name.orEmpty(),
-                                localNet = snap,
-                                wan = repo.wanTelemetry.value,
-                                wifiScan = repo.wifiScan.value,
-                                roamingHistory = repo.roamingHistory.value,
-                                correlation = corr,
-                                devices = repo.devices.value,
-                                alerts = repo.alerts.value,
-                                dlpStats = repo.dlpStats.value,
-                                recentRiskyPackets = riskyPkts,
-                                pingTargets = repo.pingTargets.value,
-                                mikrotikRest = null,
-                                mikrotikBinary = null,
-                                enterpriseConnector = null,
-                                savedRouters = repo.routers.value,
-                                activeProfileId = repo.activeProfileId.value,
-                                activeProfileName = repo.activeProfile()?.name.orEmpty(),
-                                forensics = latestForensics,
-                                meshReport = repo.lastMeshReport.value,
-                                deepAudit = repo.lastDeepAuditReport.value
+                            val outcome = AiAutonomyOrchestrator.executeCycle(
+                                repo = repo,
+                                ctx = AiAutonomyOrchestrator.CycleContext(
+                                    trigger = AiAutonomyOrchestrator.TriggerSource.WATCHDOG_TICK,
+                                    profileId = repo.activeProfileId.value,
+                                    profileEpoch = epoch,
+                                    sessionId = repo.sessionId,
+                                    allowCloudLlm = !inDoze,
+                                    allowAct = !inDoze,
+                                    inDoze = inDoze,
+                                    nowMs = System.currentTimeMillis(),
+                                    playbookEvents = pendingPlaybookEvents.distinctBy { it.triggerType to it.targetIp }
+                                ),
+                                deps = deps
                             )
-                            val reason = if (corr.findings.any { it.severity == AlertSeverity.CRITICAL } || corr.evilTwinCount > 0) {
-                                "Phát hiện sự cố CRITICAL / Evil Twin trên mạng"
-                            } else {
-                                "Thay đổi trạng thái an ninh LAN/WAN định kỳ"
+                            val hasHighOrCriticalProposals = outcome.proposals.any {
+                                it.severity == AlertSeverity.HIGH || it.severity == AlertSeverity.CRITICAL
                             }
-                            val aiRes = AiNetworkAnalyzer.analyzeSnapshot(
-                                hubConfig = aiHub,
-                                mode = AiAnalysisMode.SOC_DIAGNOSIS,
-                                snapshotText = redacted,
-                                history = emptyList(),
-                                customQuestion = AiAutoSentinelEngine.buildAutonomousObserverPrompt(reason),
-                                advanced = repo.aiAdvancedSettings.value
-                            )
-                            val attemptNow = System.currentTimeMillis()
-                            if (aiRes.success && epoch == repo.currentProfileEpoch()) {
-                                val fallbackSev = when {
-                                    corr.findings.any { it.severity == AlertSeverity.CRITICAL } -> AlertSeverity.CRITICAL
-                                    corr.findings.any { it.severity == AlertSeverity.HIGH } -> AlertSeverity.HIGH
-                                    corr.findings.isNotEmpty() -> AlertSeverity.WARNING
-                                    else -> AlertSeverity.INFO
-                                }
-                                val rawVerdict = AiAutoSentinelEngine.parseExecutiveVerdict(
-                                    aiText = aiRes.content,
-                                    modelUsed = aiRes.modelUsed,
-                                    fallbackSeverity = fallbackSev
-                                )
-                                val activeProfId = repo.activeProfileId.value
-                                val matchedRouterId = repo.findMatchingRouterForCurrentNetwork()?.id.orEmpty()
-                                val verdict = rawVerdict.copy(
-                                    suggestedRouterActions = rawVerdict.suggestedRouterActions.map { act ->
-                                        act.copy(
-                                            sessionId = repo.sessionId,
-                                            profileId = activeProfId,
-                                            profileEpoch = epoch
-                                        )
-                                    },
-                                    suggestedAppCommands = rawVerdict.suggestedAppCommands.map { cmd ->
-                                        val isRouterCmd = cmd.target.subsystem == AiCommandSubsystem.MODEM_ROUTER
-                                        cmd.copy(
-                                            sessionId = repo.sessionId,
-                                            profileId = activeProfId,
-                                            profileEpoch = epoch,
-                                            targetRouterId = if (isRouterCmd) matchedRouterId else cmd.targetRouterId
-                                        )
-                                    }
-                                )
-                                repo.updateAiExecutiveVerdict(verdict, expectedEpoch = epoch)
-                                val latestObserverCfg = repo.aiAutoObserver.value
-                                repo.updateAiAutoObserver(
-                                    latestObserverCfg.copy(
-                                        lastObservedFingerprint = fp,
-                                        lastRunEpochMs = attemptNow,
-                                        lastAttemptEpochMs = attemptNow,
-                                        consecutiveFailures = 0
-                                    )
-                                )
-                                repo.appendAiMessage(
-                                    role = "assistant",
-                                    content = "**[AI Guardian Tự động • ${verdict.severity.labelVi}]** ${verdict.headline}\n\n${verdict.summary}\n\n**Ưu tiên #1:** ${verdict.immediateAction}",
-                                    modeLabel = "AI Auto-Observer • ${aiRes.latencyMs}ms",
-                                    modelUsed = aiRes.modelUsed,
-                                    suggestedRules = verdict.suggestedRules,
-                                    suggestedRouterActions = verdict.suggestedRouterActions,
-                                    suggestedAppCommands = verdict.suggestedAppCommands,
-                                    expectedEpoch = epoch
-                                )
-                                if (latestObserverCfg.notifyOnHighRisk &&
-                                    (verdict.severity == AlertSeverity.HIGH || verdict.severity == AlertSeverity.CRITICAL)
-                                ) {
-                                    repo.addAlert(
-                                        severity = verdict.severity,
-                                        category = AlertCategory.VULNERABILITY,
-                                        title = "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
-                                        detail = verdict.immediateAction,
-                                        expectedEpoch = epoch
-                                    )
-                                    postAlertNotification(
-                                        this@BackgroundWatchdogService,
-                                        "AI Guardian [${verdict.severity.labelVi}]: ${verdict.headline}",
-                                        verdict.immediateAction,
-                                        NOTIF_AI_GUARDIAN,
-                                        expectedEpoch = epoch,
-                                        notifKey = "AI_GUARDIAN"
-                                    )
-                                }
-                            } else if (!aiRes.success && epoch == repo.currentProfileEpoch()) {
-                                val latestObserverCfg = repo.aiAutoObserver.value
-                                repo.updateAiAutoObserver(
-                                    latestObserverCfg.copy(
-                                        lastAttemptEpochMs = attemptNow,
-                                        consecutiveFailures = (latestObserverCfg.consecutiveFailures + 1).coerceAtMost(10)
-                                    )
+                            if (outcome.executed && epoch == repo.currentProfileEpoch() && (outcome.notifiedCritical || hasHighOrCriticalProposals)) {
+                                val title = outcome.headlineVi.ifBlank { "NetSentinel AI phát hiện cảnh báo mạng" }
+                                val proposalHint = outcome.proposals.firstOrNull()?.titleVi?.let { " • Đề xuất: $it" }.orEmpty()
+                                val body = (outcome.summaryVi.ifBlank { "Đã tự kiểm tra mạng và tạo đề xuất xử lý." } + proposalHint).take(240)
+                                postAlertNotification(
+                                    context = this@BackgroundWatchdogService,
+                                    title = title,
+                                    body = body,
+                                    notifId = NOTIF_AI_GUARDIAN,
+                                    expectedEpoch = epoch,
+                                    notifKey = "AI_GUARDIAN",
+                                    targetTab = "PROPOSALS"
                                 )
                             }
                         }

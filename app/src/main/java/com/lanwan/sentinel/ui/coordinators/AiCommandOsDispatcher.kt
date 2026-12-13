@@ -2,10 +2,13 @@ package com.lanwan.sentinel.ui.coordinators
 
 import com.lanwan.sentinel.data.SecurityConfigValidator
 import com.lanwan.sentinel.data.SentinelRepository
+import com.lanwan.sentinel.data.TofuPinStore
 import com.lanwan.sentinel.engine.ai.*
+import com.lanwan.sentinel.engine.mgmt.LanTlsPinning
 import com.lanwan.sentinel.engine.mgmt.MikroTikRestClient
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.WebViewAiBridge
+import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
 import com.lanwan.sentinel.engine.soc.AutomationPlaybookEngine
 import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
 import com.lanwan.sentinel.model.*
@@ -42,8 +45,11 @@ class AiCommandOsDispatcher(
         AiNetworkAnalyzer.streamAnalyzeWithFailover(hubConfig = hub, systemPrompt = sys, userPrompt = usr, onToken = onTok, history = hist, temperature = temp, maxTokens = maxTok, onFailoverReset = onReset)
     },
     private val aiProviderTester: suspend (AiProviderConfig) -> AiNetworkAnalyzer.AiCallResult = DEFAULT_AI_PROVIDER_TESTER,
-    private val onBrowserAssistFinished: () -> Unit = {}
+    private val onBrowserAssistFinished: () -> Unit = {},
+    private val pinStore: TofuPinStore = LanTlsPinning.defaultPinStore
 ) {
+    var onStartWatchdogIfDesired: (() -> Unit)? = null
+    var onTriggerStartupCycle: (() -> Unit)? = null
     private data class AiConfigSnapshot(val profileId: String, val sessionId: String, val aiConfig: AiProviderConfig, val advancedSettings: AiAdvancedSettings)
 
     private val _aiBusy = MutableStateFlow(false); val aiBusy: StateFlow<Boolean> = _aiBusy.asStateFlow()
@@ -256,10 +262,12 @@ class AiCommandOsDispatcher(
             networkSweep.setFullSweepBusyForExternal(true); networkSweep.setAutopilotProgressForExternal(0.08f)
             try {
                 val sweep = networkSweep.performUnified360Sweep(myJob, syncLatencyTargets = true, isAutopilot = true) ?: return@launch
-                val epoch = sweep.epoch; val aiCfg = repo.aiConfig.value; val aiHub = repo.resolveEffectiveAiHubConfig(); val autoFixOn = repo.aiAutoObserver.value.aiAutoFixSafeEnabled
+                val epoch = sweep.epoch; val aiCfg = repo.aiConfig.value; val aiHub = repo.resolveEffectiveAiHubConfig(); val autoFixOn = repo.aiAutoObserver.value.enabled && repo.aiAutoObserver.value.aiAutoFixSafeEnabled
                 if (!repo.isAiConfigured()) {
                     networkSweep.setAutopilotProgressForExternal(1f)
-                    repo.updateFinalUserReport(stampUserReportIdentity(AiUserReportParser.buildLocalFallbackUserReport(cleanReq, repo.localNetwork.value, repo.wanTelemetry.value, repo.devices.value, repo.wifiScan.value, sweep.correlation, sweep.forensicsReport, sweep.meshReport, sweep.deepAuditReport, alerts = repo.alerts.value, activePacks = repo.activeShieldPacks.value), epoch), expectedEpoch = epoch)
+                    val localReport = stampUserReportIdentity(AiUserReportParser.buildLocalFallbackUserReport(cleanReq, repo.localNetwork.value, repo.wanTelemetry.value, repo.devices.value, repo.wifiScan.value, sweep.correlation, sweep.forensicsReport, sweep.meshReport, sweep.deepAuditReport, alerts = repo.alerts.value, activePacks = repo.activeShieldPacks.value), epoch)
+                    repo.updateFinalUserReport(localReport, expectedEpoch = epoch)
+                    AutonomyExecutionSupport.enqueueProposalsFromUserReport(repo, localReport, epoch)
                     networkSweep.setFullSweepStatusForExternal("Đã hoàn tất điều tra sâu trên máy"); postToast("Đã kiểm tra sâu toàn bộ mạng!"); return@launch
                 }
                 _aiBusy.value = true; _liveAiToolEvents.value = emptyList(); networkSweep.setAutopilotProgressForExternal(0.80f)
@@ -354,6 +362,7 @@ class AiCommandOsDispatcher(
         val finalPendingApp = pendingAppCmds.distinctBy { it.id }
         val finalReport = AiUserReportParser.parseFinalUserReport(aiRes.content, cleanReq, aiRes.modelUsed, autoLog, pendingActions, pendingRules, repo.devices.value.size, repo.wifiScan.value.accessPoints.size, status, aiRes.deepDossier, sweep.forensicsReport, verified, score, aiRes.toolHistory, finalPendingApp, modelStatusStr)
         repo.updateFinalUserReport(finalReport, expectedEpoch = epoch)
+        AutonomyExecutionSupport.enqueueProposalsFromUserReport(repo, finalReport, epoch)
         val mappedSev = when (finalReport.status) { SimpleHealthStatus.NGUY_HIEM -> AlertSeverity.CRITICAL; SimpleHealthStatus.CAN_CHU_Y -> AlertSeverity.WARNING; SimpleHealthStatus.AN_TOAN -> AlertSeverity.INFO }
         val fallbackAction = finalReport.foundIssues.firstOrNull()?.howToFix ?: finalReport.bestAdvice.firstOrNull() ?: "Mạng ổn định, không cần thao tác thêm."
         repo.updateAiExecutiveVerdict(AiExecutiveVerdict(finalReport.generatedAtMs, mappedSev, finalReport.headline, finalReport.plainSummary, fallbackAction, aiRes.modelUsed, pendingRules, pendingActions, finalPendingApp), expectedEpoch = epoch)
@@ -403,12 +412,16 @@ class AiCommandOsDispatcher(
     fun diagnoseSpecificDeviceWithAi(device: NetworkDevice) = runAiNetworkAnalysis(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX, "Phân tích ${device.displayName} (${device.ip}, ${device.vendor}, ports=${device.openPorts.joinToString { "${it.port}/${it.service}" }})")
 
     fun toggleAiAutoObserver(enabled: Boolean) {
-        if (enabled && !repo.isAiConfigured()) { postToast("Hãy nhập API Key trong Cài đặt trước!"); return }
-        val curr = repo.aiAutoObserver.value; repo.updateAiAutoObserver(curr.copy(enabled = enabled))
+        val curr = repo.aiAutoObserver.value
+        repo.updateAiAutoObserver(curr.copy(enabled = enabled, userCustomizedAutonomy = true))
         if (enabled) {
-            if (!repo.watchdogRunning.value) toolbox.toggleWatchdogService()
+            if (!repo.watchdogRunning.value && repo.watchdogDesiredEnabled.value) onStartWatchdogIfDesired?.invoke() ?: toolbox.toggleWatchdogService()
             postToast("Đã bật AI Guardian (${curr.cooldownMinutes} phút)")
-            if (repo.aiExecutiveVerdict.value == null && !networkSweep.fullSweepBusy.value) runFull360SweepAndAiObserve(true)
+            if ((repo.activeProfile()?.lastAutonomousCycleMs ?: 0L) <= 0L) {
+                onTriggerStartupCycle?.invoke() ?: scope.launch(Dispatchers.IO) {
+                    AutonomyExecutionSupport.runStandaloneForegroundCycle(repo, networkSweep.shieldPackManager, { rtr, note, ep -> routerOps.captureAutoBackup(rtr, note, ep) }, onNotifyVpnRulesChanged, pinStore)
+                }
+            }
         } else postToast("Đã tắt AI Guardian tự động")
     }
     fun setAiAutoCooldown(minutes: Int) { val c = minutes.coerceIn(2, 120); repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(cooldownMinutes = c)); postToast("Chu kỳ AI Guardian: $c phút") }
@@ -432,12 +445,11 @@ class AiCommandOsDispatcher(
         return repo.setPlaybookEnabled(playbookId, next, expectedEpoch = repo.currentProfileEpoch()).also { if (it) postToast("${if (next) "Bật" else "Tắt"} Playbook '${target.name}'") }
     }
     suspend fun undoPlaybookRun(runId: String): Boolean {
-        val epoch = repo.currentProfileEpoch(); val run = repo.playbookRuns.value.firstOrNull { it.id == runId } ?: return false
+        val run = repo.playbookRuns.value.firstOrNull { it.id == runId } ?: return false
         val plan = AutomationPlaybookEngine.buildUndoPlan(run, repo.activeProfileId.value) ?: return false
-        plan.removeRuleId?.let { repo.deleteFirewallRule(it) }
-        plan.disablePackId?.let { repo.setShieldPackEnabled(it, false, expectedEpoch = epoch); networkSweep.shieldPackManager.rebuildIndexAsync(repo.rules.value, repo.activeShieldPacks.value); onNotifyVpnRulesChanged() }
         if (plan.stopPcap && repo.vpnRunning.value && repo.pcapRecording.value) toolbox.togglePcapRecording()
-        return repo.markPlaybookRunUndone(run.id, expectedEpoch = epoch).also { if (it) postToast("Đã hoàn tác Playbook (${run.id})") }
+        return AutonomyExecutionSupport.undoPlaybookRunHeadless(repo, networkSweep.shieldPackManager, runId, onNotifyVpnRulesChanged)
+            .also { if (it) postToast("Đã hoàn tác Playbook (${run.id})") }
     }
 
     private suspend fun buildRedactedSnapshotAsync(epoch: Long): String = withContext(Dispatchers.Default) {
@@ -612,22 +624,29 @@ class AiCommandOsDispatcher(
                     recordAiAudit(cmd.target.subsystem, cmd.target.name, cmd.payload.take(60), m, false, CommandRiskLevel.HIGH_IMPACT, requiresConfirm = true, epoch = epoch)
                     _aiStatusNote.value = m; postToast(m); return@launch
                 }
+                repo.removePendingHighRiskCommand(cmd.id, expectedEpoch = epoch)
+                val (ok, msg, undo) = executeConfirmedHighRiskCommand(cmd, epoch, myJob)
                 val cls = AiCommandOsEngine.classifyAppCommand(cmd.target, cmd.action, cmd.payload)
-                if (cls.riskLevel == CommandRiskLevel.BLOCKED) { repo.removePendingHighRiskCommand(cmd.id, expectedEpoch = epoch); postToast(cls.safetyReason); return@launch }
-                repo.removePendingHighRiskCommand(cmd.id, expectedEpoch = epoch); var undo = ""
-                val (ok, msg) = when (cmd.target) {
-                    AiAppCommandTarget.ROUTER_REBOOT, AiAppCommandTarget.ROUTER_FACTORY_RESET, AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE -> routerOps.executeConfirmedRouterHighRisk(cmd, epoch)
-                    AiAppCommandTarget.PROFILE_DELETE, AiAppCommandTarget.PROFILE_RESET_DATA -> profileCoordinator.approveProfileDeleteOrReset(cmd.target, cmd.payload, myJob)
-                    AiAppCommandTarget.WIPE_CREDENTIALS -> { wipeAllEncryptedCredentials(); true to "Đã xóa sạch credential Keystore" }
-                    AiAppCommandTarget.DISABLE_SECURITY_SHIELD -> { val up = "${cmd.action} ${cmd.payload}".uppercase(); val f = up.contains("FLAG_SECURE") || !up.contains("BIOMETRIC"); val b = up.contains("BIOMETRIC") || up.contains("ALL"); if (f) repo.setFlagSecure(false); if (b) repo.setBiometricLock(false); undo = if (f && b) "DISABLE_SECURITY_SHIELD:ALL" else if (b) "DISABLE_SECURITY_SHIELD:BIOMETRIC" else "DISABLE_SECURITY_SHIELD:FLAG_SECURE"; true to "Đã tắt lá chắn bảo mật" }
-                    AiAppCommandTarget.AI_MODEL_CONFIGURE -> executeAiAppModelConfigure(if (cmd.action.equals("CLEAR_API_KEY", true) && cmd.payload.isBlank()) "apiKey=" else cmd.payload.ifBlank { cmd.action }, true).also { undo = it.third }.let { it.first to it.second }
-                    else -> executeAiAppCommandInternal(cmd, epoch, false, confirmedByUser = true, recordAudit = false).also { undo = it.third }.let { it.first to it.second }
-                }
                 recordAiAudit(cmd.target.subsystem, cmd.target.name, cmd.payload.take(60), msg, ok, CommandRiskLevel.HIGH_IMPACT, false, true, cmd.rollbackHint.ifBlank { cls.defaultRollbackHint }, if (ok) undo else "", (System.nanoTime() - t0) / 1_000_000L, repo.currentProfileEpoch())
                 _aiStatusNote.value = msg; postToast(msg)
             } finally { if (appCommandJob === currentCoroutineContext()[Job]) { appCommandJob = null; _appCommandBusy.value = false } }
         }
         appCommandJob?.cancel(); appCommandJob = newJob; newJob.start()
+    }
+
+    internal suspend fun executeConfirmedHighRiskCommand(cmd: AiAppCommand, epoch: Long, callerJob: Job? = null): Triple<Boolean, String, String> {
+        val cls = AiCommandOsEngine.classifyAppCommand(cmd.target, cmd.action, cmd.payload)
+        if (cls.riskLevel == CommandRiskLevel.BLOCKED) return Triple(false, cls.safetyReason, "")
+        var undo = ""
+        val (ok, msg) = when (cmd.target) {
+            AiAppCommandTarget.ROUTER_REBOOT, AiAppCommandTarget.ROUTER_FACTORY_RESET, AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE -> routerOps.executeConfirmedRouterHighRisk(cmd, epoch)
+            AiAppCommandTarget.PROFILE_DELETE, AiAppCommandTarget.PROFILE_RESET_DATA -> profileCoordinator.approveProfileDeleteOrReset(cmd.target, cmd.payload, callerJob)
+            AiAppCommandTarget.WIPE_CREDENTIALS -> { wipeAllEncryptedCredentials(); true to "Đã xóa sạch credential Keystore" }
+            AiAppCommandTarget.DISABLE_SECURITY_SHIELD -> { val up = "${cmd.action} ${cmd.payload}".uppercase(); val f = up.contains("FLAG_SECURE") || !up.contains("BIOMETRIC"); val b = up.contains("BIOMETRIC") || up.contains("ALL"); if (f) repo.setFlagSecure(false); if (b) repo.setBiometricLock(false); undo = if (f && b) "DISABLE_SECURITY_SHIELD:ALL" else if (b) "DISABLE_SECURITY_SHIELD:BIOMETRIC" else "DISABLE_SECURITY_SHIELD:FLAG_SECURE"; true to "Đã tắt lá chắn bảo mật" }
+            AiAppCommandTarget.AI_MODEL_CONFIGURE -> executeAiAppModelConfigure(if (cmd.action.equals("CLEAR_API_KEY", true) && cmd.payload.isBlank()) "apiKey=" else cmd.payload.ifBlank { cmd.action }, true).also { undo = it.third }.let { it.first to it.second }
+            else -> executeAiAppCommandInternal(cmd, epoch, false, confirmedByUser = true, recordAudit = false).also { undo = it.third }.let { it.first to it.second }
+        }
+        return Triple(ok, msg, if (ok) undo else "")
     }
 
     fun rejectHighRiskCommand(cmd: AiAppCommand) {
@@ -641,11 +660,13 @@ class AiCommandOsDispatcher(
         val svc = SERVICE_KEY_BY_TARGET.entries.firstOrNull { it.key.name == cmdKey }?.value
         when {
             svc != null -> toolbox.setServiceStateIdempotent(svc, arg).let { ok = it.first; msg = it.second }
-            cmdKey == "AI_MODEL_SELECT" -> if (arg.isNotBlank()) selectAiModelQuick(arg) else ok = false
+            cmdKey in AutonomyExecutionSupport.FIVE_TOKEN_UNDO_KEYS -> return AutonomyExecutionSupport.performFiveTokenRollback(
+                repo, token, fallbackLabel, networkSweep.shieldPackManager, onNotifyVpnRulesChanged, ::undoPlaybookRun,
+                { m -> m.trim().takeIf { it.isNotBlank() }?.let { repo.updateAiConfig(repo.aiConfig.value.copy(selectedModel = it)) } }, pinStore
+            )
             cmdKey == "AI_MODEL_CONFIGURE" -> aiConfigSnapshots.get(arg)?.takeIf { it.sessionId == repo.sessionId && it.profileId == repo.activeProfileId.value }?.let { repo.updateAiConfig(it.aiConfig); updateAiAdvancedSettings(it.advancedSettings); aiConfigSnapshots.remove(arg) } ?: run { ok = false; msg = "Không thấy snapshot AI ($arg)" }
             cmdKey == "APP_SET_EXPERIENCE_MODE" -> runCatching { AppExperienceMode.valueOf(arg) }.getOrNull()?.let { profileCoordinator.setAppExperienceMode(it); emitUiEvent(AiUiEvent(experienceMode = it)) } ?: run { ok = false }
             cmdKey == "APP_VPN_CONTROL" -> toolbox.controlVpnIdempotent(arg).let { ok = it.first; msg = it.second }
-            cmdKey == "APP_FIREWALL_RULE_ID" || cmdKey == "APP_FIREWALL_RULE" -> repo.rules.value.firstOrNull { it.id == arg || it.value.equals(arg, true) }?.let { repo.deleteFirewallRule(it.id) } ?: run { ok = false }
             cmdKey == "APP_FIREWALL_ENABLE" -> ok = repo.setFirewallRuleEnabled(arg, true)
             cmdKey == "APP_FIREWALL_DISABLE" -> ok = repo.setFirewallRuleEnabled(arg, false)
             cmdKey == "APP_FIREWALL_TOGGLE" -> repo.rules.value.firstOrNull { it.id == arg }?.let { repo.toggleFirewallRule(arg) } ?: run { ok = false }
@@ -755,25 +776,19 @@ class AiCommandOsDispatcher(
     }
 
     companion object {
-        private val DEFAULT_WEB_ADMIN_ANALYZER: suspend (AiProviderConfig, WebPageSnapshot, String, String, AiAdvancedSettings, (String, String, String) -> Unit) -> AiNetworkAnalyzer.AiCallResult =
-            { cfg, page, netCtx, goal, adv, onSw -> AiNetworkAnalyzer.analyzeWebAdminPage(cfg, page, netCtx, goal, adv, onSw) }
-        private val DEFAULT_AI_PROVIDER_TESTER: suspend (AiProviderConfig) -> AiNetworkAnalyzer.AiCallResult =
-            { AiNetworkAnalyzer.testProviderConnection(it) }
+        private val DEFAULT_WEB_ADMIN_ANALYZER: suspend (AiProviderConfig, WebPageSnapshot, String, String, AiAdvancedSettings, (String, String, String) -> Unit) -> AiNetworkAnalyzer.AiCallResult = { cfg, page, netCtx, goal, adv, onSw -> AiNetworkAnalyzer.analyzeWebAdminPage(cfg, page, netCtx, goal, adv, onSw) }
+        private val DEFAULT_AI_PROVIDER_TESTER: suspend (AiProviderConfig) -> AiNetworkAnalyzer.AiCallResult = { AiNetworkAnalyzer.testProviderConnection(it) }
         private val ROUTER_HIGH_RISK_TARGETS = setOf(AiAppCommandTarget.ROUTER_REBOOT, AiAppCommandTarget.ROUTER_FACTORY_RESET, AiAppCommandTarget.ROUTER_WIFI_PASSWORD_CHANGE)
         private val NAV_IT_PRO_ROUTES = mapOf(
-            "AI_CONSOLE" to ("AI_SOC" to 1), "CONSOLE" to ("AI_SOC" to 1),
-            "DASHBOARD" to ("DASHBOARD" to 0), "NOC" to ("DASHBOARD" to 0),
-            "PACKETS" to ("DASHBOARD" to 1), "DPI" to ("DASHBOARD" to 1),
-            "FIREWALL" to ("DASHBOARD" to 2), "PROTECTION" to ("DASHBOARD" to 2), "SHIELD" to ("DASHBOARD" to 2),
-            "IDS" to ("DASHBOARD" to 3), "ALERTS" to ("DASHBOARD" to 3),
-            "WAN_TOOLS" to ("WAN_TOOLS" to 0), "WAN" to ("WAN_TOOLS" to 0), "SPEED" to ("WAN_TOOLS" to 0),
-            "TOOLBOX" to ("WAN_TOOLS" to 1), "TOOLS" to ("WAN_TOOLS" to 1)
+            "AI_CONSOLE" to ("AI_SOC" to 1), "CONSOLE" to ("AI_SOC" to 1), "DASHBOARD" to ("DASHBOARD" to 0), "NOC" to ("DASHBOARD" to 0),
+            "PACKETS" to ("DASHBOARD" to 1), "DPI" to ("DASHBOARD" to 1), "FIREWALL" to ("DASHBOARD" to 2), "PROTECTION" to ("DASHBOARD" to 2),
+            "SHIELD" to ("DASHBOARD" to 2), "IDS" to ("DASHBOARD" to 3), "ALERTS" to ("DASHBOARD" to 3),
+            "WAN_TOOLS" to ("WAN_TOOLS" to 0), "WAN" to ("WAN_TOOLS" to 0), "SPEED" to ("WAN_TOOLS" to 0), "TOOLBOX" to ("WAN_TOOLS" to 1), "TOOLS" to ("WAN_TOOLS" to 1)
         )
         private val SERVICE_KEY_BY_TARGET = mapOf(
             AiAppCommandTarget.APP_WATCHDOG_CONTROL to "WATCHDOG", AiAppCommandTarget.APP_COLLECTOR_CONTROL to "COLLECTOR",
             AiAppCommandTarget.APP_AI_OBSERVER_CONTROL to "AI_OBSERVER", AiAppCommandTarget.APP_SLA_MONITOR_CONTROL to "SLA_MONITOR",
-            AiAppCommandTarget.APP_THEME_CONTROL to "DARK_THEME", AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH to "AUTO_PROFILE_SWITCH",
-            AiAppCommandTarget.APP_DLP_THRESHOLD to "DLP_THRESHOLD"
+            AiAppCommandTarget.APP_THEME_CONTROL to "DARK_THEME", AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH to "AUTO_PROFILE_SWITCH", AiAppCommandTarget.APP_DLP_THRESHOLD to "DLP_THRESHOLD"
         )
     }
 }

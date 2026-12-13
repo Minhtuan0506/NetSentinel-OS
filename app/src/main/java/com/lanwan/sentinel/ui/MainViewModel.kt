@@ -9,6 +9,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lanwan.sentinel.SentinelApplication
@@ -25,12 +26,14 @@ import com.lanwan.sentinel.engine.lan.WifiSpectrumAnalyzer
 import com.lanwan.sentinel.engine.mgmt.ConfigDiffEngine
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.engine.mgmt.TelemetryCollectorService
+import com.lanwan.sentinel.engine.soc.AiAutonomyOrchestrator
 import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
 import com.lanwan.sentinel.engine.vps.OtaUpdater
 import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
 import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.coordinators.AiCommandOsDispatcher
+import com.lanwan.sentinel.ui.coordinators.AutonomyCoordinator
 import com.lanwan.sentinel.ui.coordinators.FleetSyncOtaController
 import com.lanwan.sentinel.ui.coordinators.NetworkSweepOrchestrator
 import com.lanwan.sentinel.ui.coordinators.ProfileLifecycleCoordinator
@@ -91,6 +94,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         Unit
     }
 
+    private fun notifyVpnRulesChanged() {
+        if (!repo.vpnRunning.value) return
+        runCatching { appCtx().startService(Intent(appCtx(), NetSentinelVpnService::class.java).apply { action = NetSentinelVpnService.ACTION_RESET_NETWORK_STATE }) }
+    }
+
     private fun toggleServiceCompat(enable: Boolean, serviceClass: Class<*>, startAction: String): Result<Unit> =
         if (enable) startForegroundOrService(Intent(appCtx(), serviceClass).apply { action = startAction })
         else runCatching { appCtx().stopService(Intent(appCtx(), serviceClass)); Unit }
@@ -142,7 +150,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scanWifi = { bssid -> WifiSpectrumAnalyzer.scanWifiEnvironment(appCtx(), bssid) },
         kernelProbe = { PrivilegedKernelBridge.probeSystemKernel(appCtx()) },
         syncMatchedRouterSnapshot = { router, epoch -> routerOps.syncPrimaryRouterSnapshot(router, epoch) },
-        onInitSlaTargets = { snap, replace, epoch -> toolbox.initDefaultSlaTargets(snap, replace, epoch) }
+        onInitSlaTargets = { snap, replace, epoch -> toolbox.initDefaultSlaTargets(snap, replace, epoch) },
+        onNotifyVpnRulesChanged = ::notifyVpnRulesChanged
     )
 
     internal val toolbox: ToolboxDiagnosticsController = ToolboxDiagnosticsController(
@@ -214,7 +223,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
         networkSnapshotProvider = { LocalNetworkInfoProvider.readSnapshot(appCtx()) },
         scanWifi = { bssid -> WifiSpectrumAnalyzer.scanWifiEnvironment(appCtx(), bssid) },
-        kernelProbe = { PrivilegedKernelBridge.probeSystemKernel(appCtx()) }
+        kernelProbe = { PrivilegedKernelBridge.probeSystemKernel(appCtx()) },
+        onNotifyVpnRulesChanged = ::notifyVpnRulesChanged
+    )
+
+    internal val autonomyCoordinator: AutonomyCoordinator = AutonomyCoordinator(
+        repo = repo, scope = viewModelScope, profileCoordinator = profileCoord, networkSweep = networkSweep,
+        routerOps = routerOps, toolbox = toolbox, fleetSync = fleetSync,
+        watchdogStarter = { toggleServiceCompat(true, BackgroundWatchdogService::class.java, BackgroundWatchdogService.ACTION_START) },
+        watchdogStopper = { toggleServiceCompat(false, BackgroundWatchdogService::class.java, BackgroundWatchdogService.ACTION_START) },
+        executeConfirmedHighRiskAppCommand = { cmd, ep -> aiDispatcher.executeConfirmedHighRiskCommand(cmd, ep) },
+        undoPlaybookRunFn = { runId -> aiDispatcher.undoPlaybookRun(runId) },
+        selectAiModelFn = { m -> aiDispatcher.selectAiModelQuick(m) },
+        inDozeProvider = { Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && runCatching { appCtx().getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true }.getOrDefault(false) },
+        postToast = ::postToast, onNotifyVpnRulesChanged = ::notifyVpnRulesChanged
     )
 
     // --- Delegated StateFlows (preserving existing ViewModel API + new v3 flows) ---
@@ -300,6 +322,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val aiHubConfig: StateFlow<AiHubConfig> = aiDispatcher.aiHubConfig
     val playbooks: StateFlow<List<AutomationPlaybook>> = aiDispatcher.playbooks
     val playbookRuns: StateFlow<List<PlaybookRunRecord>> = aiDispatcher.playbookRuns
+    val aiAutoActions: StateFlow<List<AiAutoActionRecord>> = repo.aiAutoActions
+    val aiProposals: StateFlow<List<AiRepairProposal>> = repo.aiProposals
+    val autonomyRuntimeStatus: StateFlow<AiAutonomyRuntimeStatus> = repo.autonomyRuntimeStatus
+    val watchdogDesiredEnabled: StateFlow<Boolean> = repo.watchdogDesiredEnabled
 
     init {
         profileCoord.onTransitionCleanup = { _, cancelLanScan, cancelFullSweep, callerJob ->
@@ -309,12 +335,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             toolbox.cancelForProfileTransition(callerJob)
             fleetSync.cancelForProfileTransition(callerJob)
             aiDispatcher.cancelForProfileTransition(callerJob, cancelFullSweep)
+            autonomyCoordinator.cancelForProfileTransition(callerJob)
         }
         profileCoord.onInitDefaultSlaTargets = { snap, force, ep -> toolbox.initDefaultSlaTargets(snap, force, ep) }
         profileCoord.onScanWifiSpectrum = { networkSweep.scanWifiSpectrum() }
         profileCoord.onStartLanDiscovery = { networkSweep.startLanDiscovery() }
         profileCoord.isScanningLanOrSweep = { networkSweep.isScanningLan.value || networkSweep.fullSweepBusy.value }
         profileCoord.onResolveDefaultBrowserUrl = { gw, onlyPlaceholder -> toolbox.resolveAndUpdateDefaultBrowserUrl(gw, onlyPlaceholder) }
+        profileCoord.onNetworkSwitchedForAutonomy = { autonomyCoordinator.onNetworkSwitched() }
+        aiDispatcher.onStartWatchdogIfDesired = { autonomyCoordinator.startWatchdogIfDesiredAndEnabled() }
+        aiDispatcher.onTriggerStartupCycle = { autonomyCoordinator.scheduleAutonomousCycle(AiAutonomyOrchestrator.TriggerSource.FOREGROUND_STARTUP, forceRun = false) }
         profileCoord.startExternalProfileObserver()
         registerLiveNetworkObserver()
         profileCoord.refreshNetworkAndWan(autoScanIfSwitched = true)
@@ -480,11 +510,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun approveHighRiskCommand(cmd: AiAppCommand) = aiDispatcher.approveHighRiskCommand(cmd)
     fun rejectHighRiskCommand(cmd: AiAppCommand) = aiDispatcher.rejectHighRiskCommand(cmd)
     fun undoAiCommandAuditEntry(entryId: String) = aiDispatcher.undoAiCommandAuditEntry(entryId)
+    fun onAppForegrounded() = autonomyCoordinator.onAppForegrounded()
+    fun setConsumerAutonomyMasterEnabled(enabled: Boolean) = autonomyCoordinator.setConsumerAutonomyMasterEnabled(enabled)
+    fun runAutonomousCycleNow() = autonomyCoordinator.runAutonomousCycleNow()
+    fun approveRepairProposal(proposal: AiRepairProposal, onRequestVpn: (VpnInspectionMode) -> Unit = {}, onOpenModemBrowser: (String) -> Unit = {}) =
+        autonomyCoordinator.approveRepairProposal(proposal, onRequestVpn, onOpenModemBrowser)
+    fun secondaryActionRepairProposal(proposal: AiRepairProposal) = autonomyCoordinator.secondaryActionRepairProposal(proposal)
+    fun dismissRepairProposal(proposalId: String) { autonomyCoordinator.dismissRepairProposal(proposalId) }
+    fun undoAutoAction(actionId: String) { viewModelScope.launch { autonomyCoordinator.undoAutoAction(actionId) } }
 
     override fun onCleared() {
         profileCoord.onCleared()
         fleetSync.onCleared()
         aiDispatcher.onCleared()
+        autonomyCoordinator.onCleared()
         _toastChannel.close()
         defaultNetworkCallback?.let { cb ->
             val cm = appCtx().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

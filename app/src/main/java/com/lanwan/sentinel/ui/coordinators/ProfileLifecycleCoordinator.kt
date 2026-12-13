@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 
@@ -54,6 +55,7 @@ class ProfileLifecycleCoordinator(
     val profileMutationMutex = Mutex()
     private val refreshNetworkJobRef = AtomicReference<Job?>(null)
     private val networkChangeDebounceJobRef = AtomicReference<Job?>(null)
+    private val autonomySwitchDebounceJobRef = AtomicReference<Job?>(null)
 
     var onTransitionCleanup: ((newSnap: LocalNetworkSnapshot, cancelLanScan: Boolean, cancelFullSweep: Boolean, callerJob: Job?) -> Unit)? = null
     var onInitDefaultSlaTargets: ((snap: LocalNetworkSnapshot, forceReplaceDefaults: Boolean, expectedEpoch: Long) -> Unit)? = null
@@ -61,6 +63,35 @@ class ProfileLifecycleCoordinator(
     var onStartLanDiscovery: (() -> Unit)? = null
     var isScanningLanOrSweep: () -> Boolean = { false }
     var onResolveDefaultBrowserUrl: (suspend (gatewayIp: String, onlyIfPlaceholder: Boolean) -> Unit)? = null
+    var onNetworkSwitchedForAutonomy: (() -> Unit)? = null
+
+    suspend fun awaitPendingNetworkRefresh(timeoutMs: Long = 8_000L) {
+        val debounce = networkChangeDebounceJobRef.get()
+        if (debounce != null && debounce.isActive) {
+            withTimeoutOrNull(timeoutMs) { debounce.join() }
+        }
+        val refresh = refreshNetworkJobRef.get()
+        if (refresh != null && refresh.isActive) {
+            withTimeoutOrNull(timeoutMs) { refresh.join() }
+        }
+    }
+
+    internal fun scheduleAutonomyNetworkSwitchTrigger() {
+        if (!repo.aiAutoObserver.value.enabled) return
+        val callback = onNetworkSwitchedForAutonomy ?: return
+        val targetProfileId = repo.activeProfileId.value
+        val targetEpoch = repo.currentProfileEpoch()
+        val next = scope.launch {
+            delay(AUTONOMY_NETWORK_SWITCH_DEBOUNCE_MS)
+            if (repo.aiAutoObserver.value.enabled &&
+                repo.activeProfileId.value == targetProfileId &&
+                repo.currentProfileEpoch() == targetEpoch
+            ) {
+                callback()
+            }
+        }
+        autonomySwitchDebounceJobRef.getAndSet(next)?.cancel()
+    }
 
     fun startExternalProfileObserver() {
         scope.launch {
@@ -72,6 +103,7 @@ class ProfileLifecycleCoordinator(
                         cancelLanScan = true,
                         cancelFullSweep = true
                     )
+                    scheduleAutonomyNetworkSwitchTrigger()
                 }
             }
         }
@@ -136,6 +168,10 @@ class ProfileLifecycleCoordinator(
         val prevDebounce = networkChangeDebounceJobRef.get()
         if (!prevDebounce.isOrContainsJob(callerJob)) {
             if (networkChangeDebounceJobRef.compareAndSet(prevDebounce, null)) prevDebounce?.cancel()
+        }
+        val prevAutonomyDebounce = autonomySwitchDebounceJobRef.get()
+        if (!prevAutonomyDebounce.isOrContainsJob(callerJob)) {
+            if (autonomySwitchDebounceJobRef.compareAndSet(prevAutonomyDebounce, null)) prevAutonomyDebounce?.cancel()
         }
     }
 
@@ -244,6 +280,11 @@ class ProfileLifecycleCoordinator(
                 ) {
                     onStartLanDiscovery?.invoke()
                 }
+                if (switched || hwWanSwitched) {
+                    scheduleAutonomyNetworkSwitchTrigger()
+                }
+            } else if (switched) {
+                scheduleAutonomyNetworkSwitchTrigger()
             }
         }
         refreshNetworkJobRef.getAndSet(next)?.cancel()
@@ -254,6 +295,7 @@ class ProfileLifecycleCoordinator(
         callerJob: Job? = null
     ): NetworkProfile? = profileMutationMutex.withLock {
         val snap = withContext(Dispatchers.IO) { readSnapshot() }
+        val prevProfileId = repo.activeProfileId.value
         cancelNonExcludedRefreshJobs(callerJob)
         val (switched, epoch) = runLocalProfileMutation {
             val res = repo.switchToProfile(profileId) ?: return@runLocalProfileMutation (null to repo.currentProfileEpoch())
@@ -269,6 +311,9 @@ class ProfileLifecycleCoordinator(
         if (matchesLiveNetwork) {
             onInitDefaultSlaTargets?.invoke(snap, true, epoch)
             onScanWifiSpectrum?.invoke()
+        }
+        if (switched.id != prevProfileId) {
+            scheduleAutonomyNetworkSwitchTrigger()
         }
         switched
     }
@@ -361,6 +406,7 @@ class ProfileLifecycleCoordinator(
                         val epoch = repo.currentProfileEpoch()
                         handleProfileTransition(snap, cancelRefreshJob = true, callerJob = currentCoroutineContext()[Job])
                         onInitDefaultSlaTargets?.invoke(snap, true, epoch)
+                        scheduleAutonomyNetworkSwitchTrigger()
                     }
                     deletedOk
                 }
@@ -384,6 +430,7 @@ class ProfileLifecycleCoordinator(
                         if (repo.activeProfileId.value != prevProfileId || epochNow != prevEpoch) {
                             handleProfileTransition(snap, cancelRefreshJob = true, callerJob = currentCoroutineContext()[Job])
                             onInitDefaultSlaTargets?.invoke(snap, true, epochNow)
+                            scheduleAutonomyNetworkSwitchTrigger()
                         }
                     }
                     boundProfile
@@ -635,5 +682,10 @@ class ProfileLifecycleCoordinator(
         profileJob.cancel()
         refreshNetworkJobRef.getAndSet(null)?.cancel()
         networkChangeDebounceJobRef.getAndSet(null)?.cancel()
+        autonomySwitchDebounceJobRef.getAndSet(null)?.cancel()
+    }
+
+    companion object {
+        private const val AUTONOMY_NETWORK_SWITCH_DEBOUNCE_MS = 3_000L
     }
 }

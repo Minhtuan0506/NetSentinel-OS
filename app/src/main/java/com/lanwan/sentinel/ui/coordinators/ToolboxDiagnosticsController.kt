@@ -250,10 +250,11 @@ class ToolboxDiagnosticsController(
             .onFailure { postToast("Lỗi Collector Service: ${it.message}") }
     }
     fun toggleWatchdogService() {
-        val running = repo.watchdogRunning.value
-        watchdogToggleAction(!running).onFailure { postToast("Lỗi Watchdog: ${it.message}"); return }
-        if (running) repo.setWatchdogRunning(false)
-        postToast(if (running) "Đã tắt Watchdog 24/7" else "Đã bật Watchdog 24/7")
+        val nextEnabled = !repo.watchdogRunning.value
+        watchdogToggleAction(nextEnabled).onFailure { postToast("Lỗi Watchdog: ${it.message}"); return }
+        repo.setWatchdogDesiredEnabled(nextEnabled)
+        if (!nextEnabled) repo.setWatchdogRunning(false)
+        postToast(if (!nextEnabled) "Đã tắt Watchdog 24/7" else "Đã bật Watchdog 24/7")
     }
 
     fun runSnmpWalk(ip: String, port: Int, community: String, rootOid: String) = launchSingleJob(_snmpBusy, { snmpJob }, { snmpJob = it }) { epoch ->
@@ -420,17 +421,28 @@ class ToolboxDiagnosticsController(
         }
         return when (key) {
             "WATCHDOG" -> (wantOn ?: return Triple(false, "WATCHDOG cần ON/OFF", "")).let { t ->
-                if (repo.watchdogRunning.value == t) Triple(true, "Watchdog đã ${if (t) "BẬT" else "TẮT"}.", "")
-                else watchdogToggleAction(t).let { r -> if (!t && r.isSuccess) repo.setWatchdogRunning(false); if (r.isSuccess) Triple(true, "Đã đổi Watchdog=$t", "APP_WATCHDOG_CONTROL:${if (t) "OFF" else "ON"}") else Triple(false, "Lỗi: ${r.exceptionOrNull()?.message}", "") }
+                if (repo.watchdogRunning.value == t) {
+                    if (repo.watchdogDesiredEnabled.value != t) repo.setWatchdogDesiredEnabled(t)
+                    Triple(true, "Watchdog đã ${if (t) "BẬT" else "TẮT"}.", "")
+                } else watchdogToggleAction(t).let { r ->
+                    if (r.isSuccess) {
+                        repo.setWatchdogDesiredEnabled(t)
+                        if (!t) repo.setWatchdogRunning(false)
+                        Triple(true, "Đã đổi Watchdog=$t", "APP_WATCHDOG_CONTROL:${if (t) "OFF" else "ON"}")
+                    } else Triple(false, "Lỗi: ${r.exceptionOrNull()?.message}", "")
+                }
             }
             "COLLECTOR" -> (wantOn ?: return Triple(false, "COLLECTOR cần ON/OFF", "")).let { t ->
                 if (repo.collectorRunning.value == t) Triple(true, "Collector đã ${if (t) "BẬT" else "TẮT"}.", "")
                 else collectorToggleAction(t).let { r -> if (!t && r.isSuccess) repo.setCollectorRunning(false, "Collector (Tắt)"); if (r.isSuccess) Triple(true, "Đã đổi Collector=$t", "APP_COLLECTOR_CONTROL:${if (t) "OFF" else "ON"}") else Triple(false, "Lỗi: ${r.exceptionOrNull()?.message}", "") }
             }
             "AI_OBSERVER" -> (wantOn ?: return Triple(false, "AI_OBSERVER cần ON/OFF", "")).let { t ->
-                if (t && !repo.isAiConfigured()) Triple(false, "Cần API Key AI trước khi bật AI Observer.", "")
-                else if (repo.aiAutoObserver.value.enabled == t) Triple(true, "AI Observer đã ${if (t) "BẬT" else "TẮT"}.", "")
-                else { repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(enabled = t)); if (t && !repo.watchdogRunning.value) watchdogToggleAction(true); Triple(true, "Đã đổi AI Observer=$t", "APP_AI_OBSERVER_CONTROL:${if (t) "OFF" else "ON"}") }
+                if (repo.aiAutoObserver.value.enabled == t) Triple(true, "AI Observer đã ${if (t) "BẬT" else "TẮT"}.", "")
+                else {
+                    repo.updateAiAutoObserver(repo.aiAutoObserver.value.copy(enabled = t, userCustomizedAutonomy = true))
+                    if (t && !repo.watchdogRunning.value && repo.watchdogDesiredEnabled.value) watchdogToggleAction(true)
+                    Triple(true, "Đã đổi AI Observer=$t", "APP_AI_OBSERVER_CONTROL:${if (t) "OFF" else "ON"}")
+                }
             }
             "SLA_MONITOR" -> (wantOn ?: return Triple(false, "SLA_MONITOR cần ON/OFF", "")).let { t ->
                 if (_slaMonitoring.value == t) Triple(true, "SLA Monitor đã ${if (t) "BẬT" else "TẮT"}.", "") else { toggleSlaMonitor(); Triple(true, "Đã đổi SLA=$t", "APP_SLA_MONITOR_CONTROL:${if (t) "OFF" else "ON"}") }

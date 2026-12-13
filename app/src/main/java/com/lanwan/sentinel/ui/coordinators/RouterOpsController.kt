@@ -141,6 +141,8 @@ class RouterOpsController(
     private var sshJob: Job? = null
     private var routerActionJob: Job? = null
 
+    internal fun awaitableRouterActionJob(): Job? = routerActionJob
+
     private fun effectiveProfileId(router: RouterProfile? = null): String =
         router?.networkProfileId?.takeIf { it.isNotBlank() }
             ?: repo.activeProfileId.value.takeIf { it.isNotBlank() }

@@ -42,6 +42,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lanwan.sentinel.model.AppExperienceMode
@@ -235,8 +238,19 @@ private fun NetSentinelRoot(
         onRequestBiometric(reason, onSuccess, {})
     }
     val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val p = LocalHyperPalette.current
     val snackbarHostState = remember { SnackbarHostState() }
+
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) {
+                vm.onAppForegrounded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val vpnRunning by vm.repo.vpnRunning.collectAsStateWithLifecycle()
     val collectorRunning by vm.repo.collectorRunning.collectAsStateWithLifecycle()
@@ -403,7 +417,7 @@ private fun NetSentinelRoot(
             }
         } else {
             when (up) {
-                "AI_SOC", "HOME", "AI_SIMPLE" -> {
+                "AI_SOC", "HOME", "AI_SIMPLE", "PROPOSALS" -> {
                     currentTab = MainNavTab.AI_SOC
                     subTab?.let { aiModeTab = it.coerceIn(0, 2) }
                 }
