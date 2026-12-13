@@ -183,11 +183,48 @@ object RouterAutomationEngine {
         return isAllowlistedOpenWrtUci(cmd) || isAllowlistedMikroTikCli(cmd)
     }
 
+    internal data class DropPortSpec(
+        val protocol: String,
+        val dstPort: String,
+        val chain: String,
+        val singlePort: Int?
+    )
+
+    internal fun parseDropPortSpec(rawPayload: String): DropPortSpec {
+        val clean = rawPayload.trim()
+        val parts = clean.split(":")
+        val proto = parts.getOrNull(0)?.trim().orEmpty().lowercase().ifBlank { "tcp" }
+        val portSpec = when {
+            parts.size >= 2 -> parts[1].trim()
+            else -> clean
+        }.ifBlank { clean }
+        val chain = parts.getOrNull(2)?.trim().orEmpty().lowercase().ifBlank { "input" }
+        val singlePort = portSpec.toIntOrNull()?.takeIf { it in 1..65535 }
+        return DropPortSpec(
+            protocol = if (proto in setOf("tcp", "udp")) proto else "tcp",
+            dstPort = portSpec,
+            chain = if (chain in setOf("input", "forward", "output")) chain else "input",
+            singlePort = singlePort
+        )
+    }
+
+    internal fun parseSingleDropPortSpec(rawPayload: String): Triple<String, Int, String>? {
+        val parts = rawPayload.trim().split(":")
+        if (parts.size !in 2..3) return null
+        val proto = parts[0].trim().lowercase()
+        if (proto !in setOf("tcp", "udp")) return null
+        val port = parts[1].trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val chain = parts.getOrNull(2)?.trim()?.lowercase().orEmpty().ifBlank { "input" }
+        if (chain !in setOf("input", "forward", "output")) return null
+        return Triple(proto, port, chain)
+    }
+
     fun isAllowlistedMikroTikRestWrite(restPath: String): Boolean {
         val trimmed = restPath.trim()
         if (trimmed.isEmpty() || trimmed.contains("..") || trimmed.contains('%')) return false
         val rawPath = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
         val cleanPath = rawPath.replace(Regex("/+"), "/")
+        if (cleanPath.endsWith("/")) return false
         if (!SAFE_REST_PATH_REGEX.matches(cleanPath)) return false
         val lowerPath = cleanPath.lowercase()
         if (BLOCKED_MIKROTIK_REST_WRITE_PREFIXES.any { blocked ->
@@ -583,10 +620,10 @@ object RouterAutomationEngine {
             }
 
             RouterCommandTarget.MIKROTIK_FIREWALL_DROP_PORT -> {
-                val parts = cmd.payload.split(":")
-                val proto = parts.getOrNull(0)?.trim().orEmpty().ifBlank { "tcp" }
-                val portSpec = parts.getOrNull(1)?.trim().orEmpty().ifBlank { cmd.payload.trim() }
-                val chain = parts.getOrNull(2)?.trim().orEmpty().ifBlank { "input" }
+                val parsed = parseDropPortSpec(cmd.payload)
+                val proto = parsed.protocol
+                val portSpec = parsed.dstPort
+                val chain = parsed.chain
                 when (router.connectorType) {
                     RouterConnectorType.MIKROTIK_REST_HTTPS ->
                         MikroTikRestClient.addFirewallDropPort(

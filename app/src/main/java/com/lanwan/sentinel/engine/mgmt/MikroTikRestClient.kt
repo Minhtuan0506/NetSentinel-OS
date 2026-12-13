@@ -324,6 +324,8 @@ object MikroTikRestClient {
     )
 
     private val SAFE_REST_PATH_REGEX = Regex("^/rest/[a-zA-Z0-9/_.*-]+$")
+    private val COMMENT_TAG_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
+    private val FILTER_ID_REGEX = Regex("^[A-Za-z0-9*._-]{1,64}$")
     private val WIFI_FORBIDDEN_IFACE_NAMES = setOf("security", "security-profiles")
 
     fun lastObservedCertSha256(host: String): String? = LanTlsPinning.lastObservedCertSha256(host)
@@ -578,6 +580,33 @@ object MikroTikRestClient {
             .map { "Đã cập nhật DNS an toàn ($serversCsv) trên MikroTik REST!" }
     }
 
+    /**
+     * Explicit alias used by reversible autonomous remediation & DNS rollback flows.
+     */
+    suspend fun setDnsServers(
+        baseUrl: String,
+        username: String,
+        password: String,
+        serversCsv: String,
+        allowSelfSignedLan: Boolean = false,
+        allowRemoteRequests: Boolean? = null,
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
+    ): Result<String> = configureSecureDns(
+        baseUrl = baseUrl,
+        username = username,
+        password = password,
+        serversCsv = serversCsv,
+        allowSelfSignedLan = allowSelfSignedLan,
+        allowRemoteRequests = allowRemoteRequests,
+        pinnedCertSha256 = pinnedCertSha256,
+        networkProfileId = networkProfileId,
+        pinStore = pinStore,
+        allowChangedPin = allowChangedPin
+    )
+
     suspend fun addFirewallDropPort(
         baseUrl: String,
         username: String,
@@ -603,6 +632,108 @@ object MikroTikRestClient {
         }.toString()
         executeRestWrite(baseUrl, username, password, "PUT", "/rest/ip/firewall/filter", body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
             .map { "Đã thêm rule DROP $safeProto/$dstPort (chain=$safeChain) trên MikroTik Firewall!" }
+    }
+
+    /**
+     * Adds an exact single-port DROP rule with an exact reversible [commentTag] on `/rest/ip/firewall/filter`
+     * and returns the RouterOS rule `.id` (or [commentTag] if omitted by the router).
+     */
+    suspend fun addFirewallDropPortTagged(
+        baseUrl: String,
+        username: String,
+        password: String,
+        port: Int,
+        commentTag: String,
+        protocol: String = "tcp",
+        chain: String = "input",
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
+        if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
+        if (port !in 1..65535) {
+            return@withContext Result.failure(IllegalArgumentException("Cổng firewall phải nằm trong dải 1..65535 (nhận: $port)"))
+        }
+        val cleanTag = commentTag.trim()
+        if (!COMMENT_TAG_REGEX.matches(cleanTag)) {
+            return@withContext Result.failure(IllegalArgumentException("Nhãn comment firewall không hợp lệ (chỉ cho phép A-Z, a-z, 0-9, '-', '_', tối đa 64 ký tự)"))
+        }
+        val cleanProto = protocol.trim().lowercase()
+        if (cleanProto !in setOf("tcp", "udp")) {
+            return@withContext Result.failure(IllegalArgumentException("Giao thức firewall không hợp lệ: '$protocol' (chỉ chấp nhận tcp hoặc udp)"))
+        }
+        val cleanChain = chain.trim().lowercase()
+        if (cleanChain !in setOf("input", "forward", "output")) {
+            return@withContext Result.failure(IllegalArgumentException("Chain firewall không hợp lệ: '$chain'"))
+        }
+        val restPath = "/rest/ip/firewall/filter"
+        if (!RouterAutomationEngine.isAllowlistedMikroTikRestWrite(restPath)) {
+            return@withContext Result.failure(SecurityException("Chặn bảo vệ: đường dẫn '$restPath' không nằm trong danh sách cho phép"))
+        }
+        val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
+        val auth = buildBasicAuth(username, password)
+        val body = buildJsonObject {
+            put("chain", cleanChain)
+            put("protocol", cleanProto)
+            put("dst-port", port.toString())
+            put("action", "drop")
+            put("comment", cleanTag)
+        }.toString()
+        runCatchingNonCancel {
+            val resp = requestJson("PUT", "$cleanBase$restPath", auth, body, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
+            val obj = runCatching { parseFirstObject(resp) }.getOrNull()
+            obj?.optStr(".id")?.trim()?.takeIf { it.isNotBlank() }
+                ?: obj?.optStr("ret")?.trim()?.takeIf { it.isNotBlank() }
+                ?: cleanTag
+        }
+    }
+
+    /**
+     * Lists `/rest/ip/firewall/filter` and deletes every rule whose `comment` matches [commentTag] exactly,
+     * returning the number of deleted rules. Fails closed on blank/invalid IDs or non-HTTPS URLs.
+     */
+    suspend fun removeFirewallFilterByComment(
+        baseUrl: String,
+        username: String,
+        password: String,
+        commentTag: String,
+        allowSelfSignedLan: Boolean = false,
+        pinnedCertSha256: String = "",
+        networkProfileId: String = "default",
+        pinStore: TofuPinStore = LanTlsPinning.defaultPinStore,
+        allowChangedPin: Boolean = false
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val check = SecurityConfigValidator.validateHttpsUrl(baseUrl, "URL MikroTik REST")
+        if (!check.ok) return@withContext Result.failure(IllegalArgumentException(check.error))
+        val cleanTag = commentTag.trim()
+        if (!COMMENT_TAG_REGEX.matches(cleanTag)) {
+            return@withContext Result.failure(IllegalArgumentException("Nhãn comment firewall không hợp lệ: '$commentTag'"))
+        }
+        val cleanBase = SecurityConfigValidator.normalizeBaseUrl(baseUrl)
+        val auth = buildBasicAuth(username, password)
+        runCatchingNonCancel {
+            val rawList = requestJson("GET", "$cleanBase/rest/ip/firewall/filter", auth, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
+            val arr = parseJsonArray(rawList)
+            var removed = 0
+            for (el in arr) {
+                val obj = el as? JsonObject ?: continue
+                if (obj.optStr("comment") != cleanTag) continue
+                val id = obj.optStr(".id").trim()
+                if (!FILTER_ID_REGEX.matches(id) || id.contains("..")) {
+                    throw SecurityException("ID rule firewall '$id' không hợp lệ để xóa")
+                }
+                val deletePath = "/rest/ip/firewall/filter/$id"
+                if (!RouterAutomationEngine.isAllowlistedMikroTikRestWrite(deletePath)) {
+                    throw SecurityException("Chặn bảo vệ: đường dẫn '$deletePath' không nằm trong danh sách cho phép")
+                }
+                requestJson("DELETE", "$cleanBase$deletePath", auth, null, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore, allowChangedPin)
+                removed++
+            }
+            removed
+        }
     }
 
     suspend fun isolateHostFromWan(

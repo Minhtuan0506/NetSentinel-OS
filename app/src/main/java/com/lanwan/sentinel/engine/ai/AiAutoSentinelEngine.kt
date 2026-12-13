@@ -203,10 +203,12 @@ object AiAutoSentinelEngine {
         correlation: CorrelationReport,
         nowMs: Long = System.currentTimeMillis(),
         isConnected: Boolean = true,
-        aiHub: AiHubConfig? = null
+        aiHub: AiHubConfig? = null,
+        allowOfflineBrain: Boolean = true
     ): Boolean {
         val aiReady = (aiHub?.isConfigured == true) || aiCfg.isConfigured
-        if (!isConnected || !observerCfg.enabled || !aiReady) return false
+        if (!isConnected || !observerCfg.enabled) return false
+        if (!allowOfflineBrain && !aiReady) return false
         val normalCooldownMs = observerCfg.cooldownMinutes.coerceIn(2, 120) * 60_000L
         val criticalCooldownMs = 90_000L
 
@@ -236,15 +238,170 @@ object AiAutoSentinelEngine {
 
     fun buildAutonomousObserverPrompt(triggerReason: String): String = """
         BẠN ĐANG CHẠY Ở CHẾ ĐỘ "AI GUARDIAN QUAN SÁT TOÀN MẠNG TỰ ĐỘNG" (Lý do kích hoạt: $triggerReason).
-        Hãy phân tích toàn bộ Snapshot LAN/WAN/Wi-Fi/DPI/Router/Tương quan và trả lời CỰC KỲ SÚC TÍCH theo ĐÚNG cấu trúc 4 dòng đầu tiên sau:
+        Hãy phân tích toàn bộ Snapshot LAN/WAN/Wi-Fi/DPI/Router/Tương quan và trả lời CỰC KỲ SÚC TÍCH theo ĐÚNG cấu trúc sau:
         [SEVERITY:INFO|WARNING|HIGH|CRITICAL]
         [HEADLINE:<1 câu ngắn tối đa 85 ký tự tóm tắt trạng thái/mối nguy lớn nhất>]
         [ACTION:<1 hành động cụ thể ưu tiên số 1 cho kỹ sư IT>]
-        Nếu có IP/Domain/Port cần chặn ngay trên DPI, kèm thẻ [RULE:BLOCK_IP|...|...], [RULE:BLOCK_DOMAIN|...|...] hoặc [RULE:BLOCK_PORT|...|...].
+        Nếu có IP/Domain/Port NGOÀI Internet cần chặn ngay trên DPI, kèm thẻ [RULE:BLOCK_IP|...|...], [RULE:BLOCK_DOMAIN|...|...] hoặc [RULE:BLOCK_PORT|...|...].
         Nếu có thể vá trực tiếp trên Router (MikroTik/SSH), kèm thẻ [ROUTER_CMD:TARGET|ACTION|PAYLOAD|MÔ_TẢ|ROLLBACK].
+        Nếu có thao tác ứng dụng, kèm thẻ [APP_CMD:TARGET|ACTION|PAYLOAD|MÔ_TẢ|ROLLBACK].
+        Nếu cần đề xuất 1 chạm cho người dùng (bật VPN, mở trang Modem, cách ly thiết bị LAN lạ), kèm thẻ:
+        [PROPOSAL:KIND|SEVERITY|TITLE|REASON|ACTION_LABEL|PAYLOAD]
+        (trong đó KIND thuộc: ENABLE_VPN_SHIELD|OPEN_MODEM_BROWSER|QUARANTINE_STRANGER|SUGGESTED_FIREWALL_RULE|HIGH_RISK_ROUTER_ACTION|HIGH_RISK_APP_COMMAND).
 
         Sau các thẻ trên, viết tối đa 5 gạch đầu dòng kỹ thuật sâu nêu rõ: (1) Thiết bị chính xác (Tên/Model/IP) & bằng chứng lỗi, (2) Nguyên nhân gốc, (3) Điểm mù dữ liệu còn thiếu, (4) Hướng dẫn fix từng bước chính xác nhất + lệnh Rollback.
     """.trimIndent()
+
+    /**
+     * Parses optional `[PROPOSAL:KIND|SEVERITY|TITLE|REASON|ACTION_LABEL|PAYLOAD]` tags emitted by the AI observer.
+     * Validates URL/rule payloads fail-closed and ensures `HIGH_RISK_*` items stay flagged as high impact.
+     */
+    fun extractProposals(
+        aiText: String,
+        profileId: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ): List<AiRepairProposal> {
+        val tags = AiUserReportParser.scanControlTags(aiText, allowedTags = setOf("PROPOSAL"))
+        if (tags.isEmpty()) return emptyList()
+
+        val out = mutableListOf<AiRepairProposal>()
+        for (tag in tags) {
+            if (tag.payload.any { it == '\r' || it == '\n' }) continue
+            val parts = AiUserReportParser.splitTopLevelPipe(tag.payload)
+            if (parts.size < 4) continue
+
+            val kind = runCatching {
+                AiProposalKind.valueOf(parts[0].trim().uppercase())
+            }.getOrNull() ?: continue
+
+            val severity = when (parts[1].trim().uppercase()) {
+                "CRITICAL" -> AlertSeverity.CRITICAL
+                "HIGH" -> AlertSeverity.HIGH
+                "WARNING", "WARN", "MEDIUM", "MED" -> AlertSeverity.WARNING
+                "INFO", "LOW" -> AlertSeverity.INFO
+                else -> AlertSeverity.WARNING
+            }
+            val title = parts[2].trim().take(120)
+            val reason = parts[3].trim().take(280)
+            if (title.isBlank() || reason.isBlank()) continue
+
+            val rawActionLabel = parts.getOrNull(4)?.trim().orEmpty()
+            val rawPayload = if (parts.size >= 6) {
+                parts.subList(5, parts.size).joinToString("|").trim()
+            } else ""
+
+            val defaultActionLabel = when (kind) {
+                AiProposalKind.OPEN_MODEM_BROWSER -> "Mở Modem"
+                AiProposalKind.ENABLE_VPN_SHIELD -> "Bật Lá chắn"
+                AiProposalKind.QUARANTINE_STRANGER -> "Chặn ngay"
+                AiProposalKind.SUGGESTED_FIREWALL_RULE -> "Áp dụng"
+                AiProposalKind.HIGH_RISK_ROUTER_ACTION,
+                AiProposalKind.HIGH_RISK_APP_COMMAND -> "Xác nhận chạy"
+            }
+            val actionLabel = rawActionLabel.ifBlank { defaultActionLabel }.take(40)
+
+            var targetMode: VpnInspectionMode? = null
+            var targetUrl = ""
+            var targetDeviceIp = ""
+            var suggestedRule: AiSuggestedRule? = null
+            var secondaryLabel = ""
+            var isHighImpact = false
+            var requiresBiometric = false
+            var dedupKey = ""
+
+            when (kind) {
+                AiProposalKind.OPEN_MODEM_BROWSER -> {
+                    val lower = rawPayload.lowercase()
+                    val validScheme = lower.startsWith("https://") || lower.startsWith("http://")
+                    val parsedUri = runCatching { java.net.URI(rawPayload) }.getOrNull()
+                    if (!validScheme ||
+                        rawPayload.any { it.isWhitespace() || it.isISOControl() } ||
+                        parsedUri == null ||
+                        parsedUri.host.isNullOrBlank() ||
+                        parsedUri.userInfo != null
+                    ) {
+                        continue
+                    }
+                    targetUrl = rawPayload
+                    dedupKey = "OPEN_MODEM_BROWSER:$lower"
+                }
+                AiProposalKind.ENABLE_VPN_SHIELD -> {
+                    targetMode = when (rawPayload.trim().uppercase()) {
+                        "DNS_GUARD" -> VpnInspectionMode.DNS_GUARD
+                        else -> VpnInspectionMode.FULL_DPI
+                    }
+                    dedupKey = "VPN_SHIELD:ENABLE"
+                }
+                AiProposalKind.QUARANTINE_STRANGER -> {
+                    val cleanIp = rawPayload.trim()
+                    if (cleanIp.isBlank()) continue
+                    targetDeviceIp = cleanIp
+                    secondaryLabel = "Là máy nhà mình"
+                    dedupKey = "STRANGER:$cleanIp"
+                }
+                AiProposalKind.SUGGESTED_FIREWALL_RULE -> {
+                    val typeToken = rawPayload.substringBefore("::", rawPayload.substringBefore(":", "")).trim().uppercase()
+                    val valToken = when {
+                        rawPayload.contains("::") -> rawPayload.substringAfter("::").trim()
+                        rawPayload.contains(":") -> rawPayload.substringAfter(":").trim()
+                        else -> rawPayload.trim()
+                    }
+                    val ruleType = when (typeToken) {
+                        "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
+                        "BLOCK_PORT" -> RuleType.BLOCK_PORT
+                        "BLOCK_IP" -> RuleType.BLOCK_IP
+                        else -> if (valToken.contains('.') && valToken.any { it.isLetter() }) RuleType.BLOCK_DOMAIN else RuleType.BLOCK_IP
+                    }
+                    if (!com.lanwan.sentinel.data.SentinelRepository.isValidFirewallRuleValue(ruleType, valToken)) continue
+                    suggestedRule = AiSuggestedRule(ruleType, valToken, reason)
+                    dedupKey = "SUGGEST_RULE:${ruleType.name}:${valToken.lowercase()}"
+                }
+                AiProposalKind.HIGH_RISK_ROUTER_ACTION,
+                AiProposalKind.HIGH_RISK_APP_COMMAND -> {
+                    isHighImpact = true
+                    requiresBiometric = true
+                    dedupKey = "AI_HIGH_RISK:${kind.name}:${title.lowercase().take(48)}"
+                }
+            }
+
+            out += AiRepairProposal(
+                id = "",
+                dedupKey = dedupKey,
+                profileId = profileId,
+                kind = kind,
+                severity = severity,
+                titleVi = title,
+                reasonVi = reason,
+                actionLabelVi = actionLabel,
+                secondaryLabelVi = secondaryLabel,
+                requiresBiometric = requiresBiometric,
+                isHighImpact = isHighImpact,
+                targetMode = targetMode,
+                targetUrl = targetUrl,
+                targetDeviceIp = targetDeviceIp,
+                suggestedRule = suggestedRule,
+                createdAtMs = nowMs
+            )
+        }
+        return out.distinctBy { it.dedupKey }.take(8)
+    }
+
+    private fun stripProposalTags(text: String): String {
+        val tags = AiUserReportParser.scanControlTags(text, allowedTags = setOf("PROPOSAL"))
+        if (tags.isEmpty()) return text
+        val sb = StringBuilder(text.length)
+        var cursor = 0
+        for (t in tags) {
+            if (t.start > cursor) {
+                sb.append(text, cursor, t.start)
+            }
+            cursor = maxOf(cursor, t.endExclusive)
+        }
+        if (cursor < text.length) {
+            sb.append(text, cursor, text.length)
+        }
+        return sb.toString()
+    }
 
     fun parseExecutiveVerdict(
         aiText: String,
@@ -262,7 +419,7 @@ object AiAutoSentinelEngine {
             "INFO", "LOW" -> AlertSeverity.INFO
             else -> fallbackSeverity
         }
-        val cleanSummary = AiUserReportParser.stripAllControlTags(aiText)
+        val cleanSummary = AiUserReportParser.stripAllControlTags(stripProposalTags(aiText))
         val headline = tags
             .firstOrNull { it.tag == "HEADLINE" && it.payload.isNotBlank() }
             ?.payload?.trim()
