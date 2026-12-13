@@ -82,14 +82,18 @@ fun AiSimpleAssistantScreen(
                 onRequestBiometricGate = onRequestBiometricGate,
                 onInstallApk = onInstallApk,
                 selectedSection = 0,
-                onNavigateToSection = onSelectModeTab
+                onNavigateToSection = onSelectModeTab,
+                onToggleVpnRequest = onToggleVpnRequest,
+                onOpenModemBrowser = { _ -> onOpenBrowserTab() }
             )
             else -> AiAdvisorScreen(
                 vm = vm,
                 onRequestBiometricGate = onRequestBiometricGate,
                 onInstallApk = onInstallApk,
                 selectedSection = 1,
-                onNavigateToSection = onSelectModeTab
+                onNavigateToSection = onSelectModeTab,
+                onToggleVpnRequest = onToggleVpnRequest,
+                onOpenModemBrowser = { _ -> onOpenBrowserTab() }
             )
         }
     }
@@ -390,7 +394,11 @@ private fun SimpleAiAutopilotContent(
                         HyperBadge("$onlineCount thiết bị", Color.White, onDarkSurface = true)
                         HyperBadge("${wifiScan.accessPoints.size} Wi-Fi", Color.White, onDarkSurface = true)
                         HyperBadge(
-                            if (aiReady) advSettings.authorityLevel.labelVi else "Chưa cài Key",
+                            when {
+                                aiReady -> advSettings.authorityLevel.labelVi
+                                aiAutoObserver.enabled -> "Tự trị Offline"
+                                else -> "Offline sẵn sàng"
+                            },
                             Color.White,
                             onDarkSurface = true
                         )

@@ -9,6 +9,7 @@ import com.lanwan.sentinel.engine.ai.AiAutoSentinelEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.dpi.ShieldPackManager
 import com.lanwan.sentinel.engine.lan.ActiveServiceExploitAuditor
+import com.lanwan.sentinel.engine.soc.AiAutonomyOrchestrator
 import com.lanwan.sentinel.engine.soc.BackgroundWatchdogService
 import com.lanwan.sentinel.engine.soc.BehavioralBaselineEngine
 import com.lanwan.sentinel.engine.vps.OtaUpdater
@@ -16,16 +17,19 @@ import com.lanwan.sentinel.engine.vps.VpsSyncClient
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.coordinators.AiCommandOsDispatcher
 import com.lanwan.sentinel.ui.coordinators.AiStage3Verifier
+import com.lanwan.sentinel.ui.coordinators.AutonomyCoordinator
 import com.lanwan.sentinel.ui.coordinators.FleetSyncOtaController
 import com.lanwan.sentinel.ui.coordinators.NetworkSweepOrchestrator
 import com.lanwan.sentinel.ui.coordinators.ProfileLifecycleCoordinator
 import com.lanwan.sentinel.ui.coordinators.RouterOpsController
 import com.lanwan.sentinel.ui.coordinators.ToolboxDiagnosticsController
+import com.lanwan.sentinel.ui.screens.ItProAutonomyStatusFormatter
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -1842,6 +1846,347 @@ class CoordinatorsAndViewModelV3Test {
                 assertNotNull("Watchdog autoBlockFleetIocs must create VPS_IOC rule", autoRule)
                 assertEquals("Watchdog auto-blocked IOC must stamp remotePolicyId", "ioc-ioc-new", autoRule!!.remotePolicyId)
             }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // ==================== 9. TASK 5: IT PRO AUTONOMY VISIBILITY & KEYLESS OBSERVER ====================
+
+    @Test
+    fun itProAutonomyControlsSupportKeylessObserverAndProposalLifecycle() = withTestRepo { repo, _ ->
+        // 1. Verify ItProAutonomyStatusFormatter across all 4 states + proposalSummaryBadge
+        assertEquals(
+            "AI Tự trị: Đang tắt",
+            ItProAutonomyStatusFormatter.engineModeLabel(
+                runtime = AiAutonomyRuntimeStatus(active = true, engineMode = "CLOUD_HUB"),
+                aiConfigured = true,
+                observerEnabled = false
+            )
+        )
+        assertEquals(
+            "Tự trị Offline (không cần API Key)",
+            ItProAutonomyStatusFormatter.engineModeLabel(
+                runtime = AiAutonomyRuntimeStatus(active = true, engineMode = "OFFLINE_BRAIN"),
+                aiConfigured = false,
+                observerEnabled = true
+            )
+        )
+        assertEquals(
+            "AI Tự trị 24/7 (Cloud Hub + Offline)",
+            ItProAutonomyStatusFormatter.engineModeLabel(
+                runtime = AiAutonomyRuntimeStatus(active = true, engineMode = "CLOUD_HUB"),
+                aiConfigured = true,
+                observerEnabled = true
+            )
+        )
+        assertEquals(
+            "AI Tự trị 24/7 (Sẵn sàng Cloud + Offline)",
+            ItProAutonomyStatusFormatter.engineModeLabel(
+                runtime = AiAutonomyRuntimeStatus(active = true, engineMode = "OFFLINE_BRAIN"),
+                aiConfigured = true,
+                observerEnabled = true
+            )
+        )
+        assertEquals("Ổn định • 4 tự xử lý/24h", ItProAutonomyStatusFormatter.proposalSummaryBadge(0, 4))
+        assertEquals("3 đề xuất • 2 tự xử lý/24h", ItProAutonomyStatusFormatter.proposalSummaryBadge(3, 2))
+
+        // 2. Keyless AI Auto-Observer toggle + autonomous cycle -> proposals & auto-actions -> approve/secondary/dismiss/undo
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            assertFalse("Precondition: no API key configured", repo.isAiConfigured())
+            repo.updateLocalNetwork(
+                LocalNetworkSnapshot(
+                    isConnected = true,
+                    localIp = "192.168.1.10",
+                    subnetCidr = "192.168.1.0/24",
+                    gatewayIp = "192.168.1.1",
+                    gatewayMac = "AA:BB:CC:00:00:01",
+                    wifiSsid = "IT_PRO_SOC_WIFI",
+                    transportType = "WI-FI"
+                )
+            )
+            repo.upsertDevices(
+                listOf(
+                    NetworkDevice(
+                        ip = "192.168.1.1",
+                        mac = "AA:BB:CC:00:00:01",
+                        hostname = "gw-router",
+                        vendor = "MikroTik",
+                        category = DeviceCategory.ROUTER,
+                        isGateway = true,
+                        isOnline = true,
+                        isTrusted = true
+                    )
+                )
+            )
+            // Upsert after baseline exists so 192.168.1.77 is genuinely untrusted
+            repo.upsertDevices(
+                listOf(
+                    NetworkDevice(
+                        ip = "192.168.1.77",
+                        mac = "DE:AD:BE:EF:00:77",
+                        hostname = "stranger-cam",
+                        vendor = "Unknown",
+                        category = DeviceCategory.CAMERA_NVR,
+                        isOnline = true,
+                        isTrusted = false,
+                        riskLevel = RiskLevel.HIGH
+                    )
+                )
+            )
+            assertFalse(
+                "Precondition: stranger-cam must be untrusted before autonomous cycle",
+                repo.devices.value.first { it.ip == "192.168.1.77" }.isTrusted
+            )
+            repo.addAlert(
+                severity = AlertSeverity.HIGH,
+                category = AlertCategory.EXFILTRATION_DLP,
+                title = "Phát hiện kết nối C2 độc hại",
+                detail = "Outbound tới máy chủ mã độc 198.51.100.77",
+                sourceIp = "192.168.1.77",
+                targetIp = "198.51.100.77"
+            )
+            repo.updateDlpStats(
+                listOf(
+                    DlpDestinationStat(
+                        destination = "198.51.100.77",
+                        ip = "198.51.100.77",
+                        bytesOut = 25_000_000L,
+                        bytesIn = 128_000L,
+                        packetCount = 1200L,
+                        flaggedExfil = true,
+                        lastSeenMs = System.currentTimeMillis()
+                    )
+                )
+            )
+
+            val profileCoord = ProfileLifecycleCoordinator(repo = repo, scope = scope)
+            val networkSweep = NetworkSweepOrchestrator(
+                repo = repo,
+                scope = scope,
+                profileCoordinator = profileCoord,
+                networkSnapshotProvider = { repo.localNetwork.value },
+                discoverLan = { _, _ -> emptyList() },
+                scanWifi = { WifiScanSnapshot() },
+                kernelProbe = { PrivilegedKernelReport() },
+                upnpAuditor = { UpnpIgdAuditReport(gatewayIp = it) },
+                gatewayHostAuditor = { GatewayHardwareSignature(gatewayIp = it) },
+                hostPortScanner = { _, _ -> emptyList() },
+                snmpHarvester = { ActiveServiceExploitAuditor.SnmpHarvestResult(hostIp = it) },
+                upstreamModemProber = { _, _ -> emptyList() }
+            )
+            val routerOps = RouterOpsController(repo = repo, scope = scope)
+            val toolbox = ToolboxDiagnosticsController(repo = repo, scope = scope, profileCoordinator = profileCoord)
+            val fleetSync = FleetSyncOtaController(repo = repo, scope = scope, profileCoordinator = profileCoord)
+            val dispatcher = AiCommandOsDispatcher(
+                repo = repo,
+                scope = scope,
+                profileCoordinator = profileCoord,
+                networkSweep = networkSweep,
+                routerOps = routerOps,
+                toolbox = toolbox,
+                fleetSync = fleetSync
+            )
+            val fakeNowMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+            val autonomy = AutonomyCoordinator(
+                repo = repo,
+                scope = scope,
+                profileCoordinator = profileCoord,
+                networkSweep = networkSweep,
+                routerOps = routerOps,
+                toolbox = toolbox,
+                fleetSync = fleetSync,
+                verifyDnsHealthy = { true },
+                nowMsProvider = { fakeNowMs.get() }
+            )
+            dispatcher.onStartWatchdogIfDesired = { autonomy.startWatchdogIfDesiredAndEnabled() }
+            dispatcher.onTriggerStartupCycle = {
+                autonomy.scheduleAutonomousCycle(AiAutonomyOrchestrator.TriggerSource.FOREGROUND_STARTUP, forceRun = false)
+            }
+
+            // Start OFF, then toggle ON without any API key
+            dispatcher.toggleAiAutoObserver(false)
+            assertFalse(repo.aiAutoObserver.value.enabled)
+            assertEquals("PAUSED", repo.autonomyRuntimeStatus.value.engineMode)
+            assertEquals(
+                "AI Tự trị: Đang tắt",
+                ItProAutonomyStatusFormatter.engineModeLabel(
+                    repo.autonomyRuntimeStatus.value,
+                    aiConfigured = repo.isAiConfigured(),
+                    observerEnabled = repo.aiAutoObserver.value.enabled
+                )
+            )
+
+            dispatcher.toggleAiAutoObserver(true)
+            assertTrue("toggleAiAutoObserver(true) must succeed with blank API key", repo.aiAutoObserver.value.enabled)
+            assertTrue(repo.aiAutoObserver.value.userCustomizedAutonomy)
+
+            // Wait for the keyless startup cycle triggered by toggleAiAutoObserver(true) to finish cleanly
+            withTimeout(5_000L) {
+                while ((repo.activeProfile()?.lastAutonomousCycleMs ?: 0L) == 0L ||
+                    repo.autonomyRuntimeStatus.value.runningCycle
+                ) {
+                    delay(20L)
+                }
+            }
+
+            // Also verify manual "Chạy chu kỳ AI" (runAutonomousCycleNow) completes cleanly after startup cycle
+            val manualCycleTs = fakeNowMs.addAndGet(1_000L)
+            autonomy.runAutonomousCycleNow()
+            withTimeout(5_000L) {
+                while (repo.autonomyRuntimeStatus.value.lastCycleAtMs < manualCycleTs ||
+                    repo.autonomyRuntimeStatus.value.runningCycle
+                ) {
+                    delay(20L)
+                }
+            }
+
+            val runtimeAfterCycle = repo.autonomyRuntimeStatus.value
+            assertEquals("OFFLINE_BRAIN", runtimeAfterCycle.engineMode)
+            assertEquals(
+                "Tự trị Offline (không cần API Key)",
+                ItProAutonomyStatusFormatter.engineModeLabel(
+                    runtimeAfterCycle,
+                    aiConfigured = repo.isAiConfigured(),
+                    observerEnabled = repo.aiAutoObserver.value.enabled
+                )
+            )
+            assertTrue("Expected pending proposals after cycle", repo.aiProposals.value.isNotEmpty())
+            assertTrue("Expected auto actions after cycle", repo.aiAutoActions.value.isNotEmpty())
+            assertEquals(
+                "${repo.aiProposals.value.size} đề xuất • ${runtimeAfterCycle.autoFixedCount24h} tự xử lý/24h",
+                ItProAutonomyStatusFormatter.proposalSummaryBadge(
+                    repo.aiProposals.value.size,
+                    runtimeAfterCycle.autoFixedCount24h
+                )
+            )
+
+            // Test secondary action on QUARANTINE_STRANGER ("Là máy nhà mình")
+            val strangerProposal = repo.aiProposals.value.firstOrNull {
+                it.kind == AiProposalKind.QUARANTINE_STRANGER && it.targetDeviceIp == "192.168.1.77"
+            }
+            assertNotNull("Expected QUARANTINE_STRANGER proposal for 192.168.1.77", strangerProposal)
+            autonomy.secondaryActionRepairProposal(strangerProposal!!)
+            assertTrue(
+                "Secondary action must trust stranger device",
+                repo.devices.value.first { it.ip == "192.168.1.77" }.isTrusted
+            )
+            assertFalse(
+                "Resolved proposal must leave pending queue",
+                repo.aiProposals.value.any { it.id == strangerProposal.id }
+            )
+
+            // Test approveRepairProposal on ENABLE_VPN_SHIELD + dismissRepairProposal on OPEN_MODEM_BROWSER
+            val vpnProposal = repo.aiProposals.value.firstOrNull { it.kind == AiProposalKind.ENABLE_VPN_SHIELD }
+            assertNotNull("Expected ENABLE_VPN_SHIELD proposal when VPN is off", vpnProposal)
+            var requestedVpnMode: VpnInspectionMode? = null
+            autonomy.approveRepairProposal(
+                proposal = vpnProposal!!,
+                onRequestVpn = { requestedVpnMode = it }
+            )
+            assertNotNull("Approving ENABLE_VPN_SHIELD must invoke onRequestVpn callback", requestedVpnMode)
+            assertFalse(
+                "Approved VPN proposal must be removed from pending queue",
+                repo.aiProposals.value.any { it.id == vpnProposal.id }
+            )
+
+            // Verify fail-closed biometric confirmation helper for high-impact / biometric proposals
+            val highImpactProposal = AiRepairProposal(
+                id = "prop-hi-1",
+                dedupKey = "TEST:HI",
+                profileId = repo.activeProfileId.value,
+                kind = AiProposalKind.HIGH_RISK_ROUTER_ACTION,
+                severity = AlertSeverity.CRITICAL,
+                titleVi = "Cô lập thiết bị trên Router",
+                reasonVi = "Yêu cầu xác nhận",
+                actionLabelVi = "Xác nhận chạy",
+                requiresBiometric = true,
+                isHighImpact = true
+            )
+            assertTrue(ItProAutonomyStatusFormatter.requiresBiometricConfirmation(highImpactProposal, bioLock = true))
+            assertTrue(
+                ItProAutonomyStatusFormatter.requiresBiometricConfirmation(
+                    highImpactProposal.copy(requiresBiometric = false, isHighImpact = true),
+                    bioLock = true
+                )
+            )
+            assertTrue(
+                ItProAutonomyStatusFormatter.requiresBiometricConfirmation(
+                    highImpactProposal.copy(requiresBiometric = true, isHighImpact = false),
+                    bioLock = true
+                )
+            )
+            assertFalse(ItProAutonomyStatusFormatter.requiresBiometricConfirmation(highImpactProposal, bioLock = false))
+            assertFalse(ItProAutonomyStatusFormatter.requiresBiometricConfirmation(vpnProposal, bioLock = true))
+
+            // Upsert two modem/rule proposals: verify approve (OPEN_MODEM_BROWSER) & dismiss lifecycle
+            val ep = repo.currentProfileEpoch()
+            assertTrue(
+                repo.upsertAiProposal(
+                    AiRepairProposal(
+                        id = "",
+                        dedupKey = "TEST:MODEM_BROWSER",
+                        profileId = repo.activeProfileId.value,
+                        kind = AiProposalKind.OPEN_MODEM_BROWSER,
+                        severity = AlertSeverity.WARNING,
+                        titleVi = "Mở trang quản trị Modem",
+                        reasonVi = "Kiểm tra mật khẩu Wi-Fi",
+                        actionLabelVi = "Mở trình duyệt",
+                        targetUrl = "http://192.168.1.1"
+                    ),
+                    expectedEpoch = ep
+                )
+            )
+            val modemProposal = repo.aiProposals.value.first { it.dedupKey == "TEST:MODEM_BROWSER" }
+            var openedModemUrl = ""
+            autonomy.approveRepairProposal(
+                proposal = modemProposal,
+                onOpenModemBrowser = { openedModemUrl = it }
+            )
+            assertEquals("http://192.168.1.1", openedModemUrl)
+            assertFalse(repo.aiProposals.value.any { it.id == modemProposal.id })
+
+            assertTrue(
+                repo.upsertAiProposal(
+                    AiRepairProposal(
+                        id = "",
+                        dedupKey = "TEST:DISMISS_RULE",
+                        profileId = repo.activeProfileId.value,
+                        kind = AiProposalKind.SUGGESTED_FIREWALL_RULE,
+                        severity = AlertSeverity.INFO,
+                        titleVi = "Đề xuất chặn domain thử nghiệm",
+                        reasonVi = "Kiểm tra bỏ qua đề xuất",
+                        actionLabelVi = "Chặn",
+                        suggestedRule = AiSuggestedRule(RuleType.BLOCK_DOMAIN, "ads.example.net", "Test")
+                    ),
+                    expectedEpoch = ep
+                )
+            )
+            val dismissTarget = repo.aiProposals.value.first { it.dedupKey == "TEST:DISMISS_RULE" }
+            assertTrue(autonomy.dismissRepairProposal(dismissTarget.id))
+            assertFalse(repo.aiProposals.value.any { it.id == dismissTarget.id })
+
+            // Test undoAutoAction on a supported 5-token autonomous action (e.g. PACK_ENABLE or APP_FIREWALL_RULE_ID)
+            assertFalse(
+                "Unsupported APP_CMD token must not surface Undo button",
+                ItProAutonomyStatusFormatter.isUndoableAction(
+                    AiAutoActionRecord(
+                        id = "x",
+                        profileId = repo.activeProfileId.value,
+                        titleVi = "Dummy",
+                        undoToken = "APP_CMD:PLAYBOOK_MANAGE"
+                    )
+                )
+            )
+            val undoableAction = repo.aiAutoActions.value.firstOrNull {
+                ItProAutonomyStatusFormatter.isUndoableAction(it)
+            }
+            assertNotNull("Expected at least one undoable auto action", undoableAction)
+            assertTrue("undoAutoAction must succeed", autonomy.undoAutoAction(undoableAction!!.id))
+            val undoneRecord = repo.aiAutoActions.value.first { it.id == undoableAction.id }
+            assertTrue("Undone action must be marked undone=true", undoneRecord.undone)
+            assertFalse("Undone action must no longer report undoable", ItProAutonomyStatusFormatter.isUndoableAction(undoneRecord))
         } finally {
             scope.cancel()
         }

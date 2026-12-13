@@ -111,7 +111,9 @@ fun AiAdvisorScreen(
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onInstallApk: (File) -> Unit,
     selectedSection: Int? = null,
-    onNavigateToSection: ((Int) -> Unit)? = null
+    onNavigateToSection: ((Int) -> Unit)? = null,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit = { mode -> vm.setVpnModeAndNotify(mode); vm.startVpnService() },
+    onOpenModemBrowser: (String) -> Unit = { url -> if (url.isNotBlank()) vm.openInAdminBrowser(url) }
 ) {
     var localSubTab by rememberSaveable { mutableIntStateOf(0) }
     val activeSection = selectedSection ?: localSubTab
@@ -134,7 +136,9 @@ fun AiAdvisorScreen(
                     if (onNavigateToSection != null) onNavigateToSection(2)
                     else localSubTab = 1
                 },
-                onRequestBiometricGate = onRequestBiometricGate
+                onRequestBiometricGate = onRequestBiometricGate,
+                onToggleVpnRequest = onToggleVpnRequest,
+                onOpenModemBrowser = onOpenModemBrowser
             )
             else -> AiSettingsAndVaultTab(
                 vm = vm,
@@ -149,7 +153,9 @@ fun AiAdvisorScreen(
 private fun AiAnalysisChatTab(
     vm: MainViewModel,
     onGoSettings: () -> Unit,
-    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit,
+    onOpenModemBrowser: (String) -> Unit
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
@@ -222,10 +228,10 @@ private fun AiAnalysisChatTab(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (aiReady) {
-                                "$displayEndpoint • ${displayModel.ifBlank { "Chưa chọn model" }}"
-                            } else {
-                                "URL sẵn: $displayEndpoint — nhập API Key để bật"
+                            text = when {
+                                aiReady -> "$displayEndpoint • ${displayModel.ifBlank { "Chưa chọn model" }}"
+                                aiAutoObserver.enabled -> "Tự trị Offline (không cần API Key) • Cloud: $displayEndpoint"
+                                else -> "Tự trị Offline sẵn sàng • Cloud: $displayEndpoint"
                             },
                             color = p.textSecondary,
                             fontFamily = FontFamily.Monospace,
@@ -237,13 +243,14 @@ private fun AiAnalysisChatTab(
                     Spacer(Modifier.width(8.dp))
                     HyperBadge(
                         text = when {
-                            !aiReady -> "Chưa có Key"
+                            aiAutoObserver.enabled && !aiReady -> "Tự trị Offline"
                             aiAutoObserver.enabled -> "AUTO ON"
+                            !aiReady -> "Offline sẵn sàng"
                             else -> "Sẵn sàng"
                         },
                         color = when {
-                            !aiReady -> HyperColors.HyperAmber
                             aiAutoObserver.enabled -> HyperColors.HyperEmerald
+                            !aiReady -> HyperColors.HyperBlue
                             else -> HyperColors.HyperIndigo
                         }
                     )
@@ -293,7 +300,7 @@ private fun AiAnalysisChatTab(
                 HorizontalDivider(color = p.border)
                 Spacer(Modifier.height(8.dp))
 
-                // Autonomous Observer Toggle
+                // Autonomous Observer Toggle (works 100% keyless in Offline Autonomous Mode)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -307,7 +314,11 @@ private fun AiAnalysisChatTab(
                             fontSize = 13.5.sp
                         )
                         Text(
-                            "Chỉ gọi AI khi trạng thái an ninh thay đổi (tiết kiệm token); sự cố Khẩn cấp phá chốt sau 90 giây.",
+                            if (aiAutoObserver.enabled && !aiReady) {
+                                "Tự phát hiện mối nguy & vá lỗi an toàn 24/7 ngay cả khi chưa nhập API Key."
+                            } else {
+                                "Chỉ gọi AI khi trạng thái an ninh thay đổi (tiết kiệm token); sự cố Khẩn cấp phá chốt sau 90 giây."
+                            },
                             color = p.textSecondary,
                             fontSize = 11.sp,
                             lineHeight = 15.sp
@@ -318,6 +329,35 @@ private fun AiAnalysisChatTab(
                         checked = aiAutoObserver.enabled,
                         onCheckedChange = { vm.toggleAiAutoObserver(it) }
                     )
+                }
+
+                if (aiAutoObserver.enabled && !aiReady) {
+                    Spacer(Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = p.emeraldContainer,
+                        border = BorderStroke(1.dp, p.emeraldInk.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.VerifiedUser,
+                                contentDescription = null,
+                                tint = p.emeraldInk,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "Đang chạy chế độ Tự trị Offline (không cần API Key)",
+                                color = p.emeraldInk,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
                 }
 
                 Spacer(Modifier.height(8.dp))
@@ -344,13 +384,27 @@ private fun AiAnalysisChatTab(
                 Spacer(Modifier.height(10.dp))
 
                 if (!aiReady) {
-                    HyperPrimaryButton(
-                        text = "Nhập API Key & Quét Model (9r.nobihome.vn)",
-                        icon = Icons.Rounded.Key,
-                        accentColor = HyperColors.HyperIndigo,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        onClick = onGoSettings
-                    )
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        HyperPrimaryButton(
+                            text = "Chạy Tự trị Offline",
+                            icon = Icons.Rounded.AutoAwesome,
+                            accentColor = HyperColors.HyperEmerald,
+                            compact = true,
+                            maxLines = 2,
+                            modifier = Modifier.weight(1f),
+                            onClick = { vm.runAutonomousCycleNow() }
+                        )
+                        HyperOutlineButton(
+                            text = "Nhập API Key",
+                            icon = Icons.Rounded.Key,
+                            accentColor = HyperColors.HyperIndigo,
+                            compact = true,
+                            onClick = onGoSettings
+                        )
+                    }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         HyperPrimaryButton(
@@ -481,6 +535,18 @@ private fun AiAnalysisChatTab(
                     }
                 }
             }
+        }
+
+        // 1A. Unified AI Autonomy Status, Live Repair Proposals Queue & 1-Tap Undo Actions
+        item(key = "it_pro_autonomy_triage") {
+            ItProAutonomyStatusCard(
+                vm = vm,
+                onToggleVpnRequest = onToggleVpnRequest,
+                onOpenModemBrowser = onOpenModemBrowser,
+                onRequestBiometricGate = onRequestBiometricGate,
+                maxAutoActions = 5,
+                showObserverSwitch = false
+            )
         }
 
         // 1B. High-Risk Confirmation Gate Section (Destructive / Credential operations)

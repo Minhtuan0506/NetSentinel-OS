@@ -816,6 +816,7 @@ private fun NetSentinelRoot(
                                 unackedAlerts = unackedAlerts,
                                 onSelectSubTab = { monitorSubTab = it },
                                 onToggleVpnRequest = { toggleVpnWithConsent() },
+                                onToggleVpnModeRequest = { mode -> toggleVpnWithConsent(mode) },
                                 onShareFile = { shareExportFile(it) },
                                 onNavigateTab = { tab ->
                                     if (tab == MainNavTab.WAN_TOOLS) settingsSubTab = 0
@@ -917,7 +918,8 @@ private fun MonitorCenterContainer(
     onSelectDevice: (String) -> Unit,
     onInstallApk: (File) -> Unit,
     onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
-    onAnalyzeAlertWithAi: (com.lanwan.sentinel.model.SecurityAlert) -> Unit
+    onAnalyzeAlertWithAi: (com.lanwan.sentinel.model.SecurityAlert) -> Unit,
+    onToggleVpnModeRequest: (VpnInspectionMode) -> Unit = { _ -> onToggleVpnRequest() }
 ) {
     val activeSub = subTab.coerceIn(0, 3)
     Column(modifier = Modifier.fillMaxSize()) {
@@ -947,7 +949,9 @@ private fun MonitorCenterContainer(
                     onInstallApk = onInstallApk,
                     onRequestBiometricGate = onRequestBiometricGate,
                     onAnalyzeAlertWithAi = onAnalyzeAlertWithAi,
-                    onOpenPacketsSubTab = { onSelectSubTab(3) }
+                    onOpenPacketsSubTab = { onSelectSubTab(3) },
+                    onToggleVpnModeRequest = onToggleVpnModeRequest,
+                    onOpenModemBrowser = { _ -> onNavigateTab(MainNavTab.BROWSER) }
                 )
             } else {
                 PacketDpiScreen(

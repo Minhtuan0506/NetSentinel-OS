@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -33,6 +34,11 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
+import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
+import com.lanwan.sentinel.model.AiAutoActionRecord
+import com.lanwan.sentinel.model.AiAutonomyRuntimeStatus
+import com.lanwan.sentinel.model.AiProposalStatus
+import com.lanwan.sentinel.model.AiRepairProposal
 import com.lanwan.sentinel.model.AiRouterAction
 import com.lanwan.sentinel.model.BottleneckOrigin
 import com.lanwan.sentinel.model.CommandRiskLevel
@@ -50,6 +56,38 @@ import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import java.io.File
 import java.util.Locale
 
+object ItProAutonomyStatusFormatter {
+    fun engineModeLabel(
+        runtime: AiAutonomyRuntimeStatus,
+        aiConfigured: Boolean,
+        observerEnabled: Boolean
+    ): String = when {
+        !observerEnabled -> "AI Tự trị: Đang tắt"
+        !aiConfigured -> "Tự trị Offline (không cần API Key)"
+        runtime.engineMode == "CLOUD_HUB" -> "AI Tự trị 24/7 (Cloud Hub + Offline)"
+        else -> "AI Tự trị 24/7 (Sẵn sàng Cloud + Offline)"
+    }
+
+    fun proposalSummaryBadge(pendingCount: Int, autoFixed24h: Int): String {
+        val pending = pendingCount.coerceAtLeast(0)
+        val fixed = autoFixed24h.coerceAtLeast(0)
+        return if (pending == 0) {
+            "Ổn định • $fixed tự xử lý/24h"
+        } else {
+            "$pending đề xuất • $fixed tự xử lý/24h"
+        }
+    }
+
+    fun requiresBiometricConfirmation(proposal: AiRepairProposal, bioLock: Boolean): Boolean =
+        bioLock && (proposal.isHighImpact || proposal.requiresBiometric)
+
+    fun isUndoableAction(action: AiAutoActionRecord): Boolean {
+        if (action.undone) return false
+        val key = action.undoToken.substringBefore(':').trim()
+        return key.isNotBlank() && key in AutonomyExecutionSupport.FIVE_TOKEN_UNDO_KEYS
+    }
+}
+
 @Composable
 fun DashboardScreen(
     vm: MainViewModel,
@@ -62,7 +100,9 @@ fun DashboardScreen(
     onOpenPacketsSubTab: () -> Unit = {},
     onOpenWanSubTab: () -> Unit = { onNavigateTab(MainNavTab.WAN_TOOLS) },
     onOpenAiHubSettings: () -> Unit = { onNavigateTab(MainNavTab.AI_SOC) },
-    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit = { _, run -> run() }
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit = { _, run -> run() },
+    onToggleVpnModeRequest: (VpnInspectionMode) -> Unit = { _ -> onToggleVpnRequest() },
+    onOpenModemBrowser: (String) -> Unit = { _ -> onNavigateTab(MainNavTab.BROWSER) }
 ) {
     val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
     val alerts by vm.repo.alerts.collectAsStateWithLifecycle()
@@ -81,7 +121,16 @@ fun DashboardScreen(
         }
 
         item(key = "hero_card") {
-            DashboardHeroCard(vm = vm, onOpenAiHubSettings = onOpenAiHubSettings)
+            DashboardHeroCard(vm = vm)
+        }
+
+        item(key = "autonomy_status") {
+            ItProAutonomyStatusCard(
+                vm = vm,
+                onToggleVpnRequest = onToggleVpnModeRequest,
+                onOpenModemBrowser = onOpenModemBrowser,
+                onRequestBiometricGate = onRequestBiometricGate
+            )
         }
 
         item(key = "ai_guardian") {
@@ -358,8 +407,7 @@ private fun ScoreArcGauge(
 
 @Composable
 private fun DashboardHeroCard(
-    vm: MainViewModel,
-    onOpenAiHubSettings: () -> Unit
+    vm: MainViewModel
 ) {
     val devices by vm.repo.devices.collectAsStateWithLifecycle()
     val alerts by vm.repo.alerts.collectAsStateWithLifecycle()
@@ -371,9 +419,6 @@ private fun DashboardHeroCard(
     val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
     val fullSweepBusy by vm.fullSweepBusy.collectAsStateWithLifecycle()
     val fullSweepStatus by vm.fullSweepStatus.collectAsStateWithLifecycle()
-    val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
-    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
-    val aiReady = aiHubConfig.isConfigured || aiConfig.isConfigured
     val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
     val p = LocalHyperPalette.current
 
@@ -488,10 +533,7 @@ private fun DashboardHeroCard(
                 }
 
                 OutlinedButton(
-                    onClick = {
-                        if (!aiReady) onOpenAiHubSettings()
-                        else vm.toggleAiAutoObserver(!aiAutoObserver.enabled)
-                    },
+                    onClick = { vm.toggleAiAutoObserver(!aiAutoObserver.enabled) },
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),
@@ -616,13 +658,14 @@ private fun DashboardAiGuardianSection(
             }
             HyperBadge(
                 text = when {
-                    !aiReady -> "Chưa có Key"
+                    aiAutoObserver.enabled && !aiReady -> "Tự trị Offline"
                     aiAutoObserver.enabled -> "AUTO LIVE"
+                    !aiReady -> "Offline sẵn sàng"
                     else -> "Sẵn sàng"
                 },
                 color = when {
-                    !aiReady -> HyperColors.HyperAmber
                     aiAutoObserver.enabled -> HyperColors.HyperEmerald
+                    !aiReady -> HyperColors.HyperBlue
                     else -> HyperColors.HyperIndigo
                 }
             )
@@ -788,24 +831,408 @@ private fun DashboardAiGuardianSection(
                 text = if (aiReady) {
                     "Bấm 'Quét 360° + AI' để gom toàn bộ dữ liệu LAN, Wi-Fi RF, DPI, Router & WAN cho AI kết luận tức thì và bật cảnh báo tự động."
                 } else {
-                    "Điền API Key cho URL sẵn có (${aiConfig.baseUrl.ifBlank { "https://9r.nobihome.vn/v1" }}) để kích hoạt AI Guardian tự động quan sát toàn mạng."
+                    "Tự trị Offline 24/7 hoạt động không cần API Key. Có thể thêm API Key (${aiConfig.baseUrl.ifBlank { "https://9r.nobihome.vn/v1" }}) để kết hợp thêm AI Cloud Hub."
                 },
                 color = p.textSecondary,
                 fontSize = 12.sp,
                 lineHeight = 17.sp
             )
             Spacer(Modifier.height(10.dp))
-            HyperPrimaryButton(
-                text = if (aiReady) "Chạy AI Quan sát Toàn mạng ngay" else "Cài API Key & Bật AI Guardian",
-                icon = if (aiReady) Icons.Rounded.AutoAwesome else Icons.Rounded.Key,
+            if (aiReady) {
+                HyperPrimaryButton(
+                    text = "Chạy AI Quan sát Toàn mạng ngay",
+                    icon = Icons.Rounded.AutoAwesome,
+                    accentColor = HyperColors.HyperIndigo,
+                    compact = true,
+                    enabled = !fullSweepBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { vm.runFull360SweepAndAiObserve(triggerAi = true) }
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HyperPrimaryButton(
+                        text = "Chạy Tự trị Offline",
+                        icon = Icons.Rounded.AutoAwesome,
+                        accentColor = HyperColors.HyperEmerald,
+                        compact = true,
+                        maxLines = 2,
+                        enabled = !fullSweepBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.runAutonomousCycleNow() }
+                    )
+                    HyperOutlineButton(
+                        text = "Cài API Key",
+                        icon = Icons.Rounded.Key,
+                        accentColor = HyperColors.HyperIndigo,
+                        compact = true,
+                        onClick = onOpenAiHubSettings
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ItProAutonomyStatusCard(
+    vm: MainViewModel,
+    onToggleVpnRequest: (VpnInspectionMode) -> Unit,
+    onOpenModemBrowser: (String) -> Unit,
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
+    maxAutoActions: Int = 2,
+    showObserverSwitch: Boolean = true
+) {
+    val p = LocalHyperPalette.current
+    val runtime by vm.autonomyRuntimeStatus.collectAsStateWithLifecycle()
+    val aiProposals by vm.aiProposals.collectAsStateWithLifecycle()
+    val aiAutoActions by vm.aiAutoActions.collectAsStateWithLifecycle()
+    val aiAutoObserver by vm.repo.aiAutoObserver.collectAsStateWithLifecycle()
+    val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
+    val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
+    val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
+
+    val aiConfigured = aiHubConfig.isConfigured || aiConfig.isConfigured
+    val pendingProposals = remember(aiProposals) {
+        aiProposals.filter { it.status == AiProposalStatus.PENDING }
+    }
+    val recentActions = remember(aiAutoActions, maxAutoActions) {
+        aiAutoActions.take(maxAutoActions.coerceAtLeast(0))
+    }
+    val modeLabel = ItProAutonomyStatusFormatter.engineModeLabel(
+        runtime = runtime,
+        aiConfigured = aiConfigured,
+        observerEnabled = aiAutoObserver.enabled
+    )
+    val summaryBadge = ItProAutonomyStatusFormatter.proposalSummaryBadge(
+        pendingCount = pendingProposals.size,
+        autoFixed24h = runtime.autoFixedCount24h
+    )
+
+    HyperCard(padding = 15.dp) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (aiAutoObserver.enabled) HyperColors.HyperEmerald.copy(alpha = 0.14f)
+                            else p.surfaceSubtle
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (aiAutoObserver.enabled) p.emeraldInk else p.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column {
+                    Text(
+                        text = "AI Tự trị 24/7 • NOC",
+                        color = p.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = modeLabel,
+                        color = if (aiAutoObserver.enabled) p.emeraldInk else p.textSecondary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (showObserverSwitch) {
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = aiAutoObserver.enabled,
+                    onCheckedChange = { vm.toggleAiAutoObserver(it) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            HyperBadge(
+                text = summaryBadge,
+                color = if (pendingProposals.isNotEmpty()) HyperColors.HyperAmber else HyperColors.HyperEmerald,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Spacer(Modifier.width(8.dp))
+            HyperTonalButton(
+                text = if (runtime.runningCycle) "Đang chạy AI..." else "Chạy chu kỳ AI",
+                icon = Icons.Rounded.PlayArrow,
                 accentColor = HyperColors.HyperIndigo,
                 compact = true,
-                enabled = !fullSweepBusy,
-                modifier = Modifier.fillMaxWidth(),
-                onClick = {
-                    if (aiReady) vm.runFull360SweepAndAiObserve(triggerAi = true)
-                    else onOpenAiHubSettings()
+                enabled = !runtime.runningCycle,
+                onClick = { vm.runAutonomousCycleNow() }
+            )
+        }
+
+        if (runtime.runningCycle) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = runtime.stageLabelVi,
+                color = p.blueInk,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(Modifier.height(4.dp))
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(50))
+            )
+        } else if (runtime.lastSummaryVi.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = runtime.lastSummaryVi,
+                color = p.textSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (pendingProposals.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = p.border)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Đề xuất AI chờ duyệt (${pendingProposals.size})",
+                color = p.textPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp
+            )
+            Spacer(Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                pendingProposals.forEach { proposal ->
+                    key(proposal.id) {
+                        ItProProposalRow(
+                            proposal = proposal,
+                            onApprove = {
+                                val runApprove = {
+                                    vm.approveRepairProposal(proposal, onToggleVpnRequest, onOpenModemBrowser)
+                                }
+                                if (ItProAutonomyStatusFormatter.requiresBiometricConfirmation(proposal, bioLock)) {
+                                    onRequestBiometricGate(
+                                        "Xác nhận thao tác quan trọng: ${proposal.titleVi}",
+                                        runApprove
+                                    )
+                                } else {
+                                    runApprove()
+                                }
+                            },
+                            onSecondary = { vm.secondaryActionRepairProposal(proposal) },
+                            onDismiss = { vm.dismissRepairProposal(proposal.id) }
+                        )
+                    }
                 }
+            }
+        }
+
+        if (recentActions.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = p.border)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "AI đã tự xử lý gần đây (${aiAutoActions.size})",
+                color = p.textPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp
+            )
+            Spacer(Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                recentActions.forEach { action ->
+                    key(action.id) {
+                        ItProAutoActionRow(
+                            action = action,
+                            onUndo = { vm.undoAutoAction(action.id) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ItProProposalRow(
+    proposal: AiRepairProposal,
+    onApprove: () -> Unit,
+    onSecondary: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalHyperPalette.current
+    val sevColor = severityColor(proposal.severity)
+    val hasSecondary = proposal.secondaryLabelVi.isNotBlank()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(p.surfaceSubtle)
+            .border(1.dp, sevColor.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(11.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(sevColor))
+            Text(
+                text = proposal.titleVi,
+                color = p.textPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (proposal.isHighImpact || proposal.requiresBiometric) {
+                HyperBadge("HIGH_IMPACT", HyperColors.HyperAmber)
+            }
+        }
+        if (proposal.reasonVi.isNotBlank()) {
+            Text(
+                text = proposal.reasonVi,
+                color = p.textSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (proposal.impactVi.isNotBlank()) {
+            Text(
+                text = "⚠ ${proposal.impactVi}",
+                color = if (proposal.isHighImpact) p.crimsonInk else p.amberInk,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            HyperPrimaryButton(
+                text = proposal.actionLabelVi.ifBlank { "Duyệt" },
+                accentColor = if (proposal.isHighImpact) HyperColors.HyperAmber else HyperColors.HyperBlue,
+                compact = true,
+                maxLines = 2,
+                modifier = Modifier.weight(1f),
+                onClick = onApprove
+            )
+            if (hasSecondary) {
+                HyperTonalButton(
+                    text = proposal.secondaryLabelVi,
+                    accentColor = HyperColors.HyperEmerald,
+                    compact = true,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f),
+                    onClick = onSecondary
+                )
+            } else {
+                HyperOutlineButton(
+                    text = proposal.dismissLabelVi.ifBlank { "Bỏ qua" },
+                    compact = true,
+                    onClick = onDismiss
+                )
+            }
+        }
+        if (hasSecondary) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                ) {
+                    Text(proposal.dismissLabelVi.ifBlank { "Bỏ qua" }, color = p.textSecondary, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ItProAutoActionRow(
+    action: AiAutoActionRecord,
+    onUndo: () -> Unit
+) {
+    val p = LocalHyperPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(p.surfaceSubtle)
+            .padding(10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = action.titleVi,
+                color = p.textPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            val detail = buildString {
+                if (action.detailVi.isNotBlank()) {
+                    append(action.detailVi)
+                    append(" • ")
+                }
+                append(formatTimestamp(action.timestampMs))
+            }
+            Text(
+                text = detail,
+                color = p.textSecondary,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        when {
+            ItProAutonomyStatusFormatter.isUndoableAction(action) -> {
+                HyperTonalButton(
+                    text = "Hoàn tác",
+                    icon = Icons.AutoMirrored.Rounded.Undo,
+                    accentColor = HyperColors.HyperAmber,
+                    compact = true,
+                    onClick = onUndo
+                )
+            }
+            action.undone -> HyperBadge("Đã hoàn tác", p.textMuted)
+            else -> HyperBadge(
+                if (action.verifiedOk) "Đã xác minh" else "Hoàn tất",
+                if (action.verifiedOk) HyperColors.HyperEmerald else p.textMuted
             )
         }
     }
