@@ -355,6 +355,14 @@ object ConsumerHomeQaState {
         report != null && report.generatedAtMs > dismissedTimestampMs && (report.headline.isNotBlank() || report.plainSummary.isNotBlank())
 }
 
+object ConsumerDeepLinkSignalGate {
+    inline fun consumeIfPending(signalValue: Int, onConsume: () -> Unit): Boolean {
+        if (signalValue <= 0) return false
+        onConsume()
+        return true
+    }
+}
+
 private fun consumerTabIcon(tab: ConsumerNavTab): ImageVector = when (tab) {
     ConsumerNavTab.HOME -> Icons.Rounded.Home
     ConsumerNavTab.DEVICES -> Icons.Rounded.Devices

@@ -29,6 +29,7 @@ import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import kotlinx.coroutines.flow.first
 import java.io.File
 
 /**
@@ -306,7 +307,10 @@ fun ConsumerSettingsScreen(
     onToggleVpnRequest: (VpnInspectionMode) -> Unit = {},
     openBlockedRulesSheetSignal: Int = 0,
     openAiKeySheetSignal: Int = 0,
-    focusShieldSignal: Int = 0
+    focusShieldSignal: Int = 0,
+    onConsumeBlockedRulesSheetSignal: () -> Unit = {},
+    onConsumeAiKeySheetSignal: () -> Unit = {},
+    onConsumeFocusShieldSignal: () -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
@@ -336,15 +340,21 @@ fun ConsumerSettingsScreen(
     val listState = rememberLazyListState()
 
     LaunchedEffect(openAiKeySheetSignal) {
-        if (openAiKeySheetSignal > 0) showAiKeySheet = true
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(openAiKeySheetSignal, onConsumeAiKeySheetSignal)) {
+            showAiKeySheet = true
+        }
     }
     LaunchedEffect(openBlockedRulesSheetSignal) {
-        if (openBlockedRulesSheetSignal > 0) showBlockedAndAlertsSheet = true
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(openBlockedRulesSheetSignal, onConsumeBlockedRulesSheetSignal)) {
+            showBlockedAndAlertsSheet = true
+        }
     }
     LaunchedEffect(focusShieldSignal) {
         if (focusShieldSignal > 0) {
             shieldPacksExpanded = true
+            snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 1 }
             listState.animateScrollToItem(1)
+            onConsumeFocusShieldSignal()
         }
     }
 

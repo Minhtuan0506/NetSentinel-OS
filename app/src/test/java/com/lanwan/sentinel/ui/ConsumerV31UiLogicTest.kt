@@ -10,6 +10,7 @@ import com.lanwan.sentinel.model.SimpleHealthStatus
 import com.lanwan.sentinel.model.WanTelemetry
 import com.lanwan.sentinel.ui.coordinators.AiCommandOsDispatcher
 import com.lanwan.sentinel.ui.screens.ConsumerDeepLinkRouter
+import com.lanwan.sentinel.ui.screens.ConsumerDeepLinkSignalGate
 import com.lanwan.sentinel.ui.screens.ConsumerHomeQaState
 import com.lanwan.sentinel.ui.screens.ConsumerUiCompactLabels
 import org.junit.Assert.assertEquals
@@ -268,5 +269,57 @@ class ConsumerV31UiLogicTest {
             "Obsolete ConsumerProtectionScreen must be removed",
             simpleSrc.contains("fun ConsumerProtectionScreen")
         )
+    }
+
+    @Test
+    fun oneShotDeepLinkSignalsFireOnceAndStayConsumedAcrossRemounts() {
+        var aiQaSignal = 1
+        var alertsSignal = 1
+        var blockedRulesSignal = 1
+        var aiKeySignal = 1
+        var focusShieldSignal = 1
+
+        // 1. Initial mount consumes each pending signal once and resets it to 0
+        var aiQaOpens = 0
+        var alertsOpens = 0
+        var blockedOpens = 0
+        var aiKeyOpens = 0
+        var focusShieldRuns = 0
+
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(aiQaSignal) { aiQaSignal = 0 }) aiQaOpens++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(alertsSignal) { alertsSignal = 0 }) alertsOpens++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(blockedRulesSignal) { blockedRulesSignal = 0 }) blockedOpens++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(aiKeySignal) { aiKeySignal = 0 }) aiKeyOpens++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(focusShieldSignal) { focusShieldSignal = 0 }) focusShieldRuns++
+
+        assertEquals(1, aiQaOpens)
+        assertEquals(1, alertsOpens)
+        assertEquals(1, blockedOpens)
+        assertEquals(1, aiKeyOpens)
+        assertEquals(1, focusShieldRuns)
+        assertEquals(0, aiQaSignal)
+        assertEquals(0, alertsSignal)
+        assertEquals(0, blockedRulesSignal)
+        assertEquals(0, aiKeySignal)
+        assertEquals(0, focusShieldSignal)
+
+        // 2. Simulated tab switch / screen rotation remount MUST NOT re-trigger any action
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(aiQaSignal) { aiQaSignal = 0 }) aiQaOpens++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(alertsSignal) { alertsSignal = 0 }) alertsOpens++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(blockedRulesSignal) { blockedRulesSignal = 0 }) blockedOpens++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(aiKeySignal) { aiKeySignal = 0 }) aiKeyOpens++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(focusShieldSignal) { focusShieldSignal = 0 }) focusShieldRuns++
+
+        assertEquals(1, aiQaOpens)
+        assertEquals(1, alertsOpens)
+        assertEquals(1, blockedOpens)
+        assertEquals(1, aiKeyOpens)
+        assertEquals(1, focusShieldRuns)
+
+        // 3. New deep link increments signal again -> fires once more and resets to 0
+        alertsSignal++
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(alertsSignal) { alertsSignal = 0 }) alertsOpens++
+        assertEquals(2, alertsOpens)
+        assertEquals(0, alertsSignal)
     }
 }

@@ -36,6 +36,7 @@ import com.lanwan.sentinel.ui.MainViewModel
 import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import kotlinx.coroutines.flow.first
 import java.io.File
 
 /**
@@ -55,7 +56,9 @@ fun ConsumerHomeScreen(
     onOpenModemBrowserWithUrl: (String) -> Unit,
     onToggleVpnRequest: (VpnInspectionMode) -> Unit = {},
     openAiQaSignal: Int = 0,
-    openAlertsSheetSignal: Int = 0
+    openAlertsSheetSignal: Int = 0,
+    onConsumeAiQaSignal: () -> Unit = {},
+    onConsumeAlertsSheetSignal: () -> Unit = {}
 ) {
     val p = LocalHyperPalette.current
     val localNet by vm.repo.localNetwork.collectAsStateWithLifecycle()
@@ -104,11 +107,18 @@ fun ConsumerHomeScreen(
     val listState = rememberLazyListState()
     val askFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(openAlertsSheetSignal) { if (openAlertsSheetSignal > 0) showAlertsSheet = true }
+    LaunchedEffect(openAlertsSheetSignal) {
+        if (ConsumerDeepLinkSignalGate.consumeIfPending(openAlertsSheetSignal, onConsumeAlertsSheetSignal)) {
+            showAlertsSheet = true
+        }
+    }
     LaunchedEffect(openAiQaSignal) {
         if (openAiQaSignal > 0) {
-            listState.animateScrollToItem((listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
+            val count = snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
+            listState.animateScrollToItem(count - 1)
+            withFrameNanos { }
             runCatching { askFocusRequester.requestFocus() }
+            onConsumeAiQaSignal()
         }
     }
 

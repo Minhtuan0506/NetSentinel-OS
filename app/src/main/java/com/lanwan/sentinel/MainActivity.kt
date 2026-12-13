@@ -734,7 +734,9 @@ private fun NetSentinelRoot(
                                     },
                                     onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) },
                                     openAiQaSignal = consumerAiQaSignal,
-                                    openAlertsSheetSignal = openAlertsSheetSignal
+                                    openAlertsSheetSignal = openAlertsSheetSignal,
+                                    onConsumeAiQaSignal = { consumerAiQaSignal = 0 },
+                                    onConsumeAlertsSheetSignal = { openAlertsSheetSignal = 0 }
                                 )
                                 ConsumerNavTab.DEVICES -> ConsumerDevicesScreen(
                                     vm = vm,
@@ -756,7 +758,10 @@ private fun NetSentinelRoot(
                                     onToggleVpnRequest = { mode -> toggleVpnWithConsent(mode) },
                                     openBlockedRulesSheetSignal = openBlockedRulesSheetSignal,
                                     openAiKeySheetSignal = openAiKeySheetSignal,
-                                    focusShieldSignal = focusShieldSignal
+                                    focusShieldSignal = focusShieldSignal,
+                                    onConsumeBlockedRulesSheetSignal = { openBlockedRulesSheetSignal = 0 },
+                                    onConsumeAiKeySheetSignal = { openAiKeySheetSignal = 0 },
+                                    onConsumeFocusShieldSignal = { focusShieldSignal = 0 }
                                 )
                             }
                         }
