@@ -340,17 +340,33 @@ object AiAutoSentinelEngine {
                     dedupKey = "STRANGER:$cleanIp"
                 }
                 AiProposalKind.SUGGESTED_FIREWALL_RULE -> {
-                    val typeToken = rawPayload.substringBefore("::", rawPayload.substringBefore(":", "")).trim().uppercase()
-                    val valToken = when {
-                        rawPayload.contains("::") -> rawPayload.substringAfter("::").trim()
-                        rawPayload.contains(":") -> rawPayload.substringAfter(":").trim()
-                        else -> rawPayload.trim()
+                    val colonSep = when {
+                        rawPayload.contains("::") -> "::"
+                        rawPayload.contains(':') -> ":"
+                        else -> null
                     }
-                    val ruleType = when (typeToken) {
-                        "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
-                        "BLOCK_PORT" -> RuleType.BLOCK_PORT
-                        "BLOCK_IP" -> RuleType.BLOCK_IP
-                        else -> if (valToken.contains('.') && valToken.any { it.isLetter() }) RuleType.BLOCK_DOMAIN else RuleType.BLOCK_IP
+                    val prefixToken = colonSep?.let { rawPayload.substringBefore(it).trim().uppercase() }.orEmpty()
+                    val explicitTypeToken = colonSep != null &&
+                        (prefixToken.startsWith("BLOCK_") || prefixToken.startsWith("ALLOW_") ||
+                            (prefixToken.length >= 6 && prefixToken.all { it.isLetter() || it == '_' }))
+                    val valToken = if (explicitTypeToken) {
+                        rawPayload.substringAfter(colonSep.orEmpty()).trim()
+                    } else {
+                        rawPayload.trim()
+                    }
+                    val ruleType = if (explicitTypeToken) {
+                        when (prefixToken) {
+                            "BLOCK_DOMAIN" -> RuleType.BLOCK_DOMAIN
+                            "BLOCK_PORT" -> RuleType.BLOCK_PORT
+                            "BLOCK_IP" -> RuleType.BLOCK_IP
+                            else -> continue
+                        }
+                    } else {
+                        if (valToken.contains('.') && valToken.any { it.isLetter() }) {
+                            RuleType.BLOCK_DOMAIN
+                        } else {
+                            RuleType.BLOCK_IP
+                        }
                     }
                     if (!com.lanwan.sentinel.data.SentinelRepository.isValidFirewallRuleValue(ruleType, valToken)) continue
                     suggestedRule = AiSuggestedRule(ruleType, valToken, reason)

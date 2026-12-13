@@ -134,15 +134,12 @@ object AiAutonomyOrchestrator {
         val clean = target.trim()
         if (clean.isEmpty()) return false
 
+        if (overlapsProtectedIpRange(clean, localNet)) {
+            return true
+        }
+
         val withoutPort = extractHostOrIpToken(clean)
         if (withoutPort.isBlank()) return false
-
-        if (PacketCodec.isPrivateOrLanIp(withoutPort) || isCgnatIpv4(withoutPort)) {
-            return true
-        }
-        if (isIpInSubnet(withoutPort, localNet.subnetCidr)) {
-            return true
-        }
 
         val gwIp = localNet.gatewayIp.trim()
         val selfIp = localNet.localIp.trim()
@@ -193,6 +190,7 @@ object AiAutonomyOrchestrator {
         }
         if (cmd.target == AiAppCommandTarget.APP_FIREWALL_RULE) {
             val (ruleType, targetVal) = parseAppFirewallRuleSpec(cmd.payload) ?: return false
+            if (ruleType !in AUTO_FIREWALL_RULE_TYPES) return false
             if (!SentinelRepository.isValidFirewallRuleValue(ruleType, targetVal)) return false
             if (ruleType == RuleType.BLOCK_PORT && containsProtectedPhonePort(targetVal, null, cmd.description)) {
                 return false
@@ -200,7 +198,9 @@ object AiAutonomyOrchestrator {
             if (ruleType == RuleType.BLOCK_DOMAIN && ShieldPackManager.isProtectedCoreDomain(targetVal)) {
                 return false
             }
-            if (ruleType == RuleType.BLOCK_IP && isIntrinsicLocalAddress(targetVal)) {
+            if (ruleType == RuleType.BLOCK_IP &&
+                (isIntrinsicLocalAddress(targetVal) || isBroadIpCidr(targetVal))
+            ) {
                 return false
             }
         }
@@ -519,6 +519,7 @@ object AiAutonomyOrchestrator {
 
         fun emitStrangerProposal(target: String, customReason: String? = null) {
             val clean = target.trim()
+            if (isBroadIpCidr(clean)) return
             val cleanHost = extractHostOrIpToken(clean).ifBlank { clean }
             val matchedDev = devices.firstOrNull { dev ->
                 dev.ip.trim().equals(cleanHost, ignoreCase = true) ||
@@ -622,34 +623,43 @@ object AiAutonomyOrchestrator {
                 when (decision.actionType) {
                     PlaybookActionType.TEMP_DPI_QUARANTINE_TTL -> {
                         val rule = decision.suggestedRule ?: continue
-                        if (rule.type == RuleType.BLOCK_IP &&
-                            isLocalLanOrDeviceTarget(rule.value, state.devices, state.localNet)
-                        ) {
-                            state.emitStrangerProposal(rule.value, decision.notificationBody)
-                            continue
-                        }
-                        if (rule.type == RuleType.BLOCK_PORT &&
-                            containsProtectedPhonePort(rule.value, state.deepAudit, rule.description)
-                        ) {
-                            continue
-                        }
-                        if (rule.type == RuleType.BLOCK_DOMAIN &&
-                            ShieldPackManager.isProtectedCoreDomain(rule.value)
-                        ) {
-                            continue
+                        val cleanVal = when (val filter = filterAndNormalizeRuleCandidate(state, rule.type, rule.value, rule.description)) {
+                            RuleCandidateDecision.Reject -> continue
+                            is RuleCandidateDecision.ConvertToStrangerProposal -> {
+                                state.emitStrangerProposal(filter.target, decision.notificationBody)
+                                continue
+                            }
+                            is RuleCandidateDecision.RequireManualOnly -> {
+                                state.upsertProposal(
+                                    AiRepairProposal(
+                                        id = "",
+                                        dedupKey = "SUGGEST_RULE:${filter.type.name}:${filter.value.lowercase()}",
+                                        profileId = ctx.profileId,
+                                        kind = AiProposalKind.SUGGESTED_FIREWALL_RULE,
+                                        severity = AlertSeverity.HIGH,
+                                        titleVi = decision.notificationTitle,
+                                        reasonVi = "Dải mạng rộng — yêu cầu xác nhận thủ công: ${decision.notificationBody}",
+                                        actionLabelVi = "Chặn ngay",
+                                        suggestedRule = AiSuggestedRule(filter.type, filter.value, rule.description),
+                                        createdAtMs = ctx.nowMs
+                                    )
+                                )
+                                continue
+                            }
+                            is RuleCandidateDecision.AllowExternal -> filter.value
                         }
                         if (!state.canAct) {
                             state.upsertProposal(
                                 AiRepairProposal(
                                     id = "",
-                                    dedupKey = "SUGGEST_RULE:${rule.type.name}:${rule.value.lowercase()}",
+                                    dedupKey = "SUGGEST_RULE:${rule.type.name}:${cleanVal.lowercase()}",
                                     profileId = ctx.profileId,
                                     kind = AiProposalKind.SUGGESTED_FIREWALL_RULE,
                                     severity = AlertSeverity.HIGH,
                                     titleVi = decision.notificationTitle,
                                     reasonVi = decision.notificationBody,
                                     actionLabelVi = "Chặn ngay",
-                                    suggestedRule = AiSuggestedRule(rule.type, rule.value, rule.description),
+                                    suggestedRule = AiSuggestedRule(rule.type, cleanVal, rule.description),
                                     createdAtMs = ctx.nowMs
                                 )
                             )
@@ -658,7 +668,7 @@ object AiAutonomyOrchestrator {
 
                         val added = repo.addFirewallRule(
                             type = rule.type,
-                            value = rule.value,
+                            value = cleanVal,
                             description = rule.description,
                             scopeToCurrentProfile = false,
                             expectedEpoch = ctx.profileEpoch,
@@ -1047,24 +1057,33 @@ object AiAutonomyOrchestrator {
         val ctx = state.ctx
         val verdict = decision.verdict
 
-        // 4A. External WAN Firewall Rules (intercepting LAN peers & protecting port 80/8080/core domains)
+        // 4A. External WAN Firewall Rules (intercepting LAN peers, supernet CIDRs & protecting port 80/8080/core domains)
         for (rule in verdict.suggestedRules) {
             if (isEpochOrProfileStale(repo, ctx)) return
-            val cleanVal = rule.value.trim()
-            if (!SentinelRepository.isValidFirewallRuleValue(rule.type, cleanVal)) continue
-            if (rule.type == RuleType.BLOCK_DOMAIN && ShieldPackManager.isProtectedCoreDomain(cleanVal)) {
-                continue
-            }
-            if (rule.type == RuleType.BLOCK_PORT &&
-                containsProtectedPhonePort(cleanVal, state.deepAudit, rule.reason)
-            ) {
-                continue
-            }
-            if ((rule.type == RuleType.BLOCK_IP || rule.type == RuleType.BLOCK_DOMAIN) &&
-                isLocalLanOrDeviceTarget(cleanVal, state.devices, state.localNet)
-            ) {
-                state.emitStrangerProposal(cleanVal, rule.reason)
-                continue
+            val cleanVal = when (val filter = filterAndNormalizeRuleCandidate(state, rule.type, rule.value, rule.reason)) {
+                RuleCandidateDecision.Reject -> continue
+                is RuleCandidateDecision.ConvertToStrangerProposal -> {
+                    state.emitStrangerProposal(filter.target, rule.reason)
+                    continue
+                }
+                is RuleCandidateDecision.RequireManualOnly -> {
+                    state.upsertProposal(
+                        AiRepairProposal(
+                            id = "",
+                            dedupKey = "SUGGEST_RULE:${filter.type.name}:${filter.value.lowercase()}",
+                            profileId = ctx.profileId,
+                            kind = AiProposalKind.SUGGESTED_FIREWALL_RULE,
+                            severity = AlertSeverity.HIGH,
+                            titleVi = "Xác nhận dải mạng rộng: ${filter.value}",
+                            reasonVi = "Dải CIDR ${filter.value} quá rộng nên không tự động chặn — ${rule.reason}",
+                            actionLabelVi = "Chặn ngay",
+                            suggestedRule = rule.copy(value = filter.value),
+                            createdAtMs = ctx.nowMs
+                        )
+                    )
+                    continue
+                }
+                is RuleCandidateDecision.AllowExternal -> filter.value
             }
 
             if (state.canAct) {
@@ -1193,19 +1212,30 @@ object AiAutonomyOrchestrator {
             if (stampedCmd.target == AiAppCommandTarget.APP_FIREWALL_RULE) {
                 val parsedRule = parseAppFirewallRuleSpec(stampedCmd.payload)
                 if (parsedRule != null) {
-                    if (parsedRule.first == RuleType.BLOCK_PORT &&
-                        containsProtectedPhonePort(parsedRule.second, state.deepAudit, stampedCmd.description)
-                    ) {
-                        continue
-                    }
-                    if (parsedRule.first == RuleType.BLOCK_DOMAIN &&
-                        ShieldPackManager.isProtectedCoreDomain(parsedRule.second)
-                    ) {
-                        continue
-                    }
-                    if (isLocalLanOrDeviceTarget(parsedRule.second, state.devices, state.localNet)) {
-                        state.emitStrangerProposal(parsedRule.second, stampedCmd.description)
-                        continue
+                    when (val filter = filterAndNormalizeRuleCandidate(state, parsedRule.first, parsedRule.second, stampedCmd.description)) {
+                        RuleCandidateDecision.Reject -> continue
+                        is RuleCandidateDecision.ConvertToStrangerProposal -> {
+                            state.emitStrangerProposal(filter.target, stampedCmd.description)
+                            continue
+                        }
+                        is RuleCandidateDecision.RequireManualOnly -> {
+                            state.upsertProposal(
+                                AiRepairProposal(
+                                    id = "",
+                                    dedupKey = "SUGGEST_RULE:${filter.type.name}:${filter.value.lowercase()}",
+                                    profileId = ctx.profileId,
+                                    kind = AiProposalKind.SUGGESTED_FIREWALL_RULE,
+                                    severity = AlertSeverity.HIGH,
+                                    titleVi = "Xác nhận dải mạng rộng: ${filter.value}",
+                                    reasonVi = stampedCmd.description,
+                                    actionLabelVi = "Chặn ngay",
+                                    suggestedRule = AiSuggestedRule(filter.type, filter.value, stampedCmd.description),
+                                    createdAtMs = ctx.nowMs
+                                )
+                            )
+                            continue
+                        }
+                        is RuleCandidateDecision.AllowExternal -> Unit
                     }
                 }
             }
@@ -1347,24 +1377,35 @@ object AiAutonomyOrchestrator {
                     "BLOCK_PORT" -> RuleType.BLOCK_PORT
                     else -> RuleType.BLOCK_IP
                 }
-                if (isLocalLanOrDeviceTarget(stampedAct.payload, state.devices, state.localNet)) {
-                    state.emitStrangerProposal(stampedAct.payload, stampedAct.description)
-                    continue
+                val cleanVal = when (val filter = filterAndNormalizeRuleCandidate(state, rType, stampedAct.payload, stampedAct.description)) {
+                    RuleCandidateDecision.Reject -> continue
+                    is RuleCandidateDecision.ConvertToStrangerProposal -> {
+                        state.emitStrangerProposal(filter.target, stampedAct.description)
+                        continue
+                    }
+                    is RuleCandidateDecision.RequireManualOnly -> {
+                        state.upsertProposal(
+                            AiRepairProposal(
+                                id = "",
+                                dedupKey = "SUGGEST_RULE:${filter.type.name}:${filter.value.lowercase()}",
+                                profileId = ctx.profileId,
+                                kind = AiProposalKind.SUGGESTED_FIREWALL_RULE,
+                                severity = AlertSeverity.HIGH,
+                                titleVi = "Xác nhận dải mạng rộng: ${filter.value}",
+                                reasonVi = stampedAct.description,
+                                actionLabelVi = "Chặn ngay",
+                                suggestedRule = AiSuggestedRule(filter.type, filter.value, stampedAct.description),
+                                createdAtMs = ctx.nowMs
+                            )
+                        )
+                        continue
+                    }
+                    is RuleCandidateDecision.AllowExternal -> filter.value
                 }
-                if (rType == RuleType.BLOCK_PORT &&
-                    containsProtectedPhonePort(stampedAct.payload, state.deepAudit, stampedAct.description)
-                ) {
-                    continue
-                }
-                if (rType == RuleType.BLOCK_DOMAIN &&
-                    ShieldPackManager.isProtectedCoreDomain(stampedAct.payload)
-                ) {
-                    continue
-                }
-                if (state.canAct && SentinelRepository.isValidFirewallRuleValue(rType, stampedAct.payload.trim())) {
+                if (state.canAct) {
                     val added = repo.addFirewallRule(
                         type = rType,
-                        value = stampedAct.payload.trim(),
+                        value = cleanVal,
                         description = "[AI Tự động] ${stampedAct.description}",
                         scopeToCurrentProfile = false,
                         expectedEpoch = ctx.profileEpoch,
@@ -1660,7 +1701,8 @@ object AiAutonomyOrchestrator {
         val repo = state.repo
         val ctx = state.ctx
 
-        // 5A. Explicit [PROPOSAL:...] tags from Cloud AI
+        // 5A. Explicit [PROPOSAL:...] tags from Cloud AI (filtered through identical LAN/port/domain/CIDR guardrails)
+        val enabledRulesSnapshot = repo.rules.value.filter { it.enabled }
         for (prop in explicitProposals) {
             if (prop.kind == AiProposalKind.ENABLE_VPN_SHIELD) {
                 state.requireVpn(prop.targetMode ?: VpnInspectionMode.FULL_DPI)
@@ -1670,11 +1712,35 @@ object AiAutonomyOrchestrator {
                 state.emitStrangerProposal(prop.targetDeviceIp, prop.reasonVi)
                 continue
             }
+            if (prop.kind == AiProposalKind.SUGGESTED_FIREWALL_RULE) {
+                val sug = prop.suggestedRule ?: continue
+                val cleanReason = "${prop.titleVi} ${prop.reasonVi} ${sug.reason}"
+                val normalizedVal = when (val filter = filterAndNormalizeRuleCandidate(state, sug.type, sug.value, cleanReason)) {
+                    RuleCandidateDecision.Reject -> continue
+                    is RuleCandidateDecision.ConvertToStrangerProposal -> {
+                        state.emitStrangerProposal(filter.target, prop.reasonVi.ifBlank { sug.reason })
+                        continue
+                    }
+                    is RuleCandidateDecision.RequireManualOnly -> filter.value
+                    is RuleCandidateDecision.AllowExternal -> filter.value
+                }
+                val alreadyBlocked = enabledRulesSnapshot.any {
+                    it.type == sug.type && it.value.trim().equals(normalizedVal, ignoreCase = true)
+                }
+                if (alreadyBlocked) continue
+                state.upsertProposal(
+                    prop.copy(
+                        dedupKey = "SUGGEST_RULE:${sug.type.name}:${normalizedVal.lowercase()}",
+                        suggestedRule = sug.copy(value = normalizedVal)
+                    )
+                )
+                continue
+            }
             state.upsertProposal(prop)
         }
 
         // 5B. Unblocked Online Untrusted LAN Strangers
-        val enabledRules = repo.rules.value.filter { it.enabled }
+        val enabledRules = enabledRulesSnapshot
         val untrustedOnline = state.devices.filter {
             it.isOnline && !it.isTrusted && !it.isGateway && !it.isLocalDevice && it.ip.isNotBlank()
         }
@@ -1692,13 +1758,12 @@ object AiAutonomyOrchestrator {
         // 5C. Unblocked Fleet IOCs when autoBlockFleetIocs == false
         if (!repo.autoBlockFleetIocs.value) {
             for (ioc in repo.fleetIocs.value.take(5)) {
-                if (ioc.blockedLocally || ioc.type == RuleType.BLOCK_PORT || ioc.type == RuleType.ALLOW_IP || ioc.type == RuleType.ALLOW_DOMAIN) {
-                    continue
+                if (ioc.blockedLocally) continue
+                val filter = filterAndNormalizeRuleCandidate(state, ioc.type, ioc.value, "IOC VPS SOC")
+                val cleanVal = when (filter) {
+                    is RuleCandidateDecision.AllowExternal -> filter.value
+                    else -> continue
                 }
-                val cleanVal = ioc.value.trim()
-                if (!SentinelRepository.isValidFirewallRuleValue(ioc.type, cleanVal)) continue
-                if (ioc.type == RuleType.BLOCK_DOMAIN && ShieldPackManager.isProtectedCoreDomain(cleanVal)) continue
-                if (ioc.type == RuleType.BLOCK_IP && isLocalLanOrDeviceTarget(cleanVal, state.devices, state.localNet)) continue
                 val alreadyBlocked = enabledRules.any {
                     it.type == ioc.type && it.value.trim().equals(cleanVal, ignoreCase = true)
                 }
@@ -1829,13 +1894,235 @@ object AiAutonomyOrchestrator {
         return false
     }
 
-    private fun isIntrinsicLocalAddress(rawTarget: String): Boolean {
-        val host = extractHostOrIpToken(rawTarget)
-        if (host.isEmpty()) return false
-        if (PacketCodec.isPrivateOrLanIp(host) || isCgnatIpv4(host)) return true
-        val low = host.lowercase()
-        return low == "localhost" || low.endsWith(".local") || low.endsWith(".lan") || low.endsWith(".internal")
+    private sealed interface RuleCandidateDecision {
+        data object Reject : RuleCandidateDecision
+        data class ConvertToStrangerProposal(val target: String) : RuleCandidateDecision
+        data class RequireManualOnly(val type: RuleType, val value: String) : RuleCandidateDecision
+        data class AllowExternal(val type: RuleType, val value: String) : RuleCandidateDecision
     }
+
+    private fun filterAndNormalizeRuleCandidate(
+        state: CycleAccumulator,
+        rawType: RuleType,
+        rawValue: String,
+        reasonText: String
+    ): RuleCandidateDecision {
+        if (rawType !in AUTO_FIREWALL_RULE_TYPES) {
+            return RuleCandidateDecision.Reject
+        }
+        val cleanVal = rawValue.trim()
+        if (!SentinelRepository.isValidFirewallRuleValue(rawType, cleanVal)) {
+            return RuleCandidateDecision.Reject
+        }
+        if (rawType == RuleType.BLOCK_DOMAIN && ShieldPackManager.isProtectedCoreDomain(cleanVal)) {
+            return RuleCandidateDecision.Reject
+        }
+        if (rawType == RuleType.BLOCK_PORT && containsProtectedPhonePort(cleanVal, state.deepAudit, reasonText)) {
+            return RuleCandidateDecision.Reject
+        }
+        if (rawType == RuleType.BLOCK_IP && isBroadIpCidr(cleanVal)) {
+            if (isLocalLanOrDeviceTarget(cleanVal, state.devices, state.localNet)) {
+                return RuleCandidateDecision.Reject
+            }
+            return RuleCandidateDecision.RequireManualOnly(rawType, cleanVal)
+        }
+        if ((rawType == RuleType.BLOCK_IP || rawType == RuleType.BLOCK_DOMAIN) &&
+            isLocalLanOrDeviceTarget(cleanVal, state.devices, state.localNet)
+        ) {
+            return RuleCandidateDecision.ConvertToStrangerProposal(cleanVal)
+        }
+        return RuleCandidateDecision.AllowExternal(rawType, cleanVal)
+    }
+
+    private fun isIntrinsicLocalAddress(rawTarget: String): Boolean {
+        val clean = rawTarget.trim()
+        if (clean.isEmpty()) return false
+        if (overlapsProtectedIpRange(clean, null)) return true
+        val host = extractHostOrIpToken(clean)
+        if (host.isEmpty()) return false
+        val low = host.lowercase()
+        return low == "localhost" ||
+            low.endsWith(".local") ||
+            low.endsWith(".lan") ||
+            low.endsWith(".home.arpa") ||
+            low.endsWith(".internal")
+    }
+
+    private sealed interface ParsedCidr {
+        data class V4(val network: Long, val prefix: Int) : ParsedCidr
+        data class V6(val bytes: ByteArray, val prefix: Int) : ParsedCidr
+    }
+
+    private fun parseIpAndPrefix(rawTarget: String): ParsedCidr? {
+        val clean = rawTarget.trim()
+        if (clean.isEmpty()) return null
+        if (clean.startsWith('[')) {
+            val closeIdx = clean.indexOf(']')
+            if (closeIdx <= 1) return null
+            val inside = clean.substring(1, closeIdx).trim()
+            val after = clean.substring(closeIdx + 1).trim()
+            val v6 = PacketCodec.parseIpv6Bytes(inside) ?: return null
+            val prefix = when {
+                after.startsWith('/') -> after.substring(1).trim().toIntOrNull()?.takeIf { it in 0..128 } ?: return null
+                after.isEmpty() || after.startsWith(':') -> 128
+                else -> return null
+            }
+            return ParsedCidr.V6(v6, prefix)
+        }
+        val slashCount = clean.count { it == '/' }
+        if (slashCount > 1) return null
+        val addrPart = if (slashCount == 1) {
+            clean.substringBefore('/').trim()
+        } else if (clean.count { it == ':' } == 1 && !clean.contains("::")) {
+            clean.substringBefore(':').trim()
+        } else {
+            clean
+        }
+        val prefixPart = if (slashCount == 1) clean.substringAfter('/').trim() else null
+
+        val v4 = PacketCodec.parseIpv4Bytes(addrPart)
+        if (v4 != null) {
+            val prefix = if (prefixPart != null) {
+                prefixPart.toIntOrNull()?.takeIf { it in 0..32 } ?: return null
+            } else 32
+            return ParsedCidr.V4(ipv4ToUint32(v4) and ipv4Mask(prefix), prefix)
+        }
+
+        val v6 = PacketCodec.parseIpv6Bytes(addrPart)
+        if (v6 != null) {
+            val prefix = if (prefixPart != null) {
+                prefixPart.toIntOrNull()?.takeIf { it in 0..128 } ?: return null
+            } else 128
+            return ParsedCidr.V6(maskIpv6Bytes(v6, prefix), prefix)
+        }
+        return null
+    }
+
+    private fun overlapsProtectedIpRange(
+        rawTarget: String,
+        localNet: LocalNetworkSnapshot?
+    ): Boolean {
+        val parsed = parseIpAndPrefix(rawTarget) ?: return false
+        return when (parsed) {
+            is ParsedCidr.V4 -> overlapsProtectedV4Cidr(parsed.network, parsed.prefix, localNet)
+            is ParsedCidr.V6 -> overlapsProtectedV6Cidr(parsed.bytes, parsed.prefix, localNet)
+        }
+    }
+
+    private fun overlapsProtectedV4Cidr(
+        net: Long,
+        prefix: Int,
+        localNet: LocalNetworkSnapshot?
+    ): Boolean {
+        for (protectedRange in PROTECTED_IPV4_CIDRS) {
+            if (cidrsOverlapV4(net, prefix, protectedRange.network, protectedRange.prefix)) {
+                return true
+            }
+        }
+        if (localNet != null) {
+            val subnetCidr = localNet.subnetCidr.trim()
+            if (subnetCidr.isNotEmpty()) {
+                val parsedSubnet = parseIpAndPrefix(subnetCidr) as? ParsedCidr.V4
+                if (parsedSubnet != null && cidrsOverlapV4(net, prefix, parsedSubnet.network, parsedSubnet.prefix)) {
+                    return true
+                }
+            }
+            for (hostIp in listOf(localNet.gatewayIp.trim(), localNet.localIp.trim())) {
+                if (hostIp.isEmpty()) continue
+                val v4 = PacketCodec.parseIpv4Bytes(hostIp) ?: continue
+                if (cidrsOverlapV4(net, prefix, ipv4ToUint32(v4), 32)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun overlapsProtectedV6Cidr(
+        bytes: ByteArray,
+        prefix: Int,
+        localNet: LocalNetworkSnapshot?
+    ): Boolean {
+        for (protectedRange in PROTECTED_IPV6_CIDRS) {
+            if (ipv6CidrsOverlap(bytes, prefix, protectedRange.bytes, protectedRange.prefix)) {
+                return true
+            }
+        }
+        // Check IPv4-mapped ::ffff:0:0/96 supernets and embedded v4 CIDRs
+        if (ipv6CidrsOverlap(bytes, prefix, IPV4_MAPPED_PREFIX_BYTES, 96)) {
+            if (prefix < 96) {
+                return true
+            }
+            val embeddedV4 = ipv4ToUint32(byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15]))
+            val v4Prefix = (prefix - 96).coerceIn(0, 32)
+            if (overlapsProtectedV4Cidr(embeddedV4 and ipv4Mask(v4Prefix), v4Prefix, localNet)) {
+                return true
+            }
+        }
+        if (localNet != null) {
+            for (hostIp in listOf(localNet.gatewayIp.trim(), localNet.localIp.trim())) {
+                if (hostIp.isEmpty()) continue
+                val v6 = PacketCodec.parseIpv6Bytes(hostIp) ?: continue
+                if (ipv6CidrsOverlap(bytes, prefix, v6, 128)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isBroadIpCidr(rawTarget: String): Boolean = when (val parsed = parseIpAndPrefix(rawTarget)) {
+        is ParsedCidr.V4 -> parsed.prefix < 16
+        is ParsedCidr.V6 -> {
+            val isV4Mapped = isIpv4MappedPrefix(parsed.bytes, parsed.prefix)
+            if (isV4Mapped) (parsed.prefix - 96) < 16 else parsed.prefix < 32
+        }
+        null -> false
+    }
+
+    private fun isIpv4MappedPrefix(bytes: ByteArray, prefix: Int): Boolean =
+        prefix >= 96 &&
+            (0..9).all { bytes[it] == 0.toByte() } &&
+            bytes[10] == 0xFF.toByte() &&
+            bytes[11] == 0xFF.toByte()
+
+    private fun cidrsOverlapV4(netA: Long, prefixA: Int, netB: Long, prefixB: Int): Boolean {
+        val minPrefix = minOf(prefixA.coerceIn(0, 32), prefixB.coerceIn(0, 32))
+        val mask = ipv4Mask(minPrefix)
+        return (netA and mask) == (netB and mask)
+    }
+
+    private fun ipv6CidrsOverlap(bytesA: ByteArray, prefixA: Int, bytesB: ByteArray, prefixB: Int): Boolean {
+        val bits = minOf(prefixA.coerceIn(0, 128), prefixB.coerceIn(0, 128))
+        val fullBytes = bits / 8
+        for (i in 0 until fullBytes) {
+            if (bytesA[i] != bytesB[i]) return false
+        }
+        val remBits = bits % 8
+        if (remBits > 0) {
+            val mask = (0xFF shl (8 - remBits)) and 0xFF
+            if ((bytesA[fullBytes].toInt() and mask) != (bytesB[fullBytes].toInt() and mask)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun maskIpv6Bytes(raw: ByteArray, prefix: Int): ByteArray {
+        val out = ByteArray(16)
+        val p = prefix.coerceIn(0, 128)
+        val fullBytes = p / 8
+        for (i in 0 until fullBytes) out[i] = raw[i]
+        val remBits = p % 8
+        if (remBits > 0 && fullBytes < 16) {
+            val mask = (0xFF shl (8 - remBits)) and 0xFF
+            out[fullBytes] = (raw[fullBytes].toInt() and mask).toByte()
+        }
+        return out
+    }
+
+    private fun ipv4Mask(prefix: Int): Long =
+        if (prefix <= 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
 
     private fun extractHostOrIpToken(rawTarget: String): String {
         val clean = rawTarget.trim()
@@ -1849,32 +2136,52 @@ object AiAutonomyOrchestrator {
         }
     }
 
-    private fun isCgnatIpv4(ip: String): Boolean {
-        val bytes = PacketCodec.parseIpv4Bytes(ip) ?: return false
-        val first = bytes[0].toInt() and 0xFF
-        val second = bytes[1].toInt() and 0xFF
-        return first == 100 && second in 64..127
+    private fun ipv4ToUint32(b: ByteArray): Long =
+        (((b[0].toLong() and 0xFFL) shl 24) or
+            ((b[1].toLong() and 0xFFL) shl 16) or
+            ((b[2].toLong() and 0xFFL) shl 8) or
+            (b[3].toLong() and 0xFFL)) and 0xFFFFFFFFL
+
+    private val AUTO_FIREWALL_RULE_TYPES = setOf(
+        RuleType.BLOCK_IP,
+        RuleType.BLOCK_DOMAIN,
+        RuleType.BLOCK_PORT
+    )
+
+    private val PROTECTED_IPV4_CIDRS: List<ParsedCidr.V4> = listOf(
+        0 to 8,        // 0.0.0.0/8 unspecified
+        10 to 8,       // 10.0.0.0/8 RFC1918
+        100 to 10,     // 100.64.0.0/10 CGNAT (second octet 64 handled below)
+        127 to 8,      // 127.0.0.0/8 loopback
+        169 to 16,     // 169.254.0.0/16 link-local (adjusted below)
+        172 to 12,     // 172.16.0.0/12 RFC1918 (adjusted below)
+        192 to 16,     // 192.168.0.0/16 RFC1918 (adjusted below)
+        224 to 4,      // 224.0.0.0/4 multicast
+        240 to 4       // 240.0.0.0/4 reserved
+    ).map { (first, prefix) ->
+        val second = when {
+            first == 100 && prefix == 10 -> 64
+            first == 169 && prefix == 16 -> 254
+            first == 172 && prefix == 12 -> 16
+            first == 192 && prefix == 16 -> 168
+            else -> 0
+        }
+        val net = ((first.toLong() shl 24) or (second.toLong() shl 16)) and ipv4Mask(prefix)
+        ParsedCidr.V4(net, prefix)
     }
 
-    private fun isIpInSubnet(ip: String, subnetCidr: String): Boolean {
-        val cidr = subnetCidr.trim()
-        if (!cidr.contains('/')) return false
-        val netIp = cidr.substringBefore('/').trim()
-        val prefix = cidr.substringAfter('/').trim().toIntOrNull() ?: return false
-        if (prefix !in 8..32) return false
-        val ipBytes = PacketCodec.parseIpv4Bytes(ip) ?: return false
-        val netBytes = PacketCodec.parseIpv4Bytes(netIp) ?: return false
-        val ipInt = ipv4ToInt(ipBytes)
-        val netInt = ipv4ToInt(netBytes)
-        val mask = if (prefix == 32) -1 else (-1 shl (32 - prefix))
-        return (ipInt and mask) == (netInt and mask)
+    private val IPV4_MAPPED_PREFIX_BYTES: ByteArray = ByteArray(16).apply {
+        this[10] = 0xFF.toByte()
+        this[11] = 0xFF.toByte()
     }
 
-    private fun ipv4ToInt(b: ByteArray): Int =
-        ((b[0].toInt() and 0xFF) shl 24) or
-            ((b[1].toInt() and 0xFF) shl 16) or
-            ((b[2].toInt() and 0xFF) shl 8) or
-            (b[3].toInt() and 0xFF)
+    private val PROTECTED_IPV6_CIDRS: List<ParsedCidr.V6> = listOf(
+        ParsedCidr.V6(ByteArray(16), 128), // ::/128 unspecified
+        ParsedCidr.V6(ByteArray(16).apply { this[15] = 1 }, 128), // ::1/128 loopback
+        ParsedCidr.V6(ByteArray(16).apply { this[0] = 0xFC.toByte() }, 7), // fc00::/7 ULA
+        ParsedCidr.V6(ByteArray(16).apply { this[0] = 0xFE.toByte(); this[1] = 0x80.toByte() }, 10), // fe80::/10 link-local
+        ParsedCidr.V6(ByteArray(16).apply { this[0] = 0xFF.toByte() }, 8) // ff00::/8 multicast
+    )
 
     private fun extractEffectiveRouterPort(router: RouterProfile): Int {
         val urlPort = runCatching { URI(router.urlOrHost.trim()).port }.getOrDefault(-1)

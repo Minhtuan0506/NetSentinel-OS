@@ -301,6 +301,11 @@ class AiAutonomyOrchestratorV31Test {
                             [RULE:BLOCK_DOMAIN|evil-phish.example|Tên miền lừa đảo giả mạo]
                             [RULE:BLOCK_IP|198.51.100.77|Máy chủ C2 tấn công từ Internet]
                             [RULE:BLOCK_IP|192.168.1.44|Thiết bị lạ mới vào mạng LAN]
+                            [RULE:BLOCK_IP|192.0.0.0/8|Dải siêu mạng chứa 192.168]
+                            [RULE:BLOCK_IP|172.0.0.0/8|Dải siêu mạng chứa 172.16]
+                            [RULE:BLOCK_IP|100.0.0.0/8|Dải siêu mạng chứa CGNAT]
+                            [RULE:BLOCK_IP|169.0.0.0/8|Dải siêu mạng chứa Link-Local]
+                            [RULE:BLOCK_IP|45.0.0.0/8|Dải siêu mạng ngoài quá rộng]
                             [RULE:BLOCK_PORT|80|UPnP WAN->LAN port 80]
                             [ROUTER_CMD:MIKROTIK_ISOLATE_WAN|ADD|192.168.1.50|Cô lập Internet cho Camera|Gỡ rule cô lập]
                         """.trimIndent()
@@ -412,7 +417,16 @@ class AiAutonomyOrchestratorV31Test {
                 assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("fd00::12", devicesNow, localNet))
                 assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("fe80::1", devicesNow, localNet))
                 assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("StrangerPhone", devicesNow, localNet))
+                assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("192.0.0.0/8", devicesNow, localNet))
+                assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("172.0.0.0/8", devicesNow, localNet))
+                assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("100.0.0.0/8", devicesNow, localNet))
+                assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("169.0.0.0/8", devicesNow, localNet))
+                assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("f000::/4", devicesNow, localNet))
+                assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("fe00::/7", devicesNow, localNet))
+                assertTrue(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("::ffff:192.0.0.0/104", devicesNow, localNet))
+                assertFalse(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("172.15.0.0/16", devicesNow, localNet))
                 assertFalse(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("198.51.100.77", devicesNow, localNet))
+                assertFalse(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("45.0.0.0/8", devicesNow, localNet))
                 assertFalse(AiAutonomyOrchestrator.isLocalLanOrDeviceTarget("evil-phish.example", devicesNow, localNet))
 
                 val rebuiltCount = AtomicInteger(0)
@@ -450,10 +464,30 @@ class AiAutonomyOrchestratorV31Test {
                     repo.aiAutoActions.value.any { it.undoToken.startsWith("APP_FIREWALL_RULE_ID:") }
                 )
 
-                // LAN stranger MUST NOT be auto-blocked and MUST become QUARANTINE_STRANGER proposal
+                // LAN stranger & supernet CIDRs MUST NEVER be auto-blocked
                 assertFalse(
                     "Untrusted LAN stranger 192.168.1.44 MUST NEVER be auto-blocked",
                     repo.rules.value.any { it.type == RuleType.BLOCK_IP && it.value.startsWith("192.168.1.44") }
+                )
+                for (blockedSupernet in listOf("192.0.0.0/8", "172.0.0.0/8", "100.0.0.0/8", "169.0.0.0/8", "45.0.0.0/8")) {
+                    assertFalse(
+                        "Broad/supernet CIDR '$blockedSupernet' MUST NEVER be auto-blocked in Stage 4A",
+                        repo.rules.value.any { it.type == RuleType.BLOCK_IP && it.value == blockedSupernet }
+                    )
+                }
+                assertTrue(
+                    "External broad CIDR 45.0.0.0/8 should be downgraded to manual confirmation proposal",
+                    repo.aiProposals.value.any {
+                        it.kind == AiProposalKind.SUGGESTED_FIREWALL_RULE &&
+                            it.suggestedRule?.value == "45.0.0.0/8"
+                    }
+                )
+                assertFalse(
+                    "LAN-overlapping supernet CIDRs must never appear even as rule proposals",
+                    repo.aiProposals.value.any {
+                        it.kind == AiProposalKind.SUGGESTED_FIREWALL_RULE &&
+                            it.suggestedRule?.value in setOf("192.0.0.0/8", "172.0.0.0/8", "100.0.0.0/8", "169.0.0.0/8")
+                    }
                 )
                 val strangerProp = repo.aiProposals.value.firstOrNull {
                     it.kind == AiProposalKind.QUARANTINE_STRANGER && it.targetDeviceIp == "192.168.1.44"
@@ -505,6 +539,10 @@ class AiAutonomyOrchestratorV31Test {
                             [APP_CMD:WIPE_CREDENTIALS|WIPE|all|Xóa sạch mật khẩu Keystore|Nhập lại]
                             [APP_CMD:PROFILE_DELETE|DELETE|prof-1|Xóa hồ sơ mạng|Không hoàn tác]
                             [PROPOSAL:OPEN_MODEM_BROWSER|WARNING|Kiểm tra trang Modem|Modem mở cổng quản trị cũ|Mở Modem|https://192.168.1.1]
+                            [PROPOSAL:SUGGESTED_FIREWALL_RULE|HIGH|Chặn port 80|Chặn HTTP cục bộ|Chặn|BLOCK_PORT::80]
+                            [PROPOSAL:SUGGESTED_FIREWALL_RULE|HIGH|Chặn Google|Nhầm lõi Google|Chặn|BLOCK_DOMAIN::google.com]
+                            [PROPOSAL:SUGGESTED_FIREWALL_RULE|HIGH|Chặn máy LAN 44|Thiết bị nghi lạ trong LAN|Chặn|BLOCK_IP::192.168.1.44]
+                            [PROPOSAL:SUGGESTED_FIREWALL_RULE|HIGH|Chặn IP C2 ngoài|C2 ngoài Internet|Chặn|BLOCK_IP::203.0.113.50]
                         """.trimIndent()
                         HttpStubResp(200, body = openAiChatResponse(aiText))
                     }
@@ -580,6 +618,14 @@ class AiAutonomyOrchestratorV31Test {
                         AiAppCommand(target = AiAppCommandTarget.APP_FIREWALL_RULE, action = "ADD", payload = "BLOCK_IP::192.168.1.55", description = "LAN peer")
                     )
                 )
+                for (broadPayload in listOf("BLOCK_IP::192.0.0.0/8", "BLOCK_IP::172.0.0.0/8", "BLOCK_IP::100.0.0.0/8", "BLOCK_IP::169.0.0.0/8", "BLOCK_IP::45.0.0.0/8")) {
+                    assertFalse(
+                        "AutonomyAct must reject broad/supernet CIDR $broadPayload",
+                        AiAutonomyOrchestrator.isAllowedInAutonomyAct(
+                            AiAppCommand(target = AiAppCommandTarget.APP_FIREWALL_RULE, action = "ADD", payload = broadPayload, description = "Supernet")
+                        )
+                    )
+                }
                 assertFalse(
                     AiAutonomyOrchestrator.isAllowedInAutonomyAct(
                         AiAppCommand(target = AiAppCommandTarget.ROUTER_REBOOT, action = "REBOOT", payload = "gw", description = "Reboot")
@@ -662,6 +708,32 @@ class AiAutonomyOrchestratorV31Test {
 
                 // [PROPOSAL:OPEN_MODEM_BROWSER|...] parsed cleanly and stripped from verdict.summary
                 assertTrue(repo.aiProposals.value.any { it.kind == AiProposalKind.OPEN_MODEM_BROWSER && it.targetUrl == "https://192.168.1.1" })
+                // Stage 5A explicit [PROPOSAL:SUGGESTED_FIREWALL_RULE] guardrails
+                assertFalse(
+                    "Protected phone port 80 proposal MUST be dropped in Stage 5A",
+                    repo.aiProposals.value.any { it.suggestedRule?.type == RuleType.BLOCK_PORT && it.suggestedRule?.value == "80" }
+                )
+                assertFalse(
+                    "Protected core domain google.com proposal MUST be dropped in Stage 5A",
+                    repo.aiProposals.value.any { it.suggestedRule?.type == RuleType.BLOCK_DOMAIN && it.suggestedRule?.value == "google.com" }
+                )
+                assertFalse(
+                    "LAN target in [PROPOSAL:SUGGESTED_FIREWALL_RULE] MUST NOT stay as raw SUGGESTED_FIREWALL_RULE",
+                    repo.aiProposals.value.any { it.kind == AiProposalKind.SUGGESTED_FIREWALL_RULE && it.suggestedRule?.value == "192.168.1.44" }
+                )
+                val convertedLan = repo.aiProposals.value.firstOrNull {
+                    it.kind == AiProposalKind.QUARANTINE_STRANGER && it.targetDeviceIp == "192.168.1.44"
+                }
+                assertNotNull("LAN target in [PROPOSAL:SUGGESTED_FIREWALL_RULE] MUST convert to QUARANTINE_STRANGER", convertedLan)
+                assertEquals("Là máy nhà mình", convertedLan!!.secondaryLabelVi)
+                assertTrue(
+                    "Valid external SUGGESTED_FIREWALL_RULE proposal must be preserved",
+                    repo.aiProposals.value.any {
+                        it.kind == AiProposalKind.SUGGESTED_FIREWALL_RULE &&
+                            it.suggestedRule?.type == RuleType.BLOCK_IP &&
+                            it.suggestedRule?.value == "203.0.113.50"
+                    }
+                )
                 assertNotNull(outcome.verdict)
                 assertFalse(outcome.verdict!!.summary.contains("[PROPOSAL:"))
             }
