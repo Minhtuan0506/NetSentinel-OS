@@ -302,6 +302,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profileCoord.onScanWifiSpectrum = { networkSweep.scanWifiSpectrum() }
         profileCoord.onStartLanDiscovery = { networkSweep.startLanDiscovery() }
         profileCoord.isScanningLanOrSweep = { networkSweep.isScanningLan.value || networkSweep.fullSweepBusy.value }
+        profileCoord.onResetBrowserUrlToDefault = { toolbox.resetBrowserUrlToDefault() }
         profileCoord.onResolveDefaultBrowserUrl = { gw, onlyPlaceholder -> toolbox.resolveAndUpdateDefaultBrowserUrl(gw, onlyPlaceholder) }
         profileCoord.onNetworkSwitchedForAutonomy = { autonomyCoordinator.onNetworkSwitched() }
         aiDispatcher.onStartWatchdogIfDesired = { autonomyCoordinator.startWatchdogIfDesiredAndEnabled() }
@@ -701,7 +702,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else enforce(AiAppCommandTarget.SITE_MANAGE, "MANAGE", spec, "Quản lý Company Site ($spec)")
                 }
                 "BLOCK_FIREWALL" -> enforce(AiAppCommandTarget.APP_FIREWALL_RULE, arg1.trim().ifBlank { "BLOCK_IP" }, "${arg1.trim().ifBlank { "BLOCK_IP" }}::${arg2.trim()}", "Áp dụng luật DPI")
-                "PLAYBOOK_MANAGE" -> enforce(AiAppCommandTarget.PLAYBOOK_MANAGE, arg1.trim().ifBlank { "ENABLE" }, arg2.trim(), "Cập nhật Playbook tự động (${arg1.trim()}:${arg2.trim()})")
+                "PLAYBOOK_MANAGE" -> {
+                    val pbAction = arg1.trim().ifBlank { "ENABLE" }
+                    val pbPayload = arg2.trim()
+                    enforce(
+                        AiAppCommandTarget.PLAYBOOK_MANAGE,
+                        pbAction,
+                        pbPayload,
+                        AiCommandOsEngine.toPlainVietnameseAppCommandLabel(
+                            AiAppCommandTarget.PLAYBOOK_MANAGE,
+                            pbAction,
+                            pbPayload
+                        )
+                    )
+                }
                 "RENAME_DEVICE" -> when {
                     effAuth == AiAuthorityLevel.ADVISORY_ONLY -> LiveToolGateResult(LiveToolAuthorityDecision.DENY_INSUFFICIENT_AUTHORITY, "Chế độ Chỉ tư vấn: không tự đổi tên thiết bị")
                     !autoRenameEnabled -> LiveToolGateResult(LiveToolAuthorityDecision.DENY_INSUFFICIENT_AUTHORITY, "Bỏ qua đổi tên '${arg1.trim()}' (cần bật Tự đặt tên thiết bị)")

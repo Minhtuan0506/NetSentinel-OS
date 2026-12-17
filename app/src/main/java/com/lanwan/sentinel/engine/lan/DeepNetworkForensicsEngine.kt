@@ -937,20 +937,14 @@ object DeepNetworkForensicsEngine {
 
     private fun probeGatewayTlsThumbprint(ip: String, port: Int): Quad<String, String, String, Boolean>? {
         return runCatching {
-            val ctx = TlsAuditProbeHelper.createInspectionSslContext()
-            val sock = ctx.socketFactory.createSocket() as SSLSocket
-            sock.use { s ->
-                s.connect(InetSocketAddress(ip, port), 450)
-                s.soTimeout = 600
-                s.startHandshake()
-                val cert = s.session.peerCertificates.firstOrNull() as? X509Certificate ?: return@use null
-                val cn = DeviceFingerprintEngine.extractDistinguishedField(cert.subjectX500Principal.name, "CN")
-                val org = DeviceFingerprintEngine.extractDistinguishedField(cert.subjectX500Principal.name, "O")
-                val sha = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
-                    .joinToString("") { "%02x".format(it) }.take(32)
-                val selfSigned = cert.subjectX500Principal == cert.issuerX500Principal
-                Quad(cn, org, sha, selfSigned)
-            }
+            val probe = TlsAuditProbeHelper.probeTlsEndpoint(ip, port, connectTimeoutMs = 450, readTimeoutMs = 600)
+            val cert = probe.certificates.firstOrNull() ?: return@runCatching null
+            val cn = DeviceFingerprintEngine.extractDistinguishedField(cert.subjectX500Principal.name, "CN")
+            val org = DeviceFingerprintEngine.extractDistinguishedField(cert.subjectX500Principal.name, "O")
+            val sha = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                .joinToString("") { "%02x".format(it) }.take(32)
+            val selfSigned = cert.subjectX500Principal == cert.issuerX500Principal
+            Quad(cn, org, sha, selfSigned)
         }.getOrNull()
     }
 

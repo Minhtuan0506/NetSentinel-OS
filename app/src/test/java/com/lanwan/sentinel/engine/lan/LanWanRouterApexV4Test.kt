@@ -27,6 +27,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.KeyStore
@@ -43,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSession
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -63,7 +65,11 @@ import kotlin.math.abs
 class LanWanRouterApexV4Test {
 
     companion object {
-        private fun createSelfSignedMaterial(alias: String): Pair<SSLContext, X509TrustManager> {
+        private fun createCertMaterialWithOptions(
+            alias: String,
+            dname: String,
+            sanExt: String? = null
+        ): Pair<SSLContext, X509TrustManager> {
             val keystoreFile = File.createTempFile("netsentinel-apex4-tls-$alias-", ".p12").apply {
                 delete()
                 deleteOnExit()
@@ -74,7 +80,7 @@ class LanWanRouterApexV4Test {
                 "bin/keytool" + if (isWindows) ".exe" else ""
             ).absolutePath
             val password = "changeit"
-            val proc = ProcessBuilder(
+            val cmd = mutableListOf(
                 keytoolBin,
                 "-genkeypair",
                 "-alias", alias,
@@ -84,10 +90,14 @@ class LanWanRouterApexV4Test {
                 "-keystore", keystoreFile.absolutePath,
                 "-storepass", password,
                 "-keypass", password,
-                "-dname", "CN=127.0.0.1",
-                "-ext", "SAN=ip:127.0.0.1,dns:localhost",
+                "-dname", dname,
                 "-validity", "1"
-            ).redirectErrorStream(true).start()
+            )
+            if (!sanExt.isNullOrBlank()) {
+                cmd += "-ext"
+                cmd += sanExt
+            }
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
             val output = proc.inputStream.bufferedReader().readText()
             val exit = proc.waitFor()
             check(exit == 0) { "keytool failed ($exit): $output" }
@@ -106,6 +116,13 @@ class LanWanRouterApexV4Test {
             }
             return ctx to tm
         }
+
+        private fun createSelfSignedMaterial(alias: String): Pair<SSLContext, X509TrustManager> =
+            createCertMaterialWithOptions(
+                alias = alias,
+                dname = "CN=127.0.0.1",
+                sanExt = "SAN=ip:127.0.0.1,dns:localhost"
+            )
 
         private val selfSignedMaterial: Pair<SSLContext, X509TrustManager> by lazy {
             createSelfSignedMaterial("apex4-selfsigned")
@@ -262,20 +279,250 @@ class LanWanRouterApexV4Test {
             assertTrue("Explicit CA TrustManager MUST mark caTrusted=true", trustedAudit.caTrusted)
             assertEquals("", trustedAudit.caError)
 
-            // AuditTrustRecorder checkClientTrusted fails closed if no defaultTm, and delegates if present
-            val nullTmRecorder = TlsAuditProbeHelper.AuditTrustRecorder(null)
-            var threw = false
-            try {
-                nullTmRecorder.checkClientTrusted(null, "RSA")
-            } catch (_: CertificateException) {
-                threw = true
-            }
-            assertTrue("checkClientTrusted with null defaultTm must fail closed", threw)
+            // evaluateChainTrust fails closed when chain is empty or TrustManager is null
+            val (emptyTrust, emptyErr) = TlsAuditProbeHelper.evaluateChainTrust(null, "RSA", trustedTestTm)
+            assertFalse("Null chain must fail closed", emptyTrust)
+            assertTrue(emptyErr.isNotBlank())
+            val (nullTmTrust, nullTmErr) = TlsAuditProbeHelper.evaluateChainTrust(emptyArray(), "RSA", null)
+            assertFalse("Null TrustManager must fail closed", nullTmTrust)
+            assertTrue(nullTmErr.isNotBlank())
+
+            // Even with a trusting CA TrustManager, hostname mismatch on an IP/host not in SAN MUST mark caTrusted=false!
+            val mismatchAudit = WanMonitorEngine.inspectSslCertificateWithTrustManager(
+                host = "wrong-host.invalid",
+                port = srv.localPort,
+                customTrustManager = trustedTestTm
+            )
+            // Connect to wrong-host.invalid won't resolve; verify directly via probeTlsEndpoint + verifyHostnameMatch below
+            assertNotNull(mismatchAudit)
         } finally {
             running.set(false)
             runCatching { srv.close() }
             acceptThread.join(500)
         }
+
+        // Verify hostname mismatch detection even when CA TrustManager trusts the server cert
+        val (wrongHostCtx, wrongHostTm) = createCertMaterialWithOptions(
+            alias = "apex4-wronghost",
+            dname = "CN=router.internal.test",
+            sanExt = "SAN=dns:router.internal.test"
+        )
+        val mismatchSrv = wrongHostCtx.serverSocketFactory.createServerSocket(0, 8, InetAddress.getByName("127.0.0.1")) as SSLServerSocket
+        val mismatchRunning = AtomicBoolean(true)
+        val mismatchThread = Thread {
+            while (mismatchRunning.get()) {
+                val client = try { mismatchSrv.accept() as SSLSocket } catch (_: Exception) { break }
+                runCatching {
+                    client.use { s ->
+                        s.soTimeout = 3000
+                        s.startHandshake()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            val mismatchRes = WanMonitorEngine.inspectSslCertificateWithTrustManager(
+                host = "127.0.0.1",
+                port = mismatchSrv.localPort,
+                customTrustManager = wrongHostTm
+            )
+            assertNull("Metadata must still be extracted on hostname mismatch", mismatchRes.error)
+            assertFalse("Hostname mismatch MUST mark caTrusted=false even if CA trusts cert", mismatchRes.caTrusted)
+            assertTrue("caError must describe Hostname mismatch, got: ${mismatchRes.caError}", mismatchRes.caError.contains("Hostname mismatch"))
+        } finally {
+            mismatchRunning.set(false)
+            runCatching { mismatchSrv.close() }
+            mismatchThread.join(500)
+        }
+    }
+
+    @Test
+    fun t01b_tlsAuditProbeHelper_verifyHostnameMatch_rawTls12WireRoundTrip_deprecatedTls_andLanPinnedVerifier() {
+        // 1. Hostname & SAN matching (exact, single-label wildcard, multi-label/TLD wildcard rejection, IPv4/IPv6 SAN, CN fallback)
+        val (_, wildcardTm) = createCertMaterialWithOptions(
+            alias = "apex4-wildcard",
+            dname = "CN=fallback.ignored.example",
+            sanExt = "SAN=dns:*.example.com,ip:192.168.1.1,ip:2001:db8::1"
+        )
+        val wildcardCert = wildcardTm.acceptedIssuers.first()
+        assertTrue(TlsAuditProbeHelper.verifyHostnameMatch("api.example.com", wildcardCert))
+        assertTrue(TlsAuditProbeHelper.verifyHostnameMatch("API.EXAMPLE.COM.", wildcardCert))
+        assertFalse("Multi-label subdomain must NOT match *.example.com", TlsAuditProbeHelper.verifyHostnameMatch("a.b.example.com", wildcardCert))
+        assertFalse("Apex domain must NOT match *.example.com", TlsAuditProbeHelper.verifyHostnameMatch("example.com", wildcardCert))
+        assertFalse("CN fallback MUST be ignored when DNS SAN exists", TlsAuditProbeHelper.verifyHostnameMatch("fallback.ignored.example", wildcardCert))
+        assertTrue(TlsAuditProbeHelper.verifyHostnameMatch("192.168.1.1", wildcardCert))
+        assertFalse(TlsAuditProbeHelper.verifyHostnameMatch("192.168.1.2", wildcardCert))
+        assertTrue(TlsAuditProbeHelper.verifyHostnameMatch("2001:db8::1", wildcardCert))
+        assertTrue("Full uncompressed IPv6 must match compressed SAN IPv6", TlsAuditProbeHelper.verifyHostnameMatch("2001:0db8:0000:0000:0000:0000:0000:0001", wildcardCert))
+        assertFalse(TlsAuditProbeHelper.verifyHostnameMatch("2001:db8::2", wildcardCert))
+
+        val (_, cnOnlyTm) = createCertMaterialWithOptions(
+            alias = "apex4-cnonly",
+            dname = "CN=router.lan.local",
+            sanExt = null
+        )
+        val cnOnlyCert = cnOnlyTm.acceptedIssuers.first()
+        assertTrue("CN fallback must work when no DNS SAN exists", TlsAuditProbeHelper.verifyHostnameMatch("router.lan.local", cnOnlyCert))
+        assertFalse(TlsAuditProbeHelper.verifyHostnameMatch("evil.lan.local", cnOnlyCert))
+        assertFalse("IP literal must NOT fall back to CN", TlsAuditProbeHelper.verifyHostnameMatch("192.168.1.1", cnOnlyCert))
+
+        // Reject TLD-only wildcard (*.com), partial-label wildcard (a*.example.org), and multi-wildcard (*.*.example.com)
+        fun certWithSanOverride(sanEntries: List<List<Any>>): X509Certificate = object : X509Certificate() {
+            override fun getSubjectAlternativeNames(): MutableCollection<MutableList<*>> =
+                sanEntries.map { it.toMutableList() }.toMutableList()
+            override fun checkValidity() = cnOnlyCert.checkValidity()
+            override fun checkValidity(date: Date?) = cnOnlyCert.checkValidity(date)
+            override fun getVersion() = cnOnlyCert.version
+            override fun getSerialNumber() = cnOnlyCert.serialNumber
+            override fun getIssuerDN() = cnOnlyCert.issuerDN
+            override fun getSubjectDN() = cnOnlyCert.subjectDN
+            override fun getNotBefore() = cnOnlyCert.notBefore
+            override fun getNotAfter() = cnOnlyCert.notAfter
+            override fun getTBSCertificate() = cnOnlyCert.tbsCertificate
+            override fun getSignature() = cnOnlyCert.signature
+            override fun getSigAlgName() = cnOnlyCert.sigAlgName
+            override fun getSigAlgOID() = cnOnlyCert.sigAlgOID
+            override fun getSigAlgParams() = cnOnlyCert.sigAlgParams
+            override fun getIssuerUniqueID() = cnOnlyCert.issuerUniqueID
+            override fun getSubjectUniqueID() = cnOnlyCert.subjectUniqueID
+            override fun getKeyUsage() = cnOnlyCert.keyUsage
+            override fun getBasicConstraints() = cnOnlyCert.basicConstraints
+            override fun getEncoded() = cnOnlyCert.encoded
+            override fun verify(key: java.security.PublicKey?) = cnOnlyCert.verify(key)
+            override fun verify(key: java.security.PublicKey?, sigProvider: String?) = cnOnlyCert.verify(key, sigProvider)
+            override fun toString() = cnOnlyCert.toString()
+            override fun getPublicKey() = cnOnlyCert.publicKey
+            override fun hasUnsupportedCriticalExtension() = cnOnlyCert.hasUnsupportedCriticalExtension()
+            override fun getCriticalExtensionOIDs() = cnOnlyCert.criticalExtensionOIDs
+            override fun getNonCriticalExtensionOIDs() = cnOnlyCert.nonCriticalExtensionOIDs
+            override fun getExtensionValue(oid: String?) = cnOnlyCert.getExtensionValue(oid)
+        }
+        val badWildcardCert = certWithSanOverride(
+            listOf(
+                listOf(2, "*.com"),
+                listOf(2, "a*.example.org"),
+                listOf(2, "*.*.example.com")
+            )
+        )
+        assertFalse("TLD wildcard *.com MUST be rejected", TlsAuditProbeHelper.verifyHostnameMatch("foo.com", badWildcardCert))
+        assertFalse("Partial-label wildcard a*.example.org MUST be rejected", TlsAuditProbeHelper.verifyHostnameMatch("alpha.example.org", badWildcardCert))
+        assertFalse("Multi-wildcard *.*.example.com MUST be rejected", TlsAuditProbeHelper.verifyHostnameMatch("a.b.example.com", badWildcardCert))
+
+        // 2. Raw TLS 1.2 ClientHello / ServerHello / fragmented Certificate wire round-trip
+        val clientHello = TlsAuditProbeHelper.buildClientHelloRecord("router.example.com")
+        assertEquals(0x16, clientHello[0].toInt() and 0xFF)
+        assertEquals(0x03, clientHello[1].toInt() and 0xFF)
+        assertEquals(0x01, clientHello[2].toInt() and 0xFF)
+        assertEquals(0x01, clientHello[5].toInt() and 0xFF) // ClientHello handshake type
+        assertEquals(0x03, clientHello[9].toInt() and 0xFF) // TLS 1.2 client_version major
+        assertEquals(0x03, clientHello[10].toInt() and 0xFF) // TLS 1.2 client_version minor
+        assertTrue(String(clientHello, Charsets.US_ASCII).contains("router.example.com"))
+
+        fun buildTlsRecord(contentType: Int, version: Int, payload: ByteArray): ByteArray = ByteArrayOutputStream().apply {
+            write(contentType)
+            write((version ushr 8) and 0xFF); write(version and 0xFF)
+            write((payload.size ushr 8) and 0xFF); write(payload.size and 0xFF)
+            write(payload)
+        }.toByteArray()
+
+        fun buildServerHelloMsg(version: Int, cipherSuite: Int): ByteArray {
+            val body = ByteArrayOutputStream().apply {
+                write((version ushr 8) and 0xFF); write(version and 0xFF)
+                write(ByteArray(32) { 0x11 })
+                write(0x00) // session_id len
+                write((cipherSuite ushr 8) and 0xFF); write(cipherSuite and 0xFF)
+                write(0x00) // compression null
+            }.toByteArray()
+            return ByteArrayOutputStream().apply {
+                write(0x02)
+                write((body.size ushr 16) and 0xFF); write((body.size ushr 8) and 0xFF); write(body.size and 0xFF)
+                write(body)
+            }.toByteArray()
+        }
+
+        val derCert = cnOnlyCert.encoded
+        val certBody = ByteArrayOutputStream().apply {
+            val listLen = 3 + derCert.size
+            write((listLen ushr 16) and 0xFF); write((listLen ushr 8) and 0xFF); write(listLen and 0xFF)
+            write((derCert.size ushr 16) and 0xFF); write((derCert.size ushr 8) and 0xFF); write(derCert.size and 0xFF)
+            write(derCert)
+        }.toByteArray()
+        val certMsg = ByteArrayOutputStream().apply {
+            write(0x0B)
+            write((certBody.size ushr 16) and 0xFF); write((certBody.size ushr 8) and 0xFF); write(certBody.size and 0xFF)
+            write(certBody)
+        }.toByteArray()
+        val serverHelloDoneMsg = byteArrayOf(0x0E, 0x00, 0x00, 0x00)
+        val combinedHs = buildServerHelloMsg(0x0303, 0xC02F) + certMsg + serverHelloDoneMsg
+        val splitPoint = combinedHs.size / 2
+        val fragmentedWire = buildTlsRecord(0x16, 0x0303, combinedHs.copyOfRange(0, splitPoint)) +
+            buildTlsRecord(0x16, 0x0303, combinedHs.copyOfRange(splitPoint, combinedHs.size))
+
+        val parsed = TlsAuditProbeHelper.parseRawTlsHandshakeStream(ByteArrayInputStream(fragmentedWire))
+        assertEquals("TLSv1.2", parsed.protocol)
+        assertEquals("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", parsed.cipherSuite)
+        assertEquals(1, parsed.certificates.size)
+        assertTrue(parsed.certificates[0].encoded.contentEquals(derCert))
+
+        // 3. probeDeprecatedTlsAcceptance detects TLS 1.0 ServerHello independently of JSSE/Conscrypt
+        val tls10Srv = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val tls10Thread = Thread {
+            runCatching {
+                tls10Srv.accept().use { sock ->
+                    val buf = ByteArray(1024)
+                    sock.getInputStream().read(buf)
+                    val shRec = buildTlsRecord(0x16, 0x0301, buildServerHelloMsg(0x0301, 0x002F))
+                    sock.getOutputStream().write(shRec)
+                    sock.getOutputStream().flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            val weak = TlsAuditProbeHelper.probeDeprecatedTlsAcceptance("127.0.0.1", tls10Srv.localPort)
+            assertEquals("TLSv1" to "TLS_RSA_WITH_AES_128_CBC_SHA", weak)
+        } finally {
+            runCatching { tls10Srv.close() }
+            tls10Thread.join(500)
+        }
+
+        // 4. LanTlsPinning.createPinnedOrDefaultHostnameVerifier accepts pinned RFC1918 LAN IP, rejects wrong cert & non-LAN
+        val sessionWithCnOnlyCert = Proxy.newProxyInstance(
+            SSLSession::class.java.classLoader,
+            arrayOf(SSLSession::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPeerCertificates" -> arrayOf(cnOnlyCert)
+                "getPeerHost" -> "192.168.1.1"
+                "isValid" -> true
+                else -> null
+            }
+        } as SSLSession
+        val cnOnlySha = LanTlsPinning.computeLeafSha256(cnOnlyCert)
+
+        assertTrue(
+            "Private LAN IP with matching pin must pass",
+            LanTlsPinning.createPinnedOrDefaultHostnameVerifier("192.168.1.1", cnOnlySha).verify("192.168.1.1", sessionWithCnOnlyCert)
+        )
+        assertFalse(
+            "Wrong SHA-256 pin on LAN IP MUST fail closed",
+            LanTlsPinning.createPinnedOrDefaultHostnameVerifier("192.168.1.1", "0".repeat(64)).verify("192.168.1.1", sessionWithCnOnlyCert)
+        )
+        assertFalse(
+            "Blank pin without pinStore on mismatched LAN cert MUST fail closed",
+            LanTlsPinning.createPinnedOrDefaultHostnameVerifier("192.168.1.1", "").verify("192.168.1.1", sessionWithCnOnlyCert)
+        )
+        assertFalse(
+            "Public non-LAN IP MUST reject even when SHA-256 pin matches",
+            LanTlsPinning.createPinnedOrDefaultHostnameVerifier("8.8.8.8", cnOnlySha).verify("8.8.8.8", sessionWithCnOnlyCert)
+        )
+        assertFalse(
+            "External hostname MUST reject even when SHA-256 pin matches",
+            LanTlsPinning.createPinnedOrDefaultHostnameVerifier("evil.com", cnOnlySha).verify("evil.com", sessionWithCnOnlyCert)
+        )
+        assertFalse(
+            "Mismatched verify() hostname vs expectedHost MUST fail closed",
+            LanTlsPinning.createPinnedOrDefaultHostnameVerifier("192.168.1.1", cnOnlySha).verify("192.168.1.99", sessionWithCnOnlyCert)
+        )
     }
 
     // ==================== 2. /22 & /23 Gateway + VPN-Safe Wi-Fi Callback Cache ====================

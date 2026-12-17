@@ -1658,11 +1658,9 @@ class VpnNioEngine(
         if (ip.isBlank() || cleanDomain.isEmpty()) return
         val clampedTtlMs = ttlSeconds.coerceIn(MIN_DNS_CACHE_TTL_SEC, MAX_DNS_CACHE_TTL_SEC) * 1000L
         val expiresAt = nowMs + clampedTtlMs
-        val newApex = FirewallDlpEngine.splitApexAndSubdomain(cleanDomain)?.first ?: cleanDomain
         val existing = ipToDomainCache[ip]
         if (existing != null && nowMs < existing.expiresAtMs) {
-            val existingApex = FirewallDlpEngine.splitApexAndSubdomain(existing.domain)?.first ?: existing.domain
-            val nowAmbiguous = existing.ambiguous || (existingApex != newApex)
+            val nowAmbiguous = existing.ambiguous || (existing.domain != cleanDomain)
             ipToDomainCache[ip] = CachedDomainEntry(
                 domain = existing.domain,
                 expiresAtMs = maxOf(existing.expiresAtMs, expiresAt),
@@ -1677,7 +1675,7 @@ class VpnNioEngine(
         }
     }
 
-    private fun lookupNonAmbiguousCachedDomain(ip: String, nowMs: Long): String {
+    internal fun lookupNonAmbiguousCachedDomain(ip: String, nowMs: Long = System.currentTimeMillis()): String {
         val entry = ipToDomainCache[ip] ?: return ""
         if (nowMs >= entry.expiresAtMs) {
             ipToDomainCache.remove(ip)

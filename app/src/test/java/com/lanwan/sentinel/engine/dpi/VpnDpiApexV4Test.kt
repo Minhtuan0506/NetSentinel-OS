@@ -1026,6 +1026,129 @@ class VpnDpiApexV4Test {
         }
     }
 
+    @Test(timeout = 15_000)
+    fun sameApexDistinctSubdomainsOnSharedIpMarksAmbiguousAndPreventsCollateralRst() {
+        val sharedIp = "127.0.0.1"
+        val sharedIpBytes = byteArrayOf(127, 0, 0, 1)
+        val initialRules = listOf(
+            FirewallRule("blk-ads-google", RuleType.BLOCK_DOMAIN, "adservice.google.com", enabled = true)
+        )
+        val compiledRef = AtomicReference(CompiledFirewallIndex.compile(initialRules, emptyMap()))
+        val tunInbound = CopyOnWriteArrayList<ByteArray>()
+
+        val dnsServer = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val tcpServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+
+        val dnsThread = Thread {
+            val buf = ByteArray(1024)
+            while (running.get()) {
+                val dp = DatagramPacket(buf, buf.size)
+                try {
+                    dnsServer.receive(dp)
+                    val q = dp.data.copyOf(dp.length)
+                    val parsed = DpiInspector.parseDnsPacket(q) ?: continue
+                    val resp = buildDnsAResponse(parsed.qName, parsed.transactionId, sharedIpBytes, ttlSec = 120)
+                    dnsServer.send(DatagramPacket(resp, resp.size, dp.address, dp.port))
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val tcpAcceptedData = CountDownLatch(1)
+        val tcpThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = tcpServer.accept()
+                    val readBuf = ByteArray(2048)
+                    val n = sock.getInputStream().read(readBuf)
+                    if (n > 0) tcpAcceptedData.countDown()
+                    sock.close()
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val synAcks = ConcurrentHashMap<Int, Long>()
+        val rstCount = AtomicInteger(0)
+
+        val engine = VpnNioEngine(
+            protectTcpSocket = { true },
+            protectUdpSocket = { true },
+            writeToTun = { pkt ->
+                tunInbound += pkt
+                val ip = PacketCodec.parseIpv4(pkt) ?: return@VpnNioEngine
+                if (ip.protocol == PacketCodec.PROTO_TCP) {
+                    val tcp = PacketCodec.parseTcp(pkt, ip) ?: return@VpnNioEngine
+                    if (tcp.isSyn && tcp.isAck) synAcks[tcp.dstPort] = tcp.seqNum
+                    if (tcp.isRst) rstCount.incrementAndGet()
+                }
+            },
+            compiledIndexProvider = { compiledRef.get() },
+            firewallEngine = FirewallDlpEngine(),
+            domainAggregator = DomainTrafficAggregator(),
+            profileIdProvider = { "prof-fqdn" },
+            epochProvider = { 1L },
+            upstreamDnsV4Provider = { "127.0.0.1" },
+            upstreamDnsPortProvider = { dnsServer.localPort }
+        )
+
+        try {
+            engine.start()
+            val clientIp = byteArrayOf(10, 215.toByte(), 0, 1)
+            val virtualDns = byteArrayOf(10, 215.toByte(), 0, 53)
+
+            // Temporarily allow adservice.google.com DNS lookup so both subdomains cache into ipToDomainCache
+            compiledRef.set(CompiledFirewallIndex.compile(emptyList(), emptyMap()))
+
+            engine.enqueueTunPacket(PacketCodec.buildIpv4UdpPacket(clientIp, 51101, virtualDns, 53, buildDnsQuery("adservice.google.com", txId = 0x3001)))
+            val deadlineFirst = System.currentTimeMillis() + 2_000L
+            while (engine.cachedDomainEntryCount() == 0 && System.currentTimeMillis() < deadlineFirst) {
+                Thread.sleep(15L)
+            }
+            assertFalse(engine.isCachedDomainAmbiguous(sharedIp))
+            assertEquals("adservice.google.com", engine.lookupNonAmbiguousCachedDomain(sharedIp))
+
+            // Second distinct FQDN under the SAME apex google.com resolves to the SAME IP
+            engine.enqueueTunPacket(PacketCodec.buildIpv4UdpPacket(clientIp, 51102, virtualDns, 53, buildDnsQuery("www.google.com", txId = 0x3002)))
+            val deadlineAmb = System.currentTimeMillis() + 2_000L
+            while (!engine.isCachedDomainAmbiguous(sharedIp) && System.currentTimeMillis() < deadlineAmb) {
+                Thread.sleep(15L)
+            }
+            assertTrue("Same-apex distinct subdomains on same IP must mark ipToDomainCache ambiguous", engine.isCachedDomainAmbiguous(sharedIp))
+            assertEquals("Ambiguous shared IP must return empty string from lookupNonAmbiguousCachedDomain", "", engine.lookupNonAmbiguousCachedDomain(sharedIp))
+
+            // Enable block rule for adservice.google.com: TCP SYN to 127.0.0.1 for www.google.com MUST NOT be RSTed!
+            compiledRef.set(CompiledFirewallIndex.compile(initialRules, emptyMap()))
+            val syn = PacketCodec.buildIpv4TcpPacket(clientIp, 55100, sharedIpBytes, tcpServer.localPort, 1000L, 0L, PacketCodec.TCP_SYN)
+            engine.enqueueTunPacket(syn)
+            val deadlineSyn = System.currentTimeMillis() + 3_000L
+            while (!synAcks.containsKey(55100) && System.currentTimeMillis() < deadlineSyn) {
+                Thread.sleep(15L)
+            }
+            assertTrue("Ambiguous same-apex IP must NOT trigger collateral SYN RST", synAcks.containsKey(55100))
+
+            val serverIsn = synAcks[55100]!!
+            val wwwTls = buildTlsRecord(buildTlsClientHello("www.google.com", "h2"))
+            engine.enqueueTunPacket(
+                PacketCodec.buildIpv4TcpPacket(
+                    clientIp, 55100, sharedIpBytes, tcpServer.localPort, 1001L, serverIsn + 1L,
+                    PacketCodec.TCP_PSH or PacketCodec.TCP_ACK, payload = wwwTls
+                )
+            )
+            assertTrue("Benign sibling subdomain www.google.com must pass through TLS L7", tcpAcceptedData.await(3, TimeUnit.SECONDS))
+        } finally {
+            running.set(false)
+            runCatching { dnsServer.close() }
+            runCatching { tcpServer.close() }
+            engine.stop()
+            dnsThread.join(1_000)
+            tcpThread.join(1_000)
+        }
+    }
+
     // ==================== WIRE PACKET BUILDERS ====================
 
     private fun buildDnsQuery(domain: String, txId: Int): ByteArray {

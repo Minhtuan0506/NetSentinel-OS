@@ -306,6 +306,54 @@ object LanTlsPinning {
 
         return null
     }
+
+    /**
+     * Play-safe [HostnameVerifier] for pinned LAN HTTPS endpoints:
+     * 1) Requires the requested hostname to match [expectedHost].
+     * 2) First checks [HttpsURLConnection.getDefaultHostnameVerifier]. If it passes and an explicit
+     *    [expectedPinSha256] is supplied, also verifies the leaf certificate's SHA-256 matches it.
+     * 3) Otherwise, ONLY for private/RFC1918 LAN IPs with a valid non-blank SHA-256 pin (explicit
+     *    [expectedPinSha256] or already-recorded TOFU pin in [pinStore]), verifies the session's leaf
+     *    [X509Certificate] SHA-256 equals that pin. Fails closed (`false`) in all other cases.
+     */
+    fun createPinnedOrDefaultHostnameVerifier(
+        expectedHost: String,
+        expectedPinSha256: String,
+        port: Int = 443,
+        networkProfileId: String = DEFAULT_PROFILE_ID,
+        pinStore: TofuPinStore? = null
+    ): HostnameVerifier {
+        val cleanExpectedHost = expectedHost.trim().trim('[', ']').lowercase()
+        val explicitPin = normalizeSha256(expectedPinSha256)
+        val cleanProf = normalizeProfileId(networkProfileId)
+        val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+        return HostnameVerifier { hostname, session ->
+            val cleanHostname = hostname.orEmpty().trim().trim('[', ']').lowercase()
+            if (cleanExpectedHost.isBlank() || cleanHostname != cleanExpectedHost) {
+                return@HostnameVerifier false
+            }
+            val leaf = runCatching { session?.peerCertificates?.firstOrNull() as? X509Certificate }.getOrNull()
+            if (defaultVerifier.verify(hostname, session)) {
+                return@HostnameVerifier if (explicitPin.isNotEmpty()) {
+                    SHA256_HEX_REGEX.matches(explicitPin) &&
+                        leaf != null &&
+                        sha256Equals(computeLeafSha256(leaf), explicitPin)
+                } else {
+                    true
+                }
+            }
+            if (!PacketCodec.isPrivateOrLanIp(cleanExpectedHost)) {
+                return@HostnameVerifier false
+            }
+            val effectivePin = explicitPin.ifBlank {
+                pinStore?.let { normalizeSha256(lastObservedCertSha256(cleanExpectedHost, port, cleanProf, it).orEmpty()) }.orEmpty()
+            }
+            if (!SHA256_HEX_REGEX.matches(effectivePin)) {
+                return@HostnameVerifier false
+            }
+            leaf != null && sha256Equals(computeLeafSha256(leaf), effectivePin)
+        }
+    }
 }
 
 /**
@@ -1247,7 +1295,13 @@ object MikroTikRestClient {
             if (sslInfo != null) {
                 conn.sslSocketFactory = sslInfo.first.socketFactory
                 if (sslInfo.second) {
-                    conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+                    conn.hostnameVerifier = LanTlsPinning.createPinnedOrDefaultHostnameVerifier(
+                        expectedHost = parsedUrl.host,
+                        expectedPinSha256 = pinnedCertSha256,
+                        port = effectivePort,
+                        networkProfileId = networkProfileId,
+                        pinStore = pinStore
+                    )
                 }
             }
         }

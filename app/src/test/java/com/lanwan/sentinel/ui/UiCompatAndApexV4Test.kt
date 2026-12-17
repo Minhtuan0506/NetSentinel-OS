@@ -12,6 +12,7 @@ import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.data.SentinelStateSnapshot
 import com.lanwan.sentinel.data.SentinelStateStore
 import com.lanwan.sentinel.data.VaultKeyProvider
+import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.dpi.ShieldPackManager
 import com.lanwan.sentinel.engine.soc.AiAutonomyOrchestrator
@@ -22,8 +23,12 @@ import com.lanwan.sentinel.ui.coordinators.NetworkSweepOrchestrator
 import com.lanwan.sentinel.ui.coordinators.ProfileLifecycleCoordinator
 import com.lanwan.sentinel.ui.coordinators.RouterOpsController
 import com.lanwan.sentinel.ui.coordinators.ToolboxDiagnosticsController
+import com.lanwan.sentinel.ui.screens.AiKeyClearGateDecision
 import com.lanwan.sentinel.ui.screens.ConsumerHeroStateMapper
 import com.lanwan.sentinel.ui.screens.ConsumerHeroTone
+import com.lanwan.sentinel.ui.screens.ConsumerUiCompactLabels
+import com.lanwan.sentinel.ui.screens.WebViewSessionHolder
+import com.lanwan.sentinel.ui.screens.evaluateAiKeyClearGate
 import com.lanwan.sentinel.ui.screens.filterProfileRoutersForBrowser
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -518,5 +523,200 @@ class UiCompatAndApexV4Test {
 
         val blankProfile = filterProfileRoutersForBrowser(routers, "")
         assertEquals(listOf("r1", "r2", "r3"), blankProfile.map { it.id })
+    }
+
+    @Test
+    fun webViewSessionHolderDestroyClearsUrlInputAndProfileTransitionResetsBrowserUrl() = runBlocking {
+        // 1. WebViewSessionHolder.destroySession() must reset urlInput = ""
+        val holder = WebViewSessionHolder()
+        holder.urlInput = "https://192.168.88.1/webfig"
+        holder.committedLoadedUrl = "https://192.168.88.1/webfig"
+        holder.destroySession()
+        assertEquals("", holder.urlInput)
+        assertEquals("", holder.committedLoadedUrl)
+
+        // 2. ProfileLifecycleCoordinator.handleProfileTransition resets _browserUrl before CELLULAR/offline switch
+        withTestRepo { repo ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val profileCoord = ProfileLifecycleCoordinator(
+                    repo = repo,
+                    scope = scope,
+                    readSnapshot = { repo.localNetwork.value },
+                    fetchWanInfo = { repo.wanTelemetry.value },
+                    probeGatewaySig = { null },
+                    verifyDnsIntegrity = { true to "OK" }
+                )
+                val toolbox = ToolboxDiagnosticsController(
+                    repo = repo,
+                    scope = scope,
+                    profileCoordinator = profileCoord,
+                    probeTcpFn = { _, port -> port == 443 }
+                )
+                profileCoord.onResetBrowserUrlToDefault = { toolbox.resetBrowserUrlToDefault() }
+                profileCoord.onTransitionCleanup = { _, _, _, callerJob ->
+                    toolbox.cancelForProfileTransition(callerJob)
+                }
+                profileCoord.onResolveDefaultBrowserUrl = { gw, onlyPlaceholder ->
+                    toolbox.resolveAndUpdateDefaultBrowserUrl(gw, onlyPlaceholder)
+                }
+
+                // Profile A sets custom router URL
+                toolbox.openInAdminBrowser("https://192.168.88.1/admin")
+                assertEquals("https://192.168.88.1/admin", toolbox.browserUrl.value)
+
+                // Transition to CELLULAR profile MUST reset browserUrl to default (never inherit Profile A's URL)
+                profileCoord.handleProfileTransition(
+                    LocalNetworkSnapshot(
+                        isConnected = true,
+                        transportType = "CELLULAR",
+                        gatewayIp = "10.0.0.1"
+                    )
+                )
+                assertEquals("https://192.168.1.1", toolbox.browserUrl.value)
+
+                // Also when transitioning from Profile A to an offline/unbound profile
+                toolbox.openInAdminBrowser("https://10.20.30.1")
+                profileCoord.handleProfileTransition(
+                    LocalNetworkSnapshot(isConnected = false, transportType = "NONE", gatewayIp = "")
+                )
+                assertEquals("https://192.168.1.1", toolbox.browserUrl.value)
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun autonomyCoordinatorRapidDoubleForceRunCancelsAndJoinsWithoutInFlightDrop() = runBlocking {
+        withTestRepo { repo ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                repo.updateLocalNetwork(
+                    LocalNetworkSnapshot(
+                        isConnected = true,
+                        localIp = "192.168.1.20",
+                        subnetCidr = "192.168.1.0/24",
+                        gatewayIp = "192.168.1.1",
+                        gatewayMac = "AA:BB:CC:DD:EE:01",
+                        wifiSsid = "Office_Test",
+                        transportType = "WI-FI"
+                    )
+                )
+                repo.updateAiAutoObserver(AiAutoObserverConfig(enabled = true, autonomousStartupSweepEnabled = true))
+                repo.updateAiHubConfig(
+                    AiHubConfig(
+                        slots = listOf(
+                            AiProviderSlot(
+                                id = "slot-double-force",
+                                displayName = "Test Slot",
+                                baseUrl = "https://9r.nobihome.vn/v1",
+                                apiKey = "sk-test-double-force",
+                                model = "gpt-4o-mini",
+                                enabled = true
+                            )
+                        ),
+                        activeSlotId = "slot-double-force"
+                    )
+                )
+
+                val firstEntered = CompletableDeferred<Unit>()
+                val firstHoldForever = CompletableDeferred<Unit>()
+                val callCounter = AtomicInteger(0)
+
+                val autonomy = buildAutonomyCoordinator(
+                    repo = repo,
+                    scope = scope,
+                    callCloudObserver = { _, _, _, _ ->
+                        val callNum = callCounter.incrementAndGet()
+                        if (callNum == 1) {
+                            firstEntered.complete(Unit)
+                            firstHoldForever.await()
+                        }
+                        AiNetworkAnalyzer.AiCallResult(
+                            success = true,
+                            content = "[SEVERITY:INFO]\n[HEADLINE:DoubleForceRun Thành Công]\n[ACTION:Theo dõi]",
+                            modelUsed = "gpt-4o-mini"
+                        )
+                    }
+                )
+
+                val job0 = autonomy.scheduleAutonomousCycle(
+                    AiAutonomyOrchestrator.TriggerSource.FOREGROUND_STARTUP,
+                    forceRun = false
+                )
+                withTimeout(5_000L) { firstEntered.await() }
+                assertTrue(job0.isActive)
+
+                // Rapid double forceRun back-to-back without yielding
+                val job1 = autonomy.scheduleAutonomousCycle(
+                    AiAutonomyOrchestrator.TriggerSource.MANUAL_AUTOPILOT,
+                    forceRun = true
+                )
+                val job2 = autonomy.scheduleAutonomousCycle(
+                    AiAutonomyOrchestrator.TriggerSource.MANUAL_AUTOPILOT,
+                    forceRun = true
+                )
+                // job0 & job1 MUST be cancelled synchronously under cycleScheduleLock!
+                assertTrue("job0 must be cancelled immediately on first forceRun", job0.isCancelled)
+                assertTrue("job1 must be cancelled immediately on second forceRun", job1.isCancelled)
+
+                withTimeout(5_000L) { job2.join() }
+
+                assertEquals("DoubleForceRun Thành Công", repo.autonomyRuntimeStatus.value.lastSummaryVi)
+                assertTrue(callCounter.get() >= 2)
+                assertTrue((repo.activeProfile()?.lastAutonomousCycleMs ?: 0L) > 0L)
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun consumerSanitizerPlaybookLabelsAndAiKeyClearBiometricPolicy() {
+        // 1. No double replacement ("Tự động bảo vệ tự động") and no raw enum leakage
+        val raw = "Cập nhật Playbook tự động (ENABLE_PACK:MALWARE_C2)"
+        val sanitized = ConsumerUiCompactLabels.sanitizeConsumerCopy(raw)
+        assertFalse("Must not produce doubled 'tự động': $sanitized", sanitized.contains("tự động bảo vệ tự động", ignoreCase = true))
+        assertFalse("Must not leak MALWARE_C2: $sanitized", sanitized.contains("MALWARE_C2", ignoreCase = true))
+        assertFalse("Must not leak ENABLE_PACK: $sanitized", sanitized.contains("ENABLE_PACK", ignoreCase = true))
+        assertFalse("Must not leak Playbook: $sanitized", sanitized.contains("Playbook", ignoreCase = true))
+        assertTrue(sanitized.contains("Tự động bảo vệ"))
+        assertTrue(sanitized.contains(ShieldPackId.MALWARE_C2.labelVi))
+
+        // 2. AiCommandOsEngine & MainViewModel live tool gate format PLAYBOOK_MANAGE cleanly
+        val cmdLabel = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(
+            AiAppCommandTarget.PLAYBOOK_MANAGE,
+            "ENABLE_PACK",
+            "MALWARE_C2"
+        )
+        assertTrue(cmdLabel.contains(ShieldPackId.MALWARE_C2.labelVi))
+        assertFalse(cmdLabel.contains("MALWARE_C2"))
+        assertFalse(cmdLabel.contains("ENABLE_PACK"))
+
+        val customOpLabel = AiCommandOsEngine.toPlainVietnameseAppCommandLabel(
+            AiAppCommandTarget.PLAYBOOK_MANAGE,
+            "CUSTOM",
+            "ENABLE_PACK:MALWARE_C2"
+        )
+        assertTrue("Fallback PLAYBOOK_MANAGE label must map ShieldPackId enum to Vietnamese: $customOpLabel", customOpLabel.contains(ShieldPackId.MALWARE_C2.labelVi))
+        assertFalse("Fallback PLAYBOOK_MANAGE label must not leak MALWARE_C2: $customOpLabel", customOpLabel.contains("MALWARE_C2"))
+        assertFalse("Fallback PLAYBOOK_MANAGE label must not leak ENABLE_PACK: $customOpLabel", customOpLabel.contains("ENABLE_PACK"))
+
+        val gate = MainViewModel.evaluateLiveToolAuthority(
+            toolName = "PLAYBOOK_MANAGE",
+            arg1 = "ENABLE_PACK",
+            arg2 = "MALWARE_C2",
+            arg3 = "",
+            authority = AiAuthorityLevel.SAFE_AUTO,
+            autoFixEnabled = true
+        )
+        assertEquals(MainViewModel.LiveToolAuthorityDecision.ALLOW, gate.decision)
+
+        // 3. Consumer AI Key clear biometric gate fails closed when bioLock is enabled without auth hardware
+        assertEquals(AiKeyClearGateDecision.REQUIRE_BIOMETRIC, evaluateAiKeyClearGate(bioLockEnabled = true, canAuthenticateNow = true))
+        assertEquals(AiKeyClearGateDecision.BLOCKED_NO_AUTH, evaluateAiKeyClearGate(bioLockEnabled = true, canAuthenticateNow = false))
+        assertEquals(AiKeyClearGateDecision.ALLOW_DIRECT, evaluateAiKeyClearGate(bioLockEnabled = false, canAuthenticateNow = false))
+        assertEquals(AiKeyClearGateDecision.ALLOW_DIRECT, evaluateAiKeyClearGate(bioLockEnabled = false, canAuthenticateNow = true))
     }
 }

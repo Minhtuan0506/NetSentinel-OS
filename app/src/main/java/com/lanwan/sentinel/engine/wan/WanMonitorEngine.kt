@@ -35,8 +35,6 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -669,59 +667,54 @@ object WanMonitorEngine {
     ): SslCertAuditResult = withContext(Dispatchers.IO) {
         val (cleanHost, effectivePort) = parseHostAndPort(host, port)
         try {
-            val probe = TlsAuditProbeHelper.createReadOnlyAuditProbe(customTrustManager)
-            val sock = probe.sslContext.socketFactory.createSocket() as SSLSocket
-            sock.use { s ->
-                // Send TLS SNI only for hostnames (never IPv4 or IPv6 literals)
-                val isIpLiteral = cleanHost.contains(':') || PacketCodec.parseIpv4Bytes(cleanHost) != null
-                if (cleanHost.isNotBlank() && !isIpLiteral) {
-                    runCatching {
-                        val params = s.sslParameters
-                        params.serverNames = listOf(SNIHostName(cleanHost))
-                        s.sslParameters = params
-                    }
-                }
-                s.connect(InetSocketAddress(cleanHost, effectivePort), 5000)
-                s.soTimeout = 5000
-                s.startHandshake()
-                val session = s.session
-                val certs = session.peerCertificates
-                val x509Chain = certs.mapNotNull { it as? X509Certificate }.toTypedArray()
-                val leaf = x509Chain.firstOrNull()
-                    ?: throw IllegalStateException("Không lấy được chứng chỉ X.509")
-                val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
-                val now = System.currentTimeMillis()
-                val daysLeft = computeCertDaysRemaining(leaf.notAfter.time, now)
-                val sans = runCatching {
-                    leaf.subjectAlternativeNames?.mapNotNull { it.getOrNull(1)?.toString() }.orEmpty()
-                }.getOrDefault(emptyList())
-                val subject = leaf.subjectX500Principal.name
-                val issuer = leaf.issuerX500Principal.name
-                val (caTrusted, caError) = if (probe.capturedChain.isNotEmpty()) {
-                    probe.caTrusted to probe.caError
-                } else {
-                    TlsAuditProbeHelper.evaluateChainTrust(
-                        chain = x509Chain,
-                        trustManager = customTrustManager ?: TlsAuditProbeHelper.defaultX509TrustManager()
-                    )
-                }
-
-                SslCertAuditResult(
+            val probe = TlsAuditProbeHelper.probeTlsEndpoint(
+                host = cleanHost,
+                port = effectivePort,
+                connectTimeoutMs = 4000,
+                readTimeoutMs = 4000,
+                customTrustManager = customTrustManager
+            )
+            val leaf = probe.certificates.firstOrNull()
+                ?: return@withContext SslCertAuditResult(
                     host = cleanHost,
                     port = effectivePort,
-                    protocol = session.protocol,
-                    cipherSuite = session.cipherSuite,
-                    subject = subject,
-                    issuer = issuer,
-                    validFrom = fmt.format(leaf.notBefore),
-                    validUntil = fmt.format(leaf.notAfter),
-                    daysRemaining = daysLeft,
-                    sans = sans.take(16),
-                    isSelfSigned = subject == issuer,
-                    caTrusted = caTrusted,
-                    caError = caError
+                    protocol = probe.protocol.ifBlank { "—" },
+                    cipherSuite = probe.cipherSuite.ifBlank { "—" },
+                    subject = "—",
+                    issuer = "—",
+                    validFrom = "—",
+                    validUntil = "—",
+                    daysRemaining = -1,
+                    sans = emptyList(),
+                    isSelfSigned = false,
+                    error = probe.caError.ifBlank { "Không nhận được chứng chỉ X.509" },
+                    caTrusted = false,
+                    caError = probe.caError
                 )
-            }
+            val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+            val now = System.currentTimeMillis()
+            val daysLeft = computeCertDaysRemaining(leaf.notAfter.time, now)
+            val sans = runCatching {
+                leaf.subjectAlternativeNames?.mapNotNull { it.getOrNull(1)?.toString() }.orEmpty()
+            }.getOrDefault(emptyList())
+            val subject = leaf.subjectX500Principal.name
+            val issuer = leaf.issuerX500Principal.name
+
+            SslCertAuditResult(
+                host = cleanHost,
+                port = effectivePort,
+                protocol = probe.protocol,
+                cipherSuite = probe.cipherSuite,
+                subject = subject,
+                issuer = issuer,
+                validFrom = fmt.format(leaf.notBefore),
+                validUntil = fmt.format(leaf.notAfter),
+                daysRemaining = daysLeft,
+                sans = sans.take(16),
+                isSelfSigned = subject == issuer,
+                caTrusted = probe.caTrusted,
+                caError = probe.caError
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

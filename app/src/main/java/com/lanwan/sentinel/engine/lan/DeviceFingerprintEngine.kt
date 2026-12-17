@@ -25,7 +25,6 @@ import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import javax.net.ssl.SSLSocket
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -642,36 +641,30 @@ object DeviceFingerprintEngine {
      */
     fun probeTlsCertificateIdentity(ip: String, port: Int, timeoutMs: Int = 650): TlsIdentityResult? {
         return runCatching {
-            val ctx = TlsAuditProbeHelper.createInspectionSslContext()
-            val sslSock = (ctx.socketFactory.createSocket() as SSLSocket)
-            sslSock.use { s ->
-                s.connect(InetSocketAddress(ip, port), timeoutMs)
-                s.soTimeout = timeoutMs
-                s.startHandshake()
-                val cert = s.session.peerCertificates.firstOrNull() as? X509Certificate ?: return null
-                val subject = cert.subjectX500Principal.name
-                val issuer = cert.issuerX500Principal.name
-                val cn = extractDistinguishedField(subject, "CN")
-                val org = extractDistinguishedField(subject, "O")
-                val sans = runCatching {
-                    cert.subjectAlternativeNames?.mapNotNull { entry ->
-                        val v = entry.getOrNull(1)?.toString().orEmpty()
-                        v.takeIf { it.isNotBlank() && it != ip && !it.startsWith("*") }
-                    }.orEmpty().take(5)
-                }.getOrDefault(emptyList())
-                val certSha256 = runCatching {
-                    MessageDigest.getInstance("SHA-256").digest(cert.encoded)
-                        .joinToString("") { "%02x".format(it) }
-                }.getOrDefault("")
-                TlsIdentityResult(
-                    port = port,
-                    commonName = cn,
-                    organization = org,
-                    sans = sans,
-                    isSelfSigned = subject.equals(issuer, ignoreCase = true),
-                    certSha256 = certSha256
-                )
-            }
+            val probe = TlsAuditProbeHelper.probeTlsEndpoint(ip, port, connectTimeoutMs = timeoutMs, readTimeoutMs = timeoutMs)
+            val cert = probe.certificates.firstOrNull() ?: return null
+            val subject = cert.subjectX500Principal.name
+            val issuer = cert.issuerX500Principal.name
+            val cn = extractDistinguishedField(subject, "CN")
+            val org = extractDistinguishedField(subject, "O")
+            val sans = runCatching {
+                cert.subjectAlternativeNames?.mapNotNull { entry ->
+                    val v = entry.getOrNull(1)?.toString().orEmpty()
+                    v.takeIf { it.isNotBlank() && it != ip && !it.startsWith("*") }
+                }.orEmpty().take(5)
+            }.getOrDefault(emptyList())
+            val certSha256 = runCatching {
+                MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                    .joinToString("") { "%02x".format(it) }
+            }.getOrDefault("")
+            TlsIdentityResult(
+                port = port,
+                commonName = cn,
+                organization = org,
+                sans = sans,
+                isSelfSigned = subject.equals(issuer, ignoreCase = true),
+                certSha256 = certSha256
+            )
         }.getOrNull()
     }
 

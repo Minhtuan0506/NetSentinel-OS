@@ -205,7 +205,14 @@ object ConsumerTextFormatter {
 }
 
 object ConsumerUiCompactLabels {
+    private val PLAYBOOK_AUTO_REGEX = Regex("""\bPlaybooks?\s+tự\s+động\b""", RegexOption.IGNORE_CASE)
     private val PLAYBOOKS_REGEX = Regex("""\bPlaybooks?\b""", RegexOption.IGNORE_CASE)
+    private val ENABLE_PACK_REGEX = Regex("""\bENABLE_PACK\b""", RegexOption.IGNORE_CASE)
+    private val DISABLE_PACK_REGEX = Regex("""\bDISABLE_PACK\b""", RegexOption.IGNORE_CASE)
+    private val SHIELD_PACK_TOKEN_REGEX = Regex("""\bSHIELD_PACK\b""", RegexOption.IGNORE_CASE)
+    private val SHIELD_PACK_ID_REPLACEMENTS = ShieldPackId.entries.map { pack ->
+        Regex("""\b${Regex.escape(pack.name)}\b""", RegexOption.IGNORE_CASE) to pack.labelVi
+    }
     private val FULL_DPI_REGEX = Regex("""\bFull\s+DPI\b""", RegexOption.IGNORE_CASE)
     private val DPI_REGEX = Regex("""\bDPI\b""", RegexOption.IGNORE_CASE)
     private val VPS_REGEX = Regex("""\bVPS\b""", RegexOption.IGNORE_CASE)
@@ -256,8 +263,16 @@ object ConsumerUiCompactLabels {
     fun sanitizeConsumerCopy(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
-        return trimmed
+        var out = trimmed
+            .replace(PLAYBOOK_AUTO_REGEX, "Tự động bảo vệ")
             .replace(PLAYBOOKS_REGEX, "Tự động bảo vệ")
+            .replace(ENABLE_PACK_REGEX, "Bật lá chắn")
+            .replace(DISABLE_PACK_REGEX, "Tắt lá chắn")
+            .replace(SHIELD_PACK_TOKEN_REGEX, "Gói lá chắn")
+        for ((regex, label) in SHIELD_PACK_ID_REPLACEMENTS) {
+            out = out.replace(regex, label)
+        }
+        return out
             .replace(FULL_DPI_REGEX, "Bảo vệ toàn diện")
             .replace(DPI_REGEX, "Lá chắn")
             .replace(VPS_REGEX, "Máy chủ")

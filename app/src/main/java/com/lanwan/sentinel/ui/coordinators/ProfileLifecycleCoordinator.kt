@@ -62,6 +62,7 @@ class ProfileLifecycleCoordinator(
     var onScanWifiSpectrum: (() -> Unit)? = null
     var onStartLanDiscovery: (() -> Unit)? = null
     var isScanningLanOrSweep: () -> Boolean = { false }
+    var onResetBrowserUrlToDefault: (() -> Unit)? = null
     var onResolveDefaultBrowserUrl: (suspend (gatewayIp: String, onlyIfPlaceholder: Boolean) -> Unit)? = null
     var onNetworkSwitchedForAutonomy: (() -> Unit)? = null
 
@@ -193,6 +194,7 @@ class ProfileLifecycleCoordinator(
         if (cancelRefreshJob) {
             cancelNonExcludedRefreshJobs(callerJob)
         }
+        onResetBrowserUrlToDefault?.invoke()
         onTransitionCleanup?.invoke(newSnap, cancelLanScan, cancelFullSweep, callerJob)
 
         if (newSnap.isConnected && !newSnap.transportType.equals("CELLULAR", ignoreCase = true) && newSnap.gatewayIp.isNotBlank()) {

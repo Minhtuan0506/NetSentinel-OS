@@ -17,12 +17,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lanwan.sentinel.canAuthenticateBiometricOrCredential
 import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
 import com.lanwan.sentinel.model.*
 import com.lanwan.sentinel.ui.MainViewModel
@@ -297,9 +299,30 @@ fun ConsumerRenameDeviceDialog(dev: NetworkDevice, onSave: (label: String, trust
     )
 }
 
+internal enum class AiKeyClearGateDecision {
+    ALLOW_DIRECT,
+    REQUIRE_BIOMETRIC,
+    BLOCKED_NO_AUTH
+}
+
+internal fun evaluateAiKeyClearGate(
+    bioLockEnabled: Boolean,
+    canAuthenticateNow: Boolean
+): AiKeyClearGateDecision = when {
+    !bioLockEnabled -> AiKeyClearGateDecision.ALLOW_DIRECT
+    canAuthenticateNow -> AiKeyClearGateDecision.REQUIRE_BIOMETRIC
+    else -> AiKeyClearGateDecision.BLOCKED_NO_AUTH
+}
+
 @Composable
-fun ConsumerAiKeySheet(vm: MainViewModel, onDismiss: () -> Unit) {
+fun ConsumerAiKeySheet(
+    vm: MainViewModel,
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val ctx = LocalContext.current
     val p = LocalHyperPalette.current
+    val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
     val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
     val aiBusy by vm.aiBusy.collectAsStateWithLifecycle()
@@ -435,12 +458,21 @@ fun ConsumerAiKeySheet(vm: MainViewModel, onDismiss: () -> Unit) {
                     compact = true,
                     onClick = {
                         confirmClearAiKey = false
-                        val nextUrl = providerDraft.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }
-                        if (vm.clearConsumerAiKeys(nextUrl)) {
-                            providerDraft = AiProviderDraft(nextUrl, "", ""); providerDirty = false
-                            vm.postToast("Đã xóa khóa AI khỏi bộ nhớ mã hóa")
-                        } else {
-                            vm.postToast("Không thể xóa khóa AI: ${vm.repo.vault.lastVaultError ?: "lỗi Keystore"}")
+                        val executeClear = {
+                            val nextUrl = providerDraft.baseUrl.ifBlank { AiProviderConfig.DEFAULT_AI_BASE_URL }
+                            if (vm.clearConsumerAiKeys(nextUrl)) {
+                                providerDraft = AiProviderDraft(nextUrl, "", ""); providerDirty = false
+                                vm.postToast("Đã xóa khóa AI khỏi bộ nhớ mã hóa")
+                            } else {
+                                vm.postToast("Không thể xóa khóa AI: ${vm.repo.vault.lastVaultError ?: "lỗi Keystore"}")
+                            }
+                        }
+                        when (evaluateAiKeyClearGate(bioLock, canAuthenticateBiometricOrCredential(ctx))) {
+                            AiKeyClearGateDecision.ALLOW_DIRECT -> executeClear()
+                            AiKeyClearGateDecision.REQUIRE_BIOMETRIC ->
+                                onRequestBiometricGate("Xác thực để xóa khóa AI khỏi Vault", executeClear)
+                            AiKeyClearGateDecision.BLOCKED_NO_AUTH ->
+                                vm.postToast("Khóa sinh trắc học đang bật nhưng thiết bị chưa sẵn sàng xác thực — hãy mở khóa/khôi phục Vault trong Cài đặt IT Pro → Bảo mật Vault")
                         }
                     }
                 )

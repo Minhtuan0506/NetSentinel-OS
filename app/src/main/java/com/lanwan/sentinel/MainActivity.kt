@@ -920,6 +920,7 @@ private fun NetSentinelRoot(
                                 )
                                 ConsumerNavTab.SETTINGS -> ConsumerSettingsScreen(
                                     vm = vm,
+                                    onRequestBiometricGate = requestBiometricSimple,
                                     onSwitchToItPro = {
                                         currentTab = MainNavTab.DASHBOARD
                                         vm.setAppExperienceMode(AppExperienceMode.IT_PRO)

@@ -13,7 +13,6 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
-import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 
 /**
@@ -358,7 +357,13 @@ object EnterpriseConnectors {
             if (sslInfo != null) {
                 conn.sslSocketFactory = sslInfo.first.socketFactory
                 if (sslInfo.second) {
-                    conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+                    conn.hostnameVerifier = LanTlsPinning.createPinnedOrDefaultHostnameVerifier(
+                        expectedHost = parsedUrl.host,
+                        expectedPinSha256 = pinnedCertSha256,
+                        port = effectivePort,
+                        networkProfileId = networkProfileId,
+                        pinStore = pinStore
+                    )
                 }
             }
         }

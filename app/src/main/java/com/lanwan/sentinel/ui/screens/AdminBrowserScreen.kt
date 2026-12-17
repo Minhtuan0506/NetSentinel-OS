@@ -678,6 +678,7 @@ class WebViewSessionHolder {
             }
         }
         webViewUnavailableMessage = null
+        urlInput = ""
         committedLoadedUrl = ""
         lastConsumedInitialUrl = ""
         lastConsumedOpenSeq = -1L

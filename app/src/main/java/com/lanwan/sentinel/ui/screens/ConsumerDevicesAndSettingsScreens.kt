@@ -301,6 +301,7 @@ fun ConsumerDevicesScreen(
 @Composable
 fun ConsumerSettingsScreen(
     vm: MainViewModel,
+    onRequestBiometricGate: (reason: String, onAuthenticated: () -> Unit) -> Unit,
     onSwitchToItPro: () -> Unit,
     onOpenModemBrowser: () -> Unit,
     onOpenHomeTab: () -> Unit = {},
@@ -616,7 +617,11 @@ fun ConsumerSettingsScreen(
     }
 
     if (showAiKeySheet) {
-        ConsumerAiKeySheet(vm = vm, onDismiss = { showAiKeySheet = false })
+        ConsumerAiKeySheet(
+            vm = vm,
+            onRequestBiometricGate = onRequestBiometricGate,
+            onDismiss = { showAiKeySheet = false }
+        )
     }
 
     if (showBlockedAndAlertsSheet) {

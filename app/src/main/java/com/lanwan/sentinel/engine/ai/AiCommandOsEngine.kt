@@ -665,16 +665,27 @@ object AiCommandOsEngine {
     private fun translateStateTokenVi(raw: String): String {
         val t = raw.trim()
         if (t.isBlank()) return ""
+        ShieldPackId.entries.firstOrNull { it.name.equals(t, ignoreCase = true) }?.let {
+            return it.labelVi
+        }
         return when (t.uppercase()) {
             "FULL_DPI" -> "Lọc gói tin sâu (Full DPI)"
             "DNS_GUARD" -> "Bảo vệ DNS (DNS Guard)"
             "PCAP:ON", "PCAP_ON" -> "Bật ghi chứng cứ gói tin (PCAP)"
             "PCAP:OFF", "PCAP_OFF" -> "Tắt ghi chứng cứ gói tin (PCAP)"
+            "ENABLE_PACK", "SHIELD_PACK" -> "Bật gói bảo vệ"
+            "DISABLE_PACK" -> "Tắt gói bảo vệ"
             "ON", "START", "ENABLE", "TRUE", "1" -> "Bật"
             "OFF", "STOP", "DISABLE", "FALSE", "0" -> "Tắt"
             "SYNC", "SYNC_NOW" -> "Đồng bộ ngay"
             "CHECK", "STATUS", "CHECK_UPDATE" -> "Kiểm tra trạng thái"
-            else -> t.replace('_', ' ')
+            else -> if (t.contains(':')) {
+                val left = translateStateTokenVi(t.substringBefore(':'))
+                val right = translateStateTokenVi(t.substringAfter(':'))
+                if (right.isNotBlank()) "$left: $right" else left
+            } else {
+                t.replace('_', ' ')
+            }
         }
     }
 
@@ -692,6 +703,20 @@ object AiCommandOsEngine {
         }
         return fallbackDesc.trim().ifBlank { cleanArg.replace('_', ' ') }
     }
+
+    fun toPlainVietnameseAppCommandLabel(
+        target: AiAppCommandTarget,
+        action: String,
+        payload: String,
+        description: String = ""
+    ): String = toPlainVietnameseAppCommandLabel(
+        AiAppCommand(
+            target = target,
+            action = action,
+            payload = payload,
+            description = description
+        )
+    )
 
     fun toPlainVietnameseAppCommandLabel(cmd: AiAppCommand): String = when (cmd.target) {
         AiAppCommandTarget.AI_MODEL_SCAN -> "Quét lại danh sách Model AI khả dụng"

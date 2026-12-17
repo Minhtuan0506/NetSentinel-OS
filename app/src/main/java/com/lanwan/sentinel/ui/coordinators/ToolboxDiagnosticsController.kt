@@ -133,6 +133,9 @@ class ToolboxDiagnosticsController(
         getJob()?.cancel(); setJob(newJob); newJob.start()
     }
 
+    fun resetBrowserUrlToDefault() {
+        _browserUrl.value = "https://192.168.1.1"
+    }
     fun setBrowserUrlDirect(url: String) {
         _browserUrl.value = url
         _browserOpenSeq.value += 1L
@@ -167,6 +170,7 @@ class ToolboxDiagnosticsController(
         _pingToolLog.value = emptyList(); _pingToolHistory.value = emptyList(); _tracerouteHops.value = emptyList()
         _dnsDigResult.value = null; _whoisOutput.value = ""; _rawSocketOutput.value = ""; _toolboxPortResults.value = emptyList()
         _customPortScanOutput.value = ""; _toolboxGwAudit.value = null
+        resetBrowserUrlToDefault()
     }
 
     fun prepareForDeviceDetail() { _snmpResults.value = emptyList(); _snmpStatus.value = "" }

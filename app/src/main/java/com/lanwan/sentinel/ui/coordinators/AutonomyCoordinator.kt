@@ -64,6 +64,7 @@ class AutonomyCoordinator(
 ) {
     private var startupSweepJob: Job? = null
     private val cycleJobRef = AtomicReference<Job?>(null)
+    private val supersededCycleJobs = ArrayDeque<Job>()
     private val cycleScheduleLock = Any()
     private var proposalExecJob: Job? = null
     private val proposalExecLock = Any()
@@ -73,17 +74,31 @@ class AutonomyCoordinator(
 
     fun cancelForProfileTransition(callerJob: Job?) {
         if (!startupSweepJob.isOrContainsJob(callerJob)) { startupSweepJob?.cancel(); startupSweepJob = null }
-        val curCycle = cycleJobRef.get()
-        if (!curCycle.isOrContainsJob(callerJob)) {
-            curCycle?.cancel()
-            cycleJobRef.compareAndSet(curCycle, null)
+        synchronized(cycleScheduleLock) {
+            val curCycle = cycleJobRef.get()
+            if (!curCycle.isOrContainsJob(callerJob)) {
+                curCycle?.cancel()
+                cycleJobRef.compareAndSet(curCycle, null)
+            }
+            val iter = supersededCycleJobs.iterator()
+            while (iter.hasNext()) {
+                val sup = iter.next()
+                if (!sup.isOrContainsJob(callerJob)) {
+                    sup.cancel()
+                    iter.remove()
+                }
+            }
         }
         if (!proposalExecJob.isOrContainsJob(callerJob)) { proposalExecJob?.cancel(); proposalExecJob = null }
     }
 
     fun onCleared() {
         startupSweepJob?.cancel()
-        cycleJobRef.getAndSet(null)?.cancel()
+        synchronized(cycleScheduleLock) {
+            cycleJobRef.getAndSet(null)?.cancel()
+            supersededCycleJobs.forEach { it.cancel() }
+            supersededCycleJobs.clear()
+        }
         proposalExecJob?.cancel()
     }
 
@@ -206,15 +221,34 @@ class AutonomyCoordinator(
         trigger: AiAutonomyOrchestrator.TriggerSource,
         forceRun: Boolean = false
     ): Job {
-        var prevToJoin: Job? = null
         val next: Job
+        val jobsToJoin: List<Job>
         synchronized(cycleScheduleLock) {
             val current = cycleJobRef.get()
             if (!forceRun && current?.isActive == true) return current
-            if (forceRun) prevToJoin = current
+            if (forceRun) {
+                supersededCycleJobs.removeAll { it.isCompleted }
+                if (current != null) {
+                    current.cancel()
+                    if (!current.isCompleted) {
+                        supersededCycleJobs.addLast(current)
+                    }
+                }
+                jobsToJoin = supersededCycleJobs.toList()
+            } else {
+                jobsToJoin = emptyList()
+            }
             next = profileCoordinator.launchProfileJob(CoroutineStart.LAZY) { _ ->
                 withContext(Dispatchers.IO) {
-                    prevToJoin?.cancelAndJoin()
+                    for (j in jobsToJoin) {
+                        j.cancel()
+                        j.join()
+                    }
+                    if (jobsToJoin.isNotEmpty()) {
+                        synchronized(cycleScheduleLock) {
+                            supersededCycleJobs.removeAll { it.isCompleted }
+                        }
+                    }
                     runAutonomousCycleIfDue(trigger, forceRun = forceRun)
                 }
             }
