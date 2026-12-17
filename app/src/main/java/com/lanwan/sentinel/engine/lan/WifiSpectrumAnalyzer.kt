@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.lan
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.model.ChannelCongestionInfo
@@ -22,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.pow
@@ -63,7 +66,108 @@ data class ChannelRecommendationResult(
  */
 object WifiSpectrumAnalyzer {
 
-    private const val CHANNEL_WIDTH_320MHZ_COMPAT = 5
+    @Volatile
+    private var passiveScanCallback: Any? = null
+
+    @Volatile
+    private var passiveCachedScanResults: List<ScanResult> = emptyList()
+
+    @Volatile
+    private var passiveCacheUpdatedAtMs: Long = 0L
+
+    private fun hasWifiScanPermissions(context: Context): Boolean {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasNearby = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return hasFine && hasNearby
+    }
+
+    /**
+     * Registers an Android 11+ (API 30+) passive `WifiManager.ScanResultsCallback` to capture
+     * OS/system-initiated Wi-Fi scan updates without consuming foreground scan quota.
+     */
+    @SuppressLint("MissingPermission")
+    fun registerPassiveScanResultsCallback(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        if (!hasWifiScanPermissions(context)) return false
+        if (passiveScanCallback != null) return true
+        val appCtx = context.applicationContext
+        val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return false
+        return registerPassiveScanResultsCallbackApi30(appCtx, wm)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    @SuppressLint("MissingPermission")
+    private fun registerPassiveScanResultsCallbackApi30(appCtx: Context, wm: WifiManager): Boolean {
+        return runCatching {
+            val cb = object : WifiManager.ScanResultsCallback() {
+                override fun onScanResultsAvailable() {
+                    if (!hasWifiScanPermissions(appCtx)) return
+                    runCatching {
+                        val results = wm.scanResults.orEmpty()
+                        if (results.isNotEmpty()) {
+                            passiveCachedScanResults = results
+                            passiveCacheUpdatedAtMs = System.currentTimeMillis()
+                        }
+                    }
+                }
+            }
+            wm.registerScanResultsCallback(ContextCompat.getMainExecutor(appCtx), cb)
+            passiveScanCallback = cb
+            true
+        }.getOrDefault(false)
+    }
+
+    fun unregisterPassiveScanResultsCallback(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val cb = passiveScanCallback ?: return
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wm != null) {
+            unregisterPassiveScanResultsCallbackApi30(wm, cb)
+        }
+        passiveScanCallback = null
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun unregisterPassiveScanResultsCallbackApi30(wm: WifiManager, cb: Any) {
+        (cb as? WifiManager.ScanResultsCallback)?.let {
+            runCatching { wm.unregisterScanResultsCallback(it) }
+        }
+    }
+
+    fun getPassiveCachedScanResults(): Pair<List<ScanResult>, Long> =
+        passiveCachedScanResults to passiveCacheUpdatedAtMs
+
+    /**
+     * Decodes Android 13+ `WifiSsid.getBytes()` strictly as UTF-8 so non-ASCII/Vietnamese SSIDs
+     * never render as hex strings, falling back cleanly to `.toString().trim('"')`.
+     */
+    fun decodeSsidBytes(bytes: ByteArray?, fallbackToString: String?): String {
+        if (bytes != null && bytes.isNotEmpty()) {
+            val trimmedZeroes = bytes.dropLastWhile { it == 0.toByte() }.toByteArray()
+            if (trimmedZeroes.isEmpty()) return ""
+            val utf8Decoded = runCatching {
+                val decoder = Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                decoder.decode(ByteBuffer.wrap(trimmedZeroes)).toString().trim()
+            }.getOrNull()
+            if (!utf8Decoded.isNullOrBlank() && !utf8Decoded.equals("<unknown ssid>", ignoreCase = true)) {
+                return utf8Decoded
+            }
+        }
+        val fb = fallbackToString.orEmpty().trim().trim('"').trim()
+        return if (fb.equals("<unknown ssid>", ignoreCase = true)) "" else fb
+    }
 
     @Suppress("DEPRECATION")
     suspend fun scanWifiEnvironment(context: Context, currentBssid: String = ""): WifiScanSnapshot =
@@ -72,13 +176,19 @@ object WifiSpectrumAnalyzer {
                 context,
                 Manifest.permission.ACCESS_FINE_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
+            val hasNearby = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.NEARBY_WIFI_DEVICES
+                ) == PackageManager.PERMISSION_GRANTED
+            } else true
 
-            if (!hasFine) {
+            if (!hasFine || !hasNearby) {
                 return@withContext WifiScanSnapshot(
                     scannedAtMs = System.currentTimeMillis(),
                     isStaleWarning = true,
                     permissionGranted = false,
-                    statusNote = "Chưa cấp quyền Vị trí chính xác (ACCESS_FINE_LOCATION) — Android yêu cầu quyền này để đọc danh sách AP Wi-Fi/Mesh."
+                    statusNote = "Chưa cấp quyền Vị trí chính xác / Thiết bị Wi-Fi lân cận (ACCESS_FINE_LOCATION & NEARBY_WIFI_DEVICES) — Android yêu cầu để đọc danh sách AP Wi-Fi/Mesh."
                 )
             }
 
@@ -99,6 +209,8 @@ object WifiSpectrumAnalyzer {
                 ?: return@withContext WifiScanSnapshot(statusNote = "Thiết bị không có WifiManager")
 
             val appCtx = context.applicationContext
+            registerPassiveScanResultsCallback(appCtx)
+
             val scanDone = CompletableDeferred<Boolean>()
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -113,12 +225,13 @@ object WifiSpectrumAnalyzer {
             try {
                 runCatching {
                     val filter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
-                    ContextCompat.registerReceiver(appCtx, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+                    ContextCompat.registerReceiver(appCtx, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
                     receiverRegistered = true
                 }
                 triggerAccepted = runCatching { wm.startScan() }.getOrDefault(false)
                 if (triggerAccepted && receiverRegistered) {
-                    scanCallbackUpdated = withTimeoutOrNull(2500L) { scanDone.await() } ?: false
+                    // Tri-band (2.4 + 5 + 6 GHz) passive PSC dwells need up to ~4.5s on modern chipsets
+                    scanCallbackUpdated = withTimeoutOrNull(4500L) { scanDone.await() } ?: false
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -128,16 +241,21 @@ object WifiSpectrumAnalyzer {
                 }
             }
 
-            val rawResults: List<ScanResult> = try {
+            val directResults: List<ScanResult> = try {
                 wm.scanResults.orEmpty()
             } catch (_: SecurityException) {
                 return@withContext WifiScanSnapshot(
                     scannedAtMs = System.currentTimeMillis(),
                     isStaleWarning = true,
                     permissionGranted = false,
-                    statusNote = "Hệ thống từ chối truy cập Wi-Fi ScanResults — hãy cấp quyền Vị trí chính xác + bật GPS/Location trên Android."
+                    statusNote = "Hệ thống từ chối truy cập Wi-Fi ScanResults — hãy cấp quyền Vị trí chính xác + Thiết bị Wi-Fi lân cận và bật GPS/Location."
                 )
             }
+            if (directResults.isNotEmpty()) {
+                passiveCachedScanResults = directResults
+                passiveCacheUpdatedAtMs = System.currentTimeMillis()
+            }
+            val rawResults = directResults.ifEmpty { passiveCachedScanResults }
 
             val now = System.currentTimeMillis()
             val nowBootUs = runCatching { SystemClock.elapsedRealtimeNanos() / 1000L }.getOrDefault(0L)
@@ -145,20 +263,31 @@ object WifiSpectrumAnalyzer {
 
             val aps = rawResults.map { sr ->
                 val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    sr.wifiSsid?.toString()?.trim('"').orEmpty()
+                    val wSsid = sr.wifiSsid
+                    decodeSsidBytes(
+                        bytes = runCatching { wSsid?.bytes }.getOrNull(),
+                        fallbackToString = wSsid?.toString() ?: sr.SSID
+                    )
                 } else {
-                    sr.SSID.orEmpty()
+                    sr.SSID.orEmpty().trim('"').let {
+                        if (it.equals("<unknown ssid>", ignoreCase = true)) "" else it
+                    }
                 }
                 val bssid = sr.BSSID.orEmpty().uppercase()
                 val (vendor, _) = OuiDatabase.lookup(bssid)
                 val (band, ch) = frequencyToBandAndChannel(sr.frequency)
-                val widthMhz = when (sr.channelWidth) {
-                    ScanResult.CHANNEL_WIDTH_20MHZ -> 20
-                    ScanResult.CHANNEL_WIDTH_40MHZ -> 40
-                    ScanResult.CHANNEL_WIDTH_80MHZ -> 80
-                    ScanResult.CHANNEL_WIDTH_160MHZ, ScanResult.CHANNEL_WIDTH_80MHZ_PLUS_MHZ -> 160
-                    CHANNEL_WIDTH_320MHZ_COMPAT -> 320
-                    else -> 20
+                val widthMhz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    sr.channelWidth == ScanResult.CHANNEL_WIDTH_320MHZ
+                ) {
+                    320
+                } else {
+                    when (sr.channelWidth) {
+                        ScanResult.CHANNEL_WIDTH_20MHZ -> 20
+                        ScanResult.CHANNEL_WIDTH_40MHZ -> 40
+                        ScanResult.CHANNEL_WIDTH_80MHZ -> 80
+                        ScanResult.CHANNEL_WIDTH_160MHZ, ScanResult.CHANNEL_WIDTH_80MHZ_PLUS_MHZ -> 160
+                        else -> 20
+                    }
                 }
                 val rawCaps = sr.capabilities.orEmpty()
                 val stdTag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -172,7 +301,12 @@ object WifiSpectrumAnalyzer {
                 } else ""
                 var qbssStationCount: Int? = null
                 var qbssUtilPct: Int? = null
-                var mleMldMac = ""
+                var mleMldMac = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    runCatching {
+                        sr.apMldMacAddress?.toString()?.trim()?.uppercase()
+                            ?.takeIf { OuiDatabase.normalizeMac(it).length == 17 && it != "00:00:00:00:00:00" }
+                    }.getOrNull().orEmpty()
+                } else ""
                 val ieTags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     runCatching {
                         val ies = sr.informationElements.orEmpty()
@@ -184,19 +318,21 @@ object WifiSpectrumAnalyzer {
                                 qbssUtilPct = utilPct
                             }
                         }
-                        for (ie in ies) {
-                            if (ie.id == 255) {
-                                val bytes = readByteBufferBytes(ie.bytes) ?: continue
-                                val isMleExt107 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    ie.idExt == 107
-                                } else {
-                                    bytes.isNotEmpty() && (bytes[0].toInt() and 0xFF) == 107
-                                }
-                                if (isMleExt107) {
-                                    val mld = parseMleMldMac(bytes)
-                                    if (!mld.isNullOrBlank()) {
-                                        mleMldMac = mld
-                                        break
+                        if (mleMldMac.isBlank()) {
+                            for (ie in ies) {
+                                if (ie.id == 255) {
+                                    val bytes = readByteBufferBytes(ie.bytes) ?: continue
+                                    val isMleExt107 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        ie.idExt == 107
+                                    } else {
+                                        bytes.isNotEmpty() && (bytes[0].toInt() and 0xFF) == 107
+                                    }
+                                    if (isMleExt107) {
+                                        val mld = parseMleMldMac(bytes)
+                                        if (!mld.isNullOrBlank()) {
+                                            mleMldMac = mld
+                                            break
+                                        }
                                     }
                                 }
                             }
@@ -237,6 +373,7 @@ object WifiSpectrumAnalyzer {
             val dedupedAps = deduplicateAccessPoints(aps)
 
             val analysis = analyzeChannelOverlap(dedupedAps)
+            val best6 = recommend6GhzChannel(dedupedAps)
             val (isStale, note) = evaluateScanStaleness(
                 triggerAccepted = triggerAccepted,
                 receiverRegistered = receiverRegistered,
@@ -254,7 +391,8 @@ object WifiSpectrumAnalyzer {
                 accessPoints = dedupedAps,
                 congestion = analysis.first,
                 recommended24Channel = analysis.second,
-                recommended5Channel = analysis.third
+                recommended5Channel = analysis.third,
+                recommended6GhzChannel = best6
             )
         }
 
@@ -485,6 +623,10 @@ object WifiSpectrumAnalyzer {
         return Triple(congestion, best24, best5)
     }
 
+    /** Recommends optimal 6 GHz PSC/non-overlapping channel based on 6 GHz SINR spectrum occupancy. */
+    fun recommend6GhzChannel(aps: List<WifiApRecord>, widthMhz: Int = 80): Int =
+        computeSinrMwChannelPlan(aps, "6 GHz", widthMhz).recommendedChannel
+
     private fun isCenterFreqValidForBand(primaryFreqMhz: Int, centerFreqMhz: Int): Boolean = when {
         primaryFreqMhz in 2412..2484 -> centerFreqMhz in 2412..2484
         primaryFreqMhz in 5160..5885 -> centerFreqMhz in 5160..5885
@@ -637,10 +779,10 @@ object WifiSpectrumAnalyzer {
 
         val bestPair = scored.maxWithOrNull(
             compareBy<Pair<CandidateChannelBlock, ChannelCandidateScore>> { it.second.sinrDb }
-                .thenByDescending { -it.second.interferenceMw }
-                .thenByDescending { !it.second.isDfs }
-                .thenByDescending { it.second.isPsc }
-                .thenByDescending { -it.second.channel }
+                .thenBy { -it.second.interferenceMw }
+                .thenBy { !it.second.isDfs }
+                .thenBy { it.second.isPsc }
+                .thenBy { -it.second.channel }
         ) ?: return ChannelRecommendationResult(
             band = normBand,
             widthMhz = effectiveWidth,
@@ -733,7 +875,8 @@ object WifiSpectrumAnalyzer {
             "5 GHz" -> when (widthMhz) {
                 160 -> listOf(
                     CandidateChannelBlock(36, 5250, 160, 5170, 5330, isDfs = true),
-                    CandidateChannelBlock(100, 5570, 160, 5490, 5650, isDfs = true)
+                    CandidateChannelBlock(100, 5570, 160, 5490, 5650, isDfs = true),
+                    CandidateChannelBlock(149, 5815, 160, 5735, 5895, isDfs = false)
                 )
                 80 -> listOf(
                     CandidateChannelBlock(36, 5210, 80, 5170, 5250, isDfs = false),
@@ -798,9 +941,15 @@ object WifiSpectrumAnalyzer {
                     val lo = 5945 + k * 80
                     CandidateChannelBlock(psc, lo + 40, 80, lo, lo + 80, isPsc = true)
                 }
-                40 -> SIX_GHZ_PSC_CHANNELS.mapIndexed { k, psc ->
-                    val lo = 5945 + k * 80
-                    CandidateChannelBlock(psc, lo + 20, 40, lo, lo + 40, isPsc = true)
+                40 -> (0..28).map { k ->
+                    val lo = 5945 + k * 40
+                    val primaryCh = if (k <= 26 && k % 2 == 0) {
+                        5 + (k / 2) * 16
+                    } else {
+                        1 + k * 8
+                    }
+                    val isPsc = primaryCh in SIX_GHZ_PSC_CHANNELS
+                    CandidateChannelBlock(primaryCh, lo + 20, 40, lo, lo + 40, isPsc = isPsc)
                 }
                 else -> SIX_GHZ_PSC_CHANNELS.map { psc ->
                     val f = 5950 + psc * 5

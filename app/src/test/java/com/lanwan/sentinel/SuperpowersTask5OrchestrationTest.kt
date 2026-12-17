@@ -797,13 +797,20 @@ class SuperpowersTask5OrchestrationTest {
             "tuannguyenminh.com",
             "9r.nobihome.vn",
             "api.openai.com",
+            "api.anthropic.com",
+            "api.deepseek.com",
             "generativelanguage.googleapis.com",
             "openrouter.ai",
             "api.groq.com",
+            "github.com",
+            "api.github.com",
             "ipinfo.io",
             "api.ipify.org",
             "cloudflare.com",
-            "1.1.1.1"
+            "dns.google",
+            "1.1.1.1",
+            "8.8.8.8",
+            "8.8.4.4"
         )
         for (d in requiredHttpsDomains) {
             assertTrue("Public HTTPS domain '$d' must have cleartextTrafficPermitted=false", d in pinnedHttpsDomains)
@@ -815,11 +822,19 @@ class SuperpowersTask5OrchestrationTest {
         assertTrue("files-path exports must remain", fpText.contains("files-path"))
         assertFalse("Unused cache_exports must be removed from file_paths.xml", fpText.contains("cache_exports"))
 
-        // 5. app/build.gradle.kts version & signing externalization
+        // 4b. backup_rules.xml & AndroidManifest v4.0 modern platform attributes
+        val manifestText = resolveProjectFile("app/src/main/AndroidManifest.xml").readText()
+        assertTrue("Manifest must enable predictive back", manifestText.contains("android:enableOnBackInvokedCallback=\"true\""))
+        assertTrue("Manifest must declare fullBackupContent for API 26-30", manifestText.contains("android:fullBackupContent=\"@xml/backup_rules\""))
+        assertTrue("backup_rules.xml must exclude root", resolveProjectFile("app/src/main/res/xml/backup_rules.xml").readText().contains("exclude domain=\"root\""))
+
+        // 5. app/build.gradle.kts version, SDK 36 & signing externalization
         val gradleFile = resolveProjectFile("app/build.gradle.kts")
         val gradleText = gradleFile.readText()
-        assertTrue("versionCode must be 24", gradleText.contains("versionCode = 24"))
-        assertTrue("versionName must be 3.1.0-autonomous-ai-os", gradleText.contains("3.1.0-autonomous-ai-os"))
+        assertTrue("compileSdk must be 36", gradleText.contains("compileSdk = 36"))
+        assertTrue("targetSdk must be 36", gradleText.contains("targetSdk = 36"))
+        assertTrue("versionCode must be 25", gradleText.contains("versionCode = 25"))
+        assertTrue("versionName must be 4.0.0-apex-2027", gradleText.contains("4.0.0-apex-2027"))
         for (envKey in listOf(
             "SENTINEL_KEYSTORE_PATH",
             "SENTINEL_KEYSTORE_PASSWORD",

@@ -63,11 +63,33 @@ object EnterpriseConnectors {
         var cookie: String? = null
         var isUnifiOs = true
         try {
-            // Try UniFi OS (/api/auth/login) first, then classic Controller (/api/login)
-            cookie = tryLogin("$cleanBase/api/auth/login", loginPayload, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
-            if (cookie == null) {
-                isUnifiOs = false
-                cookie = tryLogin("$cleanBase/api/login", loginPayload, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)
+            // Try UniFi OS (/api/auth/login) first; abort immediately on HTTP 401/403 so wrong credentials
+            // on a confirmed UniFi OS controller NEVER double-hit classic `/api/login` and trigger account lockout!
+            when (val osLogin = tryLoginDetailed("$cleanBase/api/auth/login", loginPayload, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)) {
+                is UniFiLoginOutcome.Success -> cookie = osLogin.cookie
+                is UniFiLoginOutcome.AuthRejected -> {
+                    return@withContext EnterpriseConnectorSnapshot(
+                        "UniFi OS",
+                        cleanBase,
+                        "",
+                        error = "Sai thông tin đăng nhập UniFi OS (HTTP ${osLogin.httpCode}) — đã dừng để tránh khóa tài khoản"
+                    ) to emptyList()
+                }
+                is UniFiLoginOutcome.Unavailable -> {
+                    isUnifiOs = false
+                    when (val classicLogin = tryLoginDetailed("$cleanBase/api/login", loginPayload, allowSelfSignedLan, pinnedCertSha256, networkProfileId, pinStore)) {
+                        is UniFiLoginOutcome.Success -> cookie = classicLogin.cookie
+                        is UniFiLoginOutcome.AuthRejected -> {
+                            return@withContext EnterpriseConnectorSnapshot(
+                                "UniFi Controller",
+                                cleanBase,
+                                "",
+                                error = "Sai thông tin đăng nhập UniFi Controller (HTTP ${classicLogin.httpCode})"
+                            ) to emptyList()
+                        }
+                        is UniFiLoginOutcome.Unavailable -> Unit
+                    }
+                }
             }
             if (cookie == null) {
                 return@withContext EnterpriseConnectorSnapshot(
@@ -210,31 +232,47 @@ object EnterpriseConnectors {
         return leases
     }
 
-    private fun tryLogin(
+    private sealed class UniFiLoginOutcome {
+        data class Success(val cookie: String) : UniFiLoginOutcome()
+        data class AuthRejected(val httpCode: Int) : UniFiLoginOutcome()
+        data class Unavailable(val httpCode: Int?, val reason: String) : UniFiLoginOutcome()
+    }
+
+    private fun tryLoginDetailed(
         urlStr: String,
         jsonBody: String,
         allowSelfSigned: Boolean,
         pinnedCertSha256: String,
         networkProfileId: String,
         pinStore: TofuPinStore
-    ): String? {
-        return runCatching {
+    ): UniFiLoginOutcome {
+        return try {
             val conn = openConn(urlStr, "POST", allowSelfSigned, pinnedCertSha256, networkProfileId, pinStore)
             try {
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
+                if (code == 401 || code == 403) {
+                    runCatching { conn.errorStream?.close() }
+                    return UniFiLoginOutcome.AuthRejected(code)
+                }
                 val cookies = conn.headerFields.entries
                     .firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }
                     ?.value
                 if (code in 200..299 && !cookies.isNullOrEmpty()) {
-                    cookies.joinToString("; ") { it.substringBefore(";") }
-                } else null
+                    UniFiLoginOutcome.Success(cookies.joinToString("; ") { it.substringBefore(";") })
+                } else {
+                    UniFiLoginOutcome.Unavailable(code, "HTTP $code")
+                }
             } finally {
                 conn.disconnect()
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            UniFiLoginOutcome.Unavailable(null, e.message ?: "connect failed")
+        }
     }
 
     private fun bestEffortLogout(

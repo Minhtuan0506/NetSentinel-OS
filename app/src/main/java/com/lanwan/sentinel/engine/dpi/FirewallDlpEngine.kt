@@ -671,10 +671,56 @@ class FirewallDlpEngine {
 
         fun matchesIpOrCidr(ruleValue: String, targetIp: String): Boolean {
             val clean = ruleValue.trim()
-            if (!clean.contains("/")) {
-                return clean == targetIp
+            val cleanTarget = targetIp.trim()
+            if (clean.isEmpty() || cleanTarget.isEmpty()) return false
+            if (clean.contains(':') || cleanTarget.contains(':')) {
+                return matchesIpv6OrMappedCidr(clean, cleanTarget)
             }
-            return matchesCidrPreparsed(clean, ipv4ToInt(targetIp))
+            if (!clean.contains("/")) {
+                val ruleInt = ipv4ToInt(clean)
+                val targetInt = ipv4ToInt(cleanTarget)
+                return if (ruleInt != null && targetInt != null) ruleInt == targetInt else clean == cleanTarget
+            }
+            return matchesCidrPreparsed(clean, ipv4ToInt(cleanTarget))
+        }
+
+        private fun matchesIpv6OrMappedCidr(cleanRule: String, cleanTarget: String): Boolean {
+            val slashIdx = cleanRule.indexOf('/')
+            val ruleAddr = if (slashIdx >= 0) cleanRule.substring(0, slashIdx).trim() else cleanRule
+            val targetV6 = CompiledFirewallIndex.parseIpv6ToHiLo(cleanTarget)
+            if (!ruleAddr.contains(':')) {
+                // IPv4 rule vs IPv4-mapped IPv6 target (::ffff:a.b.c.d)
+                if (targetV6 != null && targetV6.first == 0L && (targetV6.second ushr 32) == 0xFFFFL) {
+                    val mappedV4 = (targetV6.second and 0xFFFFFFFFL).toInt()
+                    return if (slashIdx < 0) {
+                        ipv4ToInt(ruleAddr) == mappedV4
+                    } else {
+                        matchesCidrPreparsed(cleanRule, mappedV4)
+                    }
+                }
+                return false
+            }
+            val ruleV6 = CompiledFirewallIndex.parseIpv6ToHiLo(ruleAddr) ?: return false
+            val prefix = if (slashIdx < 0) 128 else {
+                cleanRule.substring(slashIdx + 1).trim().toIntOrNull() ?: return false
+            }
+            if (prefix !in 0..128) return false
+            val effectiveTarget = targetV6 ?: run {
+                val v4 = ipv4ToInt(cleanTarget) ?: return false
+                0L to (0xFFFF00000000L or (v4.toLong() and 0xFFFFFFFFL))
+            }
+            return when {
+                prefix == 0 -> true
+                prefix <= 64 -> {
+                    val mask = -1L shl (64 - prefix)
+                    (ruleV6.first and mask) == (effectiveTarget.first and mask)
+                }
+                else -> {
+                    val mask = -1L shl (128 - prefix)
+                    ruleV6.first == effectiveTarget.first &&
+                        ((ruleV6.second and mask) == (effectiveTarget.second and mask))
+                }
+            }
         }
 
         private fun ipv4ToInt(ip: String): Int? {

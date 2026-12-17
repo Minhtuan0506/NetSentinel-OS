@@ -104,15 +104,12 @@ object MeshNetworkAnalyzer {
             }
         }
 
-        // Identify dominant security & LAA-cleared OUI cluster to catch Evil Twin / Rogue Mesh nodes
+        // Build deduplicated physical nodes FIRST so OUI majority voting counts 1 vote per physical unit
+        // (not per radio, preventing a multi-band rogue or tri-band node from skewing cluster OUI consensus).
         val dominantSecFamily = clusterAps
             .groupingBy { normalizeSecurityFamily(it.securitySummary) }
             .eachCount()
             .maxByOrNull { it.value }?.key.orEmpty()
-        val clusterOuis = clusterAps.mapNotNull { macOuiPrefixNormalized(it.bssid) }.groupingBy { it }.eachCount()
-        val dominantOuiEntry = clusterOuis.maxByOrNull { it.value }
-        val dominantOui = dominantOuiEntry?.key.orEmpty()
-        val dominantOuiCount = dominantOuiEntry?.value ?: 0
 
         val gwMacNorm = OuiDatabase.normalizeMac(localNet.gatewayMac)
         val connectedBssidNorm = OuiDatabase.normalizeMac(localNet.wifiBssid)
@@ -143,12 +140,24 @@ object MeshNetworkAnalyzer {
             )
         }
 
+        val clusterOuis = contexts.mapNotNull { it.normalizedOui }.groupingBy { it }.eachCount()
+        val dominantOuiEntry = clusterOuis.maxByOrNull { it.value }
+        val dominantOui = dominantOuiEntry?.key.orEmpty()
+        val dominantOuiCount = dominantOuiEntry?.value ?: 0
+
+        // Identify Gateway MAC early so the real LAN gateway node (e.g. ISP ONT modem/router lacking 11r/5GHz)
+        // is NEVER falsely flagged as suspectedRogue via missingFastRoaming or unexpected24Only.
+        val gwDevice = devices.firstOrNull { it.isGateway }
+        val effectiveGwMac = gwMacNorm.ifBlank { OuiDatabase.normalizeMac(gwDevice?.mac.orEmpty()) }
+
         // Baseline traits of legitimate dominant-OUI nodes for WPA2 Evil Twin anomaly detection
         val dominantContexts = contexts.filter { dominantOui.isNotBlank() && it.normalizedOui == dominantOui }
         val dominantUsesFastRoaming = dominantContexts.any { it.has11r || it.has11k || it.has11v }
         val dominantUsesHighBand = dominantContexts.any { ctx -> ctx.bands.any { it == "5 GHz" || it == "6 GHz" } }
 
         val rogueFlags = contexts.map { ctx ->
+            val isGatewayNode = effectiveGwMac.isNotBlank() &&
+                ctx.radios.any { r -> physicalMacToRadioDistance(effectiveGwMac, r, maxDelta = 32) != null }
             val secMismatch = contexts.size >= 2 &&
                 ctx.radios.any { normalizeSecurityFamily(it.securitySummary) != dominantSecFamily }
             val openRogue = dominantSecFamily != "OPEN" &&
@@ -159,8 +168,8 @@ object MeshNetworkAnalyzer {
                 ctx.normalizedOui != null &&
                 ctx.normalizedOui != dominantOui &&
                 (dominantOuiCount >= 2 || dominantOuiCount > thisOuiCount)
-            val missingFastRoaming = dominantUsesFastRoaming && !ctx.has11r && !ctx.has11k && !ctx.has11v
-            val unexpected24Only = dominantUsesHighBand && ctx.bands == listOf("2.4 GHz")
+            val missingFastRoaming = !isGatewayNode && dominantUsesFastRoaming && !ctx.has11r && !ctx.has11k && !ctx.has11v
+            val unexpected24Only = !isGatewayNode && dominantUsesHighBand && ctx.bands == listOf("2.4 GHz")
             openRogue || (isAlienOui && (secMismatch || missingFastRoaming || unexpected24Only))
         }
 
@@ -186,8 +195,6 @@ object MeshNetworkAnalyzer {
         }
 
         // Select ONLY the SINGLE closest non-rogue node as Main Router (prevents satellites being labeled "Node Chính"!)
-        val gwDevice = devices.firstOrNull { it.isGateway }
-        val effectiveGwMac = gwMacNorm.ifBlank { OuiDatabase.normalizeMac(gwDevice?.mac.orEmpty()) }
         var mainGroupIdx: Int? = null
         if (effectiveGwMac.isNotBlank()) {
             var bestGwDist = Long.MAX_VALUE
@@ -413,9 +420,33 @@ object MeshNetworkAnalyzer {
         return physicalNodeMacDistance(normMac, radio.bssid, maxDelta = maxDelta)
     }
 
+    private fun channelIntervalsForWidth(band: String, channel: Int, widthMhz: Int): List<IntRange> {
+        val freq = when (band) {
+            "2.4 GHz" -> if (channel == 14) 2484 else 2407 + channel * 5
+            "6 GHz" -> if (channel == 2) 5935 else 5950 + channel * 5
+            else -> 5000 + channel * 5
+        }
+        return WifiSpectrumAnalyzer.rfSpectrumIntervals(
+            WifiApRecord(
+                ssid = "",
+                bssid = "",
+                vendor = "",
+                rssiDbm = -50,
+                frequencyMhz = freq,
+                channel = channel,
+                band = band,
+                channelWidthMhz = widthMhz,
+                capabilities = "",
+                securitySummary = "",
+                isInsecure = false
+            )
+        )
+    }
+
     /**
-     * DSATUR weighted graph coloring channel assignment across Mesh nodes on [band].
-     * Returns `Map<nodeId, channel>` assigning non-overlapping channels in priority of clean/non-DFS slots.
+     * Bandwidth-aware DSATUR weighted graph coloring channel assignment across Mesh nodes on [band].
+     * Uses `WifiSpectrumAnalyzer.intervalsOverlap` across each node's actual channel width (`40/80/160/320 MHz`),
+     * preventing bonded-block collisions (such as CH 36 and CH 44 on 80 MHz, or CH 36 and CH 52 on 160 MHz).
      */
     fun computeDsaturChannelPlan(nodes: List<MeshNodeInfo>, band: String = "5GHz"): Map<String, Int> {
         val validNodes = nodes.filter { !it.suspectedRogue }
@@ -427,6 +458,18 @@ object MeshNetworkAnalyzer {
             else -> listOf(36, 149, 52, 100, 116, 132, 44, 157, 60, 108, 124, 140, 40, 48, 153, 161, 165)
         }
         val n = validNodes.size
+        val defaultBandWidth = when (normBand) {
+            "2.4 GHz" -> 20
+            "6 GHz" -> 160
+            else -> 80
+        }
+        val nodeWidths = IntArray(n) { i ->
+            val rawW = validNodes[i].radios
+                .firstOrNull { normalizeBand(it.band) == normBand && it.channelWidthMhz > 0 }
+                ?.channelWidthMhz
+                ?: defaultBandWidth
+            rawW.coerceIn(20, 320)
+        }
         val effRssi = IntArray(n) { i ->
             val node = validNodes[i]
             val bandRssi = node.radios.firstOrNull { normalizeBand(it.band) == normBand }?.rssiDbm
@@ -446,6 +489,7 @@ object MeshNetworkAnalyzer {
         }
 
         val assigned = IntArray(n) { -1 }
+        val assignedIntervals = arrayOfNulls<List<IntRange>>(n)
         var remaining = n
         while (remaining > 0) {
             var bestIdx = -1
@@ -456,19 +500,20 @@ object MeshNetworkAnalyzer {
 
             for (i in 0 until n) {
                 if (assigned[i] != -1) continue
-                val distinctColors = HashSet<Int>()
+                val distinctBlocked = HashSet<String>()
                 var weightedSat = 0.0
                 var degree = 0
                 for (j in 0 until n) {
                     if (adj[i][j] > 0.0) {
                         degree++
-                        if (assigned[j] != -1) {
-                            distinctColors += assigned[j]
+                        val jIv = assignedIntervals[j]
+                        if (assigned[j] != -1 && jIv != null) {
+                            distinctBlocked += jIv.joinToString(",") { "${it.first}-${it.last}" }
                             weightedSat += adj[i][j]
                         }
                     }
                 }
-                val sat = distinctColors.size
+                val sat = distinctBlocked.size
                 val better = when {
                     sat != bestSat -> sat > bestSat
                     weightedSat != bestWeightedSat -> weightedSat > bestWeightedSat
@@ -485,18 +530,26 @@ object MeshNetworkAnalyzer {
             }
 
             if (bestIdx < 0) break
+            val targetWidth = nodeWidths[bestIdx]
             val neighborPenalty = LinkedHashMap<Int, Double>()
-            for (ch in channelPool) neighborPenalty[ch] = 0.0
-            for (j in 0 until n) {
-                val neighborCh = assigned[j]
-                if (adj[bestIdx][j] > 0.0 && neighborCh != -1) {
-                    neighborPenalty[neighborCh] = (neighborPenalty[neighborCh] ?: 0.0) + adj[bestIdx][j]
+            for (ch in channelPool) {
+                val candIv = channelIntervalsForWidth(normBand, ch, targetWidth)
+                var penalty = 0.0
+                for (j in 0 until n) {
+                    val jIv = assignedIntervals[j]
+                    if (adj[bestIdx][j] > 0.0 && jIv != null &&
+                        WifiSpectrumAnalyzer.intervalsOverlap(candIv, jIv)
+                    ) {
+                        penalty += adj[bestIdx][j]
+                    }
                 }
+                neighborPenalty[ch] = penalty
             }
             val chosenChannel = channelPool.firstOrNull { (neighborPenalty[it] ?: 0.0) == 0.0 }
                 ?: channelPool.minByOrNull { neighborPenalty[it] ?: Double.MAX_VALUE }
                 ?: channelPool.first()
             assigned[bestIdx] = chosenChannel
+            assignedIntervals[bestIdx] = channelIntervalsForWidth(normBand, chosenChannel, targetWidth)
             remaining--
         }
 

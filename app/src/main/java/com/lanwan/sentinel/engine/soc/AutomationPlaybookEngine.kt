@@ -114,14 +114,28 @@ object AutomationPlaybookEngine {
         )
     )
 
+    fun targetKeyFor(event: PlaybookEvent): String =
+        event.targetIp.trim().lowercase().ifBlank { event.targetDomain.trim().lowercase() }.ifBlank { "__global__" }
+
+    fun recordTargetTrigger(
+        targetCooldowns: MutableMap<Pair<String, String>, Long>,
+        playbookId: String,
+        event: PlaybookEvent,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        targetCooldowns[playbookId to targetKeyFor(event)] = nowMs
+    }
+
     fun evaluate(
         playbooks: List<AutomationPlaybook>,
         event: PlaybookEvent,
         vpnActive: Boolean,
         vpnMode: VpnInspectionMode,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        perTargetLastTriggeredMs: Map<Pair<String, String>, Long>? = null
     ): List<PlaybookDecision> {
         val decisions = mutableListOf<PlaybookDecision>()
+        val targetKey = targetKeyFor(event)
         for (pb in playbooks) {
             if (!pb.enabled) continue
             if (pb.triggerType != event.triggerType) continue
@@ -129,8 +143,13 @@ object AutomationPlaybookEngine {
                 continue
             }
             val cooldownMs = pb.cooldownMinutes.coerceAtLeast(0).toLong() * 60_000L
-            if (pb.lastTriggeredMs > 0L && cooldownMs > 0L) {
-                val elapsed = nowMs - pb.lastTriggeredMs
+            val effectiveLastTriggeredMs = if (perTargetLastTriggeredMs != null) {
+                perTargetLastTriggeredMs[pb.id to targetKey] ?: 0L
+            } else {
+                pb.lastTriggeredMs
+            }
+            if (effectiveLastTriggeredMs > 0L && cooldownMs > 0L) {
+                val elapsed = nowMs - effectiveLastTriggeredMs
                 if (elapsed in 0L until cooldownMs) continue
             }
 

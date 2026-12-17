@@ -25,7 +25,7 @@ sealed class TcpRetransmitDecision {
 data class TcpUnackedSegment(
     val seqStart: Long,
     val seqEnd: Long,
-    val packet: ByteArray,
+    var packet: ByteArray,
     val firstSentAtMs: Long,
     var lastSentAtMs: Long,
     var retries: Int = 0
@@ -68,7 +68,8 @@ class TcpSessionStateMachine(
     val clientMss: Int = TCP_MSS,
     clientWindowScaleShift: Int? = null,
     val outboundQueueCapacity: Int = OUTBOUND_QUEUE_CAPACITY,
-    val createdAtMs: Long = 0L
+    val createdAtMs: Long = 0L,
+    maxOutboundBytesOverride: Int? = null
 ) {
     var state: TcpSessionState = TcpSessionState.CONNECTING
         private set
@@ -97,6 +98,11 @@ class TcpSessionStateMachine(
     val peerWindowScaleShift: Int = (clientWindowScaleShift ?: 0).coerceIn(0, 14)
     val localWindowScaleShift: Int = if (windowScaleNegotiated) DEFAULT_WINDOW_SCALE_SHIFT else 0
     val localMss: Int = if (isIpv6) TCP_MSS_IPV6 else TCP_MSS
+    val maxOutboundBytes: Int = (maxOutboundBytesOverride ?: if (outboundQueueCapacity == OUTBOUND_QUEUE_CAPACITY) {
+        DEFAULT_MAX_OUTBOUND_BYTES
+    } else {
+        maxOf(outboundQueueCapacity * localMss, 4096)
+    }).coerceAtLeast(4096)
 
     @Volatile
     var zeroWindowAdvertised: Boolean = false
@@ -137,6 +143,8 @@ class TcpSessionStateMachine(
 
     private val unackedQueue = ArrayDeque<TcpUnackedSegment>()
     private val outboundQueue = ArrayDeque<ByteArray>()
+    private var outboundQueuedBytes: Int = 0
+    private var maxAdvertisedRightEdgeUnwrapped: Long = -1L
     private val oooBuffer = TreeMap<Long, ByteArray>()
     private var oooBufferedBytes: Int = 0
     private var deferredClientFinSeqUnwrapped: Long? = null
@@ -155,6 +163,20 @@ class TcpSessionStateMachine(
     fun oooCount(): Int = oooBuffer.size
 
     fun outboundQueueSize(): Int = outboundQueue.size
+
+    fun outboundQueuedBytes(): Int = outboundQueuedBytes
+
+    fun nextRetransmitAtMs(): Long? = unackedQueue.peekFirst()?.let { it.lastSentAtMs + rtoMs }
+
+    fun nextIdleExpiryAtMs(): Long = when (state) {
+        TcpSessionState.CONNECTING -> createdAtMs + CONNECTING_TIMEOUT_MS
+        TcpSessionState.CLOSED -> if (!hasOutboundDataPending()) lastActiveMs else lastActiveMs + HALF_CLOSE_IDLE_TIMEOUT_MS
+        TcpSessionState.UPSTREAM_FIN_SENT -> lastActiveMs + HALF_CLOSE_IDLE_TIMEOUT_MS
+        else -> lastActiveMs + TCP_IDLE_TIMEOUT_MS
+    }
+
+    fun isConnectTimedOut(nowMs: Long): Boolean =
+        state == TcpSessionState.CONNECTING && (nowMs - createdAtMs) >= CONNECTING_TIMEOUT_MS
 
     fun pendingOverflowBytesSize(): Int = pendingOverflowBytes?.size ?: 0
 
@@ -198,28 +220,62 @@ class TcpSessionStateMachine(
         }
     }
 
+    private fun hasPositiveWindowBudget(): Boolean {
+        val freeSlots = (outboundQueueCapacity - outboundQueue.size).coerceAtLeast(0)
+        val slotThreshold = if (outboundQueueCapacity > ZERO_WINDOW_FREE_SLOTS_THRESHOLD) ZERO_WINDOW_FREE_SLOTS_THRESHOLD else 0
+        val freeBytes = (maxOutboundBytes - outboundQueuedBytes).coerceAtLeast(0)
+        val byteZeroThreshold = minOf(maxOutboundBytes / 4, ZERO_WINDOW_FREE_SLOTS_THRESHOLD * localMss)
+        return pendingOverflowBytes == null && freeSlots > slotThreshold && freeBytes > byteZeroThreshold
+    }
+
+    private fun canEnqueueOutbound(byteLen: Int): Boolean =
+        outboundQueue.size < outboundQueueCapacity &&
+            pendingOverflowBytes == null &&
+            (outboundQueuedBytes + byteLen <= maxOutboundBytes || outboundQueue.isEmpty())
+
     private fun prepareHeaderWindow(forceZero: Boolean = false): Int {
-        if (forceZero || pendingOverflowBytes != null) {
+        if (forceZero || pendingOverflowBytes != null || !hasPositiveWindowBudget()) {
             zeroWindowAdvertised = true
             return 0
         }
-        val rawWin = advertisedWindowForQueue(outboundQueue.size, outboundQueueCapacity)
-        if (rawWin <= 0) {
-            zeroWindowAdvertised = true
-            return 0
-        }
-        return if (windowScaleNegotiated && localWindowScaleShift > 0) {
-            maxOf(1, rawWin ushr localWindowScaleShift).coerceAtMost(65535)
+        val freeBytes = (maxOutboundBytes - outboundQueuedBytes).coerceAtLeast(0)
+        val maxWinBytes = if (windowScaleNegotiated && localWindowScaleShift > 0) {
+            65535L shl localWindowScaleShift
         } else {
-            rawWin.coerceIn(1, 65535)
+            65535L
         }
+        var targetBytes = freeBytes.toLong().coerceIn(1L, maxWinBytes)
+        if (maxAdvertisedRightEdgeUnwrapped >= 0L && !zeroWindowAdvertised) {
+            val minNeeded = maxAdvertisedRightEdgeUnwrapped - clientSeqUnwrapped
+            if (minNeeded > targetBytes) {
+                targetBytes = minOf(maxWinBytes, minNeeded)
+            }
+        }
+        val headerWin = if (windowScaleNegotiated && localWindowScaleShift > 0) {
+            val step = 1L shl localWindowScaleShift
+            ((targetBytes + step - 1L) ushr localWindowScaleShift).toInt().coerceIn(1, 65535)
+        } else {
+            targetBytes.toInt().coerceIn(1, 65535)
+        }
+        val effectiveBytes = if (windowScaleNegotiated && localWindowScaleShift > 0) {
+            headerWin.toLong() shl localWindowScaleShift
+        } else {
+            headerWin.toLong()
+        }
+        val newRightEdge = clientSeqUnwrapped + effectiveBytes
+        if (maxAdvertisedRightEdgeUnwrapped < 0L || newRightEdge > maxAdvertisedRightEdgeUnwrapped) {
+            maxAdvertisedRightEdgeUnwrapped = newRightEdge
+        }
+        return headerWin
     }
 
     fun onUpstreamConnected(nowMs: Long, ipId: Int = 0): ByteArray? {
         if (state != TcpSessionState.CONNECTING) return null
         lastActiveMs = nowMs
         // RFC 7323 §2.2: SYN and SYN-ACK Window field is NEVER scaled
-        val unscaledWin = advertisedWindowForQueue(outboundQueue.size, outboundQueueCapacity)
+        val freeBytes = (maxOutboundBytes - outboundQueuedBytes).coerceAtLeast(0)
+        val unscaledWin = minOf(65535, freeBytes)
+        maxAdvertisedRightEdgeUnwrapped = clientSeqUnwrapped + unscaledWin.toLong()
         val pkt = buildTcpPacket(
             seqNum = serverSeq,
             ackNum = clientSeq,
@@ -241,12 +297,16 @@ class TcpSessionStateMachine(
         val normAck = ackNum and 0xFFFFFFFFL
         if (isSeqAfter(normAck, clientAckNum) && isSeqAtOrAfter(serverSeq, normAck)) {
             clientAckNum = normAck
+            var rttCandidate: TcpUnackedSegment? = null
             while (unackedQueue.isNotEmpty() && isSeqAtOrAfter(clientAckNum, unackedQueue.peekFirst()!!.seqEnd)) {
                 val ackedSeg = unackedQueue.removeFirst()
-                // Karn's Algorithm: update RTT estimator ONLY on non-retransmitted segments
+                // Karn's Algorithm + RFC 6298: sample at most ONCE per cumulative ACK on highest non-retransmitted segment
                 if (ackedSeg.retries == 0 && nowMs > 0L && nowMs >= ackedSeg.firstSentAtMs) {
-                    updateRttEstimator((nowMs - ackedSeg.firstSentAtMs).coerceAtLeast(1L).toDouble())
+                    rttCandidate = ackedSeg
                 }
+            }
+            if (rttCandidate != null) {
+                updateRttEstimator((nowMs - rttCandidate.firstSentAtMs).coerceAtLeast(1L).toDouble())
             }
         }
         if ((state == TcpSessionState.LAST_ACK || state == TcpSessionState.CLOSING) && clientAckNum == serverSeq) {
@@ -342,8 +402,8 @@ class TcpSessionStateMachine(
                 // Out-of-order segment: store in bounded 16-segment TreeMap
                 val distance = segSeqUnwrapped - clientSeqUnwrapped
                 if (distance <= MAX_OOO_BYTES * 2L) {
-                    insertOooSegment(segSeqUnwrapped, payload)
-                    if (isFin) {
+                    val inserted = insertOooSegment(segSeqUnwrapped, payload)
+                    if (isFin && inserted) {
                         deferredClientFinSeqUnwrapped = segEndUnwrapped
                     }
                 }
@@ -355,22 +415,29 @@ class TcpSessionStateMachine(
             }
 
             // In-order segment (or partially overlapping at clientSeqUnwrapped)
+            // Peek contiguous OOO bytes WITHOUT polling oooBuffer until acceptance/capacity is verified!
             val trimOffset = (clientSeqUnwrapped - segSeqUnwrapped).toInt()
             val inOrderSlice = if (trimOffset == 0) payload else payload.copyOfRange(trimOffset, payload.size)
-            val contiguous = coalesceContiguousPayload(inOrderSlice, clientSeqUnwrapped)
+            val contiguous = buildContiguousPreview(inOrderSlice, clientSeqUnwrapped)
+            val previewEndSeqUnwrapped = clientSeqUnwrapped + contiguous.size.toLong()
 
             if (!dpiInspected) {
                 if (dpiBuffer.size() == 0) {
                     dpiHoldStartedAtMs = nowMs
                 }
-                dpiBuffer.write(contiguous)
-                val current = dpiBuffer.toByteArray()
-                val inspectLen = minOf(current.size, DpiInspector.MAX_TCP_DPI_BUFFER_BYTES)
-                val complete = current.size >= DpiInspector.MAX_TCP_DPI_BUFFER_BYTES ||
-                    DpiInspector.isTcpInitialPayloadComplete(current, inspectLen)
+                val combined = ByteArray(dpiBuffer.size() + contiguous.size)
+                if (dpiBuffer.size() > 0) {
+                    System.arraycopy(dpiBuffer.toByteArray(), 0, combined, 0, dpiBuffer.size())
+                }
+                System.arraycopy(contiguous, 0, combined, dpiBuffer.size(), contiguous.size)
+                val inspectLen = minOf(combined.size, DpiInspector.MAX_TCP_DPI_BUFFER_BYTES)
+                val complete = combined.size >= DpiInspector.MAX_TCP_DPI_BUFFER_BYTES ||
+                    DpiInspector.isTcpInitialPayloadComplete(combined, inspectLen, dstPort = dstPort)
 
                 if (!complete) {
-                    clientSeqUnwrapped += contiguous.size.toLong()
+                    dpiBuffer.write(contiguous)
+                    consumeOooUpTo(previewEndSeqUnwrapped)
+                    clientSeqUnwrapped = previewEndSeqUnwrapped
                     if (isFin || deferredClientFinSeqUnwrapped != null) {
                         val finTarget = if (isFin) segEndUnwrapped else deferredClientFinSeqUnwrapped!!
                         if (finTarget == clientSeqUnwrapped) {
@@ -378,15 +445,15 @@ class TcpSessionStateMachine(
                             dpiBuffer.reset()
                             dpiInspected = true
                             dpiHoldStartedAtMs = -1L
-                            completedDpi = current
-                            if (isBlockedEvaluator?.invoke(current) == true) {
+                            completedDpi = combined
+                            if (isBlockedEvaluator?.invoke(combined) == true) {
                                 return ClientSegmentResult(
-                                    completedInitialDpiPayload = current,
+                                    completedInitialDpiPayload = combined,
                                     blocked = true,
                                     closeSession = true
                                 )
                             }
-                            enqueueOrHoldOverflow(current)
+                            enqueueOrHoldOverflow(combined)
                             val finRes = processInOrderFin(ipId)
                             packetsOut += finRes.first
                             shutdownNow = finRes.second
@@ -408,21 +475,26 @@ class TcpSessionStateMachine(
                     )
                 }
 
-                dpiBuffer.reset()
-                dpiInspected = true
-                dpiHoldStartedAtMs = -1L
-                completedDpi = current
-                if (isBlockedEvaluator?.invoke(current) == true) {
+                if (isBlockedEvaluator?.invoke(combined) == true) {
+                    dpiBuffer.reset()
+                    dpiInspected = true
+                    dpiHoldStartedAtMs = -1L
                     return ClientSegmentResult(
-                        completedInitialDpiPayload = current,
+                        completedInitialDpiPayload = combined,
                         blocked = true,
                         closeSession = true
                     )
                 }
-                clientSeqUnwrapped += contiguous.size.toLong()
-                enqueueOrHoldOverflow(current)
+                dpiBuffer.reset()
+                dpiInspected = true
+                dpiHoldStartedAtMs = -1L
+                completedDpi = combined
+                consumeOooUpTo(previewEndSeqUnwrapped)
+                clientSeqUnwrapped = previewEndSeqUnwrapped
+                enqueueOrHoldOverflow(combined)
             } else {
-                // Post-DPI payload: inspect & enforce BEFORE advancing clientSeq or enqueuing
+                // Post-DPI payload: inspect & check capacity BEFORE consuming oooBuffer or advancing clientSeq
+                val finOnSegment = isFin || (deferredClientFinSeqUnwrapped == previewEndSeqUnwrapped)
                 if (isBlockedEvaluator?.invoke(contiguous) == true) {
                     return ClientSegmentResult(
                         blocked = true,
@@ -430,18 +502,20 @@ class TcpSessionStateMachine(
                         hasOutboundData = hasOutboundDataPending()
                     )
                 }
-                val finOnSegment = isFin || (deferredClientFinSeqUnwrapped == clientSeqUnwrapped + contiguous.size.toLong())
-                if (outboundQueue.size < outboundQueueCapacity && pendingOverflowBytes == null) {
+                if (canEnqueueOutbound(contiguous.size)) {
+                    consumeOooUpTo(previewEndSeqUnwrapped)
                     outboundQueue.addLast(contiguous)
-                    clientSeqUnwrapped += contiguous.size.toLong()
+                    outboundQueuedBytes += contiguous.size
+                    clientSeqUnwrapped = previewEndSeqUnwrapped
                 } else if (finOnSegment) {
                     // C2 FIN Backpressure: preserve final payload in pendingOverflowBytes instead of dropping
+                    consumeOooUpTo(previewEndSeqUnwrapped)
                     appendPendingOverflow(contiguous)
-                    clientSeqUnwrapped += contiguous.size.toLong()
+                    clientSeqUnwrapped = previewEndSeqUnwrapped
                     finPending = true
                     zeroWindowAdvertised = true
                 } else {
-                    // Queue full & no FIN: advertise Zero-Window and do NOT advance clientSeq
+                    // Queue full & no FIN: preserve oooBuffer, advertise Zero-Window and do NOT advance clientSeq
                     packetsOut += emitAckPacket(ipId, forceZeroWindow = true)
                     return ClientSegmentResult(
                         packetsToTun = packetsOut,
@@ -545,8 +619,9 @@ class TcpSessionStateMachine(
 
     fun enqueueOrHoldOverflow(data: ByteArray): Boolean {
         if (data.isEmpty()) return true
-        return if (outboundQueue.size < outboundQueueCapacity && pendingOverflowBytes == null) {
+        return if (canEnqueueOutbound(data.size)) {
             outboundQueue.addLast(data)
+            outboundQueuedBytes += data.size
             true
         } else {
             appendPendingOverflow(data)
@@ -597,15 +672,18 @@ class TcpSessionStateMachine(
         if (written < head.size) {
             outboundQueue.removeFirst()
             outboundQueue.addFirst(head.copyOfRange(written, head.size))
+            outboundQueuedBytes = (outboundQueuedBytes - written).coerceAtLeast(0)
             return DrainStepResult(wroteBytes = written, moreToWrite = true)
         }
 
         outboundQueue.removeFirst()
+        outboundQueuedBytes = (outboundQueuedBytes - head.size).coerceAtLeast(0)
         promoteOverflowIfSpace()
 
         var reopenAck: ByteArray? = null
-        if (zeroWindowAdvertised && pendingOverflowBytes == null && advertisedWindowForQueue() > 0) {
+        if (zeroWindowAdvertised && hasPositiveWindowBudget()) {
             zeroWindowAdvertised = false
+            maxAdvertisedRightEdgeUnwrapped = -1L
             reopenAck = emitAckPacket(ipId)
         }
 
@@ -626,8 +704,11 @@ class TcpSessionStateMachine(
 
     private fun promoteOverflowIfSpace() {
         val pending = pendingOverflowBytes ?: return
-        if (outboundQueue.size < outboundQueueCapacity) {
+        if (outboundQueue.size < outboundQueueCapacity &&
+            (outboundQueuedBytes + pending.size <= maxOutboundBytes || outboundQueue.isEmpty())
+        ) {
             outboundQueue.addLast(pending)
+            outboundQueuedBytes += pending.size
             pendingOverflowBytes = null
         }
     }
@@ -727,7 +808,33 @@ class TcpSessionStateMachine(
         oldest.retries++
         oldest.lastSentAtMs = nowMs
         rtoMs = (rtoMs * 2L).coerceIn(MIN_RTO_MS, MAX_RTO_MS)
-        return TcpRetransmitDecision.Retransmit(oldest.packet)
+        val refreshed = refreshRetransmitPacket(oldest.packet)
+        oldest.packet = refreshed
+        return TcpRetransmitDecision.Retransmit(refreshed)
+    }
+
+    private fun refreshRetransmitPacket(original: ByteArray): ByteArray {
+        val pkt = original.copyOf()
+        val tcpOff = if (isIpv6) 40 else ((pkt[0].toInt() and 0x0F) * 4)
+        if (tcpOff < 20 || tcpOff + 20 > pkt.size) return pkt
+        val flags = pkt[tcpOff + 13].toInt() and 0xFF
+        val freshWin = if ((flags and PacketCodec.TCP_SYN) != 0) {
+            val freeBytes = (maxOutboundBytes - outboundQueuedBytes).coerceAtLeast(0)
+            if (pendingOverflowBytes != null || outboundQueue.size >= outboundQueueCapacity) 0 else minOf(65535, freeBytes)
+        } else {
+            prepareHeaderWindow()
+        }
+        PacketCodec.writeU32(pkt, tcpOff + 8, clientSeq)
+        PacketCodec.writeU16(pkt, tcpOff + 14, freshWin.coerceIn(0, 65535))
+        PacketCodec.writeU16(pkt, tcpOff + 16, 0)
+        val tcpLen = pkt.size - tcpOff
+        val csum = if (isIpv6) {
+            PacketCodec.computeIpv6TransportChecksum(dstIpBytes, srcIpBytes, PacketCodec.PROTO_TCP, pkt, tcpOff, tcpLen)
+        } else {
+            PacketCodec.computeTransportChecksum(dstIpBytes, srcIpBytes, PacketCodec.PROTO_TCP, pkt, tcpOff, tcpLen)
+        }
+        PacketCodec.writeU16(pkt, tcpOff + 16, csum)
+        return pkt
     }
 
     fun isIdleExpired(nowMs: Long): Boolean = when (state) {
@@ -799,41 +906,44 @@ class TcpSessionStateMachine(
         return clientSeqUnwrapped + delta
     }
 
-    private fun insertOooSegment(segSeqUnwrapped: Long, payload: ByteArray) {
-        if (payload.isEmpty()) return
+    private fun insertOooSegment(segSeqUnwrapped: Long, payload: ByteArray): Boolean {
+        if (payload.isEmpty()) return false
         val existing = oooBuffer[segSeqUnwrapped]
         if (existing != null) {
             if (payload.size > existing.size && oooBufferedBytes - existing.size + payload.size <= MAX_OOO_BYTES) {
                 oooBufferedBytes = oooBufferedBytes - existing.size + payload.size
                 oooBuffer[segSeqUnwrapped] = payload
             }
-            return
+            return true
         }
         if (oooBuffer.size >= MAX_OOO_SEGMENTS) {
             val highestKey = oooBuffer.lastKey()
-            if (segSeqUnwrapped >= highestKey) return
-            val removed = oooBuffer.pollLastEntry()?.value
-            if (removed != null) oooBufferedBytes -= removed.size
+            if (segSeqUnwrapped >= highestKey) return false
+            val lastEntry = oooBuffer.lastEntry() ?: return false
+            val evictedBytes = lastEntry.value.size
+            if (oooBufferedBytes - evictedBytes + payload.size > MAX_OOO_BYTES) return false
+            oooBuffer.pollLastEntry()
+            oooBufferedBytes = (oooBufferedBytes - evictedBytes).coerceAtLeast(0)
+            if (deferredClientFinSeqUnwrapped == lastEntry.key + evictedBytes.toLong()) {
+                deferredClientFinSeqUnwrapped = null
+            }
+        } else if (oooBufferedBytes + payload.size > MAX_OOO_BYTES) {
+            return false
         }
-        if (oooBufferedBytes + payload.size > MAX_OOO_BYTES) return
         oooBuffer[segSeqUnwrapped] = payload
         oooBufferedBytes += payload.size
+        return true
     }
 
-    private fun coalesceContiguousPayload(initialInOrder: ByteArray, startSeqUnwrapped: Long): ByteArray {
+    private fun buildContiguousPreview(initialInOrder: ByteArray, startSeqUnwrapped: Long): ByteArray {
         var endCursor = startSeqUnwrapped + initialInOrder.size.toLong()
         if (oooBuffer.isEmpty() || oooBuffer.firstKey() > endCursor) {
             return initialInOrder
         }
         val out = ByteArrayOutputStream(initialInOrder.size + 256)
         out.write(initialInOrder)
-        while (oooBuffer.isNotEmpty()) {
-            val firstEntry = oooBuffer.firstEntry() ?: break
-            val segStart = firstEntry.key
+        for ((segStart, segData) in oooBuffer) {
             if (segStart > endCursor) break
-            oooBuffer.pollFirstEntry()
-            val segData = firstEntry.value ?: continue
-            oooBufferedBytes = (oooBufferedBytes - segData.size).coerceAtLeast(0)
             val segEnd = segStart + segData.size.toLong()
             if (segEnd > endCursor) {
                 val skip = (endCursor - segStart).toInt()
@@ -844,14 +954,25 @@ class TcpSessionStateMachine(
         return out.toByteArray()
     }
 
+    private fun consumeOooUpTo(endSeqUnwrapped: Long) {
+        while (oooBuffer.isNotEmpty()) {
+            val firstEntry = oooBuffer.firstEntry() ?: break
+            if (firstEntry.key > endSeqUnwrapped) break
+            oooBuffer.pollFirstEntry()
+            oooBufferedBytes = (oooBufferedBytes - firstEntry.value.size).coerceAtLeast(0)
+        }
+    }
+
     companion object {
         const val TCP_MSS = 1360
         const val TCP_MSS_IPV6 = 1340
         const val MIN_TCP_MSS = 536
         const val DEFAULT_WINDOW_SCALE_SHIFT = 4
         const val OUTBOUND_QUEUE_CAPACITY = 32
+        const val DEFAULT_MAX_OUTBOUND_BYTES = 64 * 1024
         const val ZERO_WINDOW_FREE_SLOTS_THRESHOLD = 4
         const val INITIAL_DPI_HOLD_MS = 180L
+        const val CONNECTING_TIMEOUT_MS = 12_000L
         const val MAX_OOO_SEGMENTS = 16
         const val MAX_OOO_BYTES = 64 * 1024
         const val MAX_UNACKED_SEGMENTS = 64

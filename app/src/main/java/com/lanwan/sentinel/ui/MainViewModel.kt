@@ -88,9 +88,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun appCtx(): Application = getApplication()
 
     private fun startForegroundOrService(intent: Intent): Result<Unit> = runCatching {
-        val ctx = appCtx()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(intent)
-        else ctx.startService(intent)
+        appCtx().startForegroundService(intent)
         Unit
     }
 
@@ -142,7 +140,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo = repo,
         scope = viewModelScope,
         profileCoordinator = profileCoord,
-        shieldPackManager = ShieldPackManager.fromContext(appCtx()),
+        shieldPackManager = runCatching { SentinelApplication.instance.shieldPackManager }
+            .getOrElse { ShieldPackManager.fromContext(appCtx()) },
         postToast = ::postToast,
         recomputeCorrelationOffMain = ::recomputeCorrelationOffMain,
         networkSnapshotProvider = { LocalNetworkInfoProvider.readSnapshot(appCtx()) },
@@ -235,7 +234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         executeConfirmedHighRiskAppCommand = { cmd, ep -> aiDispatcher.executeConfirmedHighRiskCommand(cmd, ep) },
         undoPlaybookRunFn = { runId -> aiDispatcher.undoPlaybookRun(runId) },
         selectAiModelFn = { m -> aiDispatcher.selectAiModelQuick(m) },
-        inDozeProvider = { Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && runCatching { appCtx().getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true }.getOrDefault(false) },
+        inDozeProvider = { runCatching { appCtx().getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true }.getOrDefault(false) },
         postToast = ::postToast, onNotifyVpnRulesChanged = ::notifyVpnRulesChanged
     )
 
@@ -364,10 +363,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 override fun onAvailable(network: Network) = profileCoord.scheduleNetworkReconcile()
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = profileCoord.scheduleNetworkReconcile()
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    LocalNetworkInfoProvider.updateLiveTransportInfo(networkCapabilities); profileCoord.scheduleNetworkReconcile()
+                    profileCoord.scheduleNetworkReconcile()
                 }
                 override fun onLost(network: Network) {
-                    LocalNetworkInfoProvider.updateLiveTransportInfo(null); profileCoord.scheduleNetworkReconcile()
+                    profileCoord.scheduleNetworkReconcile()
                 }
             }
         } else {
@@ -375,10 +374,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 override fun onAvailable(network: Network) = profileCoord.scheduleNetworkReconcile()
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = profileCoord.scheduleNetworkReconcile()
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    LocalNetworkInfoProvider.updateLiveTransportInfo(networkCapabilities); profileCoord.scheduleNetworkReconcile()
+                    profileCoord.scheduleNetworkReconcile()
                 }
                 override fun onLost(network: Network) {
-                    LocalNetworkInfoProvider.updateLiveTransportInfo(null); profileCoord.scheduleNetworkReconcile()
+                    profileCoord.scheduleNetworkReconcile()
                 }
             }
         }

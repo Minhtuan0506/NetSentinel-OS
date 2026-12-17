@@ -23,8 +23,8 @@ Endpoints:
   DELETE    /api/v1/sentinel/agents/{agent_id}      -> Revoke scoped agent token (Admin only)
   GET/HEAD  /downloads/NetSentinelOS.apk            -> Direct HTTPS APK distribution + OTA target (sanitized headers + X-APK-SHA256)
 """
-from collections import deque
-from contextlib import contextmanager
+from collections import OrderedDict, deque
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import hashlib
 import html
@@ -46,9 +46,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-SERVER_VERSION = "3.0.0"
-DEFAULT_VERSION_CODE = 24
-DEFAULT_VERSION_NAME = "3.1.0-autonomous-ai-os"
+SERVER_VERSION = "4.0.0"
+DEFAULT_VERSION_CODE = 25
+DEFAULT_VERSION_NAME = "4.0.0-apex-2027"
+ENABLE_PUBLIC_DOCS = os.getenv("SENTINEL_ENABLE_DOCS", "false").strip().lower() in {"1", "true", "yes"}
 
 DATA_DIR = Path(os.getenv("SENTINEL_DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -66,9 +67,13 @@ TRUSTED_PROXIES_RAW = os.getenv(
 MAX_SNAPSHOTS_PER_PROFILE = 200
 MAX_SNAPSHOTS_TOTAL = 20_000
 MAX_POLICY_RULES = 500
+MAX_INCIDENTS = 2_000
+MAX_FLEET_IOCS = 2_000
 MAX_SNAPSHOT_BODY_BYTES = 512 * 1024
 SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
+THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000
 ONE_DAY_MS = 24 * 60 * 60 * 1000
+AGENT_LAST_SEEN_THROTTLE_MS = 60_000
 
 AUTH_FAIL_LIMIT = 20
 AUTH_FAIL_WINDOW_SEC = 60.0
@@ -79,8 +84,8 @@ MAX_RATE_TRACKED_IPS = 1024
 _SHA256_LOCK = threading.Lock()
 _SHA256_CACHE: Dict[str, Any] = {"mtime_ns": -1, "size": -1, "sha256": ""}
 _RATE_LOCK = threading.Lock()
-_AUTH_FAIL_BUCKETS: Dict[str, Deque[float]] = {}
-_API_REQ_BUCKETS: Dict[str, Deque[float]] = {}
+_AUTH_FAIL_BUCKETS: "OrderedDict[str, Deque[float]]" = OrderedDict()
+_API_REQ_BUCKETS: "OrderedDict[str, Deque[float]]" = OrderedDict()
 
 _PORT_TOKEN_RE = re.compile(r"^\d{1,5}(-\d{1,5})?$", re.ASCII)
 _STRICT_IPV4_CIDR_RE = re.compile(r"^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}(?:/(?:[1-9]|[12]\d|3[0-2]))?$", re.ASCII)
@@ -205,7 +210,34 @@ def _parse_trusted_proxy_nets(raw: str) -> Tuple[Union[ipaddress.IPv4Network, ip
 
 TRUSTED_PROXY_NETS = _parse_trusted_proxy_nets(TRUSTED_PROXIES_RAW)
 
-app = FastAPI(title="NetSentinel OS SOC Fleet Console & OTA Hub", version=SERVER_VERSION)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(
+    title="NetSentinel OS SOC Fleet Console & OTA Hub",
+    version=SERVER_VERSION,
+    docs_url="/docs" if ENABLE_PUBLIC_DOCS else None,
+    redoc_url="/redoc" if ENABLE_PUBLIC_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_PUBLIC_DOCS else None,
+    lifespan=_lifespan,
+)
+
+
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=(), usb=()")
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    if proto == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 @dataclass(frozen=True)
@@ -275,8 +307,33 @@ def _client_ip(request: Request) -> str:
     return str(peer_addr)
 
 
+def _evict_rate_bucket_locked(
+    store: "OrderedDict[str, Deque[float]]",
+    now: float,
+    window_sec: float,
+    protect_limit: int,
+) -> None:
+    """TTL-aware LRU eviction that prefers expired or non-blocked IPs so IP spraying cannot evict blocked attackers."""
+    cutoff = now - window_sec
+    expired_keys = [k for k, v in store.items() if not v or v[-1] <= cutoff]
+    for k in expired_keys:
+        store.pop(k, None)
+    if len(store) < MAX_RATE_TRACKED_IPS:
+        return
+    # Prefer evicting the oldest non-blocked entry first
+    for k in list(store.keys()):
+        dq = store[k]
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) < protect_limit:
+            store.pop(k, None)
+            return
+    # All tracked IPs are actively rate-limited: evict least-recently-updated
+    store.popitem(last=False)
+
+
 def _prune_and_check_bucket(
-    store: Dict[str, Deque[float]],
+    store: "OrderedDict[str, Deque[float]]",
     key: str,
     limit: int,
     window_sec: float,
@@ -288,10 +345,11 @@ def _prune_and_check_bucket(
         dq = store.get(key)
         if dq is None:
             if len(store) >= MAX_RATE_TRACKED_IPS:
-                oldest_key = next(iter(store))
-                store.pop(oldest_key, None)
+                _evict_rate_bucket_locked(store, now, window_sec, protect_limit=limit)
             dq = deque()
             store[key] = dq
+        else:
+            store.move_to_end(key)
         cutoff = now - window_sec
         while dq and dq[0] <= cutoff:
             dq.popleft()
@@ -309,10 +367,11 @@ def _record_auth_failure(ip: str) -> bool:
         dq = _AUTH_FAIL_BUCKETS.get(ip)
         if dq is None:
             if len(_AUTH_FAIL_BUCKETS) >= MAX_RATE_TRACKED_IPS:
-                oldest_key = next(iter(_AUTH_FAIL_BUCKETS))
-                _AUTH_FAIL_BUCKETS.pop(oldest_key, None)
+                _evict_rate_bucket_locked(_AUTH_FAIL_BUCKETS, now, AUTH_FAIL_WINDOW_SEC, protect_limit=AUTH_FAIL_LIMIT)
             dq = deque()
             _AUTH_FAIL_BUCKETS[ip] = dq
+        else:
+            _AUTH_FAIL_BUCKETS.move_to_end(ip)
         cutoff = now - AUTH_FAIL_WINDOW_SEC
         while dq and dq[0] <= cutoff:
             dq.popleft()
@@ -605,8 +664,8 @@ def compute_apk_sha256() -> str:
 
 def load_release_meta() -> Dict[str, Any]:
     notes = (
-        f"v{DEFAULT_VERSION_NAME}: Autonomous AI Network OS 24/7, 3-Tab Consumer UI, "
-        "Unified 5-Stage Autonomy Orchestrator, SQLite WAL Persistence & VPS SOC Fleet Console v3."
+        f"v{DEFAULT_VERSION_NAME}: Android 16 (API 36) Apex Upgrade, Event-Driven Dual-Stack VPN/DPI/QUIC-PQ, "
+        "Zero-Root Multi-Device Discovery, Autonomous AI Network OS 24/7 & Hardened VPS SOC Fleet Console v4."
     )
     default_meta: Dict[str, Any] = {
         "versionCode": DEFAULT_VERSION_CODE,
@@ -796,7 +855,7 @@ def _resolve_auth_context(token: str) -> Optional[AuthContext]:
         agent_id, label, profile_id, last_seen_at, revoked_at = row
         if revoked_at is not None:
             return None
-        if last_seen_at is None or (now_ms - int(last_seen_at)) >= 5000:
+        if last_seen_at is None or (now_ms - int(last_seen_at)) >= AGENT_LAST_SEEN_THROTTLE_MS:
             with write_tx(conn):
                 conn.execute(
                     "UPDATE agents SET last_seen_at = ? WHERE agent_id = ?",
@@ -875,6 +934,7 @@ def health() -> Dict[str, Any]:
     }
 
 
+@app.get("/update.json")
 @app.get("/api/v1/sentinel/update.json")
 def update_manifest() -> Dict[str, Any]:
     return load_release_meta()
@@ -1213,6 +1273,26 @@ def _insert_snapshot_sync(
                         ioc_value=ioc_value,
                         now_ms=now_ms,
                     )
+
+            # Bound incident & fleet IOC table retention to prevent unbounded disk growth
+            prune_cutoff = now_ms - THIRTY_DAYS_MS
+            conn.execute("DELETE FROM fleet_ioc_sightings WHERE last_seen_at < ?", (prune_cutoff,))
+            conn.execute(
+                """
+                DELETE FROM fleet_iocs WHERE id NOT IN (
+                    SELECT id FROM fleet_iocs ORDER BY last_seen_at DESC LIMIT ?
+                )
+                """,
+                (MAX_FLEET_IOCS,),
+            )
+            conn.execute(
+                """
+                DELETE FROM incidents WHERE id NOT IN (
+                    SELECT id FROM incidents ORDER BY last_seen_at DESC LIMIT ?
+                )
+                """,
+                (MAX_INCIDENTS,),
+            )
 
             return snap_id
 
@@ -1617,6 +1697,7 @@ def get_sync_bundle(
     payload = {
         "revision": revision,
         "etag": etag,
+        "policiesUnchanged": since_revision > 0 and since_revision >= revision,
         "policies": policies,
         "fleetIocs": fleet_iocs,
         "updateMeta": update_meta,

@@ -1,10 +1,16 @@
 package com.lanwan.sentinel.engine.dpi
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -21,6 +27,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.Socket
 import java.text.SimpleDateFormat
@@ -28,10 +35,12 @@ import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -332,17 +341,38 @@ class NetSentinelVpnService : VpnService() {
         val tunReaderPool: ExecutorService
     )
 
+    private class PendingTelemetryTick(
+        val sample: TrafficSample,
+        val dlp: List<DlpDestinationStat>,
+        val domains: List<DomainTrafficStat>,
+        val epoch: Long,
+        val runCorrelation: Boolean
+    )
+
     private val lifecycleExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "NetSentinel-VpnLifecycle").apply { isDaemon = true }
     }
+    private val telemetryExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NetSentinel-Telemetry").apply { isDaemon = true }
+    }
     private val lifecycleLock = Any()
+    private val indexSyncLock = Any()
+    private val pcapLock = Any()
 
     @Volatile
     private var destroyed: Boolean = false
 
+    @Volatile
+    private var foregroundPromoted: Boolean = false
+
     private fun runOnLifecycle(task: () -> Unit) {
         if (destroyed || lifecycleExecutor.isShutdown) return
         runCatching { lifecycleExecutor.execute(task) }
+    }
+
+    private fun runOnTelemetry(task: () -> Unit) {
+        if (destroyed || telemetryExecutor.isShutdown) return
+        runCatching { telemetryExecutor.execute(task) }
     }
 
     @Volatile
@@ -357,10 +387,19 @@ class NetSentinelVpnService : VpnService() {
     @Volatile
     private var currentGeneration: EngineGeneration? = null
 
+    @Volatile
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val trackedPhysicalNetworks = ConcurrentHashMap<Network, NetworkCapabilities>()
+
+    @Volatile
+    private var currentTunMtu: Int = TUN_MTU
+
     private val firewallEngine = FirewallDlpEngine()
     private val domainAggregator = DomainTrafficAggregator()
     private val shieldPackManager: ShieldPackManager by lazy {
-        ShieldPackManager.fromContext(applicationContext)
+        runCatching { SentinelApplication.instance.shieldPackManager }
+            .getOrElse { ShieldPackManager.fromContext(applicationContext) }
     }
 
     @Volatile
@@ -376,7 +415,7 @@ class NetSentinelVpnService : VpnService() {
     private var resolvedUpstreamDnsIpv6: String = ""
 
     @Volatile
-    private var lastCompiledRulesRef: List<FirewallRule>? = null
+    private var lastCompiledPolicyVersion: Long = -1L
 
     @Volatile
     private var lastCompiledPacks: Set<ShieldPackId>? = null
@@ -384,13 +423,33 @@ class NetSentinelVpnService : VpnService() {
     @Volatile
     private var earliestRuleExpiryMs: Long? = null
 
+    private var inFlightRebuildVersion: Long = -1L
+    private var inFlightRebuildPacks: Set<ShieldPackId>? = null
+
+    private val pendingTelemetryTick = AtomicReference<PendingTelemetryTick?>(null)
+    private val telemetryWorkerActive = AtomicBoolean(false)
+
     @Volatile
     private var pcapWriter: PcapWriter? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        activeInstance = this
         val action = intent?.action
+        val mode = runCatching { SentinelApplication.instance.repository.vpnMode.value }
+            .getOrDefault(VpnInspectionMode.FULL_DPI)
         when (action) {
             ACTION_STOP -> {
+                if (!running.get() && !foregroundPromoted) {
+                    // Android 12+ FGS contract safety: never stopSelf without foreground promotion if started via startForegroundService
+                    startForegroundSafe(mode)
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    foregroundPromoted = false
+                }
                 runOnLifecycle {
                     stopVpnEngineInternal()
                     stopSelf()
@@ -398,24 +457,34 @@ class NetSentinelVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_PCAP -> {
-                if (!running.get()) {
+                val target = activeInstance?.takeIf { it.running.get() } ?: this.takeIf { it.running.get() }
+                if (target == null) {
+                    if (!foregroundPromoted) {
+                        startForegroundSafe(mode)
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        foregroundPromoted = false
+                    }
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                runOnLifecycle { togglePcapRecordingInternal() }
+                target.runOnLifecycle { target.togglePcapRecordingInternal() }
                 return START_NOT_STICKY
             }
             ACTION_RESET_NETWORK_STATE -> {
-                if (!running.get()) {
+                val target = activeInstance?.takeIf { it.running.get() } ?: this.takeIf { it.running.get() }
+                if (target == null) {
+                    if (!foregroundPromoted) {
+                        startForegroundSafe(mode)
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        foregroundPromoted = false
+                    }
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                runOnLifecycle { resetLiveNetworkStateInternal() }
+                target.runOnLifecycle { target.resetLiveNetworkStateInternal() }
                 return START_NOT_STICKY
             }
             ACTION_RESTART_MODE -> {
-                val mode = runCatching { SentinelApplication.instance.repository.vpnMode.value }
-                    .getOrDefault(VpnInspectionMode.FULL_DPI)
                 if (!startForegroundSafe(mode)) {
                     running.set(false)
                     runCatching { SentinelApplication.instance.repository.setVpnRunning(false) }
@@ -431,8 +500,6 @@ class NetSentinelVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             else -> {
-                val mode = runCatching { SentinelApplication.instance.repository.vpnMode.value }
-                    .getOrDefault(VpnInspectionMode.FULL_DPI)
                 if (!startForegroundSafe(mode)) {
                     running.set(false)
                     runCatching { SentinelApplication.instance.repository.setVpnRunning(false) }
@@ -451,51 +518,92 @@ class NetSentinelVpnService : VpnService() {
         } else 0
         return try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(mode), fgsType)
+            foregroundPromoted = true
             true
         } catch (_: Exception) {
             false
         }
     }
 
-    private fun refreshUpstreamDnsIp() {
-        val snap = runCatching { LocalNetworkInfoProvider.readSnapshot(this) }.getOrNull()
-        val servers = snap?.dnsServers.orEmpty()
+    private fun refreshUpstreamDnsIp(linkProps: LinkProperties? = null) {
+        val servers = if (linkProps != null) {
+            linkProps.dnsServers.mapNotNull { dns ->
+                when (dns) {
+                    is java.net.Inet4Address -> dns.hostAddress
+                    is Inet6Address -> PacketCodec.formatIpv6(dns.address, 0)
+                    else -> dns.hostAddress
+                }
+            }
+        } else {
+            runCatching { LocalNetworkInfoProvider.readSnapshot(this) }.getOrNull()?.dnsServers.orEmpty()
+        }
         resolvedUpstreamDnsIp = selectUpstreamDnsIp(servers)
         resolvedUpstreamDnsIpv6 = selectUpstreamDnsIpv6(servers)
     }
 
-    private fun ensureCompiledIndexFresh(repo: com.lanwan.sentinel.data.SentinelRepository, force: Boolean = false) {
+    private fun ensureCompiledIndexFresh(
+        repo: com.lanwan.sentinel.data.SentinelRepository,
+        force: Boolean = false,
+        allowBlocking: Boolean = false
+    ) {
         val nowMs = System.currentTimeMillis()
-        val rules = repo.rules.value
+        val policyVersion = repo.currentRulesPolicyVersion()
         val packs = repo.activeShieldPacks.value
         val nextExpiry = earliestRuleExpiryMs
         if (!force &&
-            rules === lastCompiledRulesRef &&
+            policyVersion == lastCompiledPolicyVersion &&
             packs == lastCompiledPacks &&
             (nextExpiry == null || nowMs < nextExpiry)
         ) {
             return
         }
-        synchronized(this) {
+        synchronized(indexSyncLock) {
+            val recheckVersion = repo.currentRulesPolicyVersion()
             val recheckRules = repo.rules.value
             val recheckPacks = repo.activeShieldPacks.value
             val recheckExpiry = earliestRuleExpiryMs
-            if (force ||
-                recheckRules !== lastCompiledRulesRef ||
+            val needsRebuild = force ||
+                recheckVersion != lastCompiledPolicyVersion ||
                 recheckPacks != lastCompiledPacks ||
                 (recheckExpiry != null && nowMs >= recheckExpiry)
-            ) {
-                var minExpiry: Long? = null
-                for (r in recheckRules) {
-                    val exp = r.expiresAtEpochMs
-                    if (r.enabled && exp != null && exp > nowMs) {
-                        if (minExpiry == null || exp < minExpiry) minExpiry = exp
-                    }
+            if (!needsRebuild) return
+
+            var minExpiry: Long? = null
+            for (r in recheckRules) {
+                val exp = r.expiresAtEpochMs
+                if (r.enabled && exp != null && exp > nowMs) {
+                    if (minExpiry == null || exp < minExpiry) minExpiry = exp
                 }
+            }
+
+            if (allowBlocking) {
                 shieldPackManager.rebuildIndex(recheckRules, recheckPacks, nowMs)
-                lastCompiledRulesRef = recheckRules
+                lastCompiledPolicyVersion = recheckVersion
                 lastCompiledPacks = recheckPacks
                 earliestRuleExpiryMs = minExpiry
+                inFlightRebuildVersion = -1L
+                inFlightRebuildPacks = null
+                return
+            }
+
+            if (!force &&
+                inFlightRebuildVersion == recheckVersion &&
+                inFlightRebuildPacks == recheckPacks
+            ) {
+                return
+            }
+            inFlightRebuildVersion = recheckVersion
+            inFlightRebuildPacks = recheckPacks
+            shieldPackManager.rebuildIndexAsync(recheckRules, recheckPacks, nowMs) {
+                synchronized(indexSyncLock) {
+                    lastCompiledPolicyVersion = recheckVersion
+                    lastCompiledPacks = recheckPacks
+                    earliestRuleExpiryMs = minExpiry
+                    if (inFlightRebuildVersion == recheckVersion && inFlightRebuildPacks == recheckPacks) {
+                        inFlightRebuildVersion = -1L
+                        inFlightRebuildPacks = null
+                    }
+                }
             }
         }
     }
@@ -504,14 +612,23 @@ class NetSentinelVpnService : VpnService() {
         val repo = runCatching { SentinelApplication.instance.repository }.getOrNull()
         val prevProfile = activeProfileId
         firewallEngine.reset()
-        if (prevProfile.isNotBlank()) {
-            domainAggregator.clearProfile(prevProfile)
-        }
         refreshUpstreamDnsIp()
         if (repo != null) {
-            activeProfileId = repo.activeProfileId.value
+            val newProfile = repo.activeProfileId.value
+            if (prevProfile.isNotBlank() && prevProfile != newProfile) {
+                domainAggregator.clearProfile(prevProfile)
+            }
+            activeProfileId = newProfile
             activeProfileEpoch = repo.currentProfileEpoch()
-            ensureCompiledIndexFresh(repo, force = true)
+            if (newProfile.isNotBlank()) {
+                val persisted = repo.domainStats.value
+                if (persisted.isEmpty()) {
+                    domainAggregator.clearProfile(newProfile)
+                } else {
+                    domainAggregator.seedProfile(newProfile, persisted)
+                }
+            }
+            ensureCompiledIndexFresh(repo, force = true, allowBlocking = false)
         }
         currentGeneration?.nioEngine?.requestResetSessions()
     }
@@ -523,14 +640,23 @@ class NetSentinelVpnService : VpnService() {
                 val rechecked = repo.currentProfileEpoch()
                 if (activeProfileEpoch != rechecked) {
                     val prevProfile = activeProfileId
-                    if (prevProfile.isNotBlank()) {
+                    val newProfile = repo.activeProfileId.value
+                    if (prevProfile.isNotBlank() && prevProfile != newProfile) {
                         domainAggregator.clearProfile(prevProfile)
                     }
                     firewallEngine.reset()
-                    refreshUpstreamDnsIp()
-                    activeProfileId = repo.activeProfileId.value
+                    activeProfileId = newProfile
                     activeProfileEpoch = rechecked
-                    ensureCompiledIndexFresh(repo, force = true)
+                    if (newProfile.isNotBlank()) {
+                        val persisted = repo.domainStats.value
+                        if (persisted.isEmpty()) {
+                            domainAggregator.clearProfile(newProfile)
+                        } else {
+                            domainAggregator.seedProfile(newProfile, persisted)
+                        }
+                    }
+                    runOnLifecycle { refreshUpstreamDnsIp() }
+                    ensureCompiledIndexFresh(repo, force = true, allowBlocking = false)
                     currentGeneration?.nioEngine?.requestResetSessions()
                 }
                 return rechecked
@@ -539,9 +665,146 @@ class NetSentinelVpnService : VpnService() {
         return current
     }
 
+    private fun selectPhysicalUnderlyingNetworks(cm: ConnectivityManager?): List<Network> {
+        if (cm == null) return emptyList()
+        val candidates = LinkedHashMap<Network, NetworkCapabilities>()
+        cm.activeNetwork?.let { net ->
+            cm.getNetworkCapabilities(net)?.let { candidates[net] = it }
+        }
+        for ((net, cachedCaps) in trackedPhysicalNetworks) {
+            val liveCaps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: cachedCaps
+            candidates[net] = liveCaps
+        }
+        return candidates.entries.asSequence()
+            .filter { (_, nc) ->
+                !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                    nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+            .sortedWith(
+                compareByDescending<Map.Entry<Network, NetworkCapabilities>> { (_, nc) ->
+                    nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                }.thenByDescending { (_, nc) ->
+                    when {
+                        nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
+                        nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 2
+                        nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+                        else -> 0
+                    }
+                }
+            )
+            .map { it.key }
+            .toList()
+    }
+
+    private fun registerUnderlyingNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        unregisterUnderlyingNetworkCallback()
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                runCatching { cm.getNetworkCapabilities(network) }.getOrNull()?.let {
+                    trackedPhysicalNetworks[network] = it
+                }
+                syncUnderlyingNetworksFromCallback(cm)
+            }
+
+            override fun onLost(network: Network) {
+                trackedPhysicalNetworks.remove(network)
+                syncUnderlyingNetworksFromCallback(cm)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                trackedPhysicalNetworks[network] = networkCapabilities
+                syncUnderlyingNetworksFromCallback(cm)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                syncUnderlyingNetworksFromCallback(cm)
+            }
+        }
+        networkCallback = cb
+        runCatching { cm.registerNetworkCallback(request, cb) }
+    }
+
+    private fun syncUnderlyingNetworksFromCallback(cm: ConnectivityManager) {
+        val physicalNets = selectPhysicalUnderlyingNetworks(cm)
+        runCatching {
+            setUnderlyingNetworks(if (physicalNets.isEmpty()) emptyArray() else physicalNets.toTypedArray())
+        }
+        val best = physicalNets.firstOrNull()
+        val lp = best?.let { runCatching { cm.getLinkProperties(it) }.getOrNull() }
+        val caps = best?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+        val isCellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+        val underlyingMtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) lp?.mtu ?: 0 else 0
+        currentTunMtu = computeAdaptiveTunMtu(underlyingMtu, isCellular)
+        if (lp != null) {
+            refreshUpstreamDnsIp(lp)
+        } else {
+            runOnLifecycle { refreshUpstreamDnsIp() }
+        }
+    }
+
+    private fun unregisterUnderlyingNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        trackedPhysicalNetworks.clear()
+        val cm = getSystemService(ConnectivityManager::class.java)
+        runCatching { cm?.unregisterNetworkCallback(cb) }
+    }
+
+    private fun enqueueCoalescedTelemetryTick(repo: com.lanwan.sentinel.data.SentinelRepository, tick: PendingTelemetryTick) {
+        pendingTelemetryTick.getAndUpdate { prev ->
+            if (prev == null) tick
+            else PendingTelemetryTick(
+                sample = tick.sample,
+                dlp = tick.dlp,
+                domains = tick.domains,
+                epoch = tick.epoch,
+                runCorrelation = tick.runCorrelation || (prev.runCorrelation && prev.epoch == tick.epoch)
+            )
+        }
+        if (telemetryWorkerActive.compareAndSet(false, true)) {
+            runOnTelemetry { drainTelemetryTicks(repo) }
+        }
+    }
+
+    private fun drainTelemetryTicks(repo: com.lanwan.sentinel.data.SentinelRepository) {
+        try {
+            while (!destroyed) {
+                val tick = pendingTelemetryTick.getAndSet(null)
+                if (tick == null) {
+                    telemetryWorkerActive.set(false)
+                    if (pendingTelemetryTick.get() != null && telemetryWorkerActive.compareAndSet(false, true)) {
+                        continue
+                    }
+                    break
+                }
+                val syncedEpoch = syncEpochWithRepository(repo)
+                ensureCompiledIndexFresh(repo, force = false, allowBlocking = false)
+                pcapWriter?.flushSafe()
+                publishPcapStatsFromWriter(repo)
+                if (shouldCommitStatsForEpoch(snapshotEpoch = tick.epoch, syncedEpoch = syncedEpoch)) {
+                    repo.appendTrafficSample(tick.sample, expectedEpoch = tick.epoch)
+                    repo.updateDlpStats(tick.dlp, expectedEpoch = tick.epoch)
+                    repo.updateDomainStats(tick.domains, expectedEpoch = tick.epoch)
+                    if (tick.runCorrelation && tick.epoch == repo.currentProfileEpoch()) {
+                        repo.recomputeCorrelation()
+                    }
+                }
+            }
+        } finally {
+            telemetryWorkerActive.set(false)
+        }
+    }
+
     private fun startVpnEngineInternal(foregroundAlreadyStarted: Boolean = false) {
         synchronized(lifecycleLock) {
             if (destroyed) return
+            activeInstance = this
             val repo = SentinelApplication.instance.repository
             val mode = repo.vpnMode.value
             if (!foregroundAlreadyStarted && !startForegroundSafe(mode)) {
@@ -553,23 +816,45 @@ class NetSentinelVpnService : VpnService() {
             if (running.getAndSet(true)) return
 
             try {
-                refreshUpstreamDnsIp()
+                val cm = getSystemService(ConnectivityManager::class.java)
+                val physicalNets = selectPhysicalUnderlyingNetworks(cm)
+                val bestUnderlying = physicalNets.firstOrNull()
+                val underlyingCaps = bestUnderlying?.let { runCatching { cm?.getNetworkCapabilities(it) }.getOrNull() }
+                val underlyingLp = bestUnderlying?.let { runCatching { cm?.getLinkProperties(it) }.getOrNull() }
+                refreshUpstreamDnsIp(underlyingLp)
+
+                val isCellular = underlyingCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+                val underlyingMtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) underlyingLp?.mtu ?: 0 else 0
+                currentTunMtu = computeAdaptiveTunMtu(underlyingMtu, isCellular)
+                val hasPhysicalIpv6 = hasNonVirtualIpv6Addresses(
+                    underlyingLp?.linkAddresses?.map { it.address }.orEmpty()
+                )
+
                 val builder = Builder()
                     .setSession("NetSentinel OS Dual-Stack DPI Shield")
-                    .setMtu(TUN_MTU)
+                    .setMtu(currentTunMtu)
                     .setBlocking(true)
                     .addAddress(VPN_LOCAL_IP, 32)
                     .addDnsServer(VIRTUAL_DNS_IP)
-                    .addAddress(VPN_LOCAL_IPV6, 128)
-                    .addDnsServer(VIRTUAL_DNS_IPV6)
                     .addDisallowedApplication(packageName)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setMetered(false)
+                }
+
+                if (hasPhysicalIpv6) {
+                    builder.addAddress(VPN_LOCAL_IPV6, 128)
+                    builder.addDnsServer(VIRTUAL_DNS_IPV6)
+                }
 
                 when (mode) {
                     VpnInspectionMode.FULL_DPI -> {
                         builder.addRoute("0.0.0.0", 0)
-                        builder.addRoute("::", 0)
+                        if (hasPhysicalIpv6) {
+                            builder.addRoute("::", 0)
+                        }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            // Exclude multicast & broadcast so LAN mDNS/SSDP/ONVIF/Chromecast/DHCP stays unaffected
+                            // Exclude multicast, broadcast & link-local so LAN mDNS/SSDP/ONVIF/Chromecast/DHCP/SLAAC stay unaffected
                             runCatching {
                                 builder.excludeRoute(IpPrefix(InetAddress.getByName("224.0.0.0"), 4))
                             }
@@ -577,7 +862,15 @@ class NetSentinelVpnService : VpnService() {
                                 builder.excludeRoute(IpPrefix(InetAddress.getByName("255.255.255.255"), 32))
                             }
                             runCatching {
-                                builder.excludeRoute(IpPrefix(InetAddress.getByName("ff00::"), 8))
+                                builder.excludeRoute(IpPrefix(InetAddress.getByName("169.254.0.0"), 16))
+                            }
+                            if (hasPhysicalIpv6) {
+                                runCatching {
+                                    builder.excludeRoute(IpPrefix(InetAddress.getByName("ff00::"), 8))
+                                }
+                                runCatching {
+                                    builder.excludeRoute(IpPrefix(InetAddress.getByName("fe80::"), 10))
+                                }
                             }
                         }
                     }
@@ -587,11 +880,13 @@ class NetSentinelVpnService : VpnService() {
                         builder.addRoute("8.8.4.4", 32)
                         builder.addRoute("1.1.1.1", 32)
                         builder.addRoute("1.0.0.1", 32)
-                        builder.addRoute(VIRTUAL_DNS_IPV6, 128)
-                        builder.addRoute("2001:4860:4860::8888", 128)
-                        builder.addRoute("2001:4860:4860::8844", 128)
-                        builder.addRoute("2606:4700:4700::1111", 128)
-                        builder.addRoute("2606:4700:4700::1001", 128)
+                        if (hasPhysicalIpv6) {
+                            builder.addRoute(VIRTUAL_DNS_IPV6, 128)
+                            builder.addRoute("2001:4860:4860::8888", 128)
+                            builder.addRoute("2001:4860:4860::8844", 128)
+                            builder.addRoute("2606:4700:4700::1111", 128)
+                            builder.addRoute("2606:4700:4700::1001", 128)
+                        }
                     }
                 }
 
@@ -599,15 +894,34 @@ class NetSentinelVpnService : VpnService() {
                 if (established == null) {
                     running.set(false)
                     repo.setVpnRunning(false)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    foregroundPromoted = false
                     stopSelf()
                     return
                 }
 
+                // Single-owner ParcelFileDescriptor discipline: bind tunInterface immediately inside try/catch
+                synchronized(tunWriteLock) {
+                    tunInterface = established
+                    tunOut = FileOutputStream(established.fileDescriptor)
+                }
+
+                if (physicalNets.isNotEmpty()) {
+                    runCatching { setUnderlyingNetworks(physicalNets.toTypedArray()) }
+                }
+                registerUnderlyingNetworkCallback()
+
                 firewallEngine.reset()
                 activeProfileEpoch = repo.currentProfileEpoch()
                 activeProfileId = repo.activeProfileId.value
-                ensureCompiledIndexFresh(repo, force = true)
+                if (activeProfileId.isNotBlank()) {
+                    domainAggregator.seedProfile(activeProfileId, repo.domainStats.value)
+                }
+                ensureCompiledIndexFresh(repo, force = true, allowBlocking = true)
+
+                val isLowRam = runCatching {
+                    getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
+                }.getOrDefault(false)
 
                 val genActive = AtomicBoolean(true)
                 lateinit var generation: EngineGeneration
@@ -626,34 +940,28 @@ class NetSentinelVpnService : VpnService() {
                     onPacketRecorded = { pkt, epoch -> repo.recordPacketFast(pkt, epoch) },
                     onRuleHit = { ruleId, epoch -> repo.incrementRuleHitFast(ruleId, epoch) },
                     onAlert = { sev, cat, title, detail, srcIp, targetIp, epoch ->
-                        repo.addAlert(sev, cat, title, detail, srcIp, targetIp, expectedEpoch = epoch)
+                        runOnTelemetry {
+                            repo.addAlert(sev, cat, title, detail, srcIp, targetIp, expectedEpoch = epoch)
+                        }
                     },
                     onBeforePacketProcessed = {
                         syncEpochWithRepository(repo)
-                        ensureCompiledIndexFresh(repo)
+                        ensureCompiledIndexFresh(repo, force = false, allowBlocking = false)
                     },
                     onTrafficSample = { sample, dlp, domains, epoch, runCorrelation ->
-                        val syncedEpoch = syncEpochWithRepository(repo)
-                        ensureCompiledIndexFresh(repo)
-                        pcapWriter?.flushSafe()
-                        publishPcapStatsFromWriter()
-                        if (shouldCommitStatsForEpoch(snapshotEpoch = epoch, syncedEpoch = syncedEpoch)) {
-                            repo.appendTrafficSample(sample, expectedEpoch = epoch)
-                            repo.updateDlpStats(dlp, expectedEpoch = epoch)
-                            repo.updateDomainStats(domains, expectedEpoch = epoch)
-                            if (runCorrelation && epoch == repo.currentProfileEpoch()) {
-                                repo.recomputeCorrelation()
-                            }
-                        }
-                    }
+                        enqueueCoalescedTelemetryTick(
+                            repo,
+                            PendingTelemetryTick(sample, dlp, domains, epoch, runCorrelation)
+                        )
+                    },
+                    tunMtuProvider = { currentTunMtu },
+                    lowRamDevice = isLowRam
                 )
                 val readerPool = Executors.newSingleThreadExecutor { r ->
                     Thread(r, "NetSentinel-TunReader").apply { isDaemon = true }
                 }
                 generation = EngineGeneration(genActive, nioEngine, readerPool)
                 synchronized(tunWriteLock) {
-                    tunInterface = established
-                    tunOut = FileOutputStream(established.fileDescriptor)
                     currentGeneration = generation
                 }
 
@@ -663,21 +971,35 @@ class NetSentinelVpnService : VpnService() {
                     readerPool.execute { tunReadLoop(established, generation) }
                 }
             } catch (e: Exception) {
-                repo.addAlert(
-                    severity = AlertSeverity.WARNING,
-                    category = AlertCategory.FIREWALL_BLOCK,
-                    title = "Không thể khởi động DPI VPN Shield",
-                    detail = e.message ?: "Lỗi thiết lập giao diện TUN"
-                )
+                runOnTelemetry {
+                    repo.addAlert(
+                        severity = AlertSeverity.WARNING,
+                        category = AlertCategory.FIREWALL_BLOCK,
+                        title = "Không thể khởi động DPI VPN Shield",
+                        detail = e.message ?: "Lỗi thiết lập giao diện TUN"
+                    )
+                }
                 stopVpnEngineInternal()
                 stopSelf()
             }
         }
     }
 
+    private fun handlePcapLimitReached() {
+        val repo = runCatching { SentinelApplication.instance.repository }.getOrNull()
+        synchronized(pcapLock) {
+            val activeWriter = pcapWriter ?: return
+            val path = activeWriter.outputFile.absolutePath
+            pcapWriter = null
+            runCatching { activeWriter.close() }
+            publishPcapStats(activeWriter, path)
+            repo?.setPcapRecording(false, path)
+        }
+    }
+
     private fun togglePcapRecordingInternal() {
         val repo = SentinelApplication.instance.repository
-        synchronized(this) {
+        synchronized(pcapLock) {
             val activeWriter = pcapWriter
             if (activeWriter != null) {
                 val path = activeWriter.outputFile.absolutePath
@@ -691,7 +1013,9 @@ class NetSentinelVpnService : VpnService() {
                     val outDir = File(filesDir, "exports")
                     outDir.mkdirs()
                     val file = File(outDir, "netsentinel_$stamp.pcap")
-                    PcapWriter(file)
+                    PcapWriter.fromContext(applicationContext, file) {
+                        runOnLifecycle { handlePcapLimitReached() }
+                    }
                 }.getOrNull()
                 if (created != null) {
                     pcapWriter = created
@@ -705,10 +1029,18 @@ class NetSentinelVpnService : VpnService() {
         }
     }
 
-    private fun publishPcapStatsFromWriter() {
-        val writer = pcapWriter
-        if (writer != null) {
-            publishPcapStats(writer, writer.outputFile.absolutePath)
+    private fun publishPcapStatsFromWriter(repo: com.lanwan.sentinel.data.SentinelRepository? = null) {
+        val writer = synchronized(pcapLock) { pcapWriter } ?: return
+        val path = writer.outputFile.absolutePath
+        publishPcapStats(writer, path)
+        if (writer.limitReached || writer.failed) {
+            synchronized(pcapLock) {
+                if (pcapWriter === writer) {
+                    pcapWriter = null
+                    runCatching { writer.close() }
+                }
+            }
+            repo?.setPcapRecording(false, path)
         }
     }
 
@@ -725,23 +1057,22 @@ class NetSentinelVpnService : VpnService() {
     private fun tunReadLoop(tunPfd: ParcelFileDescriptor, generation: EngineGeneration) {
         val fd = tunPfd.fileDescriptor ?: return
         val buffer = ByteArray(32768)
+        // Single-owner FD discipline: tunInterface owns and closes the underlying PFD; do NOT wrap FileInputStream(fd) in .use {}!
+        val tunIn = FileInputStream(fd)
+        while (generation.active.get()) {
+            val len = try {
+                tunIn.read(buffer)
+            } catch (_: Exception) {
+                break
+            }
+            if (len < 0) break
+            if (len == 0) continue
 
-        FileInputStream(fd).use { tunIn ->
-            while (generation.active.get()) {
-                val len = try {
-                    tunIn.read(buffer)
-                } catch (_: Exception) {
-                    break
-                }
-                if (len < 0) break
-                if (len == 0) continue
-
-                try {
-                    runCatching { pcapWriter?.writePacket(buffer, len) }
-                    generation.nioEngine.enqueueTunPacket(buffer, len)
-                } catch (_: Throwable) {
-                    // Never allow a malformed packet or unexpected runtime error to terminate tunReadLoop
-                }
+            try {
+                runCatching { pcapWriter?.writePacket(buffer, len) }
+                generation.nioEngine.enqueueTunPacket(buffer, len)
+            } catch (_: Throwable) {
+                // Never allow a malformed packet or unexpected runtime error to terminate tunReadLoop
             }
         }
     }
@@ -761,12 +1092,13 @@ class NetSentinelVpnService : VpnService() {
     private fun stopVpnEngineInternal(removeForeground: Boolean = true) {
         synchronized(lifecycleLock) {
             running.set(false)
+            unregisterUnderlyingNetworkCallback()
             val prevGen = currentGeneration
             prevGen?.active?.set(false)
 
             val repo = runCatching { SentinelApplication.instance.repository }.getOrNull()
             repo?.setVpnRunning(false)
-            synchronized(this) {
+            synchronized(pcapLock) {
                 val activeWriter = pcapWriter
                 pcapWriter = null
                 runCatching { activeWriter?.close() }
@@ -782,15 +1114,16 @@ class NetSentinelVpnService : VpnService() {
                 if (currentGeneration === prevGen) {
                     currentGeneration = null
                 }
-                runCatching { tunOut?.close() }
-                runCatching { tunInterface?.close() }
+                // Single-owner close: tunOut is nulled without double-closing FD; only tunInterface.close() closes the OS PFD.
                 tunOut = null
+                runCatching { tunInterface?.close() }
                 tunInterface = null
             }
 
             prevGen?.tunReaderPool?.shutdownNow()
             if (removeForeground) {
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                foregroundPromoted = false
             }
         }
     }
@@ -823,8 +1156,13 @@ class NetSentinelVpnService : VpnService() {
 
     override fun onDestroy() {
         destroyed = true
-        lifecycleExecutor.shutdownNow()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        unregisterUnderlyingNetworkCallback()
         stopVpnEngineInternal()
+        lifecycleExecutor.shutdownNow()
+        telemetryExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -834,6 +1172,23 @@ class NetSentinelVpnService : VpnService() {
         const val ACTION_TOGGLE_PCAP = "com.lanwan.sentinel.VPN_TOGGLE_PCAP"
         const val ACTION_RESET_NETWORK_STATE = "com.lanwan.sentinel.VPN_RESET_NETWORK"
         const val ACTION_RESTART_MODE = "com.lanwan.sentinel.VPN_RESTART_MODE"
+
+        @Volatile
+        private var activeInstance: NetSentinelVpnService? = null
+
+        fun requestResetNetworkStateInProcess(): Boolean {
+            val svc = activeInstance ?: return false
+            if (!svc.running.get()) return false
+            svc.runOnLifecycle { svc.resetLiveNetworkStateInternal() }
+            return true
+        }
+
+        fun requestTogglePcapInProcess(): Boolean {
+            val svc = activeInstance ?: return false
+            if (!svc.running.get()) return false
+            svc.runOnLifecycle { svc.togglePcapRecordingInternal() }
+            return true
+        }
 
         private val _pcapStats = MutableStateFlow(PcapLiveStats())
         val pcapStats: StateFlow<PcapLiveStats> = _pcapStats.asStateFlow()
@@ -846,11 +1201,38 @@ class NetSentinelVpnService : VpnService() {
         private const val VIRTUAL_DNS_IPV6 = "fd00:215::53"
         private const val UPSTREAM_DNS_IP = "1.1.1.1"
         private const val TUN_MTU = 1500
+        private const val CELLULAR_SAFE_MTU = 1400
+        private const val MIN_VALID_MTU = 1280
         const val TCP_MSS = 1360
         const val OUTBOUND_QUEUE_CAPACITY = 32
         private const val MAX_UNACKED_SEGMENTS = 64
         private const val TCP_RETRANSMIT_RTO_MS = 500L
         private const val TCP_MAX_RETRANSMITS = 5
+
+        fun computeAdaptiveTunMtu(underlyingMtu: Int, isCellular: Boolean): Int {
+            return if (isCellular) {
+                if (underlyingMtu in MIN_VALID_MTU..CELLULAR_SAFE_MTU) underlyingMtu else CELLULAR_SAFE_MTU
+            } else {
+                if (underlyingMtu in MIN_VALID_MTU..TUN_MTU) underlyingMtu else TUN_MTU
+            }
+        }
+
+        fun hasNonVirtualIpv6Addresses(addresses: List<InetAddress>): Boolean =
+            addresses.any { addr ->
+                addr is Inet6Address &&
+                    !addr.isLinkLocalAddress &&
+                    !addr.isLoopbackAddress &&
+                    !addr.isAnyLocalAddress &&
+                    !addr.isMulticastAddress &&
+                    !isNetSentinelVirtualIpv6Bytes(addr.address)
+            }
+
+        private fun isNetSentinelVirtualIpv6Bytes(bytes: ByteArray): Boolean =
+            bytes.size >= 4 &&
+                bytes[0] == 0xFD.toByte() &&
+                bytes[1] == 0x00.toByte() &&
+                bytes[2] == 0x02.toByte() &&
+                bytes[3] == 0x15.toByte()
 
         private val FIN_SENTINEL = ByteArray(0)
         private val CLOSE_SENTINEL = ByteArray(0)

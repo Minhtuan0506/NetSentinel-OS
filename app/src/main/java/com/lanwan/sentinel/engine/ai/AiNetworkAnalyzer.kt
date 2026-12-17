@@ -27,9 +27,12 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
+import kotlin.random.Random
 
 /**
  * NetSentinel OS v1.2 Superior OpenAI-Compatible AI SOC Engine.
@@ -134,7 +137,8 @@ object AiNetworkAnalyzer {
     ) {
         private data class SlotState(
             val consecutiveFailures: Int = 0,
-            val openUntilMs: Long = 0L
+            val openUntilMs: Long = 0L,
+            val permanentAuthFailure: Boolean = false
         )
 
         private val states = ConcurrentHashMap<String, SlotState>()
@@ -145,8 +149,19 @@ object AiNetworkAnalyzer {
             return nowMs < st.openUntilMs
         }
 
+        fun isAuthFailure(slotId: String): Boolean = states[slotId]?.permanentAuthFailure == true
+
         fun recordSuccess(slotId: String) {
             states.remove(slotId)
+        }
+
+        fun recordAuthFailure(slotId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+            states[slotId] = SlotState(
+                consecutiveFailures = failureThreshold,
+                openUntilMs = nowMs + cooldownMs,
+                permanentAuthFailure = true
+            )
+            return true
         }
 
         fun recordFailure(slotId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -159,7 +174,7 @@ object AiNetworkAnalyzer {
                 } else {
                     0L
                 }
-                SlotState(nextFailures, openUntil)
+                SlotState(nextFailures, openUntil, prev?.permanentAuthFailure ?: false)
             }
             return tripped
         }
@@ -250,12 +265,18 @@ object AiNetworkAnalyzer {
         return 2
     }
 
-    internal fun parseRetryAfterMs(headerVal: String?): Long? {
+    internal fun parseRetryAfterMs(headerVal: String?, nowMs: Long = System.currentTimeMillis()): Long? {
         val clean = headerVal?.trim().orEmpty()
         if (clean.isEmpty()) return null
-        val seconds = clean.toLongOrNull() ?: return null
-        val maxSeconds = (MAX_RETRY_BACKOFF_MS / 1000L) + 1L
-        return (seconds.coerceIn(0L, maxSeconds) * 1000L).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+        val seconds = clean.toLongOrNull()
+        if (seconds != null) {
+            val maxSeconds = (MAX_RETRY_BACKOFF_MS / 1000L) + 1L
+            return (seconds.coerceIn(0L, maxSeconds) * 1000L).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+        }
+        return runCatching {
+            val targetMs = ZonedDateTime.parse(clean, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+            (targetMs - nowMs).coerceIn(0L, MAX_RETRY_BACKOFF_MS)
+        }.getOrNull()
     }
 
     data class PreparedAnalysisPrompt(
@@ -279,12 +300,15 @@ object AiNetworkAnalyzer {
             if (appStateSummary.isNotBlank()) {
                 appendLine()
                 appendLine("=== TRẠNG THÁI ỨNG DỤNG & MODEL AI HIỆN TẠI ===")
-                appendLine(appStateSummary.take(4000))
+                appendLine(TELEMETRY_OPEN_TAG)
+                appendLine(sanitizeUntrustedMultilineText(appStateSummary, 4000))
+                appendLine(TELEMETRY_CLOSE_TAG)
             }
-            if (customQuestion.isNotBlank()) {
+            val cleanQuestion = sanitizeUntrustedMultilineText(customQuestion, 4000)
+            if (cleanQuestion.isNotBlank()) {
                 appendLine()
                 appendLine("=== YÊU CẦU CỤ THỂ CỦA NGƯỜI DÙNG / QUẢN TRỊ VIÊN ===")
-                appendLine(customQuestion.trim())
+                appendLine(cleanQuestion)
             }
         }
         val turnLimit = advanced.historyTurns.coerceIn(0, 16)
@@ -891,6 +915,7 @@ object AiNetworkAnalyzer {
         val attempted = mutableListOf<String>()
         val skippedOpen = mutableListOf<String>()
         var lastError = ""
+        var authError = ""
         val tStart = System.nanoTime()
 
         for (slot in orderedCandidates) {
@@ -918,6 +943,7 @@ object AiNetworkAnalyzer {
             }
 
             val allowSingleSlotTransientRetry = orderedCandidates.size <= 1
+            var attemptHttpStatus = 0
             val slotRes = if (slot.dialect == AiDialect.OPENAI_COMPAT) {
                 sendChatCompletionWithAutoFallback(
                     config = AiProviderConfig(
@@ -949,11 +975,14 @@ object AiNetworkAnalyzer {
                     temperature = temperature,
                     maxTokens = maxTokens
                 )
-                if (allowSingleSlotTransientRetry && !first.result.success && autoFallbackEnabled && first.httpStatus in setOf(429, 503, 504, 529)) {
+                attemptHttpStatus = first.httpStatus
+                if (allowSingleSlotTransientRetry && !first.result.success && autoFallbackEnabled &&
+                    !isAuthHttpStatus(first.httpStatus) && first.httpStatus in setOf(429, 500, 502, 503, 504, 529)
+                ) {
                     currentCoroutineContext().ensureActive()
-                    val waitMs = (first.retryAfterMs ?: 250L).coerceIn(0L, MAX_RETRY_BACKOFF_MS)
+                    val waitMs = (first.retryAfterMs ?: (200L + Random.nextLong(50L, 250L))).coerceIn(0L, MAX_RETRY_BACKOFF_MS)
                     if (waitMs > 0L) delay(waitMs)
-                    sendDialectCompletionDetailed(
+                    val second = sendDialectCompletionDetailed(
                         slot = slot,
                         model = effectiveModel,
                         systemPrompt = systemPrompt,
@@ -961,7 +990,9 @@ object AiNetworkAnalyzer {
                         userPrompt = userPrompt,
                         temperature = temperature,
                         maxTokens = maxTokens
-                    ).result
+                    )
+                    attemptHttpStatus = second.httpStatus
+                    second.result
                 } else {
                     first.result
                 }
@@ -976,7 +1007,13 @@ object AiNetworkAnalyzer {
                 return@withContext slotRes.copy(latencyMs = totalLatency)
             } else {
                 lastError = slotRes.error ?: "Lỗi kết nối ${slot.displayName}"
-                circuitBreaker.recordFailure(slot.id, nowMs())
+                val isAuth = isAuthHttpStatus(attemptHttpStatus) || isAuthErrorText(lastError)
+                if (isAuth) {
+                    if (authError.isBlank()) authError = lastError
+                    circuitBreaker.recordAuthFailure(slot.id, nowMs())
+                } else {
+                    circuitBreaker.recordFailure(slot.id, nowMs())
+                }
                 if (!hubConfig.autoFailoverEnabled) break
             }
         }
@@ -984,6 +1021,9 @@ object AiNetworkAnalyzer {
         val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
         val finalErr = when {
             lastError.isNotBlank() -> lastError
+            authError.isNotBlank() -> authError
+            skippedOpen.any { circuitBreaker.isAuthFailure(it) } ->
+                "Xác thực API Key AI thất bại (HTTP 401/403) — vui lòng kiểm tra lại API Key."
             skippedOpen.isNotEmpty() -> "Tất cả AI Provider đang tạm ngắt mạch (circuit breaker cooldown 5 phút)."
             else -> "Không có AI Provider nào phản hồi thành công."
         }
@@ -1203,7 +1243,8 @@ object AiNetworkAnalyzer {
             appendLine(sanitizeUntrustedMultilineText(networkContext, 6000))
             appendLine("</untrusted_telemetry>")
             appendLine("\n=== YÊU CẦU CỦA NGƯỜI DÙNG TRÊN TRANG NÀY ===")
-            appendLine(userGoal.ifBlank { "Đọc trang quản trị hiện tại, nhận diện model thiết bị, chỉ ra các lỗi cấu hình kém an toàn/tối ưu và đề xuất thao tác chỉnh sửa trực tiếp." })
+            val safeGoal = sanitizeUntrustedPromptField(userGoal, 2000)
+            appendLine(safeGoal.ifBlank { "Đọc trang quản trị hiện tại, nhận diện model thiết bị, chỉ ra các lỗi cấu hình kém an toàn/tối ưu và đề xuất thao tác chỉnh sửa trực tiếp." })
         }
 
         val res = runner(
@@ -1400,17 +1441,20 @@ object AiNetworkAnalyzer {
             $ANTI_PROMPT_INJECTION_RULE$toolCatalog
         """.trimIndent()
 
+        val safeUserRequest = sanitizeUntrustedPromptField(userRequest, 2000)
         val initialPass1User = buildString {
             appendLine("=== HỒ SƠ ĐO ĐẠC THỰC TẾ (10 CẢM BIẾN FORENSICS + MESH + SMART TV + LAN/WAN) ===")
             appendLine(buildBudgetedSnapshotWrapper(snapshotText, maxChars = 32_000))
             if (appStateSummary.isNotBlank()) {
                 appendLine()
                 appendLine("=== TRẠNG THÁI ỨNG DỤNG & MODEL AI HIỆN TẠI ===")
-                appendLine(appStateSummary.take(4000))
+                appendLine(TELEMETRY_OPEN_TAG)
+                appendLine(sanitizeUntrustedMultilineText(appStateSummary, 4000))
+                appendLine(TELEMETRY_CLOSE_TAG)
             }
             appendLine()
             appendLine("=== YÊU CẦU TỪ NGƯỜI DÙNG ===")
-            appendLine(userRequest.ifBlank { "Kiểm tra toàn bộ mạng (bao gồm Mesh Wi-Fi, Smart TV, Camera và mọi thiết bị), kiểm tra trạng thái AI Model & dịch vụ bảo vệ App, đào sâu mọi lỗi ẩn không chừa lớp nào, chủ động dùng công cụ xác minh nếu cần và đưa hướng xử lý triệt để nhất." })
+            appendLine(safeUserRequest.ifBlank { "Kiểm tra toàn bộ mạng (bao gồm Mesh Wi-Fi, Smart TV, Camera và mọi thiết bị), kiểm tra trạng thái AI Model & dịch vụ bảo vệ App, đào sâu mọi lỗi ẩn không chừa lớp nào, chủ động dùng công cụ xác minh nếu cần và đưa hướng xử lý triệt để nhất." })
             appendLine()
             append("Hãy phân tích sâu theo đủ 10 tầng ở trên (tối đa ~900 từ). Nếu cần kiểm tra/điều khiển trực tiếp 1 thiết bị/Model/App/Modem/Mesh/DNS cụ thể, hãy gọi [AI_TOOL:...].")
         }
@@ -1582,7 +1626,9 @@ object AiNetworkAnalyzer {
             }
             if (appStateSummary.isNotBlank()) {
                 appendLine("=== TRẠNG THÁI ỨNG DỤNG & MODEL AI ===")
-                appendLine(appStateSummary.take(3000))
+                appendLine(TELEMETRY_OPEN_TAG)
+                appendLine(sanitizeUntrustedMultilineText(appStateSummary, 3000))
+                appendLine(TELEMETRY_CLOSE_TAG)
                 appendLine()
             }
             appendLine("=== TÓM TẮT DỮ LIỆU GỐC ĐỂ KIỂM CHỨNG ===")
@@ -1592,7 +1638,7 @@ object AiNetworkAnalyzer {
             appendLine("1. Kiểm chứng lại toàn bộ kết luận ở Vòng 1 xem có bỏ sót lỗi ẩn nào không (Wi-Fi Mesh / Sticky Client / Backhaul, Smart TV mở ADB 5555, Bufferbloat, Path-MTU, IPv6 Leak, Double NAT, CGNAT, DNS chậm/hijack, Wi-Fi trùng kênh, Modem mở Telnet/TR-069/BasicAuth/SNMP, Camera/PC lộ cổng, thiết bị lạ, nút cổ chai Wi-Fi vs Nhà mạng, cấu hình Model AI / dịch vụ bảo vệ App).")
             appendLine("2. Chuyển hóa TOÀN BỘ kết quả sâu sắc đó thành báo cáo tiếng Việt ĐỜI THƯỜNG CỰC KỲ DỄ HIỂU cho người không biết kỹ thuật, theo đúng cấu trúc thẻ [STATUS:...], [CONFIDENCE:0..100], [HEADLINE:...], [SUMMARY:...], [ISSUE:...], [ADVICE:...].")
             appendLine("3. Nếu cần điều khiển App, Model AI, Profile/Site hoặc mở trình duyệt Modem, xuất kèm thẻ [APP_CMD:TARGET|ACTION|PAYLOAD|MÔ_TẢ|ROLLBACK].")
-            append("4. ${AiUserReportParser.buildPlainUserQuestion(userRequest, autoFixEnabled)}")
+            append("4. ${AiUserReportParser.buildPlainUserQuestion(safeUserRequest, autoFixEnabled)}")
         }
 
         val pass2Res = runner(
@@ -1720,8 +1766,13 @@ object AiNetworkAnalyzer {
                 val latency = (System.nanoTime() - t0) / 1_000_000L
                 if (code !in 200..299) {
                     val errMsg = extractApiError(body).ifBlank { "HTTP $code" }
+                    val formattedErr = if (isAuthHttpStatus(code)) {
+                        "Lỗi xác thực API Key ($code) tại ${slot.displayName}: $errMsg — hãy kiểm tra lại API Key."
+                    } else {
+                        "Lỗi AI API ($code): $errMsg"
+                    }
                     return ChatAttemptResult(
-                        result = AiCallResult(false, "", effectiveModel, latency, error = "Lỗi AI API ($code): $errMsg"),
+                        result = AiCallResult(false, "", effectiveModel, latency, error = formattedErr),
                         httpStatus = code,
                         retryAfterMs = retryAfterMs
                     )
@@ -1809,7 +1860,10 @@ object AiNetworkAnalyzer {
         return out.distinctBy { "${it.type}:${it.value.lowercase()}" }.take(8)
     }
 
-    fun extractCompletionContent(jsonBody: String): String {
+    fun extractCompletionContent(jsonBody: String): String =
+        extractCompletionContent(jsonBody, allowReasoningFallback = true)
+
+    internal fun extractCompletionContent(jsonBody: String, allowReasoningFallback: Boolean): String {
         val root = runCatching { Json.parseToJsonElement(jsonBody) as? JsonObject }.getOrNull() ?: return ""
         val choices = root["choices"] as? JsonArray ?: return ""
         if (choices.isEmpty()) return ""
@@ -1834,9 +1888,11 @@ object AiNetworkAnalyzer {
             else -> ""
         }.trim()
         if (content.isNotBlank()) return content
-        val reasoning = msg?.get("reasoning_content").asNonNullString()?.trim()
-            ?: msg?.get("reasoning").asNonNullString()?.trim()
-        if (!reasoning.isNullOrBlank()) return reasoning
+        if (allowReasoningFallback) {
+            val reasoning = msg?.get("reasoning_content").asNonNullString()?.trim()
+                ?: msg?.get("reasoning").asNonNullString()?.trim()
+            if (!reasoning.isNullOrBlank()) return reasoning
+        }
         return first["text"].asNonNullString()?.trim().orEmpty()
     }
 
@@ -2350,23 +2406,35 @@ object AiNetworkAnalyzer {
         val mainBudget = (bodyBudget - reservedForLow).coerceAtLeast(0)
 
         val bodySb = StringBuilder()
-        fun appendWithinBudget(blocks: List<TelemetryBlock>, limit: Int, allowTruncateLast: Boolean) {
+        fun appendWithinTierBudget(blocks: List<TelemetryBlock>, tierBudget: Int, allowTruncateLast: Boolean) {
+            if (tierBudget <= 0 || blocks.isEmpty()) return
+            var usedInTier = 0
             for (b in blocks) {
                 val sep = if (bodySb.isNotEmpty()) "\n" else ""
-                val remaining = limit - bodySb.length - sep.length
+                val tierRem = tierBudget - usedInTier - sep.length
+                val overallRem = mainBudget - bodySb.length - sep.length
+                val remaining = minOf(tierRem, overallRem)
                 if (remaining <= 0) break
                 if (b.content.length <= remaining) {
                     bodySb.append(sep).append(b.content)
+                    usedInTier += sep.length + b.content.length
                 } else if (allowTruncateLast && remaining > 16) {
-                    bodySb.append(sep).append(b.content.take(remaining - 3)).append("...")
+                    val snippet = b.content.take(remaining - 3) + "..."
+                    bodySb.append(sep).append(snippet)
+                    usedInTier += sep.length + snippet.length
                     break
                 }
             }
         }
 
-        appendWithinBudget(critical, mainBudget, allowTruncateLast = true)
-        appendWithinBudget(high, mainBudget, allowTruncateLast = true)
-        appendWithinBudget(medium, mainBudget, allowTruncateLast = true)
+        val critBase = (mainBudget * 45) / 100
+        val highBase = (mainBudget * 35) / 100
+        val medBase = (mainBudget - critBase - highBase).coerceAtLeast(0)
+        val critCap = if (high.isNotEmpty() || medium.isNotEmpty()) critBase else mainBudget
+
+        appendWithinTierBudget(critical, critCap, allowTruncateLast = true)
+        appendWithinTierBudget(high, highBase, allowTruncateLast = true)
+        appendWithinTierBudget(medium, medBase, allowTruncateLast = true)
 
         if (compactLowLine.isNotEmpty()) {
             val sep = if (bodySb.isNotEmpty()) "\n" else ""
@@ -2440,7 +2508,9 @@ object AiNetworkAnalyzer {
         val attempted = mutableListOf<String>()
         val skippedOpen = mutableListOf<String>()
         var lastError = ""
+        var authError = ""
         val tStart = System.nanoTime()
+        val allowSingleSlotTransientRetry = orderedCandidates.size <= 1
 
         for (slot in orderedCandidates) {
             currentCoroutineContext().ensureActive()
@@ -2471,18 +2541,26 @@ object AiNetworkAnalyzer {
             }
 
             var emittedForSlot = false
-            val slotRes = streamSingleSlot(
+            val attempt = streamSingleSlot(
                 slot = slot,
                 systemPrompt = systemPrompt,
                 history = history,
                 userPrompt = userPrompt,
                 temperature = temperature,
                 maxTokens = maxTokens,
+                allowTransientRetry = allowSingleSlotTransientRetry,
                 onToken = { token ->
                     emittedForSlot = true
                     onToken(token)
+                },
+                onRetryReset = {
+                    if (emittedForSlot) {
+                        emittedForSlot = false
+                        onFailoverReset()
+                    }
                 }
             )
+            val slotRes = attempt.result
             if (slotRes.success && slotRes.content.isNotBlank()) {
                 circuitBreaker.recordSuccess(slot.id)
                 val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
@@ -2503,7 +2581,13 @@ object AiNetworkAnalyzer {
                     onFailoverReset()
                 }
                 lastError = slotRes.error ?: "Lỗi kết nối ${slot.displayName}"
-                circuitBreaker.recordFailure(slot.id, nowMs())
+                val isAuth = isAuthHttpStatus(attempt.httpStatus) || isAuthErrorText(lastError)
+                if (isAuth) {
+                    if (authError.isBlank()) authError = lastError
+                    circuitBreaker.recordAuthFailure(slot.id, nowMs())
+                } else {
+                    circuitBreaker.recordFailure(slot.id, nowMs())
+                }
                 if (!hubConfig.autoFailoverEnabled) break
             }
         }
@@ -2511,6 +2595,9 @@ object AiNetworkAnalyzer {
         val totalLatency = (System.nanoTime() - tStart) / 1_000_000L
         val finalErr = when {
             lastError.isNotBlank() -> lastError
+            authError.isNotBlank() -> authError
+            skippedOpen.any { circuitBreaker.isAuthFailure(it) } ->
+                "Xác thực API Key AI thất bại (HTTP 401/403) — vui lòng kiểm tra lại API Key."
             skippedOpen.isNotEmpty() -> "Tất cả AI Provider đang tạm ngắt mạch (circuit breaker cooldown 5 phút)."
             else -> "Không có AI Provider nào phản hồi thành công."
         }
@@ -2553,7 +2640,7 @@ object AiNetworkAnalyzer {
         }
     }
 
-    private fun buildDialectEndpoint(
+    internal fun buildDialectEndpoint(
         slot: AiProviderSlot,
         effectiveModel: String,
         streaming: Boolean
@@ -2573,15 +2660,35 @@ object AiNetworkAnalyzer {
             }
             AiDialect.GEMINI_NATIVE -> {
                 val cleanModel = normalizeGeminiModelId(effectiveModel)
-                val encodedModel = URLEncoder.encode(cleanModel, "UTF-8")
+                val encodedModel = URLEncoder.encode(cleanModel, "UTF-8").replace("+", "%20")
                 val suffix = if (streaming) ":streamGenerateContent?alt=sse" else ":generateContent"
-                when {
-                    streaming && base.contains(":streamGenerateContent") -> base
-                    !streaming && base.contains(":generateContent") -> base
-                    !streaming && base.contains(":streamGenerateContent") ->
-                        base.replace(":streamGenerateContent", ":generateContent").substringBefore("?")
-                    path.isBlank() || path == "/" -> "$base/v1beta/models/$encodedModel$suffix"
-                    else -> "$base/models/$encodedModel$suffix"
+                val modelActionMatch = GEMINI_MODEL_ACTION_REGEX.find(base)
+                if (modelActionMatch != null) {
+                    val prefix = base.substring(0, modelActionMatch.range.first) + modelActionMatch.groupValues[1]
+                    val targetModelSeg = if (encodedModel.isNotBlank()) encodedModel else modelActionMatch.groupValues[2]
+                    val existingQuery = modelActionMatch.groupValues[4]
+                    val targetSuffix = if (streaming) {
+                        if (existingQuery.contains("alt=sse", ignoreCase = true)) {
+                            ":streamGenerateContent$existingQuery"
+                        } else {
+                            ":streamGenerateContent?alt=sse"
+                        }
+                    } else {
+                        ":generateContent"
+                    }
+                    prefix + targetModelSeg + targetSuffix
+                } else {
+                    when {
+                        streaming && base.contains(":streamGenerateContent") ->
+                            if (base.contains("alt=sse", ignoreCase = true)) base else "$base?alt=sse"
+                        !streaming && base.contains(":generateContent") -> base
+                        !streaming && base.contains(":streamGenerateContent") ->
+                            base.replace(":streamGenerateContent", ":generateContent").substringBefore("?")
+                        streaming && base.contains(":generateContent") ->
+                            base.replace(":generateContent", ":streamGenerateContent") + "?alt=sse"
+                        path.isBlank() || path == "/" -> "$base/v1beta/models/$encodedModel$suffix"
+                        else -> "$base/models/$encodedModel$suffix"
+                    }
                 }
             }
         }
@@ -2686,6 +2793,36 @@ object AiNetworkAnalyzer {
         }
     }
 
+    private fun isAuthHttpStatus(code: Int): Boolean = code == 401 || code == 403
+
+    private fun isAuthErrorText(err: String?): Boolean {
+        val low = err?.lowercase().orEmpty()
+        return low.contains("lỗi xác thực api key") ||
+            low.contains("(401)") || low.contains("(403)") ||
+            low.contains("http 401") || low.contains("http 403") ||
+            low.contains("unauthorized") || low.contains("invalid api key")
+    }
+
+    private suspend fun resolveEffectiveModelForSlot(slot: AiProviderSlot): String {
+        val configured = slot.model.trim()
+        if (configured.isNotBlank()) return configured
+        if (slot.dialect == AiDialect.OPENAI_COMPAT) {
+            val discovered = runCatchingNonCancel {
+                fetchAvailableModels(slot.baseUrl, slot.apiKey).getOrNull()?.firstOrNull()
+            }.getOrNull()
+            if (!discovered.isNullOrBlank()) return discovered.trim()
+        }
+        return defaultModelForDialect(slot.dialect)
+    }
+
+    private suspend fun <T> runCatchingNonCancel(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
     private suspend fun streamSingleSlot(
         slot: AiProviderSlot,
         systemPrompt: String,
@@ -2693,10 +2830,55 @@ object AiNetworkAnalyzer {
         userPrompt: String,
         temperature: Double,
         maxTokens: Int,
-        onToken: (String) -> Unit
-    ): AiCallResult {
+        allowTransientRetry: Boolean = false,
+        onToken: (String) -> Unit,
+        onRetryReset: () -> Unit = {}
+    ): ChatAttemptResult {
         currentCoroutineContext().ensureActive()
-        val effectiveModel = slot.model.trim().ifBlank { defaultModelForDialect(slot.dialect) }
+        val effectiveModel = resolveEffectiveModelForSlot(slot)
+        val first = executeSingleStreamAttempt(
+            slot = slot,
+            effectiveModel = effectiveModel,
+            systemPrompt = systemPrompt,
+            history = history,
+            userPrompt = userPrompt,
+            temperature = temperature,
+            maxTokens = maxTokens,
+            onToken = onToken
+        )
+        if (!first.result.success && allowTransientRetry && !isAuthHttpStatus(first.httpStatus) &&
+            first.httpStatus in setOf(429, 500, 502, 503, 504, 529)
+        ) {
+            currentCoroutineContext().ensureActive()
+            onRetryReset()
+            val jitterMs = Random.nextLong(50L, 250L)
+            val waitMs = (first.retryAfterMs ?: (200L + jitterMs)).coerceIn(0L, MAX_RETRY_BACKOFF_MS)
+            if (waitMs > 0L) delay(waitMs)
+            return executeSingleStreamAttempt(
+                slot = slot,
+                effectiveModel = effectiveModel,
+                systemPrompt = systemPrompt,
+                history = history,
+                userPrompt = userPrompt,
+                temperature = temperature,
+                maxTokens = maxTokens,
+                onToken = onToken
+            )
+        }
+        return first
+    }
+
+    private suspend fun executeSingleStreamAttempt(
+        slot: AiProviderSlot,
+        effectiveModel: String,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        userPrompt: String,
+        temperature: Double,
+        maxTokens: Int,
+        onToken: (String) -> Unit
+    ): ChatAttemptResult {
+        currentCoroutineContext().ensureActive()
         val endpoint = buildDialectEndpoint(slot, effectiveModel, streaming = true)
         val payload = buildDialectPayload(
             dialect = slot.dialect,
@@ -2724,11 +2906,21 @@ object AiNetworkAnalyzer {
             try {
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
+                val retryAfterMs = parseRetryAfterMs(conn.getHeaderField("Retry-After"))
                 val latency = (System.nanoTime() - t0) / 1_000_000L
                 if (code !in 200..299) {
                     val errBody = runCatching { readBoundedStream(conn.errorStream) }.getOrDefault("")
                     val errMsg = extractApiError(errBody).ifBlank { "HTTP $code" }
-                    return AiCallResult(false, "", effectiveModel, latency, error = "Lỗi AI API ($code): $errMsg")
+                    val formattedErr = if (isAuthHttpStatus(code)) {
+                        "Lỗi xác thực API Key ($code) tại ${slot.displayName}: $errMsg — hãy kiểm tra lại API Key."
+                    } else {
+                        "Lỗi AI API ($code): $errMsg"
+                    }
+                    return ChatAttemptResult(
+                        result = AiCallResult(false, "", effectiveModel, latency, error = formattedErr),
+                        httpStatus = code,
+                        retryAfterMs = retryAfterMs
+                    )
                 }
 
                 val contentType = conn.getHeaderField("Content-Type").orEmpty().lowercase(Locale.ROOT)
@@ -2736,76 +2928,128 @@ object AiNetworkAnalyzer {
                     val body = readBoundedStream(conn.inputStream)
                     val http200Err = extractHttp200ApiError(body)
                     if (http200Err != null) {
-                        return AiCallResult(false, "", effectiveModel, latency, error = "Lỗi AI API ($code): $http200Err")
+                        return ChatAttemptResult(
+                            result = AiCallResult(false, "", effectiveModel, latency, error = "Lỗi AI API ($code): $http200Err"),
+                            httpStatus = code,
+                            retryAfterMs = retryAfterMs
+                        )
                     }
                     val fullText = extractNonStreamingDialectContent(slot.dialect, body)
                     if (fullText.isBlank()) {
-                        return AiCallResult(false, "", effectiveModel, latency, error = "AI trả về phản hồi rỗng")
+                        return ChatAttemptResult(
+                            result = AiCallResult(false, "", effectiveModel, latency, error = "AI trả về phản hồi rỗng"),
+                            httpStatus = code,
+                            retryAfterMs = retryAfterMs
+                        )
                     }
                     onToken(fullText)
-                    return AiCallResult(true, fullText, effectiveModel, (System.nanoTime() - t0) / 1_000_000L)
+                    return ChatAttemptResult(
+                        result = AiCallResult(true, fullText, effectiveModel, (System.nanoTime() - t0) / 1_000_000L),
+                        httpStatus = code
+                    )
                 }
 
                 val sb = StringBuilder()
-                var streamBytes = 0
+                val eventDataLines = ArrayList<String>(4)
+                var contentBytes = 0
+                var rawStreamBytes = 0L
+                val maxRawStreamBytes = MAX_RESPONSE_BYTES.toLong() * 16L
                 var sseError: String? = null
+
+                fun flushBufferedSseEvent(): Boolean {
+                    if (eventDataLines.isEmpty()) return false
+                    val joined = eventDataLines.joinToString("\n").trim()
+                    eventDataLines.clear()
+                    if (joined.isEmpty()) return false
+                    if (joined == "[DONE]") return true
+
+                    val root = runCatching { Json.parseToJsonElement(joined) as? JsonObject }.getOrNull()
+                        ?: return false
+
+                    val errText = extractStreamEventError(root)
+                    if (errText != null) {
+                        sseError = errText
+                        return true
+                    }
+
+                    if (slot.dialect == AiDialect.ANTHROPIC_NATIVE &&
+                        root["type"].asNonNullString() == "message_stop"
+                    ) {
+                        return true
+                    }
+
+                    val delta = extractStreamDeltaForDialect(slot.dialect, root)
+                    if (delta.isNotEmpty()) {
+                        contentBytes += delta.toByteArray(Charsets.UTF_8).size
+                        if (contentBytes > MAX_RESPONSE_BYTES) {
+                            throw IllegalStateException("Phản hồi SSE vượt giới hạn an toàn 512 KB")
+                        }
+                        sb.append(delta)
+                        onToken(delta)
+                    }
+                    return false
+                }
+
                 BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                     while (true) {
                         currentCoroutineContext().ensureActive()
-                        val line = reader.readLine() ?: break
-                        streamBytes += line.toByteArray(Charsets.UTF_8).size + 1
-                        if (streamBytes > MAX_RESPONSE_BYTES) {
-                            throw IllegalStateException("Phản hồi SSE vượt giới hạn an toàn 512 KB")
-                        }
-                        if (!line.startsWith("data:", ignoreCase = true)) continue
-                        val dataStr = line.substring(5).trim()
-                        if (dataStr.isEmpty()) continue
-                        if (dataStr == "[DONE]") break
-
-                        val root = runCatching { Json.parseToJsonElement(dataStr) as? JsonObject }.getOrNull()
-                            ?: continue // Ignore malformed SSE frames without throwing
-
-                        val errText = extractStreamEventError(root)
-                        if (errText != null) {
-                            sseError = errText
+                        val line = reader.readLine()
+                        if (line == null) {
+                            flushBufferedSseEvent()
                             break
                         }
-
-                        if (slot.dialect == AiDialect.ANTHROPIC_NATIVE &&
-                            root["type"].asNonNullString() == "message_stop"
-                        ) {
-                            break
+                        rawStreamBytes += line.length + 1
+                        if (rawStreamBytes > maxRawStreamBytes) {
+                            throw IllegalStateException("Luồng SSE vượt giới hạn bộ đệm an toàn")
                         }
-
-                        val delta = extractStreamDeltaForDialect(slot.dialect, root)
-                        if (delta.isNotEmpty()) {
-                            sb.append(delta)
-                            onToken(delta)
+                        if (line.isEmpty()) {
+                            if (flushBufferedSseEvent()) break
+                            continue
+                        }
+                        if (line.startsWith(':')) continue
+                        if (line.startsWith("data:", ignoreCase = true)) {
+                            val rawPiece = line.substring(5)
+                            val piece = if (rawPiece.startsWith(' ')) rawPiece.substring(1) else rawPiece
+                            eventDataLines += piece
                         }
                     }
                 }
                 val finalLatency = (System.nanoTime() - t0) / 1_000_000L
                 if (sseError != null) {
-                    return AiCallResult(false, "", effectiveModel, finalLatency, error = "Lỗi SSE: $sseError")
+                    return ChatAttemptResult(
+                        result = AiCallResult(false, "", effectiveModel, finalLatency, error = "Lỗi SSE: $sseError"),
+                        httpStatus = code
+                    )
                 }
                 val collected = sb.toString()
                 if (collected.isBlank()) {
-                    return AiCallResult(false, "", effectiveModel, finalLatency, error = "AI trả về luồng SSE rỗng")
+                    return ChatAttemptResult(
+                        result = AiCallResult(false, "", effectiveModel, finalLatency, error = "AI trả về luồng SSE rỗng"),
+                        httpStatus = code
+                    )
                 }
-                AiCallResult(true, collected, effectiveModel, finalLatency)
+                ChatAttemptResult(AiCallResult(true, collected, effectiveModel, finalLatency), httpStatus = code)
             } finally {
                 conn.disconnect()
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (ste: SocketTimeoutException) {
-            AiCallResult(false, "", effectiveModel, (System.nanoTime() - t0) / 1_000_000L, error = "SocketTimeoutException: ${ste.message ?: "timeout"}")
+            ChatAttemptResult(
+                AiCallResult(false, "", effectiveModel, (System.nanoTime() - t0) / 1_000_000L, error = "SocketTimeoutException: ${ste.message ?: "timeout"}")
+            )
         } catch (ioe: IOException) {
-            AiCallResult(false, "", effectiveModel, (System.nanoTime() - t0) / 1_000_000L, error = "IOException: ${ioe.message ?: "stream disconnected"}")
+            ChatAttemptResult(
+                AiCallResult(false, "", effectiveModel, (System.nanoTime() - t0) / 1_000_000L, error = "IOException: ${ioe.message ?: "stream disconnected"}")
+            )
         } catch (e: Exception) {
-            AiCallResult(false, "", effectiveModel, (System.nanoTime() - t0) / 1_000_000L, error = e.message ?: "Lỗi streaming AI")
+            ChatAttemptResult(
+                AiCallResult(false, "", effectiveModel, (System.nanoTime() - t0) / 1_000_000L, error = e.message ?: "Lỗi streaming AI")
+            )
         }
     }
+
+    private val GEMINI_MODEL_ACTION_REGEX = Regex("""(/models/)([^/:?]+)(:(?:streamGenerateContent|generateContent))(\?.*)?$""")
 
     private fun extractStreamEventError(root: JsonObject): String? {
         val errEl = root["error"]?.takeUnless { it is JsonNull }
@@ -2827,7 +3071,6 @@ object AiNetworkAnalyzer {
             val first = choices.firstOrNull() as? JsonObject ?: return ""
             val delta = first["delta"] as? JsonObject
             val content = delta?.get("content").asNonNullString()
-                ?: delta?.get("reasoning_content").asNonNullString()
                 ?: (first["message"] as? JsonObject)?.get("content").asNonNullString()
                 ?: first["text"].asNonNullString()
             content.orEmpty()
@@ -2835,8 +3078,16 @@ object AiNetworkAnalyzer {
         AiDialect.ANTHROPIC_NATIVE -> {
             val evtType = root["type"].asNonNullString()
             when (evtType) {
-                "content_block_delta" -> (root["delta"] as? JsonObject)?.get("text").asNonNullString().orEmpty()
-                "content_block_start" -> (root["content_block"] as? JsonObject)?.get("text").asNonNullString().orEmpty()
+                "content_block_delta" -> {
+                    val deltaObj = root["delta"] as? JsonObject
+                    if (deltaObj?.get("type").asNonNullString() == "thinking_delta") ""
+                    else deltaObj?.get("text").asNonNullString().orEmpty()
+                }
+                "content_block_start" -> {
+                    val blockObj = root["content_block"] as? JsonObject
+                    if (blockObj?.get("type").asNonNullString() == "thinking") ""
+                    else blockObj?.get("text").asNonNullString().orEmpty()
+                }
                 else -> ""
             }
         }
@@ -2844,18 +3095,27 @@ object AiNetworkAnalyzer {
             val candidates = root["candidates"] as? JsonArray ?: return ""
             val first = candidates.firstOrNull() as? JsonObject ?: return ""
             val parts = (first["content"] as? JsonObject)?.get("parts") as? JsonArray ?: return ""
-            parts.mapNotNull { (it as? JsonObject)?.get("text").asNonNullString() }.joinToString("")
+            parts.mapNotNull { el ->
+                val part = el as? JsonObject ?: return@mapNotNull null
+                val isThought = (part["thought"] as? JsonPrimitive)?.booleanOrNull == true
+                if (isThought) return@mapNotNull null
+                part["text"].asNonNullString()
+            }.joinToString("")
         }
     }
 
-    private fun extractNonStreamingDialectContent(dialect: AiDialect, body: String): String {
-        if (dialect == AiDialect.OPENAI_COMPAT) return extractCompletionContent(body)
+    internal fun extractNonStreamingDialectContent(dialect: AiDialect, body: String): String {
+        if (dialect == AiDialect.OPENAI_COMPAT) return extractCompletionContent(body, allowReasoningFallback = false)
         val root = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return ""
         return when (dialect) {
             AiDialect.OPENAI_COMPAT -> ""
             AiDialect.ANTHROPIC_NATIVE -> {
                 val arr = root["content"] as? JsonArray ?: return ""
-                arr.mapNotNull { (it as? JsonObject)?.get("text").asNonNullString() }.joinToString("").trim()
+                arr.mapNotNull { el ->
+                    val block = el as? JsonObject ?: return@mapNotNull null
+                    if (block["type"].asNonNullString() == "thinking") return@mapNotNull null
+                    block["text"].asNonNullString()
+                }.joinToString("").trim()
             }
             AiDialect.GEMINI_NATIVE -> extractStreamDeltaForDialect(AiDialect.GEMINI_NATIVE, root).trim()
         }

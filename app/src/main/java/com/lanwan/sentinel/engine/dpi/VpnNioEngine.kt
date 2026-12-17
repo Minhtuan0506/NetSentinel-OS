@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.dpi
 
 import com.lanwan.sentinel.model.*
+import java.io.ByteArrayOutputStream
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -11,6 +12,7 @@ import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,7 +48,9 @@ class VpnNioEngine(
     private val onBeforePacketProcessed: () -> Unit = {},
     private val icmpReachabilityChecker: (InetAddress) -> Boolean = { addr ->
         runCatching { addr.isReachable(1500) }.getOrDefault(false)
-    }
+    },
+    private val tunMtuProvider: () -> Int = { TUN_MTU },
+    private val lowRamDevice: Boolean = false
 ) {
     private data class FlowKey(
         val isIpv6: Boolean,
@@ -88,19 +92,48 @@ class VpnNioEngine(
         val stateMachine: TcpSessionStateMachine,
         var hostOrSni: String = "",
         var ja4Fingerprint: String = "",
+        var initialDpiEvaluated: Boolean = false,
+        var isEncryptedTlsSession: Boolean = false,
+        val tcpDnsRespBuffer: ByteArrayOutputStream? = if (key.dstPort == 53) ByteArrayOutputStream(512) else null,
         override var lastActiveMs: Long = System.currentTimeMillis()
     ) : NioSession
 
+    private data class CachedDomainEntry(
+        val domain: String,
+        val expiresAtMs: Long,
+        val ambiguous: Boolean = false
+    )
+
+    private val maxTotalSessions: Int = if (lowRamDevice) LOW_RAM_MAX_TOTAL_SESSIONS else MAX_TOTAL_SESSIONS
+    private val maxPendingTunPackets: Int = if (lowRamDevice) LOW_RAM_MAX_PENDING_TUN_PACKETS else MAX_PENDING_TUN_PACKETS
+    private val maxIpDomainCache: Int = if (lowRamDevice) LOW_RAM_MAX_IP_DOMAIN_CACHE else MAX_IP_DOMAIN_CACHE
+    private val tcpOutboundQueueCapacity: Int = if (lowRamDevice) LOW_RAM_TCP_OUTBOUND_QUEUE_CAPACITY else TcpSessionStateMachine.OUTBOUND_QUEUE_CAPACITY
+    private val tcpMaxOutboundBytes: Int = if (lowRamDevice) LOW_RAM_TCP_MAX_OUTBOUND_BYTES else TcpSessionStateMachine.DEFAULT_MAX_OUTBOUND_BYTES
+
     private val running = AtomicBoolean(false)
+    private val selectorSleeping = AtomicBoolean(false)
     private val inboundTunQueue = ConcurrentLinkedQueue<ByteArray>()
     private val inboundQueueSize = AtomicInteger(0)
 
     private val udpSessions = HashMap<FlowKey, UdpNioSession>()
     private val tcpSessions = HashMap<FlowKey, TcpNioSession>()
 
-    private val ipToDomainCache = object : LinkedHashMap<String, String>(512, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
-            size > MAX_IP_DOMAIN_CACHE
+    private val ipToDomainCache = object : LinkedHashMap<String, CachedDomainEntry>(512, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedDomainEntry>?): Boolean =
+            size > maxIpDomainCache
+    }
+
+    private val quicInitialCache = DpiInspector.QuicInitialReassemblyCache()
+    private val sweepCloseUdpScratch = ArrayList<UdpNioSession>(16)
+    private val sweepCloseTcpScratch = ArrayList<Pair<TcpNioSession, Boolean>>(16)
+
+    private val isnKey0: Long
+    private val isnKey1: Long
+
+    init {
+        val sr = SecureRandom()
+        isnKey0 = sr.nextLong()
+        isnKey1 = sr.nextLong()
     }
 
     private val ipIdCounter = AtomicInteger(1)
@@ -108,6 +141,13 @@ class VpnNioEngine(
     private val secBytesIn = AtomicLong(0L)
     private val secBytesOut = AtomicLong(0L)
     private val secPackets = AtomicInteger(0)
+    val protectFailureCount = AtomicLong(0L)
+
+    @Volatile
+    private var statsTelemetryActive: Boolean = false
+
+    @Volatile
+    private var lastStatsTickMs: Long = System.currentTimeMillis()
 
     @Volatile
     private var selector: Selector? = null
@@ -123,9 +163,19 @@ class VpnNioEngine(
     }
 
     // Direct ByteBuffer slabs owned exclusively by the single Selector reactor thread
-    private val udpReadSlab = ByteBuffer.allocateDirect(UDP_READ_SLAB_BYTES)
+    private val udpReadSlab = ByteBuffer.allocateDirect(if (lowRamDevice) LOW_RAM_UDP_READ_SLAB_BYTES else UDP_READ_SLAB_BYTES)
     private val tcpReadSlab = ByteBuffer.allocateDirect(TCP_READ_SLAB_BYTES)
-    private val writeSlab = ByteBuffer.allocateDirect(WRITE_SLAB_BYTES)
+    private val writeSlab = ByteBuffer.allocateDirect(if (lowRamDevice) LOW_RAM_WRITE_SLAB_BYTES else WRITE_SLAB_BYTES)
+
+    fun protectFailureCount(): Long = protectFailureCount.get()
+
+    internal fun maxTotalSessionsLimit(): Int = maxTotalSessions
+
+    internal fun maxPendingTunPacketsLimit(): Int = maxPendingTunPackets
+
+    internal fun cachedDomainEntryCount(): Int = ipToDomainCache.size
+
+    internal fun isCachedDomainAmbiguous(ip: String): Boolean = ipToDomainCache[ip]?.ambiguous == true
 
     fun start() {
         if (running.getAndSet(true)) return
@@ -144,7 +194,7 @@ class VpnNioEngine(
             icmpProbePool.shutdownNow()
             return
         }
-        selector?.wakeup()
+        wakeSelector(force = true)
         reactorThread?.let { t ->
             runCatching { t.join(1_500L) }
         }
@@ -156,24 +206,78 @@ class VpnNioEngine(
 
     fun requestResetSessions() {
         resetRequested = true
-        selector?.wakeup()
+        wakeSelectorIfSleeping()
     }
 
     fun enqueueTunPacket(raw: ByteArray, length: Int = raw.size): Boolean {
         if (!running.get() || length <= 0 || length > raw.size) return false
-        if (inboundQueueSize.get() >= MAX_PENDING_TUN_PACKETS) return false
+        if (inboundQueueSize.get() >= maxPendingTunPackets) return false
         val copy = if (length == raw.size) raw.copyOf() else raw.copyOfRange(0, length)
         inboundQueueSize.incrementAndGet()
         inboundTunQueue.offer(copy)
-        selector?.wakeup()
+        wakeSelectorIfSleeping()
         return true
+    }
+
+    private fun wakeSelectorIfSleeping() {
+        if (selectorSleeping.compareAndSet(true, false)) {
+            selector?.wakeup()
+        }
+    }
+
+    private fun wakeSelector(force: Boolean) {
+        if (force) {
+            selectorSleeping.set(false)
+            selector?.wakeup()
+        } else {
+            wakeSelectorIfSleeping()
+        }
     }
 
     fun activeSessionCount(): Int = udpSessions.size + tcpSessions.size
 
+    internal fun computeNextSelectTimeoutMs(nowMs: Long): Long {
+        if (inboundTunQueue.isNotEmpty() || resetRequested) return 0L
+        val quicExp = quicInitialCache.nextExpiryAtMs(nowMs)
+        val hasSessions = tcpSessions.isNotEmpty() || udpSessions.isNotEmpty()
+        val hasPendingTelemetry = statsTelemetryActive || secPackets.get() > 0
+
+        if (!hasSessions && quicExp == null) {
+            if (!hasPendingTelemetry) return -1L
+            val nextStats = lastStatsTickMs + STATS_TICK_INTERVAL_MS
+            return (nextStats - nowMs).coerceIn(1L, STATS_MAX_HEARTBEAT_MS)
+        }
+
+        var minDeadlineMs = Long.MAX_VALUE
+        for (u in udpSessions.values) {
+            val d = u.lastActiveMs + UDP_IDLE_TIMEOUT_MS
+            if (d < minDeadlineMs) minDeadlineMs = d
+        }
+        for (t in tcpSessions.values) {
+            val sm = t.stateMachine
+            if (!sm.dpiInspected && sm.dpiHoldStartedAtMs > 0L) {
+                val dpiD = sm.dpiHoldStartedAtMs + TcpSessionStateMachine.INITIAL_DPI_HOLD_MS
+                if (dpiD < minDeadlineMs) minDeadlineMs = dpiD
+            }
+            sm.nextRetransmitAtMs()?.let { rtoD ->
+                if (rtoD < minDeadlineMs) minDeadlineMs = rtoD
+            }
+            val idleD = sm.nextIdleExpiryAtMs()
+            if (idleD < minDeadlineMs) minDeadlineMs = idleD
+        }
+        if (quicExp != null && quicExp < minDeadlineMs) {
+            minDeadlineMs = quicExp
+        }
+        if (hasPendingTelemetry || hasSessions) {
+            val statsD = lastStatsTickMs + STATS_TICK_INTERVAL_MS
+            if (statsD < minDeadlineMs) minDeadlineMs = statsD
+        }
+        if (minDeadlineMs == Long.MAX_VALUE) return -1L
+        return (minDeadlineMs - nowMs).coerceIn(1L, STATS_MAX_HEARTBEAT_MS)
+    }
+
     private fun reactorLoop(sel: Selector) {
-        var lastTimerSweepMs = System.currentTimeMillis()
-        var lastStatsTickMs = lastTimerSweepMs
+        lastStatsTickMs = System.currentTimeMillis()
         var statsTickCount = 0
 
         try {
@@ -183,6 +287,7 @@ class VpnNioEngine(
                     closeAllSessions(sendRst = true)
                     firewallEngine.reset()
                     ipToDomainCache.clear()
+                    quicInitialCache.clear()
                     secBytesIn.set(0L)
                     secBytesOut.set(0L)
                     secPackets.set(0)
@@ -190,12 +295,46 @@ class VpnNioEngine(
 
                 drainInboundTunQueue(sel)
 
-                val hasTightTimers = tcpSessions.values.any {
-                    !it.stateMachine.dpiInspected || it.stateMachine.unackedCount() > 0
+                val preSelectNow = System.currentTimeMillis()
+                runTimerSweep(preSelectNow)
+
+                if (statsTelemetryActive || tcpSessions.isNotEmpty() || udpSessions.isNotEmpty() || secPackets.get() > 0) {
+                    if (preSelectNow - lastStatsTickMs >= STATS_TICK_INTERVAL_MS) {
+                        lastStatsTickMs = preSelectNow
+                        statsTickCount++
+                        val rx = secBytesIn.getAndSet(0L)
+                        val tx = secBytesOut.getAndSet(0L)
+                        val pps = secPackets.getAndSet(0)
+                        val epoch = epochProvider()
+                        val profileId = profileIdProvider()
+                        val sample = TrafficSample(preSelectNow, rx, tx, pps)
+                        val dlp = firewallEngine.snapshotDlpStats()
+                        val domains = domainAggregator.snapshot(profileId)
+                        statsTelemetryActive =
+                            tcpSessions.isNotEmpty() || udpSessions.isNotEmpty() || rx > 0L || tx > 0L || pps > 0
+                        runCatching {
+                            onTrafficSample(sample, dlp, domains, epoch, statsTickCount % 5 == 0)
+                        }
+                    }
                 }
-                val selectWaitMs = if (hasTightTimers) SELECT_ACTIVE_TIMEOUT_MS else SELECT_IDLE_TIMEOUT_MS
+
+                val selectWaitMs = computeNextSelectTimeoutMs(System.currentTimeMillis())
                 val readyCount = try {
-                    if (inboundTunQueue.isNotEmpty()) sel.selectNow() else sel.select(selectWaitMs)
+                    if (selectWaitMs == 0L || inboundTunQueue.isNotEmpty()) {
+                        sel.selectNow()
+                    } else {
+                        selectorSleeping.set(true)
+                        if (inboundTunQueue.isNotEmpty() || resetRequested || !running.get()) {
+                            selectorSleeping.set(false)
+                            sel.selectNow()
+                        } else {
+                            try {
+                                if (selectWaitMs < 0L) sel.select() else sel.select(selectWaitMs)
+                            } finally {
+                                selectorSleeping.set(false)
+                            }
+                        }
+                    }
                 } catch (_: Exception) {
                     break
                 }
@@ -223,30 +362,14 @@ class VpnNioEngine(
                     }
                 }
 
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - lastTimerSweepMs >= SELECT_ACTIVE_TIMEOUT_MS) {
-                    lastTimerSweepMs = nowMs
-                    runTimerSweep(nowMs)
-                }
-
-                if (nowMs - lastStatsTickMs >= 1_000L) {
-                    lastStatsTickMs = nowMs
-                    statsTickCount++
-                    val rx = secBytesIn.getAndSet(0L)
-                    val tx = secBytesOut.getAndSet(0L)
-                    val pps = secPackets.getAndSet(0)
-                    val epoch = epochProvider()
-                    val profileId = profileIdProvider()
-                    val sample = TrafficSample(nowMs, rx, tx, pps)
-                    val dlp = firewallEngine.snapshotDlpStats()
-                    val domains = domainAggregator.snapshot(profileId)
-                    runCatching {
-                        onTrafficSample(sample, dlp, domains, epoch, statsTickCount % 5 == 0)
-                    }
-                }
+                val afterIoNow = System.currentTimeMillis()
+                runTimerSweep(afterIoNow)
             }
         } finally {
+            selectorSleeping.set(false)
             closeAllSessions(sendRst = false)
+            ipToDomainCache.clear()
+            quicInitialCache.clear()
             inboundTunQueue.clear()
             inboundQueueSize.set(0)
             runCatching { sel.close() }
@@ -261,6 +384,7 @@ class VpnNioEngine(
             processed++
             secPackets.incrementAndGet()
             secBytesOut.addAndGet(raw.size.toLong())
+            statsTelemetryActive = true
             try {
                 onBeforePacketProcessed()
                 processTunPacket(raw, sel)
@@ -377,7 +501,9 @@ class VpnNioEngine(
                 dstPort = udp.dstPort,
                 payload = raw,
                 payloadOffset = udp.payloadOffset,
-                payloadLength = udp.payloadLength
+                payloadLength = udp.payloadLength,
+                nowMs = nowMs,
+                quicCache = quicInitialCache
             )
         }.getOrElse {
             DpiInspector.DpiVerdict(protocol = PacketProtocol.UDP)
@@ -388,10 +514,15 @@ class VpnNioEngine(
         val flowKey = FlowKey(isIpv6, srcIp, udp.srcPort, dstIp, udp.dstPort)
         val existingSession = udpSessions[flowKey]
         val resolvedDomain = verdict.hostOrSni.ifBlank {
-            existingSession?.hostOrSni.orEmpty().ifBlank { ipToDomainCache[actualDstIp].orEmpty() }
+            existingSession?.hostOrSni.orEmpty().ifBlank { lookupNonAmbiguousCachedDomain(actualDstIp, nowMs) }
         }
 
-        val match = compiledIndexProvider().evaluate(actualDstIp, udp.dstPort, resolvedDomain)
+        val index = compiledIndexProvider()
+        val match = if (udp.dstPort == 53) {
+            evaluateDnsFirewallPolicy(index, actualDstIp, udp.dstPort, resolvedDomain)
+        } else {
+            index.evaluate(actualDstIp, udp.dstPort, resolvedDomain)
+        }
         val blocked = match.isBlocked
 
         if (verdict.risk == RiskLevel.HIGH || verdict.risk == RiskLevel.CRITICAL) {
@@ -457,25 +588,10 @@ class VpnNioEngine(
             )
         }
 
-        if (udp.dstPort == 53 && udp.payloadLength >= 12) {
-            val dnsQueryBytes = raw.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
-            DpiInspector.parseDnsPacket(dnsQueryBytes)?.let { dns ->
-                firewallEngine.recordDnsApexObservation(dns.qName, dns.qType, isNxDomain = false, nowMs = nowMs)
-                    ?.let { apexEvt ->
-                        onAlert(
-                            apexEvt.severity,
-                            AlertCategory.DNS_TUNNEL,
-                            "Nghi DNS Tunneling đa truy vấn (${apexEvt.apexDomain})",
-                            "Phát hiện ${apexEvt.uniqueSubdomains} subdomain bất thường trên ${apexEvt.apexDomain} (Entropy=${"%.2f".format(apexEvt.meanSubdomainEntropy)})",
-                            srcIp,
-                            actualDstIp,
-                            epoch
-                        )
-                    }
-            }
-        }
-
         if (blocked) {
+            if (existingSession != null) {
+                closeUdpSession(existingSession)
+            }
             if (match.matchedRuleId.isNotEmpty()) {
                 onRuleHit(match.matchedRuleId, epoch)
             }
@@ -535,6 +651,7 @@ class VpnNioEngine(
                 // CRITICAL ojluni safety rule: configureBlocking(false) BEFORE protect() and connect()!
                 dc.configureBlocking(false)
                 if (!protectUdpSocket(dc.socket())) {
+                    protectFailureCount.incrementAndGet()
                     runCatching { dc.close() }
                     return
                 }
@@ -601,55 +718,24 @@ class VpnNioEngine(
             udpReadSlab.get(respBytes)
             session.lastActiveMs = nowMs
 
+            var outgoingBytes = respBytes
             if (session.key.dstPort == 53) {
                 val dns = runCatching { DpiInspector.parseDnsPacket(respBytes) }.getOrNull()
                 if (dns != null) {
-                    if (dns.qName.isNotBlank()) {
-                        for (ansIp in dns.answerIps) {
-                            ipToDomainCache[ansIp] = dns.qName
-                        }
-                        domainAggregator.record(
-                            profileId = session.profileId,
-                            domain = dns.qName,
-                            bytesOut = 0L,
-                            bytesIn = read.toLong(),
-                            blocked = false,
-                            nowMs = nowMs
-                        )
-                        firewallEngine.recordDnsApexObservation(
-                            qName = dns.qName,
-                            qType = dns.qType,
-                            isNxDomain = (dns.rCode == 3),
-                            nowMs = nowMs
-                        )?.let { apexEvt ->
-                            onAlert(
-                                apexEvt.severity,
-                                AlertCategory.DNS_TUNNEL,
-                                "Nghi DNS Tunneling (${apexEvt.apexDomain})",
-                                "NXDOMAIN/TXT bất thường trên ${apexEvt.apexDomain} (ratio=${"%.2f".format(apexEvt.nxdomainRatio)})",
-                                session.key.srcIp,
-                                session.actualDstIp,
-                                session.profileEpoch
-                            )
-                        }
-                    }
-                    if (dns.answerIps.isNotEmpty() || dns.answerCnames.isNotEmpty()) {
-                        onPacketRecorded(
-                            PacketRecord(
-                                id = packetIdSeq.getAndIncrement(),
-                                protocol = PacketProtocol.DNS,
-                                direction = TrafficDirection.INBOUND,
-                                srcIp = session.actualDstIp,
-                                srcPort = 53,
-                                dstIp = session.key.srcIp,
-                                dstPort = session.key.srcPort,
-                                sizeBytes = read + (if (session.isIpv6) 48 else 28),
-                                hostOrSni = dns.qName,
-                                l7Summary = "DNS Reply ${dns.qName} -> ${(dns.answerCnames + dns.answerIps).joinToString()}",
-                                sourceEngine = "VPN-NIO"
-                            ),
-                            session.profileEpoch
-                        )
+                    val cnameBlocked = handleDnsResponsePolicyAndTelemetry(
+                        dns = dns,
+                        rawDnsWire = respBytes,
+                        rawPacketBytes = read,
+                        isIpv6 = session.isIpv6,
+                        srcIp = session.key.srcIp,
+                        srcPort = session.key.srcPort,
+                        actualDstIp = session.actualDstIp,
+                        profileId = session.profileId,
+                        profileEpoch = session.profileEpoch,
+                        nowMs = nowMs
+                    )
+                    if (cnameBlocked != null) {
+                        outgoingBytes = cnameBlocked
                     }
                 }
             }
@@ -661,7 +747,8 @@ class VpnNioEngine(
                     bytesOut = 0L,
                     bytesIn = read.toLong(),
                     blocked = false,
-                    nowMs = nowMs
+                    nowMs = nowMs,
+                    countQuery = false
                 )
             }
 
@@ -674,15 +761,16 @@ class VpnNioEngine(
                 nowMs = nowMs
             )
 
-            // Emit single packet or valid MTU-1500 IPv4/IPv6 fragments for large DNSSEC/QUIC responses
+            // Emit single packet or valid adaptive-MTU IPv4/IPv6 fragments for large DNSSEC/QUIC responses
+            val effectiveMtu = tunMtuProvider().coerceIn(1280, TUN_MTU)
             val frames = if (session.isIpv6) {
                 PacketCodec.fragmentIpv6UdpPacket(
                     srcIp = session.dstIpBytes,
                     dstIp = session.srcIpBytes,
                     srcPort = session.key.dstPort,
                     dstPort = session.key.srcPort,
-                    payload = respBytes,
-                    mtu = TUN_MTU,
+                    payload = outgoingBytes,
+                    mtu = effectiveMtu,
                     fragId = ipIdCounter.getAndIncrement()
                 )
             } else {
@@ -691,8 +779,8 @@ class VpnNioEngine(
                     dstIp = session.srcIpBytes,
                     srcPort = session.key.dstPort,
                     dstPort = session.key.srcPort,
-                    payload = respBytes,
-                    mtu = TUN_MTU,
+                    payload = outgoingBytes,
+                    mtu = effectiveMtu,
                     id = ipIdCounter.getAndIncrement()
                 )
             }
@@ -768,7 +856,9 @@ class VpnNioEngine(
                 )
             }
 
-            val cachedDomain = ipToDomainCache[actualDstIp].orEmpty()
+            // Only consult non-ambiguous, non-expired cached domain at TCP SYN so shared CDN IPs
+            // (Cloudflare/Google/Fastly) are never collaterally RSTed; domain checks run at TLS/HTTP L7.
+            val cachedDomain = lookupNonAmbiguousCachedDomain(actualDstIp, nowMs)
             val preMatch = compiledIndexProvider().evaluate(actualDstIp, tcp.dstPort, cachedDomain)
             val preVerdict = DpiInspector.inspect(PacketCodec.PROTO_TCP, srcIp, tcp.srcPort, actualDstIp, tcp.dstPort, ByteArray(0))
             val direction = if (PacketCodec.isPrivateOrLanIp(actualDstIp)) TrafficDirection.LAN_INTERNAL else TrafficDirection.OUTBOUND
@@ -843,7 +933,20 @@ class VpnNioEngine(
                 // CRITICAL ojluni safety rule: configureBlocking(false) BEFORE protect() and connect()!
                 sc.configureBlocking(false)
                 if (!protectTcpSocket(sc.socket())) {
+                    protectFailureCount.incrementAndGet()
                     runCatching { sc.close() }
+                    val rstPkt = buildTcpResetPacket(
+                        isIpv6 = isIpv6,
+                        srcIpBytes = dstIpBytes,
+                        srcPort = tcp.dstPort,
+                        dstIpBytes = srcIpBytes,
+                        dstPort = tcp.srcPort,
+                        seq = 0L,
+                        ack = (tcp.seqNum + 1L) and 0xFFFFFFFFL,
+                        flags = PacketCodec.TCP_RST or PacketCodec.TCP_ACK,
+                        ipId = ipIdCounter.getAndIncrement()
+                    )
+                    emitTunPacket(rstPkt)
                     return
                 }
                 runCatching { sc.setOption(StandardSocketOptions.TCP_NODELAY, true) }
@@ -856,11 +959,13 @@ class VpnNioEngine(
                     dstIpBytes = dstIpBytes,
                     dstPort = tcp.dstPort,
                     initialClientSeq = (tcp.seqNum + 1L) and 0xFFFFFFFFL,
-                    initialServerSeq = (System.nanoTime() and 0x7FFFFFFFL),
+                    initialServerSeq = generateRfc6528Isn(srcIpBytes, tcp.srcPort, dstIpBytes, tcp.dstPort),
                     initialClientWindow = tcp.windowSize,
                     clientMss = tcp.mssOption ?: (if (isIpv6) TcpSessionStateMachine.TCP_MSS_IPV6 else TcpSessionStateMachine.TCP_MSS),
                     clientWindowScaleShift = tcp.windowScaleOption,
-                    createdAtMs = nowMs
+                    outboundQueueCapacity = tcpOutboundQueueCapacity,
+                    createdAtMs = nowMs,
+                    maxOutboundBytesOverride = tcpMaxOutboundBytes
                 )
                 val session = TcpNioSession(
                     key = flowKey,
@@ -1013,22 +1118,30 @@ class VpnNioEngine(
                 tcpReadSlab.flip()
                 val data = ByteArray(read)
                 tcpReadSlab.get(data)
-                val pkts = session.stateMachine.onUpstreamDataSegments(data, 0, read, nowMs) {
-                    ipIdCounter.getAndIncrement()
+                val outboundData = if (session.key.dstPort == 53 && session.tcpDnsRespBuffer != null) {
+                    processInboundTcpDnsChunk(session, data, nowMs)
+                } else {
+                    data
                 }
-                for (pkt in pkts) {
-                    secBytesIn.addAndGet(pkt.size.toLong())
-                    secPackets.incrementAndGet()
-                    emitTunPacket(pkt)
+                if (outboundData.isNotEmpty()) {
+                    val pkts = session.stateMachine.onUpstreamDataSegments(outboundData, 0, outboundData.size, nowMs) {
+                        ipIdCounter.getAndIncrement()
+                    }
+                    for (pkt in pkts) {
+                        secBytesIn.addAndGet(pkt.size.toLong())
+                        secPackets.incrementAndGet()
+                        emitTunPacket(pkt)
+                    }
                 }
-                if (session.hostOrSni.isNotBlank()) {
+                if (session.key.dstPort != 53 && session.hostOrSni.isNotBlank()) {
                     domainAggregator.record(
                         profileId = session.profileId,
                         domain = session.hostOrSni,
                         bytesOut = 0L,
                         bytesIn = read.toLong(),
                         blocked = false,
-                        nowMs = nowMs
+                        nowMs = nowMs,
+                        countQuery = false
                     )
                 }
                 firewallEngine.recordFlowTraffic(
@@ -1088,6 +1201,58 @@ class VpnNioEngine(
         ttl: Int,
         nowMs: Long
     ): Boolean {
+        val isInitial = !session.initialDpiEvaluated
+        session.initialDpiEvaluated = true
+
+        // Fast-path for post-handshake encrypted TLS flows: NEVER scan ciphertext with DLP regex
+        // or trigger false-positive C2 beacon alerts on normal HTTPS upload chunks.
+        if (!isInitial && session.isEncryptedTlsSession) {
+            val match = compiledIndexProvider().evaluate(session.actualDstIp, session.key.dstPort, session.hostOrSni)
+            if (match.isBlocked) {
+                if (match.matchedRuleId.isNotEmpty()) onRuleHit(match.matchedRuleId, session.profileEpoch)
+                onAlert(
+                    AlertSeverity.WARNING,
+                    AlertCategory.FIREWALL_BLOCK,
+                    "Chặn tên miền / SNI qua DPI Firewall",
+                    "${match.reason} (SNI/Host: ${session.hostOrSni.ifBlank { session.actualDstIp }})",
+                    session.key.srcIp,
+                    session.actualDstIp,
+                    session.profileEpoch
+                )
+                return true
+            }
+            if (session.hostOrSni.isNotBlank()) {
+                domainAggregator.record(
+                    profileId = session.profileId,
+                    domain = session.hostOrSni,
+                    bytesOut = payload.size.toLong(),
+                    bytesIn = 0L,
+                    blocked = false,
+                    nowMs = nowMs,
+                    countQuery = false
+                )
+            }
+            firewallEngine.recordFlowTraffic(
+                dstIp = session.actualDstIp,
+                hostOrSni = session.hostOrSni,
+                bytesOut = payload.size.toLong(),
+                bytesIn = 0L,
+                thresholdMb = dlpThresholdMbProvider(),
+                nowMs = nowMs
+            )?.let { dlp ->
+                onAlert(
+                    AlertSeverity.CRITICAL,
+                    AlertCategory.EXFILTRATION_DLP,
+                    "Cảnh báo tuồn dữ liệu ra WAN (DLP)",
+                    dlp.reason,
+                    session.key.srcIp,
+                    dlp.ip,
+                    session.profileEpoch
+                )
+            }
+            return false
+        }
+
         val inspectLen = min(payload.size, DpiInspector.MAX_TCP_DPI_BUFFER_BYTES)
         val verdict = DpiInspector.inspect(
             ipProto = PacketCodec.PROTO_TCP,
@@ -1097,8 +1262,13 @@ class VpnNioEngine(
             dstPort = session.key.dstPort,
             payload = payload,
             payloadOffset = 0,
-            payloadLength = inspectLen
+            payloadLength = inspectLen,
+            nowMs = nowMs,
+            quicCache = quicInitialCache
         )
+        if (isInitial && (verdict.protocol == PacketProtocol.TLS || looksLikeTlsHandshakeOrRecord(payload))) {
+            session.isEncryptedTlsSession = true
+        }
         if (verdict.hostOrSni.isNotBlank()) {
             session.hostOrSni = verdict.hostOrSni
         }
@@ -1107,7 +1277,12 @@ class VpnNioEngine(
         }
         val hostToCheck = verdict.hostOrSni.ifBlank { session.hostOrSni }
         val ja4ToRecord = verdict.ja4Fingerprint.ifBlank { session.ja4Fingerprint }
-        val match = compiledIndexProvider().evaluate(session.actualDstIp, session.key.dstPort, hostToCheck)
+        val index = compiledIndexProvider()
+        val match = if (session.key.dstPort == 53) {
+            evaluateDnsFirewallPolicy(index, session.actualDstIp, session.key.dstPort, hostToCheck)
+        } else {
+            index.evaluate(session.actualDstIp, session.key.dstPort, hostToCheck)
+        }
         val blocked = match.isBlocked
 
         val direction = if (PacketCodec.isPrivateOrLanIp(session.actualDstIp)) TrafficDirection.LAN_INTERNAL else TrafficDirection.OUTBOUND
@@ -1152,7 +1327,8 @@ class VpnNioEngine(
                 bytesIn = 0L,
                 blocked = blocked,
                 packId = match.matchedPackId,
-                nowMs = nowMs
+                nowMs = nowMs,
+                countQuery = isInitial || verdict.protocol == PacketProtocol.HTTP || verdict.protocol == PacketProtocol.DNS
             )
         }
 
@@ -1204,61 +1380,370 @@ class VpnNioEngine(
                 session.profileEpoch
             )
         }
-        firewallEngine.recordBeaconFlowSample(
-            srcIp = session.key.srcIp,
-            dstIp = session.actualDstIp,
-            dstPort = session.key.dstPort,
-            payloadBytes = payload.size,
-            nowMs = nowMs
-        )?.let { beacon ->
-            onAlert(
-                beacon.severity,
-                AlertCategory.ATTACK_INTRUSION,
-                "Nghi vấn C2 Beaconing định kỳ",
-                "Kết nối ${beacon.srcIp} -> ${beacon.dstIp}:${beacon.dstPort} chu kỳ ${"%.1f".format(beacon.meanIatMs / 1000.0)}s (CV=${"%.2f".format(beacon.iatCv)})",
-                beacon.srcIp,
-                beacon.dstIp,
-                session.profileEpoch
-            )
+        if (isInitial || verdict.protocol == PacketProtocol.HTTP) {
+            firewallEngine.recordBeaconFlowSample(
+                srcIp = session.key.srcIp,
+                dstIp = session.actualDstIp,
+                dstPort = session.key.dstPort,
+                payloadBytes = payload.size,
+                nowMs = nowMs
+            )?.let { beacon ->
+                onAlert(
+                    beacon.severity,
+                    AlertCategory.ATTACK_INTRUSION,
+                    "Nghi vấn C2 Beaconing định kỳ",
+                    "Kết nối ${beacon.srcIp} -> ${beacon.dstIp}:${beacon.dstPort} chu kỳ ${"%.1f".format(beacon.meanIatMs / 1000.0)}s (CV=${"%.2f".format(beacon.iatCv)})",
+                    beacon.srcIp,
+                    beacon.dstIp,
+                    session.profileEpoch
+                )
+            }
         }
         return false
     }
 
     private fun runTimerSweep(nowMs: Long) {
-        val udpSnapshot = udpSessions.values.toList()
-        for (u in udpSnapshot) {
+        sweepCloseUdpScratch.clear()
+        for (u in udpSessions.values) {
             if (nowMs - u.lastActiveMs > UDP_IDLE_TIMEOUT_MS) {
-                closeUdpSession(u)
+                sweepCloseUdpScratch.add(u)
             }
         }
+        if (sweepCloseUdpScratch.isNotEmpty()) {
+            for (u in sweepCloseUdpScratch) {
+                closeUdpSession(u)
+            }
+            sweepCloseUdpScratch.clear()
+        }
 
-        val tcpSnapshot = tcpSessions.values.toList()
-        for (t in tcpSnapshot) {
+        sweepCloseTcpScratch.clear()
+        for (t in tcpSessions.values) {
             // 1. C2 180ms Initial DPI Hold deadline
             val flushedInitial = t.stateMachine.checkInitialDpiTimeout(nowMs)
             if (flushedInitial != null && flushedInitial.isNotEmpty()) {
                 val blocked = evaluateAndRecordTcpPayload(t, null, flushedInitial, flushedInitial.size, 64, nowMs)
                 if (blocked) {
-                    closeTcpSession(t, sendRst = true)
+                    sweepCloseTcpScratch.add(t to true)
                     continue
                 }
                 t.stateMachine.enqueueOrHoldOverflow(flushedInitial)
                 updateTcpInterestOps(t)
             }
 
-            // 2. Idle / Half-close 60s timeout
+            // 2. CONNECTING 12s SYN timeout / Idle / Half-close 60s timeout
+            if (t.stateMachine.isConnectTimedOut(nowMs)) {
+                sweepCloseTcpScratch.add(t to true)
+                continue
+            }
             if (t.stateMachine.isIdleExpired(nowMs)) {
-                closeTcpSession(t, sendRst = false)
+                sweepCloseTcpScratch.add(t to false)
                 continue
             }
 
             // 3. Karn/Jacobson RTO retransmission sweep
             when (val dec = t.stateMachine.checkRetransmission(nowMs)) {
                 is TcpRetransmitDecision.Retransmit -> emitTunPacket(dec.packet)
-                is TcpRetransmitDecision.ResetSession -> closeTcpSession(t, sendRst = true, forceRst = true)
+                is TcpRetransmitDecision.ResetSession -> sweepCloseTcpScratch.add(t to true)
                 TcpRetransmitDecision.None -> Unit
             }
         }
+        if (sweepCloseTcpScratch.isNotEmpty()) {
+            for ((t, sendRst) in sweepCloseTcpScratch) {
+                closeTcpSession(t, sendRst = sendRst, forceRst = sendRst)
+            }
+            sweepCloseTcpScratch.clear()
+        }
+    }
+
+    private fun processInboundTcpDnsChunk(session: TcpNioSession, data: ByteArray, nowMs: Long): ByteArray {
+        val buf = session.tcpDnsRespBuffer ?: return data
+        buf.write(data)
+        if (buf.size() > MAX_TCP_DNS_STREAM_BYTES) {
+            val raw = buf.toByteArray()
+            buf.reset()
+            return raw
+        }
+        val current = buf.toByteArray()
+        var pos = 0
+        var out: ByteArrayOutputStream? = null
+        while (pos + 2 <= current.size) {
+            val frame = DpiInspector.extractDnsTcpFrame(current, pos, current.size - pos) ?: break
+            val dnsWire = frame.first
+            var outWire = dnsWire
+            val dns = runCatching { DpiInspector.parseDnsPacket(dnsWire) }.getOrNull()
+            if (dns != null) {
+                val blockedReplacement = handleDnsResponsePolicyAndTelemetry(
+                    dns = dns,
+                    rawDnsWire = dnsWire,
+                    rawPacketBytes = frame.second,
+                    isIpv6 = session.isIpv6,
+                    srcIp = session.key.srcIp,
+                    srcPort = session.key.srcPort,
+                    actualDstIp = session.actualDstIp,
+                    profileId = session.profileId,
+                    profileEpoch = session.profileEpoch,
+                    nowMs = nowMs
+                )
+                if (blockedReplacement != null) {
+                    outWire = blockedReplacement
+                }
+            }
+            if (out == null) out = ByteArrayOutputStream(current.size)
+            out.write(DpiInspector.frameDnsTcpMessage(outWire))
+            pos += frame.second
+        }
+        if (pos == 0) return ByteArray(0)
+        buf.reset()
+        if (pos < current.size) {
+            buf.write(current, pos, current.size - pos)
+        }
+        return out?.toByteArray() ?: ByteArray(0)
+    }
+
+    /**
+     * Handles DNS response caching, single-per-transaction apex telemetry, and CNAME cloaking blocking.
+     * Returns a synthesized NXDOMAIN wire DNS message if a CNAME hop is blocked, or `null` to forward normally.
+     */
+    private fun handleDnsResponsePolicyAndTelemetry(
+        dns: DpiInspector.DnsInspection,
+        rawDnsWire: ByteArray,
+        rawPacketBytes: Int,
+        isIpv6: Boolean,
+        srcIp: String,
+        srcPort: Int,
+        actualDstIp: String,
+        profileId: String,
+        profileEpoch: Long,
+        nowMs: Long
+    ): ByteArray? {
+        val index = compiledIndexProvider()
+        val blockedCname = if (dns.isResponse) {
+            findBlockedCnameHop(index, dns.qName, dns.answerCnames)
+        } else null
+
+        if (dns.qName.isNotBlank()) {
+            // Single observation per DNS transaction (with true upstream rCode) prevents halving NXDOMAIN ratio!
+            firewallEngine.recordDnsApexObservation(
+                qName = dns.qName,
+                qType = dns.qType,
+                isNxDomain = (dns.rCode == 3),
+                nowMs = nowMs
+            )?.let { apexEvt ->
+                onAlert(
+                    apexEvt.severity,
+                    AlertCategory.DNS_TUNNEL,
+                    "Nghi DNS Tunneling (${apexEvt.apexDomain})",
+                    "NXDOMAIN/TXT bất thường trên ${apexEvt.apexDomain} (ratio=${"%.2f".format(apexEvt.nxdomainRatio)})",
+                    srcIp,
+                    actualDstIp,
+                    profileEpoch
+                )
+            }
+        }
+
+        if (blockedCname != null) {
+            val (cloakedCname, match) = blockedCname
+            if (match.matchedRuleId.isNotEmpty()) {
+                onRuleHit(match.matchedRuleId, profileEpoch)
+            }
+            if (dns.qName.isNotBlank()) {
+                domainAggregator.record(
+                    profileId = profileId,
+                    domain = dns.qName,
+                    bytesOut = 0L,
+                    bytesIn = rawPacketBytes.toLong(),
+                    blocked = true,
+                    packId = match.matchedPackId,
+                    nowMs = nowMs
+                )
+            }
+            onPacketRecorded(
+                PacketRecord(
+                    id = packetIdSeq.getAndIncrement(),
+                    protocol = PacketProtocol.DNS,
+                    direction = TrafficDirection.INBOUND,
+                    srcIp = actualDstIp,
+                    srcPort = 53,
+                    dstIp = srcIp,
+                    dstPort = srcPort,
+                    sizeBytes = rawPacketBytes + (if (isIpv6) 48 else 28),
+                    hostOrSni = cloakedCname.ifBlank { dns.qName },
+                    l7Summary = "BLOCKED CNAME Cloaking ${dns.qName} -> $cloakedCname",
+                    action = PacketAction.BLOCKED,
+                    risk = RiskLevel.HIGH,
+                    threatReason = "CNAME cloaking ($cloakedCname): ${match.reason}",
+                    sourceEngine = "VPN-NIO"
+                ),
+                profileEpoch
+            )
+            onAlert(
+                AlertSeverity.WARNING,
+                AlertCategory.FIREWALL_BLOCK,
+                "Đã chặn DNS CNAME Cloaking",
+                "${match.reason} (${dns.qName} -> $cloakedCname)",
+                srcIp,
+                actualDstIp,
+                profileEpoch
+            )
+            return DpiInspector.buildDnsBlockedResponse(rawDnsWire) ?: rawDnsWire
+        }
+
+        if (dns.qName.isNotBlank()) {
+            for (ansIp in dns.answerIps) {
+                recordIpDomainMapping(ansIp, dns.qName, dns.minTtlSeconds, nowMs)
+            }
+            domainAggregator.record(
+                profileId = profileId,
+                domain = dns.qName,
+                bytesOut = 0L,
+                bytesIn = rawPacketBytes.toLong(),
+                blocked = false,
+                nowMs = nowMs
+            )
+        }
+        if (dns.answerIps.isNotEmpty() || dns.answerCnames.isNotEmpty()) {
+            onPacketRecorded(
+                PacketRecord(
+                    id = packetIdSeq.getAndIncrement(),
+                    protocol = PacketProtocol.DNS,
+                    direction = TrafficDirection.INBOUND,
+                    srcIp = actualDstIp,
+                    srcPort = 53,
+                    dstIp = srcIp,
+                    dstPort = srcPort,
+                    sizeBytes = rawPacketBytes + (if (isIpv6) 48 else 28),
+                    hostOrSni = dns.qName,
+                    l7Summary = "DNS Reply ${dns.qName} -> ${(dns.answerCnames + dns.answerIps).joinToString()}",
+                    sourceEngine = "VPN-NIO"
+                ),
+                profileEpoch
+            )
+        }
+        return null
+    }
+
+    private fun evaluateDnsFirewallPolicy(
+        index: CompiledFirewallIndex,
+        actualDstIp: String,
+        dstPort: Int,
+        domain: String?
+    ): FirewallMatchResult {
+        if (!domain.isNullOrBlank()) {
+            val domMatch = index.evaluateDomainOnly(domain)
+            if (domMatch.isBlocked || domMatch.verdict == FirewallVerdict.ALLOW_WHITELIST) {
+                return domMatch
+            }
+        }
+        return index.evaluate(actualDstIp, dstPort, domain)
+    }
+
+    private fun findBlockedCnameHop(
+        index: CompiledFirewallIndex,
+        qName: String,
+        cnames: List<String>
+    ): Pair<String, FirewallMatchResult>? {
+        if (cnames.isEmpty()) return null
+        if (qName.isNotBlank() && index.evaluateDomainOnly(qName).verdict == FirewallVerdict.ALLOW_WHITELIST) {
+            return null
+        }
+        for (cname in cnames) {
+            val res = index.evaluateDomainOnly(cname)
+            if (res.isBlocked) return cname to res
+        }
+        return null
+    }
+
+    private fun recordIpDomainMapping(ip: String, domain: String, ttlSeconds: Long, nowMs: Long) {
+        val cleanDomain = CompiledFirewallIndex.normalizeDomain(domain)
+        if (ip.isBlank() || cleanDomain.isEmpty()) return
+        val clampedTtlMs = ttlSeconds.coerceIn(MIN_DNS_CACHE_TTL_SEC, MAX_DNS_CACHE_TTL_SEC) * 1000L
+        val expiresAt = nowMs + clampedTtlMs
+        val newApex = FirewallDlpEngine.splitApexAndSubdomain(cleanDomain)?.first ?: cleanDomain
+        val existing = ipToDomainCache[ip]
+        if (existing != null && nowMs < existing.expiresAtMs) {
+            val existingApex = FirewallDlpEngine.splitApexAndSubdomain(existing.domain)?.first ?: existing.domain
+            val nowAmbiguous = existing.ambiguous || (existingApex != newApex)
+            ipToDomainCache[ip] = CachedDomainEntry(
+                domain = existing.domain,
+                expiresAtMs = maxOf(existing.expiresAtMs, expiresAt),
+                ambiguous = nowAmbiguous
+            )
+        } else {
+            ipToDomainCache[ip] = CachedDomainEntry(
+                domain = cleanDomain,
+                expiresAtMs = expiresAt,
+                ambiguous = false
+            )
+        }
+    }
+
+    private fun lookupNonAmbiguousCachedDomain(ip: String, nowMs: Long): String {
+        val entry = ipToDomainCache[ip] ?: return ""
+        if (nowMs >= entry.expiresAtMs) {
+            ipToDomainCache.remove(ip)
+            return ""
+        }
+        return if (entry.ambiguous) "" else entry.domain
+    }
+
+    private fun looksLikeTlsHandshakeOrRecord(payload: ByteArray): Boolean {
+        if (payload.size < 5) return false
+        val contentType = payload[0].toInt() and 0xFF
+        val major = payload[1].toInt() and 0xFF
+        val minor = payload[2].toInt() and 0xFF
+        return (contentType == 0x16 || contentType == 0x17) && major == 0x03 && minor in 0..4
+    }
+
+    /**
+     * RFC 6528 SipHash-2-4 Initial Sequence Number generator keyed with per-engine SecureRandom secret.
+     */
+    private fun generateRfc6528Isn(
+        srcIpBytes: ByteArray,
+        srcPort: Int,
+        dstIpBytes: ByteArray,
+        dstPort: Int
+    ): Long {
+        var v0 = 0x736f6d6570736575L xor isnKey0
+        var v1 = 0x646f72616e646f6dL xor isnKey1
+        var v2 = 0x6c7967656e657261L xor isnKey0
+        var v3 = 0x7465646279746573L xor isnKey1
+
+        fun sipRound() {
+            v0 += v1; v1 = java.lang.Long.rotateLeft(v1, 13); v1 = v1 xor v0; v0 = java.lang.Long.rotateLeft(v0, 32)
+            v2 += v3; v3 = java.lang.Long.rotateLeft(v3, 16); v3 = v3 xor v2
+            v0 += v3; v3 = java.lang.Long.rotateLeft(v3, 21); v3 = v3 xor v0
+            v2 += v1; v1 = java.lang.Long.rotateLeft(v1, 17); v1 = v1 xor v2; v2 = java.lang.Long.rotateLeft(v2, 32)
+        }
+
+        fun absorbWord(m: Long) {
+            v3 = v3 xor m
+            sipRound(); sipRound()
+            v0 = v0 xor m
+        }
+
+        val srcHi = packAddrWord(srcIpBytes, 0)
+        val dstHi = packAddrWord(dstIpBytes, 0)
+        val portsWord = ((srcPort.toLong() and 0xFFFFL) shl 16) or (dstPort.toLong() and 0xFFFFL)
+        absorbWord(srcHi)
+        absorbWord(dstHi)
+        if (srcIpBytes.size >= 16) absorbWord(packAddrWord(srcIpBytes, 8))
+        if (dstIpBytes.size >= 16) absorbWord(packAddrWord(dstIpBytes, 8))
+        absorbWord(portsWord)
+
+        v2 = v2 xor 0xffL
+        sipRound(); sipRound(); sipRound(); sipRound()
+        val hash = v0 xor v1 xor v2 xor v3
+        val timer4us = System.nanoTime() ushr 12
+        return (hash + timer4us) and 0xFFFFFFFFL
+    }
+
+    private fun packAddrWord(bytes: ByteArray, offset: Int): Long {
+        var acc = 0L
+        val end = min(bytes.size, offset + 8)
+        for (i in offset until end) {
+            acc = (acc shl 8) or (bytes[i].toLong() and 0xFFL)
+        }
+        return acc
     }
 
     private fun handleOutboundIcmpV4(raw: ByteArray, ip: PacketCodec.Ipv4Packet) {
@@ -1421,7 +1906,7 @@ class VpnNioEngine(
         if (isVirtualDnsTarget(isIpv6, dstIp, dstPort)) upstreamDnsPortProvider() else dstPort
 
     private fun evictOldestSessionIfFull(nowMs: Long) {
-        while (udpSessions.size + tcpSessions.size >= MAX_TOTAL_SESSIONS) {
+        while (udpSessions.size + tcpSessions.size >= maxTotalSessions) {
             val oldestUdp = udpSessions.values.minByOrNull { it.lastActiveMs }
             val oldestTcp = tcpSessions.values.minByOrNull { it.lastActiveMs }
             when {
@@ -1450,8 +1935,18 @@ class VpnNioEngine(
     }
 
     private fun closeAllSessions(sendRst: Boolean) {
-        udpSessions.values.toList().forEach { closeUdpSession(it) }
-        tcpSessions.values.toList().forEach { closeTcpSession(it, sendRst = sendRst) }
+        if (udpSessions.isNotEmpty()) {
+            sweepCloseUdpScratch.clear()
+            sweepCloseUdpScratch.addAll(udpSessions.values)
+            for (u in sweepCloseUdpScratch) closeUdpSession(u)
+            sweepCloseUdpScratch.clear()
+        }
+        if (tcpSessions.isNotEmpty()) {
+            sweepCloseTcpScratch.clear()
+            for (t in tcpSessions.values) sweepCloseTcpScratch.add(t to sendRst)
+            for ((t, rst) in sweepCloseTcpScratch) closeTcpSession(t, sendRst = rst)
+            sweepCloseTcpScratch.clear()
+        }
     }
 
     private fun emitTunPacket(packet: ByteArray) {
@@ -1460,23 +1955,34 @@ class VpnNioEngine(
 
     companion object {
         const val MAX_TOTAL_SESSIONS = 1_024
+        const val LOW_RAM_MAX_TOTAL_SESSIONS = 256
         const val TUN_MTU = 1500
         const val VPN_LOCAL_IPV4 = "10.215.0.1"
+        const val VIRTUAL_DNS_IP = "10.215.0.53"
         const val VIRTUAL_DNS_IPV4 = "10.215.0.53"
         const val LEGACY_VIRTUAL_DNS_IPV4 = "10.215.0.2"
         const val VPN_LOCAL_IPV6 = "fd00:215::1"
         const val VIRTUAL_DNS_IPV6 = "fd00:215::53"
 
         private const val MAX_PENDING_TUN_PACKETS = 4_096
+        private const val LOW_RAM_MAX_PENDING_TUN_PACKETS = 1_024
         private const val MAX_TUN_BATCH_PER_TURN = 256
         private const val MAX_IP_DOMAIN_CACHE = 2_048
+        private const val LOW_RAM_MAX_IP_DOMAIN_CACHE = 512
+        private const val LOW_RAM_TCP_OUTBOUND_QUEUE_CAPACITY = 16
+        private const val LOW_RAM_TCP_MAX_OUTBOUND_BYTES = 24 * 1024
         private const val MAX_ICMP_PROBE_THREADS = 4
-        private const val SELECT_ACTIVE_TIMEOUT_MS = 20L
-        private const val SELECT_IDLE_TIMEOUT_MS = 50L
+        private const val STATS_TICK_INTERVAL_MS = 1_000L
+        private const val STATS_MAX_HEARTBEAT_MS = 5_000L
         private const val UDP_IDLE_TIMEOUT_MS = 60_000L
         private const val UDP_READ_SLAB_BYTES = 16_384
+        private const val LOW_RAM_UDP_READ_SLAB_BYTES = 8_192
         private const val TCP_READ_SLAB_BYTES = 2_048
         private const val WRITE_SLAB_BYTES = 16_384
+        private const val LOW_RAM_WRITE_SLAB_BYTES = 8_192
+        private const val MIN_DNS_CACHE_TTL_SEC = 30L
+        private const val MAX_DNS_CACHE_TTL_SEC = 3_600L
+        private const val MAX_TCP_DNS_STREAM_BYTES = 64 * 1024
 
         private fun isMulticastOrBroadcastIpv4(ipBytes: ByteArray): Boolean {
             if (ipBytes.size < 4) return false

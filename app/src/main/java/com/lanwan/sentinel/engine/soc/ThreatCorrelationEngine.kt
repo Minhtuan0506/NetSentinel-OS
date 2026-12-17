@@ -2,6 +2,7 @@ package com.lanwan.sentinel.engine.soc
 
 import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.lan.MeshNetworkAnalyzer
 import com.lanwan.sentinel.model.*
 import java.util.Locale
 
@@ -154,10 +155,24 @@ object ThreatCorrelationEngine {
                 sameSsidAps.filter { isTrueEncryptionDowngrade(it) }
             } else emptyList()
 
-            val expectedBssid = activeSite?.expectedBssid?.trim().orEmpty()
-            val bssidMismatchTwins = if (expectedBssid.isNotBlank()) {
+            val expectedBssids = buildSet {
+                activeSite?.expectedBssid?.trim()?.takeIf { it.isNotBlank() }?.let { add(it.uppercase(Locale.ROOT)) }
+                activeSite?.expectedBssids?.forEach { b ->
+                    b.trim().takeIf { it.isNotBlank() }?.let { add(it.uppercase(Locale.ROOT)) }
+                }
+            }
+            val bssidMismatchTwins = if (expectedBssids.isNotEmpty()) {
                 sameSsidAps.filter { ap ->
-                    ap.bssid.isNotBlank() && !ap.bssid.trim().equals(expectedBssid, ignoreCase = true)
+                    val apBssid = ap.bssid.trim()
+                    if (apBssid.isBlank()) {
+                        false
+                    } else {
+                        val matchesExpected = expectedBssids.any { exp ->
+                            apBssid.equals(exp, ignoreCase = true) ||
+                                MeshNetworkAnalyzer.areRadiosSamePhysicalNode(apBssid, exp, maxDelta = 32)
+                        }
+                        !matchesExpected
+                    }
                 }
             } else emptyList()
 
@@ -169,7 +184,7 @@ object ThreatCorrelationEngine {
                 penalty += 25
                 val reasonTag = when {
                     downgradedTwins.isNotEmpty() && bssidMismatchTwins.isNotEmpty() -> "hạ cấp mã hóa / sai BSSID chuẩn"
-                    bssidMismatchTwins.isNotEmpty() -> "BSSID không khớp với Site đã khóa ($expectedBssid)"
+                    bssidMismatchTwins.isNotEmpty() -> "BSSID không khớp với Site đã khóa (${expectedBssids.joinToString()})"
                     else -> "hạ cấp bảo mật (OPEN/WEP/không mã hóa)"
                 }
                 findings += CorrelatedFinding(
@@ -270,7 +285,7 @@ object ThreatCorrelationEngine {
         }
 
         // 4. Rogue / Unauthorized Devices on LAN
-        val rogues = devices.filter { it.isOnline && !it.isTrusted }
+        val rogues = devices.filter { it.isOnline && !it.isTrusted && !it.isGateway && !it.isLocalDevice }
         if (rogues.isNotEmpty()) {
             penalty += minOf(20, rogues.size * 8)
             findings += CorrelatedFinding(
@@ -307,7 +322,10 @@ object ThreatCorrelationEngine {
             }
             if (catAlerts.isNotEmpty()) {
                 val isCritical = catAlerts.any { it.severity == AlertSeverity.CRITICAL }
-                penalty += if (isCritical) 18 else 12
+                val skipDoubleDnsPenalty = cat == AlertCategory.DNS_TUNNEL && !wan.dnsIntegrityOk
+                if (!skipDoubleDnsPenalty) {
+                    penalty += if (isCritical) 18 else 12
+                }
                 val affected = catAlerts
                     .flatMap { listOf(it.sourceIp, it.targetIp) }
                     .map { it.trim() }

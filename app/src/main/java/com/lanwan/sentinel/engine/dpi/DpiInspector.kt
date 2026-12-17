@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.engine.dpi
 
+import android.annotation.SuppressLint
 import com.lanwan.sentinel.model.PacketProtocol
 import com.lanwan.sentinel.model.RiskLevel
 import java.io.ByteArrayOutputStream
@@ -14,7 +15,8 @@ import kotlin.math.ln
 
 /**
  * Pure-Kotlin Layer-7 Deep Packet Inspection (DPI) & Threat Heuristic Engine.
- * Extracts TLS SNI / ALPN, HTTP Host / Method / Credential leaks, RFC 1035 DNS Queries + Tunneling Entropy,
+ * Extracts TLS SNI / ALPN / ECH, multi-packet PQ QUIC Initial SNI, JA4 fingerprints,
+ * HTTP Host / Method / Credential leaks, RFC 1035/9460 DNS (A/AAAA/CNAME/HTTPS + TCP framing),
  * and flags C2/backdoor ports and cleartext data exfiltration.
  */
 object DpiInspector {
@@ -24,14 +26,16 @@ object DpiInspector {
         val tlsVersion: String,
         val cipherCount: Int,
         val alpn: String = "",
-        val ja4Fingerprint: String = ""
+        val ja4Fingerprint: String = "",
+        val isEch: Boolean = false
     )
 
     data class QuicInitialInfo(
         val sni: String,
         val alpn: String = "",
         val ja4: String = "",
-        val quicVersion: Long = 0L
+        val quicVersion: Long = 0L,
+        val isEch: Boolean = false
     )
 
     data class HttpInspection(
@@ -52,7 +56,9 @@ object DpiInspector {
         val subdomainEntropy: Double,
         val suspectedTunneling: Boolean,
         val answerCnames: List<String> = emptyList(),
-        val rCode: Int = 0
+        val rCode: Int = 0,
+        val isTruncated: Boolean = false,
+        val minTtlSeconds: Long = 0L
     )
 
     const val REDACTED_HEX_PREVIEW = "[REDACTED - chứa thông tin nhạy cảm]"
@@ -69,8 +75,168 @@ object DpiInspector {
         val threatReason: String = "",
         val containsSensitiveData: Boolean = false,
         val hexPreview: String = "",
-        val ja4Fingerprint: String = ""
+        val ja4Fingerprint: String = "",
+        val isEch: Boolean = false
     )
+
+    /**
+     * Bounded per-DCID QUIC Initial CRYPTO fragment reassembly cache (max 64 entries, 8 KB/entry, 500 ms TTL)
+     * supporting post-quantum X25519MLKEM768 ClientHellos spanning multiple Initial UDP datagrams.
+     */
+    class QuicInitialReassemblyCache(
+        val maxEntries: Int = 64,
+        val maxEntryBytes: Int = MAX_TCP_DPI_BUFFER_BYTES,
+        val ttlMs: Long = 500L
+    ) {
+        private class Entry(
+            val segments: TreeMap<Int, ByteArray> = TreeMap(),
+            var totalBytes: Int = 0,
+            var updatedAtMs: Long = 0L
+        )
+
+        private val entries = object : LinkedHashMap<String, Entry>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean =
+                size > maxEntries
+        }
+
+        @Synchronized
+        fun addAndAssemble(
+            dcidKey: String,
+            newSegments: List<Pair<Int, ByteArray>>,
+            nowMs: Long
+        ): ByteArray? {
+            if (dcidKey.isEmpty() || newSegments.isEmpty()) return null
+            pruneExpiredLocked(nowMs)
+
+            // Fast-path: if incoming segments alone start at offset 0 and already contain a complete ClientHello,
+            // return directly without retaining cache state.
+            if (newSegments.any { it.first == 0 }) {
+                val singleTemp = TreeMap<Int, ByteArray>()
+                var singleBytes = 0
+                for ((off, chunk) in newSegments) {
+                    if (off in 0 until maxEntryBytes && chunk.isNotEmpty() && singleBytes + chunk.size <= maxEntryBytes) {
+                        singleTemp[off] = chunk
+                        singleBytes += chunk.size
+                    }
+                }
+                extractCompleteClientHello(singleTemp)?.let { complete ->
+                    entries.remove(dcidKey)
+                    return complete
+                }
+            }
+
+            var entry = entries[dcidKey]
+            if (entry == null) {
+                while (entries.size >= maxEntries) {
+                    val eldestKey = entries.keys.firstOrNull() ?: break
+                    entries.remove(eldestKey)
+                }
+                entry = Entry(updatedAtMs = nowMs)
+                entries[dcidKey] = entry
+            }
+            entry.updatedAtMs = nowMs
+
+            for ((off, chunk) in newSegments) {
+                if (off < 0 || chunk.isEmpty()) continue
+                if (off + chunk.size > maxEntryBytes) {
+                    entries.remove(dcidKey)
+                    return null
+                }
+                val existing = entry.segments[off]
+                if (existing != null) {
+                    if (chunk.size > existing.size && entry.totalBytes - existing.size + chunk.size <= maxEntryBytes) {
+                        entry.totalBytes = entry.totalBytes - existing.size + chunk.size
+                        entry.segments[off] = chunk
+                    }
+                } else {
+                    if (entry.totalBytes + chunk.size > maxEntryBytes) {
+                        entries.remove(dcidKey)
+                        return null
+                    }
+                    entry.segments[off] = chunk
+                    entry.totalBytes += chunk.size
+                }
+            }
+
+            val complete = extractCompleteClientHello(entry.segments)
+            if (complete != null) {
+                entries.remove(dcidKey)
+            }
+            return complete
+        }
+
+        @Synchronized
+        fun remove(dcidKey: String) {
+            entries.remove(dcidKey)
+        }
+
+        @Synchronized
+        fun clear() {
+            entries.clear()
+        }
+
+        @Synchronized
+        fun size(): Int = entries.size
+
+        @Synchronized
+        fun nextExpiryAtMs(nowMs: Long): Long? {
+            pruneExpiredLocked(nowMs)
+            var earliest: Long? = null
+            for (e in entries.values) {
+                val exp = e.updatedAtMs + ttlMs
+                if (earliest == null || exp < earliest) earliest = exp
+            }
+            return earliest
+        }
+
+        private fun pruneExpiredLocked(nowMs: Long) {
+            if (entries.isEmpty()) return
+            val iter = entries.entries.iterator()
+            while (iter.hasNext()) {
+                val e = iter.next().value
+                if (nowMs - e.updatedAtMs > ttlMs || nowMs < e.updatedAtMs - ttlMs) {
+                    iter.remove()
+                }
+            }
+        }
+
+        private fun extractCompleteClientHello(segments: TreeMap<Int, ByteArray>): ByteArray? {
+            if (segments.isEmpty() || !segments.containsKey(0)) return null
+            var contiguousEnd = 0
+            for ((off, chunk) in segments) {
+                if (off > contiguousEnd) break
+                val end = off + chunk.size
+                if (end > contiguousEnd) contiguousEnd = end
+            }
+            if (contiguousEnd < 4) return null
+            val out = ByteArray(contiguousEnd)
+            for ((off, chunk) in segments) {
+                if (off >= contiguousEnd) break
+                val copyLen = minOf(chunk.size, contiguousEnd - off)
+                System.arraycopy(chunk, 0, out, off, copyLen)
+            }
+            if (out[0] != 0x01.toByte()) return null
+            val handshakeLen = ((out[1].toInt() and 0xFF) shl 16) or
+                ((out[2].toInt() and 0xFF) shl 8) or
+                (out[3].toInt() and 0xFF)
+            if (handshakeLen < 34 || handshakeLen > maxEntryBytes) return null
+            return if (out.size >= 4 + handshakeLen) out else null
+        }
+    }
+
+    private val defaultQuicCache = QuicInitialReassemblyCache()
+
+    fun clearQuicInitialCache() {
+        defaultQuicCache.clear()
+    }
+
+    private val hmacSha256Local: ThreadLocal<Mac> = ThreadLocal.withInitial { Mac.getInstance("HmacSHA256") }
+    private val sha256Local: ThreadLocal<MessageDigest> = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+    private val aesGcmLocal: ThreadLocal<Cipher> = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
+
+    // RFC 9001 §5.4.3 mandates single-block AES-ECB header protection mask (never bulk encryption)
+    @SuppressLint("GetInstance")
+    private val aesEcbLocal: ThreadLocal<Cipher> = ThreadLocal.withInitial { Cipher.getInstance("AES/ECB/NoPadding") }
 
     private val highRiskPorts = mapOf(
         23 to "Telnet không mã hóa (nguy cơ lộ mật khẩu quản trị)",
@@ -92,6 +258,7 @@ object DpiInspector {
         6379 to "Redis không mã hóa"
     )
 
+    @JvmOverloads
     fun inspect(
         ipProto: Int,
         srcIp: String,
@@ -100,7 +267,9 @@ object DpiInspector {
         dstPort: Int,
         payload: ByteArray,
         payloadOffset: Int = 0,
-        payloadLength: Int = payload.size
+        payloadLength: Int = payload.size,
+        nowMs: Long = System.currentTimeMillis(),
+        quicCache: QuicInitialReassemblyCache = defaultQuicCache
     ): DpiVerdict {
         val slice = if (payloadOffset >= 0 && payloadLength > 0 && payloadOffset <= payload.size - payloadLength) {
             if (payloadOffset == 0 && payloadLength == payload.size) payload
@@ -109,12 +278,14 @@ object DpiInspector {
             ByteArray(0)
         }
 
-        // 1. DNS inspection (UDP/TCP port 53)
+        // 1. DNS inspection (UDP/53 or 2-byte length-prefixed TCP/53)
         if (dstPort == 53 || srcPort == 53) {
-            val dnsPayload = if (ipProto == PacketCodec.PROTO_TCP && slice.size > 2) {
-                slice.copyOfRange(2, slice.size)
-            } else slice
-            val dns = parseDnsPacket(dnsPayload)
+            val dnsPayload = if (ipProto == PacketCodec.PROTO_TCP) {
+                extractDnsTcpFrame(slice)?.first
+            } else {
+                slice
+            }
+            val dns = if (dnsPayload != null) parseDnsPacket(dnsPayload) else null
             if (dns != null && dns.qName.isNotBlank()) {
                 val risk = if (dns.suspectedTunneling) RiskLevel.HIGH else RiskLevel.SAFE
                 val reason = if (dns.suspectedTunneling) {
@@ -137,39 +308,45 @@ object DpiInspector {
             }
         }
 
-        // 2. TLS ClientHello SNI & JA4 inspection
+        // 2. TLS ClientHello SNI, ECH & JA4 inspection (including IP-direct ClientHellos without SNI)
         if (ipProto == PacketCodec.PROTO_TCP && slice.size >= 43 && slice[0] == 0x16.toByte()) {
-            val tls = extractTlsSni(slice)
+            val tls = extractTlsClientHello(slice)
             if (tls != null) {
                 val portRisk = evaluatePortRisk(dstIp, dstPort)
+                val sniLabel = if (tls.sni.isNotBlank()) "SNI=${tls.sni}" else "(no SNI)"
+                val alpnTag = if (tls.alpn.isNotBlank()) " [${tls.alpn}]" else ""
+                val echTag = if (tls.isEch) " [ECH]" else ""
                 return DpiVerdict(
                     protocol = PacketProtocol.TLS,
                     hostOrSni = tls.sni,
-                    summary = "TLS ${tls.tlsVersion} ClientHello SNI=${tls.sni}" +
-                        if (tls.alpn.isNotBlank()) " [${tls.alpn}]" else "",
+                    summary = "TLS ${tls.tlsVersion} ClientHello $sniLabel$alpnTag$echTag",
                     risk = portRisk.first,
                     threatReason = portRisk.second,
                     hexPreview = PacketCodec.formatHexDump(slice, 0, slice.size, 96),
-                    ja4Fingerprint = tls.ja4Fingerprint
+                    ja4Fingerprint = tls.ja4Fingerprint,
+                    isEch = tls.isEch
                 )
             }
         }
 
-        // 2b. QUIC Initial SNI & JA4 inspection (UDP/443, RFC 9001 v1 & v2)
+        // 2b. QUIC Initial SNI, ECH & JA4 inspection (UDP/443, RFC 9001 v1 & v2, incl. multi-packet PQ reassembly)
         if (ipProto == PacketCodec.PROTO_UDP && (dstPort == 443 || srcPort == 443) && slice.size >= 24) {
-            val quic = extractQuicInitialSni(slice)
+            val quic = extractQuicInitialInfo(slice, nowMs = nowMs, quicCache = quicCache)
             if (quic != null) {
                 val portRisk = evaluatePortRisk(dstIp, dstPort)
                 val verLabel = if (quic.quicVersion == QUIC_V2_VERSION) "2" else "1"
+                val sniLabel = if (quic.sni.isNotBlank()) "SNI=${quic.sni}" else "(no SNI)"
+                val alpnTag = if (quic.alpn.isNotBlank()) " [${quic.alpn}]" else ""
+                val echTag = if (quic.isEch) " [ECH]" else ""
                 return DpiVerdict(
                     protocol = PacketProtocol.TLS,
                     hostOrSni = quic.sni,
-                    summary = "QUIC v$verLabel Initial SNI=${quic.sni}" +
-                        if (quic.alpn.isNotBlank()) " [${quic.alpn}]" else "",
+                    summary = "QUIC v$verLabel Initial $sniLabel$alpnTag$echTag",
                     risk = portRisk.first,
                     threatReason = portRisk.second,
                     hexPreview = PacketCodec.formatHexDump(slice, 0, slice.size, 96),
-                    ja4Fingerprint = quic.ja4
+                    ja4Fingerprint = quic.ja4,
+                    isEch = quic.isEch
                 )
             }
         }
@@ -247,22 +424,60 @@ object DpiInspector {
      * (handles TLS 1.3 post-quantum ClientHellos and split HTTP headers spanning multiple TCP segments).
      * Never stalls on 1-byte prefixes, non-HTTP lines (e.g. Redis `GET key\r\n`), or bogus TLS record lengths.
      */
-    fun isTcpInitialPayloadComplete(buf: ByteArray, length: Int = buf.size): Boolean {
+    @JvmOverloads
+    fun isTcpInitialPayloadComplete(buf: ByteArray, length: Int = buf.size, dstPort: Int = 0): Boolean {
         val len = minOf(length, buf.size)
         if (len <= 0) return true
         if (len >= MAX_TCP_DPI_BUFFER_BYTES) return true
 
-        // TLS ClientHello record: 0x16 0x03 0x00..0x04 with sane recordLen in 1..16384
+        // DNS-over-TCP (RFC 1035 §4.2.2): 2-byte length prefix followed by DNS message
+        if (dstPort == 53) {
+            if (len < 2) return false
+            val dnsMsgLen = PacketCodec.readU16(buf, 0)
+            if (dnsMsgLen !in 12..(MAX_TCP_DPI_BUFFER_BYTES - 2)) return true
+            return len >= 2 + dnsMsgLen
+        }
+
+        // TLS ClientHello record(s): 0x16 0x03 0x00..0x04 with sane recordLen in 1..16384
         if (buf[0] == 0x16.toByte()) {
             if (len < 5) return false
-            if (buf[1] != 0x03.toByte()) return true
-            val minor = buf[2].toInt() and 0xFF
-            if (minor !in 0..4) return true
-            val recordLen = PacketCodec.readU16(buf, 3)
-            if (recordLen !in 1..MAX_TLS_PLAINTEXT_RECORD_LEN) return true
-            if (len >= 6 && buf[5] != 0x01.toByte()) return true
-            val needed = 5 + recordLen
-            return len >= minOf(needed, MAX_TCP_DPI_BUFFER_BYTES)
+            var pos = 0
+            var collectedHandshakeBytes = 0
+            var expectedHandshakeTotal = -1
+            while (pos < len) {
+                if (pos + 5 > len) return false
+                if (buf[pos] != 0x16.toByte() || buf[pos + 1] != 0x03.toByte()) {
+                    return pos > 0
+                }
+                val minor = buf[pos + 2].toInt() and 0xFF
+                if (minor !in 0..4) return true
+                val recordLen = PacketCodec.readU16(buf, pos + 3)
+                if (recordLen !in 1..MAX_TLS_PLAINTEXT_RECORD_LEN) return true
+                if (pos == 0) {
+                    if (len >= 6 && buf[5] != 0x01.toByte()) return true
+                    if (len >= 9) {
+                        val hsLen = ((buf[6].toInt() and 0xFF) shl 16) or
+                            ((buf[7].toInt() and 0xFF) shl 8) or
+                            (buf[8].toInt() and 0xFF)
+                        if (hsLen < 34 || hsLen > MAX_TLS_PLAINTEXT_RECORD_LEN) return true
+                        expectedHandshakeTotal = 4 + hsLen
+                    }
+                }
+                if (pos + 5 + recordLen > len) {
+                    return len >= MAX_TCP_DPI_BUFFER_BYTES
+                }
+                collectedHandshakeBytes += recordLen
+                if (expectedHandshakeTotal in 38..MAX_TLS_PLAINTEXT_RECORD_LEN &&
+                    collectedHandshakeBytes >= expectedHandshakeTotal
+                ) {
+                    return true
+                }
+                pos += 5 + recordLen
+                if (pos >= len && expectedHandshakeTotal > collectedHandshakeBytes) {
+                    return false
+                }
+            }
+            return true
         }
 
         // Complete HTTP verb + space ONLY (never 1-byte prefixes like "G", "P", "H")
@@ -332,14 +547,50 @@ object DpiInspector {
     }
 
     fun extractTlsSni(data: ByteArray): TlsInspection? {
+        val parsed = extractTlsClientHello(data) ?: return null
+        return if (parsed.sni.isNotBlank()) parsed else null
+    }
+
+    /**
+     * Parses a TLS ClientHello across single or multiple `0x16` handshake records and returns
+     * version, ALPN, ECH flag, and JA4 fingerprint even when SNI is absent (IP-direct TLS C2).
+     */
+    fun extractTlsClientHello(data: ByteArray): TlsInspection? {
         if (data.size < 43) return null
         if (data[0] != 0x16.toByte() || data[1] != 0x03.toByte()) return null
-        val recordLen = PacketCodec.readU16(data, 3)
-        val recordEnd = minOf(data.size, 5 + recordLen)
-        if (recordEnd < 43) return null
-        val parsed = parseClientHelloHandshake(data, handshakeStart = 5, handshakeEndLimit = recordEnd, isQuic = false)
-            ?: return null
-        return if (parsed.sni.isNotBlank()) parsed else null
+        val firstRecordLen = PacketCodec.readU16(data, 3)
+        if (firstRecordLen < 1 || firstRecordLen > MAX_TLS_PLAINTEXT_RECORD_LEN) return null
+        val firstRecordEnd = minOf(data.size, 5 + firstRecordLen)
+        if (firstRecordEnd < data.size && data[firstRecordEnd] == 0x16.toByte()) {
+            val assembled = reassembleTlsHandshakeRecords(data)
+            if (assembled != null && assembled.size >= 38) {
+                return parseClientHelloHandshake(assembled, handshakeStart = 0, handshakeEndLimit = assembled.size, isQuic = false)
+            }
+        }
+        if (firstRecordEnd < 43) return null
+        return parseClientHelloHandshake(data, handshakeStart = 5, handshakeEndLimit = firstRecordEnd, isQuic = false)
+    }
+
+    private fun reassembleTlsHandshakeRecords(data: ByteArray): ByteArray? {
+        var pos = 0
+        var out: ByteArrayOutputStream? = null
+        while (pos + 5 <= data.size) {
+            if (data[pos] != 0x16.toByte() || data[pos + 1] != 0x03.toByte()) break
+            val minor = data[pos + 2].toInt() and 0xFF
+            if (minor !in 0..4) break
+            val recLen = PacketCodec.readU16(data, pos + 3)
+            if (recLen !in 1..MAX_TLS_PLAINTEXT_RECORD_LEN) break
+            val recEnd = minOf(data.size, pos + 5 + recLen)
+            val chunkLen = recEnd - (pos + 5)
+            if (chunkLen <= 0) break
+            if (out == null) {
+                out = ByteArrayOutputStream(minOf(data.size, MAX_TLS_PLAINTEXT_RECORD_LEN))
+            }
+            if (out.size() + chunkLen > MAX_TLS_PLAINTEXT_RECORD_LEN * 2) break
+            out.write(data, pos + 5, chunkLen)
+            pos = recEnd
+        }
+        return out?.toByteArray()
     }
 
     fun computeJa4FromClientHello(clientHelloPayload: ByteArray, isQuic: Boolean = false): String {
@@ -348,9 +599,13 @@ object DpiInspector {
             clientHelloPayload.size >= 43 &&
             clientHelloPayload[1] == 0x03.toByte()
         ) {
-            val recordLen = PacketCodec.readU16(clientHelloPayload, 3)
-            val recordEnd = minOf(clientHelloPayload.size, 5 + recordLen)
-            parseClientHelloHandshake(clientHelloPayload, handshakeStart = 5, handshakeEndLimit = recordEnd, isQuic = isQuic)
+            extractTlsClientHello(clientHelloPayload)?.let {
+                if (isQuic) {
+                    val recLen = PacketCodec.readU16(clientHelloPayload, 3)
+                    val recEnd = minOf(clientHelloPayload.size, 5 + recLen)
+                    parseClientHelloHandshake(clientHelloPayload, 5, recEnd, isQuic = true)
+                } else it
+            }
         } else {
             parseClientHelloHandshake(
                 clientHelloPayload,
@@ -418,7 +673,9 @@ object DpiInspector {
         var sni = ""
         var alpn = ""
         var firstAlpn = ""
-        var supportedVersionMax = 0
+        var supportedStandardVersionMax = 0
+        var supportedDraftVersionMax = 0
+        var isEch = false
         val extTypes = ArrayList<Int>(16)
         val sigAlgs = ArrayList<Int>(16)
 
@@ -454,21 +711,25 @@ object DpiInspector {
                         val l = data[p].toInt() and 0xFF
                         p++
                         if (l > 0 && p + l <= listEnd) {
-                            protos += String(data, p, l, Charsets.US_ASCII)
+                            protos += String(data, p, l, Charsets.ISO_8859_1)
                         }
                         p += l
                     }
                     firstAlpn = protos.firstOrNull().orEmpty()
                     alpn = protos.joinToString(",")
                 }
-                extType == 0x002B && extLen >= 3 -> { // supported_versions
+                extType == 0x002B && extLen >= 3 -> { // supported_versions (prefer 0x0300..0x0304 over 0x7Fxx drafts)
                     val listLen = data[pos].toInt() and 0xFF
                     var p = pos + 1
                     val listEnd = minOf(pos + 1 + listLen, pos + extLen)
                     while (p + 1 < listEnd) {
                         val v = PacketCodec.readU16(data, p)
-                        if (!isGreaseValue(v) && v > supportedVersionMax) {
-                            supportedVersionMax = v
+                        if (!isGreaseValue(v)) {
+                            if (v in 0x0300..0x0304) {
+                                if (v > supportedStandardVersionMax) supportedStandardVersionMax = v
+                            } else if ((v and 0xFF00) == 0x7F00) {
+                                if (v > supportedDraftVersionMax) supportedDraftVersionMax = v
+                            }
                         }
                         p += 2
                     }
@@ -483,13 +744,22 @@ object DpiInspector {
                         p += 2
                     }
                 }
+                extType == 0xFE0D -> { // encrypted_client_hello (ECH)
+                    isEch = true
+                }
             }
             pos += extLen
         }
 
+        val effectiveSupportedVersion = when {
+            supportedStandardVersionMax > 0 -> supportedStandardVersionMax
+            supportedDraftVersionMax > 0 -> 0x0304
+            else -> 0
+        }
+
         val ja4 = buildJa4String(
             isQuic = isQuic,
-            effectiveVersion = if (supportedVersionMax > 0) supportedVersionMax else legacyVerInt,
+            effectiveVersion = if (effectiveSupportedVersion > 0) effectiveSupportedVersion else legacyVerInt,
             sni = sni,
             ciphers = ciphers,
             extTypes = extTypes,
@@ -499,10 +769,11 @@ object DpiInspector {
 
         return TlsInspection(
             sni = sni,
-            tlsVersion = if (supportedVersionMax == 0x0304) "1.3" else tlsVer,
+            tlsVersion = if (effectiveSupportedVersion == 0x0304) "1.3" else tlsVer,
             cipherCount = cipherCount,
             alpn = alpn,
-            ja4Fingerprint = ja4
+            ja4Fingerprint = ja4,
+            isEch = isEch
         )
     }
 
@@ -512,7 +783,23 @@ object DpiInspector {
      * Malformed / non-QUIC UDP/443 payloads (DTLS, WireGuard, STUN, bad lengths, bad AEAD tags)
      * fail-open returning `null` with zero uncaught exceptions.
      */
-    fun extractQuicInitialSni(udpPayload: ByteArray): QuicInitialInfo? {
+    @JvmOverloads
+    fun extractQuicInitialSni(
+        udpPayload: ByteArray,
+        nowMs: Long = System.currentTimeMillis(),
+        quicCache: QuicInitialReassemblyCache = defaultQuicCache
+    ): QuicInitialInfo? = extractQuicInitialInfo(udpPayload, nowMs, quicCache)
+
+    /**
+     * Pure-Kotlin RFC 9001 §5.2 / RFC 9369 QUIC v1 & v2 Initial packet decryption with bounded per-DCID
+     * multi-packet CRYPTO reassembly for post-quantum ClientHellos and JA4 emission even without SNI.
+     */
+    @JvmOverloads
+    fun extractQuicInitialInfo(
+        udpPayload: ByteArray,
+        nowMs: Long = System.currentTimeMillis(),
+        quicCache: QuicInitialReassemblyCache = defaultQuicCache
+    ): QuicInitialInfo? {
         return try {
             if (udpPayload.size < 24) return null
             val firstByte = udpPayload[0].toInt() and 0xFF
@@ -566,7 +853,7 @@ object DpiInspector {
 
             // Header protection removal (RFC 9001 §5.4)
             val sample = udpPayload.copyOfRange(sampleOffset, sampleOffset + 16)
-            val ecb = Cipher.getInstance("AES/ECB/NoPadding")
+            val ecb = aesEcbLocal.get()!!
             ecb.init(Cipher.ENCRYPT_MODE, SecretKeySpec(hpKey, "AES"))
             val mask = ecb.doFinal(sample)
 
@@ -594,44 +881,63 @@ object DpiInspector {
 
             val ciphertextOffset = pnOffset + pnLen
             val ciphertextLen = packetEnd - ciphertextOffset
-            val gcm = Cipher.getInstance("AES/GCM/NoPadding")
+            val gcm = aesGcmLocal.get()!!
             gcm.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
             gcm.updateAAD(aad)
             val plaintext = gcm.doFinal(udpPayload, ciphertextOffset, ciphertextLen)
 
-            val cryptoBytes = reassembleQuicCryptoFrames(plaintext) ?: return null
+            val segments = extractQuicCryptoSegments(plaintext)
+            if (segments.isEmpty()) return null
+
+            val dcidKey = if (dcid.isEmpty()) "v$version:empty" else "${version.toString(16)}:${bytesToHex(dcid)}"
+            val cryptoBytes = quicCache.addAndAssemble(dcidKey, segments, nowMs)
+                ?: reassembleQuicCryptoFramesFromSegments(segments)?.takeIf {
+                    it.size >= 4 && it[0] == 0x01.toByte() && it.size >= 4 + (
+                        ((it[1].toInt() and 0xFF) shl 16) or
+                            ((it[2].toInt() and 0xFF) shl 8) or
+                            (it[3].toInt() and 0xFF)
+                        )
+                }
+                ?: return null
+
             val parsed = parseClientHelloHandshake(
                 data = cryptoBytes,
                 handshakeStart = 0,
                 handshakeEndLimit = cryptoBytes.size,
                 isQuic = true
             ) ?: return null
-            if (parsed.sni.isBlank()) return null
 
             QuicInitialInfo(
                 sni = parsed.sni,
                 alpn = parsed.alpn,
                 ja4 = parsed.ja4Fingerprint,
-                quicVersion = version
+                quicVersion = version,
+                isEch = parsed.isEch
             )
         } catch (_: Throwable) {
             null
         }
     }
 
-    private fun reassembleQuicCryptoFrames(plaintext: ByteArray): ByteArray? {
-        val segments = TreeMap<Int, ByteArray>()
+    private fun extractQuicCryptoSegments(plaintext: ByteArray): List<Pair<Int, ByteArray>> {
+        val segments = ArrayList<Pair<Int, ByteArray>>(4)
         var pos = 0
         var totalCollected = 0
         while (pos < plaintext.size) {
-            val frameType = plaintext[pos].toInt() and 0xFF
-            pos++
+            // Fast-skip contiguous PADDING (0x00) bytes
+            if (plaintext[pos] == 0x00.toByte()) {
+                pos++
+                continue
+            }
+            val typeRes = readQuicVarInt(plaintext, pos) ?: break
+            val frameType = typeRes.first
+            pos = typeRes.second
             when (frameType) {
-                0x00, 0x01 -> Unit // PADDING / PING
-                0x02, 0x03 -> { // ACK / ACK_ECN
-                    pos = skipQuicAckFrame(plaintext, pos, hasEcn = frameType == 0x03) ?: break
+                0x00L, 0x01L -> Unit // PADDING / PING
+                0x02L, 0x03L -> { // ACK / ACK_ECN
+                    pos = skipQuicAckFrame(plaintext, pos, hasEcn = frameType == 0x03L) ?: break
                 }
-                0x06 -> { // CRYPTO
+                0x06L -> { // CRYPTO
                     val offRes = readQuicVarInt(plaintext, pos) ?: break
                     val lenRes = readQuicVarInt(plaintext, offRes.second) ?: break
                     val cryptoOffset = offRes.first
@@ -642,7 +948,7 @@ object DpiInspector {
                     if (cryptoOffset + cryptoLen > MAX_TLS_PLAINTEXT_RECORD_LEN.toLong()) break
                     val lenInt = cryptoLen.toInt()
                     if (lenInt > 0) {
-                        segments[cryptoOffset.toInt()] = plaintext.copyOfRange(pos, pos + lenInt)
+                        segments.add(cryptoOffset.toInt() to plaintext.copyOfRange(pos, pos + lenInt))
                         totalCollected += lenInt
                         if (totalCollected > MAX_TLS_PLAINTEXT_RECORD_LEN * 2) break
                     }
@@ -651,7 +957,18 @@ object DpiInspector {
                 else -> break
             }
         }
-        if (segments.isEmpty()) return null
+        return segments
+    }
+
+    private fun reassembleQuicCryptoFramesFromSegments(segmentList: List<Pair<Int, ByteArray>>): ByteArray? {
+        if (segmentList.isEmpty()) return null
+        val segments = TreeMap<Int, ByteArray>()
+        for ((off, chunk) in segmentList) {
+            val prev = segments[off]
+            if (prev == null || chunk.size > prev.size) {
+                segments[off] = chunk
+            }
+        }
         val zeroSeg = segments[0] ?: return null
         if (segments.size == 1) return zeroSeg
 
@@ -669,6 +986,16 @@ object DpiInspector {
             System.arraycopy(chunk, 0, out, off, copyLen)
         }
         return out
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append(HEX_CHARS[v ushr 4])
+            sb.append(HEX_CHARS[v and 0x0F])
+        }
+        return sb.toString()
     }
 
     private fun skipQuicAckFrame(buf: ByteArray, start: Int, hasEcn: Boolean): Int? {
@@ -702,36 +1029,40 @@ object DpiInspector {
     }
 
     private fun hkdfExtractSha256(salt: ByteArray, ikm: ByteArray): ByteArray {
-        val mac = Mac.getInstance("HmacSHA256")
+        val mac = hmacSha256Local.get()!!
         mac.init(SecretKeySpec(salt, "HmacSHA256"))
         return mac.doFinal(ikm)
     }
 
     private fun hkdfExpandLabelSha256(secret: ByteArray, label: String, context: ByteArray, len: Int): ByteArray {
         val fullLabel = ("tls13 $label").toByteArray(Charsets.US_ASCII)
-        val info = ByteArrayOutputStream().apply {
-            write((len ushr 8) and 0xFF)
-            write(len and 0xFF)
-            write(fullLabel.size and 0xFF)
-            write(fullLabel)
-            write(context.size and 0xFF)
-            write(context)
-        }.toByteArray()
-        val mac = Mac.getInstance("HmacSHA256")
+        val info = ByteArray(4 + fullLabel.size + context.size)
+        info[0] = ((len ushr 8) and 0xFF).toByte()
+        info[1] = (len and 0xFF).toByte()
+        info[2] = (fullLabel.size and 0xFF).toByte()
+        System.arraycopy(fullLabel, 0, info, 3, fullLabel.size)
+        info[3 + fullLabel.size] = (context.size and 0xFF).toByte()
+        if (context.isNotEmpty()) {
+            System.arraycopy(context, 0, info, 4 + fullLabel.size, context.size)
+        }
+        val mac = hmacSha256Local.get()!!
         mac.init(SecretKeySpec(secret, "HmacSHA256"))
-        val out = ByteArrayOutputStream()
+        val out = ByteArray(len)
+        var written = 0
         var prev = EMPTY_BYTES
         var counter = 1
-        while (out.size() < len) {
+        while (written < len) {
             mac.reset()
             mac.update(prev)
             mac.update(info)
             mac.update(counter.toByte())
             prev = mac.doFinal()
-            out.write(prev)
+            val copyLen = minOf(prev.size, len - written)
+            System.arraycopy(prev, 0, out, written, copyLen)
+            written += copyLen
             counter++
         }
-        return out.toByteArray().copyOf(len)
+        return out
     }
 
     private fun isGreaseValue(v: Int): Boolean =
@@ -744,13 +1075,9 @@ object DpiInspector {
         if (firstAlpn.isEmpty()) return "00"
         val first = firstAlpn.first()
         val last = firstAlpn.last()
-        return if (isAsciiAlphaNum(first) && isAsciiAlphaNum(last)) {
-            "$first$last"
-        } else {
-            val h1 = "%02x".format(Locale.ROOT, first.code and 0xFF).first()
-            val h2 = "%02x".format(Locale.ROOT, last.code and 0xFF).last()
-            "$h1$h2"
-        }
+        val c1 = if (isAsciiAlphaNum(first)) first else HEX_CHARS[(first.code ushr 4) and 0x0F]
+        val c2 = if (isAsciiAlphaNum(last)) last else HEX_CHARS[last.code and 0x0F]
+        return "$c1$c2"
     }
 
     private fun isAsciiAlphaNum(c: Char): Boolean =
@@ -808,12 +1135,12 @@ object DpiInspector {
     }
 
     private fun sha256Hex12(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.US_ASCII))
+        val digest = sha256Local.get()!!.apply { reset() }.digest(input.toByteArray(Charsets.US_ASCII))
         val sb = StringBuilder(12)
         for (i in 0 until 6) {
             val b = digest[i].toInt() and 0xFF
-            sb.append("0123456789abcdef"[b ushr 4])
-            sb.append("0123456789abcdef"[b and 0x0F])
+            sb.append(HEX_CHARS[b ushr 4])
+            sb.append(HEX_CHARS[b and 0x0F])
         }
         return sb.toString()
     }
@@ -851,11 +1178,41 @@ object DpiInspector {
                 "authorization" -> cleartextAuth = true
             }
         }
-        val lowerText = text.lowercase(Locale.ROOT)
-        if (lowerText.contains("password=") || lowerText.contains("passwd=") || lowerText.contains("api_key=")) {
+        if (HTTP_CLEARTEXT_CRED_REGEX.containsMatchIn(text)) {
             cleartextAuth = true
         }
         return HttpInspection(method, uri, host, ua, cleartextAuth)
+    }
+
+    /**
+     * Extracts one 2-byte length-prefixed DNS-over-TCP message (RFC 1035 §4.2.2).
+     * Returns `(dnsWireMessage, totalBytesConsumed)` or `null` when incomplete/invalid.
+     */
+    fun extractDnsTcpFrame(buf: ByteArray, offset: Int = 0, length: Int = buf.size): Pair<ByteArray, Int>? {
+        if (offset < 0 || length < 14 || offset > buf.size - length) return null
+        val msgLen = PacketCodec.readU16(buf, offset)
+        if (msgLen < 12 || 2 + msgLen > length) return null
+        return buf.copyOfRange(offset + 2, offset + 2 + msgLen) to (2 + msgLen)
+    }
+
+    fun frameDnsTcpMessage(dnsWire: ByteArray): ByteArray {
+        val out = ByteArray(2 + dnsWire.size)
+        PacketCodec.writeU16(out, 0, dnsWire.size)
+        System.arraycopy(dnsWire, 0, out, 2, dnsWire.size)
+        return out
+    }
+
+    fun parseDnsTcpMessages(data: ByteArray, offset: Int = 0, length: Int = data.size): List<DnsInspection> {
+        if (offset < 0 || length < 14 || offset > data.size - length) return emptyList()
+        val results = ArrayList<DnsInspection>(2)
+        var pos = offset
+        val end = offset + length
+        while (pos + 2 < end) {
+            val frame = extractDnsTcpFrame(data, pos, end - pos) ?: break
+            parseDnsPacket(frame.first)?.let { results += it }
+            pos += frame.second
+        }
+        return results
     }
 
     fun parseDnsPacket(data: ByteArray): DnsInspection? {
@@ -863,6 +1220,7 @@ object DpiInspector {
         val txId = PacketCodec.readU16(data, 0)
         val flags = PacketCodec.readU16(data, 2)
         val isResponse = (flags and 0x8000) != 0
+        val isTruncated = (flags and 0x0200) != 0
         val qdCount = PacketCodec.readU16(data, 4)
         val anCount = PacketCodec.readU16(data, 6)
         if (qdCount == 0 || qdCount > 16) return null
@@ -884,28 +1242,68 @@ object DpiInspector {
         val answerIps = mutableListOf<String>()
         val answerCnames = mutableListOf<String>()
         val rCode = flags and 0x000F
-        if (isResponse && anCount in 1..32) {
+        var minTtl = Long.MAX_VALUE
+        if (isResponse && anCount in 1..64) {
             for (i in 0 until anCount) {
                 if (pos >= data.size) break
                 val ansName = readDnsName(data, pos) ?: break
                 pos = ansName.second
                 if (pos + 10 > data.size) break
                 val rType = PacketCodec.readU16(data, pos)
+                val ttl = PacketCodec.readU32(data, pos + 4)
                 val rdLen = PacketCodec.readU16(data, pos + 8)
                 pos += 10
                 if (pos + rdLen > data.size) break
+                val rdataEnd = pos + rdLen
                 when (rType) {
                     1 -> if (rdLen == 4) { // A record
                         answerIps += PacketCodec.formatIpv4(data.copyOfRange(pos, pos + 4))
+                        if (ttl < minTtl) minTtl = ttl
                     }
                     28 -> if (rdLen == 16) { // AAAA record (RFC 5952 compressed IPv6)
                         answerIps += formatIpv6(data, pos)
+                        if (ttl < minTtl) minTtl = ttl
                     }
                     5 -> if (rdLen >= 1) { // CNAME record
                         readDnsName(data, pos)?.first?.takeIf { it.isNotBlank() }?.let { answerCnames += it }
+                        if (ttl < minTtl) minTtl = ttl
+                    }
+                    64, 65 -> if (rdLen >= 3) { // SVCB / HTTPS (RFC 9460)
+                        val svcPriority = PacketCodec.readU16(data, pos)
+                        val targetRes = readDnsName(data, pos + 2)
+                        if (targetRes != null && targetRes.second <= rdataEnd) {
+                            if (svcPriority == 0 && targetRes.first.isNotBlank()) {
+                                answerCnames += targetRes.first
+                            }
+                            var p = targetRes.second
+                            while (p + 4 <= rdataEnd) {
+                                val paramKey = PacketCodec.readU16(data, p)
+                                val paramLen = PacketCodec.readU16(data, p + 2)
+                                p += 4
+                                if (p + paramLen > rdataEnd) break
+                                when (paramKey) {
+                                    4 -> if (paramLen >= 4 && paramLen % 4 == 0) { // ipv4hint
+                                        var ipOff = p
+                                        while (ipOff + 4 <= p + paramLen) {
+                                            answerIps += PacketCodec.formatIpv4(data.copyOfRange(ipOff, ipOff + 4))
+                                            ipOff += 4
+                                        }
+                                    }
+                                    6 -> if (paramLen >= 16 && paramLen % 16 == 0) { // ipv6hint
+                                        var ipOff = p
+                                        while (ipOff + 16 <= p + paramLen) {
+                                            answerIps += formatIpv6(data, ipOff)
+                                            ipOff += 16
+                                        }
+                                    }
+                                }
+                                p += paramLen
+                            }
+                        }
+                        if (ttl < minTtl) minTtl = ttl
                     }
                 }
-                pos += rdLen
+                pos = rdataEnd
             }
         }
 
@@ -942,7 +1340,9 @@ object DpiInspector {
             subdomainEntropy = entropy,
             suspectedTunneling = suspectedTunneling,
             answerCnames = answerCnames,
-            rCode = rCode
+            rCode = rCode,
+            isTruncated = isTruncated,
+            minTtlSeconds = if (minTtl == Long.MAX_VALUE) 0L else minTtl
         )
     }
 
@@ -1088,9 +1488,11 @@ object DpiInspector {
     private fun redactSensitiveQueryParams(uri: String): String =
         SENSITIVE_QUERY_PARAM_REGEX.replace(uri, "$1=[REDACTED]")
 
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val HTTP_METHODS = setOf("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT")
     private val HTTP_METHOD_PREFIXES = listOf("GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT ")
     private val EMPTY_BYTES = ByteArray(0)
+    private val HTTP_CLEARTEXT_CRED_REGEX = Regex("""(?i)(?:^|[&?;\s,"'{])(?:password|passwd|api_key)["']?\s*[:=]""")
     private val QUIC_V1_INITIAL_SALT = byteArrayOf(
         0x38, 0x76, 0x2c, 0xf7.toByte(), 0xf5.toByte(), 0x59, 0x34, 0xb3.toByte(),
         0x4d, 0x17, 0x9a.toByte(), 0xe6.toByte(), 0xa4.toByte(), 0xc8.toByte(), 0x0c, 0xad.toByte(),

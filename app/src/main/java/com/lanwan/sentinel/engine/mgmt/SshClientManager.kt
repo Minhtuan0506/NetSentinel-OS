@@ -373,6 +373,41 @@ object SshClientManager {
         )
     }
 
+    /**
+     * Read-only unauthenticated KEX probe returning the server's SSH host key `SHA256:...`
+     * fingerprint (zero credentials sent).
+     */
+    fun probeHostKeySha256(host: String, port: Int = 22, timeoutMs: Int = 450): String = runCatching {
+        val jsch = JSch()
+        var captured = ""
+        jsch.hostKeyRepository = object : HostKeyRepository {
+            override fun check(h: String?, key: ByteArray?): Int {
+                if (key != null && key.isNotEmpty()) {
+                    captured = computeHostKeySha256(key)
+                }
+                return HostKeyRepository.NOT_INCLUDED
+            }
+            override fun add(hostkey: HostKey?, ui: UserInfo?) {}
+            override fun remove(host: String?, type: String?) {}
+            override fun remove(host: String?, type: String?, key: ByteArray?) {}
+            override fun getKnownHostsRepositoryID(): String = "NetSentinel-ProbeOnly"
+            override fun getHostKey(): Array<HostKey> = emptyArray()
+            override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+        }
+        val session = jsch.getSession("probe", host, port)
+        session.timeout = timeoutMs.coerceIn(150, 2000)
+        session.setConfig(Properties().apply {
+            put("StrictHostKeyChecking", "yes")
+        })
+        try {
+            session.connect(timeoutMs.coerceIn(150, 2000))
+        } catch (_: Exception) {
+        } finally {
+            runCatching { session.disconnect() }
+        }
+        captured
+    }.getOrDefault("")
+
     suspend fun executeCommand(
         host: String,
         port: Int = 22,
@@ -388,13 +423,15 @@ object SshClientManager {
         val safeTimeoutMs = timeoutMs.coerceIn(500, 120_000)
         var session: com.jcraft.jsch.Session? = null
         var channel: ChannelExec? = null
+        var passBytes: ByteArray? = null
         val effectiveVerifier = hostKeyVerifier ?: StoreBackedTofuHostKeyVerifier(pinStore, networkProfileId)
         val tofuRepo = TofuHostKeyRepository(host, port, allowChangedHostKey, effectiveVerifier)
         try {
             val jsch = JSch()
             jsch.hostKeyRepository = tofuRepo
             session = jsch.getSession(username, host, port)
-            session.setPassword(password)
+            passBytes = password.toByteArray(Charsets.UTF_8)
+            session.setPassword(passBytes)
             session.timeout = safeTimeoutMs
             val cfg = Properties().apply {
                 // D5: Enforce StrictHostKeyChecking=yes backed by TofuHostKeyRepository
@@ -448,6 +485,7 @@ object SshClientManager {
         } finally {
             runCatching { channel?.disconnect() }
             runCatching { session?.disconnect() }
+            passBytes?.fill(0)
         }
     }
 }

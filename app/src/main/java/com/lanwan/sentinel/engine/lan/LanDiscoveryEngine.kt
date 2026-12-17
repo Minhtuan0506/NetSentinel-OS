@@ -3,6 +3,7 @@ package com.lanwan.sentinel.engine.lan
 import android.content.Context
 import android.net.wifi.WifiManager
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.mgmt.SshClientManager
 import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
 import com.lanwan.sentinel.model.*
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +11,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -47,7 +49,7 @@ object LanDiscoveryEngine {
     private val coreFastDiscoveryPorts = listOf(80, 443, 22, 445, 554, 3389, 8080, 8008, 7000, 9100)
 
     private val quickDiscoveryPorts = listOf(
-        80, 443, 22, 554, 445, 3389, 8080, 8291, 8728, 8729, 8000, 8443, 5000, 5001, 8006, 9100,
+        80, 443, 22, 554, 445, 3389, 8080, 8291, 8728, 8729, 8000, 8443, 5000, 5001, 8006, 8899, 9100,
         23, 21, 37777, 34567,
         // Smart TV, Cast/AirPlay, Streaming Boxes, Mesh & IoT ports (zero blind spots!)
         8001, 8008, 8009, 3000, 7000, 8060, 5555, 6466, 1883, 1400, 9197, 49152
@@ -111,7 +113,8 @@ object LanDiscoveryEngine {
                     }
                 }
 
-                val targets = computeScanHosts(snapshot.localIp, snapshot.prefixLength, maxHosts = 512, gatewayIp = snapshot.gatewayIp)
+                val targetLimit = if (snapshot.prefixLength <= 22) 1024 else 512
+                val targets = computeScanHosts(snapshot.localIp, snapshot.prefixLength, maxHosts = targetLimit, gatewayIp = snapshot.gatewayIp)
                 val total = targets.size.coerceAtLeast(1)
 
                 val aliveRtt = ConcurrentHashMap<String, Long>()
@@ -212,6 +215,8 @@ object LanDiscoveryEngine {
                             }
                         }
                     }
+                    // Allow kernel ARP/NDP neighbor resolution to settle cleanly before reading neighbor table
+                    delay(150L)
                 }
 
                 mdnsJob.await()
@@ -230,6 +235,7 @@ object LanDiscoveryEngine {
             val effectivePrefix = snapshot.prefixLength.coerceIn(8, 30)
 
             // Merge ONLY IPs belonging to the CURRENT LAN subnet (prevents stale kernel ARP entries from previous Wi-Fi bleeding in!)
+            val postNioDiscoveredIps = mutableListOf<String>()
             (arpTable.keys + mdnsNames.keys + ssdpRecords.keys + onvifRecords.keys + listOfNotNull(
                 snapshot.gatewayIp.takeIf { it.isNotBlank() },
                 snapshot.localIp.takeIf { it.isNotBlank() }
@@ -244,6 +250,48 @@ object LanDiscoveryEngine {
                         hostname = "",
                         netbiosMac = ""
                     )
+                    if (ip != snapshot.localIp) {
+                        postNioDiscoveredIps += ip
+                    }
+                }
+            }
+
+            // Probe open HTTP/TLS/ONVIF/management ports on post-NIO discovered hosts (ARP/mDNS/SSDP/ONVIF)
+            // so hosts revealed late by neighbor wake or multicast still receive full port & service fingerprinting!
+            if (postNioDiscoveredIps.isNotEmpty()) {
+                val postTargets = ArrayList<Pair<String, Int>>(postNioDiscoveredIps.size * quickDiscoveryPorts.size)
+                for (ip in postNioDiscoveredIps) {
+                    val extraPorts = LinkedHashSet<Int>(quickDiscoveryPorts)
+                    onvifRecords[ip]?.xAddr?.let { xAddr ->
+                        runCatching { java.net.URL(xAddr).port }.getOrNull()?.takeIf { it in 1..65535 }?.let {
+                            extraPorts += it
+                        }
+                    }
+                    ssdpRecords[ip]?.locationUrl?.takeIf { it.isNotBlank() }?.let { loc ->
+                        runCatching { java.net.URL(loc).port }.getOrNull()?.takeIf { it in 1..65535 }?.let {
+                            extraPorts += it
+                        }
+                    }
+                    for (p in extraPorts) postTargets += ip to p
+                }
+                val postRttMap = ConcurrentHashMap<String, Long>()
+                val postOpen = probePortsNioSelector(
+                    targets = postTargets,
+                    maxConcurrent = MAX_NIO_CONCURRENT_SOCKETS,
+                    connectTimeoutMs = adaptiveTimeoutMs
+                ) { aliveIp, rttMs ->
+                    postRttMap.merge(aliveIp, rttMs) { a, b -> minOf(a, b) }
+                }
+                for (ip in postNioDiscoveredIps) {
+                    val hits = postOpen[ip].orEmpty()
+                        .groupBy { it.first }
+                        .map { (port, list) -> port to list.minOf { it.second } }
+                    val rtt = listOfNotNull(postRttMap[ip], hits.minOfOrNull { it.second }).minOrNull() ?: -1L
+                    if (hits.isNotEmpty() || rtt >= 0L) {
+                        val findings = hits.sortedBy { it.first }
+                            .map { (p, _) -> PortVulnerabilityScanner.classifyOpenPort(p, "") }
+                        discoveredHosts[ip] = HostProbeResult(ip, rtt, findings, "", "")
+                    }
                 }
             }
 
@@ -276,9 +324,10 @@ object LanDiscoveryEngine {
                             val upnpMeta = ssdpRec?.locationUrl?.takeIf { it.isNotBlank() }?.let {
                                 DeviceFingerprintEngine.fetchUpnpDeviceXml(it)
                             }
+                            val effectiveMac = mac.ifBlank { upnpMeta?.extractedMac.orEmpty() }
 
                             // Active Banner & TLS Certificate Fingerprinting (strictly for open ports)
-                            val httpPort = listOf(80, 8080, 8000, 5000).firstOrNull { it in openPortNumbers }
+                            val httpPort = listOf(80, 8080, 8000, 5000, 8899, 9090).firstOrNull { it in openPortNumbers }
                             val httpId = if (!isSelf && httpPort != null) {
                                 DeviceFingerprintEngine.probeHttpIdentity(host.ip, httpPort)
                             } else null
@@ -290,6 +339,13 @@ object LanDiscoveryEngine {
 
                             val sshBanner = if (!isSelf && 22 in openPortNumbers) {
                                 DeviceFingerprintEngine.probeTextServiceBanner(host.ip, 22)
+                            } else ""
+                            val sshHostKeySha256 = if (!isSelf && 22 in openPortNumbers &&
+                                effectiveMac.isBlank() &&
+                                upnpMeta?.udnUuid.isNullOrBlank() &&
+                                tlsId?.certSha256.isNullOrBlank()
+                            ) {
+                                SshClientManager.probeHostKeySha256(host.ip, 22, timeoutMs = 450)
                             } else ""
 
                             val rtspBanner = if (!isSelf && 554 in openPortNumbers) {
@@ -330,7 +386,7 @@ object LanDiscoveryEngine {
                                 mdnsNames[host.ip].orEmpty()
                                     .filter { it.startsWith("IPV6:") }
                                     .map { it.removePrefix("IPV6:") } +
-                                    mac.takeIf { it.isNotBlank() }?.let { ipv6NeighborsByMac[it.uppercase()].orEmpty() }.orEmpty()
+                                    effectiveMac.takeIf { it.isNotBlank() }?.let { ipv6NeighborsByMac[it.uppercase()].orEmpty() }.orEmpty()
                                 ).distinct().take(3)
                             harvestedIpv6s.forEach { ip6 -> baseServices += "IPv6: $ip6" }
 
@@ -358,14 +414,15 @@ object LanDiscoveryEngine {
                                 }
                             }
 
+                            val mdnsTokens = mdnsNames[host.ip].orEmpty().distinct()
                             val synthesized = DeviceFingerprintEngine.synthesizeIdentity(
                                 ip = host.ip,
-                                mac = mac,
+                                mac = effectiveMac,
                                 isGateway = isGw,
                                 isLocalDevice = isSelf,
                                 netbiosName = nb?.first.orEmpty().ifBlank { host.hostname },
                                 rdnsName = rdns,
-                                mdnsTokens = mdnsNames[host.ip].orEmpty().distinct(),
+                                mdnsTokens = mdnsTokens,
                                 upnpMeta = upnpMeta,
                                 onvifName = onvifRec?.name.orEmpty(),
                                 onvifHardware = onvifRec?.hardware.orEmpty(),
@@ -378,6 +435,14 @@ object LanDiscoveryEngine {
                                 baseServices = baseServices,
                                 smartTvIdentity = smartTvId
                             )
+                            val stableKey = DeviceFingerprintEngine.computeStableFingerprintKey(
+                                mac = effectiveMac,
+                                upnpUdnUuid = upnpMeta?.udnUuid.orEmpty(),
+                                tlsCertSha256 = tlsId?.certSha256.orEmpty(),
+                                sshHostKeySha256 = sshHostKeySha256,
+                                mdnsTokens = mdnsTokens,
+                                mdnsModelFallback = synthesized.modelName
+                            )
 
                             val webPort = when {
                                 443 in openPortNumbers -> 443
@@ -386,6 +451,7 @@ object LanDiscoveryEngine {
                                 8443 in openPortNumbers -> 8443
                                 8000 in openPortNumbers -> 8000
                                 8006 in openPortNumbers -> 8006
+                                8899 in openPortNumbers -> 8899
                                 5001 in openPortNumbers -> 5001
                                 5000 in openPortNumbers -> 5000
                                 isGw -> 80
@@ -410,7 +476,7 @@ object LanDiscoveryEngine {
 
                             NetworkDevice(
                                 ip = host.ip,
-                                mac = mac,
+                                mac = effectiveMac,
                                 hostname = synthesized.hostname,
                                 vendor = synthesized.vendor,
                                 category = synthesized.category,
@@ -430,7 +496,8 @@ object LanDiscoveryEngine {
                                 rtspUrl = rtsp,
                                 onvifEndpoint = onvifRec?.xAddr.orEmpty(),
                                 categoryConfidence = synthesized.categoryConfidence,
-                                identityEvidence = synthesized.identityEvidence
+                                identityEvidence = synthesized.identityEvidence,
+                                stableFingerprintKey = stableKey
                             )
                         }
                     }
@@ -871,33 +938,32 @@ object LanDiscoveryEngine {
                 curr++
             }
         } else {
-            // For large /8../22 enterprise subnets, cover gateway /24 block + local /24 block up to maxHosts!
-            val localBlockStart = (ipLong and 0xFFFFFF00L) + 1L
-            for (i in 0L until 254L) {
-                if (result.size >= maxHosts) break
-                val cur = localBlockStart + i
-                if (cur in (realNetwork + 1L) until realBroadcast) {
-                    result += "${(cur ushr 24) and 0xFF}.${(cur ushr 16) and 0xFF}.${(cur ushr 8) and 0xFF}.${cur and 0xFF}"
-                }
-            }
-            if (gwBytes != null && result.size < maxHosts) {
+            // For large /8../22 subnets capped by maxHosts, interleave across all /24 blocks inside
+            // the window (starting with local/gateway /24 blocks) so .0/.1/.2/.3 blocks are all covered!
+            val blockStarts = LinkedHashSet<Long>()
+            blockStarts += (ipLong and 0xFFFFFF00L) + 1L
+            if (gwBytes != null) {
                 val gwLong = ((gwBytes[0].toLong() and 0xFFL) shl 24) or
                     ((gwBytes[1].toLong() and 0xFFL) shl 16) or
                     ((gwBytes[2].toLong() and 0xFFL) shl 8) or
                     (gwBytes[3].toLong() and 0xFFL)
-                val gwBlockStart = (gwLong and 0xFFFFFF00L) + 1L
-                for (i in 0L until 254L) {
+                blockStarts += (gwLong and 0xFFFFFF00L) + 1L
+            }
+            var blk = network + 1L
+            while (blk < broadcast) {
+                blockStarts += blk
+                blk += 256L
+            }
+            val blockList = blockStarts.toList()
+            for (offset in 0L..255L) {
+                if (result.size >= maxHosts) break
+                for (blockStart in blockList) {
                     if (result.size >= maxHosts) break
-                    val cur = gwBlockStart + i
+                    val cur = blockStart + offset
                     if (cur in (realNetwork + 1L) until realBroadcast) {
                         result += "${(cur ushr 24) and 0xFF}.${(cur ushr 16) and 0xFF}.${(cur ushr 8) and 0xFF}.${cur and 0xFF}"
                     }
                 }
-            }
-            var curr = network + 1L
-            while (curr < broadcast && result.size < maxHosts) {
-                result += "${(curr ushr 24) and 0xFF}.${(curr ushr 16) and 0xFF}.${(curr ushr 8) and 0xFF}.${curr and 0xFF}"
-                curr++
             }
         }
         return result.toList()

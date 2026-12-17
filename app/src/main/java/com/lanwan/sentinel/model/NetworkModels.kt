@@ -86,7 +86,8 @@ data class NetworkDevice(
     val rtspUrl: String = "",
     val onvifEndpoint: String = "",
     val categoryConfidence: Int = 0,
-    val identityEvidence: List<String> = emptyList()
+    val identityEvidence: List<String> = emptyList(),
+    val stableFingerprintKey: String = ""
 ) {
     val displayName: String
         get() = customLabel.ifBlank {
@@ -292,7 +293,9 @@ data class SslCertAuditResult(
     val daysRemaining: Long,
     val sans: List<String>,
     val isSelfSigned: Boolean,
-    val error: String? = null
+    val error: String? = null,
+    val caTrusted: Boolean = false,
+    val caError: String = ""
 )
 
 data class MikroTikResourceInfo(
@@ -625,7 +628,8 @@ data class WifiScanSnapshot(
     val accessPoints: List<WifiApRecord> = emptyList(),
     val congestion: List<ChannelCongestionInfo> = emptyList(),
     val recommended24Channel: Int = 1,
-    val recommended5Channel: Int = 36
+    val recommended5Channel: Int = 36,
+    val recommended6GhzChannel: Int = 0
 )
 
 // ==================== MULTI-COMPANY SITE & ROUTER PROFILES ====================
@@ -670,7 +674,8 @@ data class CompanySiteProfile(
     val expectedGatewayIp: String = "",
     val expectedSubnetCidr: String = "",
     val notes: String = "",
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val expectedBssids: List<String> = emptyList()
 )
 
 @Serializable

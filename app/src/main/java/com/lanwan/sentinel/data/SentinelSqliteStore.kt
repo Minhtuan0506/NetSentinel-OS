@@ -2,8 +2,11 @@ package com.lanwan.sentinel.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.DefaultDatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.content.edit
+import androidx.core.database.sqlite.transaction
 import com.lanwan.sentinel.model.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -40,13 +43,13 @@ class AndroidFastPrefs(context: Context) : SentinelFastPrefs {
     )
 
     override fun write(snapshot: FastPrefsSnapshot) {
-        prefs.edit()
-            .putBoolean(FileFastPrefs.KEY_FLAG_SECURE, snapshot.flagSecureEnabled)
-            .putBoolean(FileFastPrefs.KEY_DARK_THEME, snapshot.darkTheme)
-            .putString(FileFastPrefs.KEY_APP_MODE, snapshot.appExperienceMode.name)
-            .putString(FileFastPrefs.KEY_LAST_VPN_MODE, snapshot.lastActiveVpnMode.name)
-            .putBoolean(FileFastPrefs.KEY_AUTO_BLOCK_IOCS, snapshot.autoBlockFleetIocs)
-            .apply()
+        prefs.edit {
+            putBoolean(FileFastPrefs.KEY_FLAG_SECURE, snapshot.flagSecureEnabled)
+            putBoolean(FileFastPrefs.KEY_DARK_THEME, snapshot.darkTheme)
+            putString(FileFastPrefs.KEY_APP_MODE, snapshot.appExperienceMode.name)
+            putString(FileFastPrefs.KEY_LAST_VPN_MODE, snapshot.lastActiveVpnMode.name)
+            putBoolean(FileFastPrefs.KEY_AUTO_BLOCK_IOCS, snapshot.autoBlockFleetIocs)
+        }
     }
 }
 
@@ -63,16 +66,37 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
         coerceInputValues = true
     }
 
+    @Volatile
+    var lastCorruptionRecoveryNote: String = ""
+        private set
+
+    private val defaultErrorHandler = DefaultDatabaseErrorHandler()
+
     private val openHelper = object : SQLiteOpenHelper(
         context.applicationContext,
         SentinelSchemaSql.DATABASE_NAME,
         null,
-        SentinelSchemaSql.DATABASE_VERSION
+        SentinelSchemaSql.DATABASE_VERSION,
+        { dbObj ->
+            runCatching {
+                val path = dbObj.path
+                if (!path.isNullOrBlank()) {
+                    val f = File(path)
+                    if (f.exists()) {
+                        val backup = File(f.parentFile, "${f.name}.corrupt.${System.currentTimeMillis()}.bak")
+                        f.copyTo(backup, overwrite = true)
+                    }
+                }
+                lastCorruptionRecoveryNote = "Phát hiện lỗi cơ sở dữ liệu SQLite cục bộ — đã sao lưu bản hỏng và khôi phục an toàn."
+            }
+            defaultErrorHandler.onCorruption(dbObj)
+        }
     ) {
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
             db.setForeignKeyConstraintsEnabled(true)
             db.enableWriteAheadLogging()
+            runCatching { db.rawQuery("PRAGMA busy_timeout = 5000;", null).use { it.moveToFirst() } }
         }
 
         override fun onCreate(db: SQLiteDatabase) {
@@ -92,6 +116,12 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            // Versioned incremental migration: v1 -> v2 adds ai_auto_actions & ai_proposals + indexes
+            if (oldVersion < 2) {
+                db.execSQL(SentinelSchemaSql.CREATE_AI_AUTO_ACTIONS_TABLE.trimIndent())
+                db.execSQL(SentinelSchemaSql.CREATE_AI_PROPOSALS_TABLE.trimIndent())
+            }
+            // Ensure all tables & indexes exist idempotently across any version jump
             onCreate(db)
         }
     }
@@ -119,16 +149,12 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     @Synchronized
     override fun setMeta(key: String, value: String) {
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
+        db.transaction {
             val cv = ContentValues().apply {
                 put("k", key)
                 put("v", value)
             }
-            db.insertWithOnConflict("kv_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            insertWithOnConflict("kv_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
     }
 
@@ -433,14 +459,13 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     @Synchronized
     override fun saveSnapshot(snapshot: SentinelStateSnapshot): StoreRowCounts {
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
+        return db.transaction {
             for (table in listOf(
                 "ai_proposals", "ai_auto_actions", "domain_stats", "playbook_runs",
                 "playbooks", "baselines", "sla_samples", "ai_messages", "config_backups",
                 "firewall_rules", "alerts", "devices", "profiles", "kv_meta"
             )) {
-                db.delete(table, null, null)
+                delete(table, null, null)
             }
 
             // 1. kv_meta (globalPrefs + meta keys)
@@ -448,14 +473,14 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
                 put("k", META_GLOBAL_PREFS)
                 put("v", json.encodeToString(snapshot.globalPrefs))
             }
-            db.insertWithOnConflict("kv_meta", null, prefsCv, SQLiteDatabase.CONFLICT_REPLACE)
+            insertWithOnConflict("kv_meta", null, prefsCv, SQLiteDatabase.CONFLICT_REPLACE)
             for ((k, v) in snapshot.kvMeta) {
                 if (k == META_GLOBAL_PREFS) continue
                 val cv = ContentValues().apply {
                     put("k", k)
                     put("v", v)
                 }
-                db.insertWithOnConflict("kv_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                insertWithOnConflict("kv_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
 
             // 2. profiles + child tables
@@ -592,11 +617,7 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
                 insertFirewallRuleRow(db, scopeKey = "", profileId = null, rule = rule)
             }
 
-            val counts = readRowCounts(db)
-            db.setTransactionSuccessful()
-            return counts
-        } finally {
-            db.endTransaction()
+            readRowCounts(db)
         }
     }
 
@@ -702,14 +723,10 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     override fun saveDomainStats(profileId: String, stats: List<DomainTrafficStat>) {
         if (profileId.isBlank()) return
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
-            if (!profileExists(db, profileId)) return
-            db.delete("domain_stats", "profile_id = ?", arrayOf(profileId))
-            stats.distinctBy { it.domain }.forEach { insertDomainStatRow(db, profileId, it) }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        db.transaction {
+            if (!profileExists(this, profileId)) return@transaction
+            delete("domain_stats", "profile_id = ?", arrayOf(profileId))
+            stats.distinctBy { it.domain }.forEach { insertDomainStatRow(this, profileId, it) }
         }
     }
 
@@ -717,13 +734,9 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     override fun saveBaseline(baseline: ProfileBaseline) {
         if (baseline.profileId.isBlank()) return
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
-            if (!profileExists(db, baseline.profileId)) return
-            insertBaselineRow(db, baseline.profileId, baseline)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        db.transaction {
+            if (!profileExists(this, baseline.profileId)) return@transaction
+            insertBaselineRow(this, baseline.profileId, baseline)
         }
     }
 
@@ -731,14 +744,10 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     override fun savePlaybooks(profileId: String, playbooks: List<AutomationPlaybook>) {
         if (profileId.isBlank()) return
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
-            if (!profileExists(db, profileId)) return
-            db.delete("playbooks", "profile_id = ?", arrayOf(profileId))
-            playbooks.distinctBy { it.id }.forEach { insertPlaybookRow(db, profileId, it) }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        db.transaction {
+            if (!profileExists(this, profileId)) return@transaction
+            delete("playbooks", "profile_id = ?", arrayOf(profileId))
+            playbooks.distinctBy { it.id }.forEach { insertPlaybookRow(this, profileId, it) }
         }
     }
 
@@ -746,14 +755,10 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     override fun savePlaybookRuns(profileId: String, runs: List<PlaybookRunRecord>) {
         if (profileId.isBlank()) return
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
-            if (!profileExists(db, profileId)) return
-            db.delete("playbook_runs", "profile_id = ?", arrayOf(profileId))
-            runs.distinctBy { it.id }.forEach { insertPlaybookRunRow(db, profileId, it) }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        db.transaction {
+            if (!profileExists(this, profileId)) return@transaction
+            delete("playbook_runs", "profile_id = ?", arrayOf(profileId))
+            runs.distinctBy { it.id }.forEach { insertPlaybookRunRow(this, profileId, it) }
         }
     }
 
@@ -761,15 +766,11 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     override fun saveActiveShieldPacks(profileId: String, packs: Set<ShieldPackId>) {
         if (profileId.isBlank()) return
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
+        db.transaction {
             val cv = ContentValues().apply {
                 put("active_shield_packs_json", json.encodeToString(packs.map { it.name }))
             }
-            db.update("profiles", cv, "id = ?", arrayOf(profileId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            update("profiles", cv, "id = ?", arrayOf(profileId))
         }
     }
 
@@ -777,14 +778,10 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     override fun saveAiAutoActions(profileId: String, actions: List<AiAutoActionRecord>) {
         if (profileId.isBlank()) return
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
-            if (!profileExists(db, profileId)) return
-            db.delete("ai_auto_actions", "profile_id = ?", arrayOf(profileId))
-            sanitizeAutoActionsForStorage(profileId, actions).forEach { insertAiAutoActionRow(db, profileId, it) }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        db.transaction {
+            if (!profileExists(this, profileId)) return@transaction
+            delete("ai_auto_actions", "profile_id = ?", arrayOf(profileId))
+            sanitizeAutoActionsForStorage(profileId, actions).forEach { insertAiAutoActionRow(this, profileId, it) }
         }
     }
 
@@ -792,14 +789,10 @@ class SentinelSqliteStore(context: Context) : SentinelStateStore {
     override fun saveAiProposals(profileId: String, proposals: List<AiRepairProposal>) {
         if (profileId.isBlank()) return
         val db = openHelper.writableDatabase
-        db.beginTransaction()
-        try {
-            if (!profileExists(db, profileId)) return
-            db.delete("ai_proposals", "profile_id = ?", arrayOf(profileId))
-            sanitizeProposalsForStorage(profileId, proposals).forEach { insertAiProposalRow(db, profileId, it) }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        db.transaction {
+            if (!profileExists(this, profileId)) return@transaction
+            delete("ai_proposals", "profile_id = ?", arrayOf(profileId))
+            sanitizeProposalsForStorage(profileId, proposals).forEach { insertAiProposalRow(this, profileId, it) }
         }
     }
 

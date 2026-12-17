@@ -320,6 +320,7 @@ object AiAutonomyOrchestrator {
                 initialObserver.aiAutoFixSafeEnabled &&
                 repo.aiAdvancedSettings.value.authorityLevel != AiAuthorityLevel.ADVISORY_ONLY
 
+            val protectedServiceUrls = collectProtectedServiceUrls(repo)
             val state = CycleAccumulator(
                 repo = repo,
                 ctx = ctx,
@@ -328,7 +329,8 @@ object AiAutonomyOrchestrator {
                 localNet = localNet,
                 forensics = forensics,
                 deepAudit = deepAudit,
-                canAct = canAct
+                canAct = canAct,
+                protectedServiceUrls = protectedServiceUrls
             )
 
             // Stage 2: Subsumed Playbook Evaluation
@@ -379,7 +381,7 @@ object AiAutonomyOrchestrator {
                 return CycleOutcome(executed = false, skippedReason = "EPOCH_DRIFT", fingerprint = fingerprint)
             }
 
-            repo.reconcileResolvedProposals(expectedEpoch = ctx.profileEpoch)
+            repo.reconcileResolvedProposals(expectedEpoch = ctx.profileEpoch, nowMs = ctx.nowMs)
             repo.updateAiExecutiveVerdict(decision.verdict, expectedEpoch = ctx.profileEpoch)
 
             val summaryVi = decision.verdict.headline.ifBlank {
@@ -428,7 +430,7 @@ object AiAutonomyOrchestrator {
             )
         } finally {
             if (!cycleCompletedCleanly) {
-                runCatching {
+                runCatchingNonCancel {
                     val cur = repo.autonomyRuntimeStatus.value
                     if (cur.runningCycle) {
                         repo.updateAutonomyRuntimeStatus(
@@ -463,7 +465,8 @@ object AiAutonomyOrchestrator {
         val localNet: LocalNetworkSnapshot,
         val forensics: DeepForensicsReport?,
         val deepAudit: DeepSystemAuditReport?,
-        val canAct: Boolean
+        val canAct: Boolean,
+        val protectedServiceUrls: List<String> = emptyList()
     ) {
         var neededVpnMode: VpnInspectionMode? = null
         var shieldNeedsRebuild: Boolean = false
@@ -588,6 +591,20 @@ object AiAutonomyOrchestrator {
             return false
         }
         val activeProf = repo.activeProfile()
+        val lastMode = activeProf?.lastAutonomousMode.orEmpty()
+        val cloudReadyNow = ctx.allowCloudLlm && repo.isAiConfigured()
+        if (lastMode == "OFFLINE_BRAIN" && cloudReadyNow) {
+            val normalCooldownMs = observerCfg.cooldownMinutes.coerceIn(2, 120) * 60_000L
+            val backoffMs = if (observerCfg.consecutiveFailures > 0 && observerCfg.lastAttemptEpochMs > 0L) {
+                minOf(normalCooldownMs * (1L shl observerCfg.consecutiveFailures.coerceAtMost(4)), 60 * 60_000L)
+            } else 0L
+            val inCloudBackoffNow = observerCfg.consecutiveFailures > 0 &&
+                observerCfg.lastAttemptEpochMs > 0L &&
+                (ctx.nowMs - observerCfg.lastAttemptEpochMs) in 0L until backoffMs
+            if (!inCloudBackoffNow) {
+                return false
+            }
+        }
         val lastRunMs = maxOf(observerCfg.lastRunEpochMs, activeProf?.lastAutonomousCycleMs ?: 0L)
         if (lastRunMs <= 0L) return false
 
@@ -673,7 +690,7 @@ object AiAutonomyOrchestrator {
                             type = rule.type,
                             value = cleanVal,
                             description = rule.description,
-                            scopeToCurrentProfile = false,
+                            scopeToCurrentProfile = true,
                             expectedEpoch = ctx.profileEpoch,
                             origin = "PLAYBOOK",
                             expiresAtEpochMs = rule.expiresAtEpochMs
@@ -775,7 +792,7 @@ object AiAutonomyOrchestrator {
                                     detailVi = decision.notificationBody,
                                     verifiedOk = true,
                                     undoToken = "PACK_ENABLE:${pack.name}",
-                                    undoPayload = pack.name
+                                    undoPayload = "${pack.name}::${runRec.id}"
                                 )
                             )
                         }
@@ -1047,7 +1064,9 @@ object AiAutonomyOrchestrator {
             upnpOverride = deepAudit?.upnpIgdReport,
             activePacks = repo.activeShieldPacks.value,
             aiConfigured = cloudConfigured,
-            aiErrorNote = cloudFailureNote
+            aiErrorNote = cloudFailureNote,
+            protectedServiceUrls = collectProtectedServiceUrls(repo),
+            nowMs = ctx.nowMs
         )
         val offlineSeverity = offlineReport.foundIssues.maxOfOrNull { it.severity }
             ?: when (offlineReport.status) {
@@ -1143,7 +1162,7 @@ object AiAutonomyOrchestrator {
                     type = rule.type,
                     value = cleanVal,
                     description = "[AI Tự động] ${rule.reason}",
-                    scopeToCurrentProfile = false,
+                    scopeToCurrentProfile = (rule.type == RuleType.BLOCK_PORT || rule.reason.contains("Playbook", ignoreCase = true)),
                     expectedEpoch = ctx.profileEpoch,
                     origin = "AI_AUTONOMOUS"
                 )
@@ -1414,11 +1433,14 @@ object AiAutonomyOrchestrator {
                 proposeHighRiskRouterOrBrowser(state, stampedAct, matchedRouter)
                 continue
             }
-            if (stampedAct.target == RouterCommandTarget.MIKROTIK_BLOCK_IP &&
-                isLocalLanOrDeviceTarget(stampedAct.payload, state.devices, state.localNet)
-            ) {
-                state.emitStrangerProposal(stampedAct.payload, stampedAct.description)
-                continue
+            if (stampedAct.target == RouterCommandTarget.MIKROTIK_BLOCK_IP) {
+                if (OfflineRemediationEngine.isProtectedServiceTarget(RuleType.BLOCK_IP, stampedAct.payload, state.protectedServiceUrls)) {
+                    continue
+                }
+                if (isLocalLanOrDeviceTarget(stampedAct.payload, state.devices, state.localNet)) {
+                    state.emitStrangerProposal(stampedAct.payload, stampedAct.description)
+                    continue
+                }
             }
             if (stampedAct.target == RouterCommandTarget.LOCAL_DPI_RULE) {
                 val rType = when (stampedAct.action.trim().uppercase()) {
@@ -1456,7 +1478,7 @@ object AiAutonomyOrchestrator {
                         type = rType,
                         value = cleanVal,
                         description = "[AI Tự động] ${stampedAct.description}",
-                        scopeToCurrentProfile = false,
+                        scopeToCurrentProfile = (rType == RuleType.BLOCK_PORT || stampedAct.description.contains("Playbook", ignoreCase = true)),
                         expectedEpoch = ctx.profileEpoch,
                         origin = "AI_AUTONOMOUS"
                     )
@@ -2003,6 +2025,17 @@ object AiAutonomyOrchestrator {
         data class AllowExternal(val type: RuleType, val value: String) : RuleCandidateDecision
     }
 
+    internal fun collectProtectedServiceUrls(repo: SentinelRepository): List<String> = buildList {
+        repo.vpsConfig.value.baseUrl.trim().takeIf { it.isNotBlank() }?.let { add(it) }
+        repo.aiConfig.value.baseUrl.trim().takeIf { it.isNotBlank() }?.let { add(it) }
+        repo.aiHubConfig.value.slots.forEach { slot ->
+            if (slot.enabled && slot.baseUrl.isNotBlank()) add(slot.baseUrl.trim())
+        }
+        repo.resolveEffectiveAiHubConfig().slots.forEach { slot ->
+            if (slot.enabled && slot.baseUrl.isNotBlank()) add(slot.baseUrl.trim())
+        }
+    }.distinct()
+
     private fun filterAndNormalizeRuleCandidate(
         state: CycleAccumulator,
         rawType: RuleType,
@@ -2014,6 +2047,9 @@ object AiAutonomyOrchestrator {
         }
         val cleanVal = rawValue.trim()
         if (!SentinelRepository.isValidFirewallRuleValue(rawType, cleanVal)) {
+            return RuleCandidateDecision.Reject
+        }
+        if (OfflineRemediationEngine.isProtectedServiceTarget(rawType, cleanVal, state.protectedServiceUrls)) {
             return RuleCandidateDecision.Reject
         }
         if (rawType == RuleType.BLOCK_DOMAIN && ShieldPackManager.isProtectedCoreDomain(cleanVal)) {

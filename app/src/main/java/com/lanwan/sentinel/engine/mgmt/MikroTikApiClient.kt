@@ -57,7 +57,8 @@ object MikroTikApiClient {
             val res = runCommand(input, out, listOf("/system/resource/print")).firstOrNull().orEmpty()
             val ifaces = runSectionBestEffort(input, out, listOf("/interface/print")).take(40)
             val leases = runSectionBestEffort(input, out, listOf("/ip/dhcp-server/lease/print")).take(80)
-            val conns = runSectionBestEffort(input, out, listOf("/ip/firewall/connection/print")).take(80)
+            // Bound connection table tracking via =count-only= so busy core routers never stream 50,000 rows
+            val conns = fetchConnectionSummaryBounded(input, out)
             val fwRules = runSectionBestEffort(input, out, listOf("/ip/firewall/filter/print")).take(60)
 
             MikroTikResourceInfo(
@@ -464,31 +465,105 @@ object MikroTikApiClient {
     }
 
     private fun login(input: InputStream, out: OutputStream, username: String, password: String) {
-        // Post-6.43 single-step login
+        // Post-6.43 single-step login (drain full frame until !done so socket stays clean if !trap arrives)
         writeSentence(out, listOf("/login", "=name=$username", "=password=$password"))
-        val reply = readSentence(input)
-        val first = reply.firstOrNull().orEmpty()
-        if (first == "!done") {
-            val ret = reply.firstOrNull { it.startsWith("=ret=") }?.removePrefix("=ret=")
-            if (ret != null) {
-                // Legacy pre-6.43 challenge
-                val challenge = hexToBytes(ret)
-                val md5 = MessageDigest.getInstance("MD5")
-                md5.update(byteArrayOf(0x00))
-                md5.update(password.toByteArray(Charsets.UTF_8))
-                md5.update(challenge)
-                val response = "00" + md5.digest().joinToString("") { "%02x".format(it) }
-                writeSentence(out, listOf("/login", "=name=$username", "=response=$response"))
-                val legacyReply = readSentence(input)
-                if (legacyReply.firstOrNull() != "!done") {
-                    throw IllegalStateException("Đăng nhập MikroTik thất bại: ${legacyReply.joinToString()}")
-                }
+        var firstAttemptOutcome = readLoginFrame(input)
+
+        if (firstAttemptOutcome.trapError != null && firstAttemptOutcome.ret == null) {
+            // Pre-6.43 RouterOS rejects `/login =name=... =password=...` with !trap; retry bare `/login` challenge ONLY once.
+            writeSentence(out, listOf("/login"))
+            val bareOutcome = readLoginFrame(input)
+            if (bareOutcome.trapError != null) {
+                throw IllegalStateException("MikroTik API lỗi đăng nhập: ${bareOutcome.trapError}")
             }
+            val challengeRet = bareOutcome.ret
+                ?: throw IllegalStateException(
+                    "MikroTik API lỗi đăng nhập (máy chủ từ chối xác thực hoặc thiếu challenge =ret=): ${firstAttemptOutcome.trapError}"
+                )
+            performLegacyChallengeLogin(input, out, username, password, challengeRet)
             return
         }
-        val msg = reply.firstOrNull { it.startsWith("=message=") }?.removePrefix("=message=")
-            ?: reply.joinToString(" ")
-        throw IllegalStateException("MikroTik API lỗi đăng nhập: $msg")
+
+        if (firstAttemptOutcome.trapError != null) {
+            throw IllegalStateException("MikroTik API lỗi đăng nhập: ${firstAttemptOutcome.trapError}")
+        }
+        val ret = firstAttemptOutcome.ret
+        if (ret != null) {
+            performLegacyChallengeLogin(input, out, username, password, ret)
+        }
+    }
+
+    private data class LoginFrameOutcome(
+        val sawDone: Boolean,
+        val ret: String?,
+        val trapError: String?
+    )
+
+    private fun readLoginFrame(input: InputStream): LoginFrameOutcome {
+        var ret: String? = null
+        var trapError: String? = null
+        while (true) {
+            val sentence = readSentence(input)
+            if (sentence.isEmpty()) continue
+            when (sentence[0]) {
+                "!done" -> {
+                    ret = sentence.firstOrNull { it.startsWith("=ret=") }?.removePrefix("=ret=") ?: ret
+                    return LoginFrameOutcome(sawDone = true, ret = ret, trapError = trapError)
+                }
+                "!trap" -> {
+                    val msg = sentence.firstOrNull { it.startsWith("=message=") }?.removePrefix("=message=")
+                        ?: sentence.joinToString(" ")
+                    if (trapError == null) trapError = msg
+                }
+                "!fatal" -> {
+                    val err = sentence.firstOrNull { it.startsWith("=message=") }?.removePrefix("=message=")
+                        ?: sentence.joinToString(" ")
+                    throw IOException("MikroTik API fatal: $err")
+                }
+            }
+        }
+    }
+
+    private fun performLegacyChallengeLogin(
+        input: InputStream,
+        out: OutputStream,
+        username: String,
+        password: String,
+        retHex: String
+    ) {
+        val challenge = hexToBytes(retHex)
+        val md5 = MessageDigest.getInstance("MD5")
+        md5.update(byteArrayOf(0x00))
+        md5.update(password.toByteArray(Charsets.UTF_8))
+        md5.update(challenge)
+        val response = "00" + md5.digest().joinToString("") { "%02x".format(it) }
+        writeSentence(out, listOf("/login", "=name=$username", "=response=$response"))
+        val legacyOutcome = readLoginFrame(input)
+        if (legacyOutcome.trapError != null || !legacyOutcome.sawDone) {
+            throw IllegalStateException("Đăng nhập MikroTik thất bại: ${legacyOutcome.trapError ?: "no !done"}")
+        }
+    }
+
+    private fun fetchConnectionSummaryBounded(input: InputStream, out: OutputStream): List<Map<String, String>> {
+        return try {
+            val (rows, doneRet) = runCommandWithDoneRet(
+                input,
+                out,
+                listOf("/ip/firewall/connection/print", "=count-only=")
+            )
+            if (rows.isNotEmpty()) {
+                rows.take(80)
+            } else {
+                val count = doneRet?.trim()?.toIntOrNull()?.coerceIn(0, 50_000) ?: 0
+                if (count > 0) {
+                    java.util.Collections.nCopies(count, mapOf("count" to count.toString()))
+                } else {
+                    emptyList()
+                }
+            }
+        } catch (_: MikroTikApiTrapException) {
+            emptyList()
+        }
     }
 
     private const val MAX_API_WORD_BYTES = 1_048_576
@@ -496,11 +571,19 @@ object MikroTikApiClient {
     private const val MAX_ROWS_PER_COMMAND = 2_000
     private const val MAX_TOTAL_SENTENCES = 50_000
 
-    private fun runCommand(input: InputStream, out: OutputStream, words: List<String>): List<Map<String, String>> {
+    private fun runCommand(input: InputStream, out: OutputStream, words: List<String>): List<Map<String, String>> =
+        runCommandWithDoneRet(input, out, words).first
+
+    private fun runCommandWithDoneRet(
+        input: InputStream,
+        out: OutputStream,
+        words: List<String>
+    ): Pair<List<Map<String, String>>, String?> {
         writeSentence(out, words)
         val rows = mutableListOf<Map<String, String>>()
         var seenSentences = 0
         var sawDone = false
+        var doneRet: String? = null
         var trapError: String? = null
 
         while (seenSentences < MAX_TOTAL_SENTENCES) {
@@ -524,6 +607,7 @@ object MikroTikApiClient {
                 }
                 "!done" -> {
                     sawDone = true
+                    doneRet = sentence.firstOrNull { it.startsWith("=ret=") }?.removePrefix("=ret=")
                     break
                 }
                 "!trap" -> {
@@ -548,7 +632,7 @@ object MikroTikApiClient {
         if (trapError != null) {
             throw MikroTikApiTrapException("MikroTik API: $trapError")
         }
-        return rows
+        return rows to doneRet
     }
 
     fun writeSentence(out: OutputStream, words: List<String>) {

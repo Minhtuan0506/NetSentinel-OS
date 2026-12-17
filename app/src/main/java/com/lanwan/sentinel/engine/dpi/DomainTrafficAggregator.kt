@@ -34,6 +34,7 @@ class DomainTrafficAggregator {
 
     private val perProfile = ConcurrentHashMap<String, ConcurrentHashMap<String, MutableDomainCounter>>()
 
+    @JvmOverloads
     fun record(
         profileId: String,
         domain: String,
@@ -41,7 +42,8 @@ class DomainTrafficAggregator {
         bytesIn: Long = 0L,
         blocked: Boolean = false,
         packId: ShieldPackId? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        countQuery: Boolean = true
     ) {
         if (profileId.isBlank() || domain.isBlank()) return
         val normalized = CompiledFirewallIndex.normalizeDomain(domain)
@@ -53,7 +55,7 @@ class DomainTrafficAggregator {
         }
 
         val counter = profileMap.computeIfAbsent(normalized) { MutableDomainCounter(normalized) }
-        counter.queryCount.incrementAndGet()
+        if (countQuery) counter.queryCount.incrementAndGet()
         if (bytesOut > 0L) counter.bytesOut.addAndGet(bytesOut)
         if (bytesIn > 0L) counter.bytesIn.addAndGet(bytesIn)
         if (blocked) counter.blockedCount.incrementAndGet()
@@ -75,6 +77,26 @@ class DomainTrafficAggregator {
                     .thenByDescending { it.lastSeenMs }
             )
             .take(limit)
+    }
+
+    fun seedProfile(profileId: String, stats: List<DomainTrafficStat>) {
+        if (profileId.isBlank() || stats.isEmpty()) return
+        val profileMap = perProfile.computeIfAbsent(profileId) { ConcurrentHashMap() }
+        for (st in stats) {
+            if (profileMap.size >= MAX_TRACKED_DOMAINS_PER_PROFILE) break
+            val normalized = CompiledFirewallIndex.normalizeDomain(st.domain)
+            if (normalized.isEmpty()) continue
+            profileMap.computeIfAbsent(normalized) {
+                MutableDomainCounter(normalized).apply {
+                    queryCount.set(st.queryCount.coerceAtLeast(0L))
+                    bytesOut.set(st.bytesOut.coerceAtLeast(0L))
+                    bytesIn.set(st.bytesIn.coerceAtLeast(0L))
+                    blockedCount.set(st.blockedCount.coerceAtLeast(0L))
+                    categoryPackId = st.categoryPackId
+                    lastSeenMs.set(st.lastSeenMs.coerceAtLeast(0L))
+                }
+            }
+        }
     }
 
     fun clearProfile(profileId: String) {

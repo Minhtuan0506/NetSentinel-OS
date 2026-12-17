@@ -66,10 +66,10 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertEqual(body["status"], "ok")
-        self.assertEqual(body["serverVersion"], "3.0.0")
-        self.assertEqual(self.srv.DEFAULT_VERSION_CODE, 24)
-        self.assertEqual(self.srv.DEFAULT_VERSION_NAME, "3.1.0-autonomous-ai-os")
-        self.assertEqual(body["latestVersion"], "3.1.0-autonomous-ai-os")
+        self.assertEqual(body["serverVersion"], "4.0.0")
+        self.assertEqual(self.srv.DEFAULT_VERSION_CODE, 25)
+        self.assertEqual(self.srv.DEFAULT_VERSION_NAME, "4.0.0-apex-2027")
+        self.assertEqual(body["latestVersion"], "4.0.0-apex-2027")
         # Hardened v3.0.0+: when APK is missing, never advertise an uninstallable update (versionCode=0, sha256="")
         self.assertEqual(body["latestVersionCode"], 0)
         self.assertFalse(body["apkAvailable"])
@@ -80,20 +80,25 @@ class VpsSocServerTestSuite(unittest.TestCase):
         self.assertEqual(mj["versionCode"], 0)
         self.assertEqual(mj["sha256"], "")
         self.assertFalse(mj["apkAvailable"])
-        self.assertEqual(mj["versionName"], "3.1.0-autonomous-ai-os")
+        self.assertEqual(mj["versionName"], "4.0.0-apex-2027")
         self.assertEqual(mj["apkUrl"], "https://soc.example.test/downloads/NetSentinelOS.apk")
         self.assertTrue(isinstance(mj.get("releaseNotes"), str) and mj["releaseNotes"].strip())
         self.assertTrue(isinstance(mj.get("changelog"), str) and mj["changelog"].strip())
         self.assertEqual(mj["releaseNotes"], mj["changelog"])
-        self.assertIn("v3.1.0-autonomous-ai-os", mj["releaseNotes"])
+        self.assertIn("v4.0.0-apex-2027", mj["releaseNotes"])
 
-        # When APK exists without release.json, defaults report versionCode=24 and versionName="3.1.0-autonomous-ai-os"
+        # /update.json alias must match /api/v1/sentinel/update.json
+        m_alias = self.client.get("/update.json")
+        self.assertEqual(m_alias.status_code, 200)
+        self.assertEqual(m_alias.json()["versionName"], "4.0.0-apex-2027")
+
+        # When APK exists without release.json, defaults report versionCode=25 and versionName="4.0.0-apex-2027"
         apk_bytes = b"PK\x03\x04DefaultMetaCheck" * 64
         (self.data_dir / "NetSentinelOS.apk").write_bytes(apk_bytes)
         m_present = self.client.get("/api/v1/sentinel/update.json").json()
         self.assertTrue(m_present["apkAvailable"])
-        self.assertEqual(m_present["versionCode"], 24)
-        self.assertEqual(m_present["versionName"], "3.1.0-autonomous-ai-os")
+        self.assertEqual(m_present["versionCode"], 25)
+        self.assertEqual(m_present["versionName"], "4.0.0-apex-2027")
 
     def test_02_apk_sha256_cache_and_invalidation(self):
         apk_path = self.data_dir / "NetSentinelOS.apk"
@@ -1263,6 +1268,39 @@ class VpsSocServerTestSuite(unittest.TestCase):
                 ],
             )
             self.assertEqual(r_innocent.status_code, 200)
+
+    def test_v4_docs_disabled_security_headers_and_rate_limit_spray_immunity(self):
+        # 1. Public Swagger / ReDoc / OpenAPI endpoints MUST return 404 by default (closes scanner exposure)
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 404, f"{path} must be disabled by default")
+
+        # 2. Global security headers middleware covers JSON APIs + HSTS on HTTPS forwarded proto
+        r_h = self.client.get("/api/v1/sentinel/health", headers={"X-Forwarded-Proto": "https"})
+        self.assertEqual(r_h.status_code, 200)
+        self.assertEqual(r_h.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(r_h.headers.get("x-frame-options"), "DENY")
+        self.assertIn("camera=()", r_h.headers.get("permissions-policy", ""))
+        self.assertIn("max-age=31536000", r_h.headers.get("strict-transport-security", ""))
+
+        # 3. IP spraying > MAX_RATE_TRACKED_IPS must NOT evict an actively blocked attacker IP
+        attacker = "198.51.100.250"
+        for _ in range(self.srv.AUTH_FAIL_LIMIT + 2):
+            self.srv._record_auth_failure(attacker)
+        self.assertFalse(
+            self.srv._prune_and_check_bucket(
+                self.srv._AUTH_FAIL_BUCKETS, attacker, self.srv.AUTH_FAIL_LIMIT, self.srv.AUTH_FAIL_WINDOW_SEC, False
+            )
+        )
+        for i in range(self.srv.MAX_RATE_TRACKED_IPS + 50):
+            spray_ip = f"203.0.{(i // 250) + 1}.{(i % 250) + 1}"
+            self.srv._record_auth_failure(spray_ip)
+        self.assertFalse(
+            self.srv._prune_and_check_bucket(
+                self.srv._AUTH_FAIL_BUCKETS, attacker, self.srv.AUTH_FAIL_LIMIT, self.srv.AUTH_FAIL_WINDOW_SEC, False
+            ),
+            "Spraying >1024 single-fail IPs must NOT evict an actively blocked attacker IP!",
+        )
 
 
 if __name__ == "__main__":

@@ -2,8 +2,10 @@ package com.lanwan.sentinel.engine.ai
 
 import com.lanwan.sentinel.data.SentinelRepository
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.lan.DeviceFingerprintEngine
 import com.lanwan.sentinel.engine.mgmt.RouterAutomationEngine
 import com.lanwan.sentinel.model.*
+import java.net.URI
 
 /**
  * Deterministic Offline Remediation Engine (v3.0.0).
@@ -64,7 +66,9 @@ object OfflineRemediationEngine {
         upnpOverride: UpnpIgdAuditReport? = null,
         activePacks: Set<ShieldPackId> = emptySet(),
         aiConfigured: Boolean = false,
-        aiErrorNote: String = ""
+        aiErrorNote: String = "",
+        protectedServiceUrls: List<String> = emptyList(),
+        nowMs: Long = System.currentTimeMillis()
     ): AiFinalUserReport {
         val issues = mutableListOf<SimpleIssueItem>()
         val pendingActions = mutableListOf<AiRouterAction>()
@@ -74,6 +78,7 @@ object OfflineRemediationEngine {
         fun addRuleSafe(type: RuleType, rawValue: String, reason: String) {
             val clean = rawValue.trim()
             if (!SentinelRepository.isValidFirewallRuleValue(type, clean)) return
+            if (isProtectedServiceTarget(type, clean, protectedServiceUrls)) return
             if (pendingRules.any { it.type == type && it.value.equals(clean, ignoreCase = true) }) return
             pendingRules += AiSuggestedRule(type = type, value = clean, reason = reason)
         }
@@ -86,6 +91,11 @@ object OfflineRemediationEngine {
             description: String,
             rollbackHint: String
         ) {
+            if (target == RouterCommandTarget.MIKROTIK_BLOCK_IP &&
+                isProtectedServiceTarget(RuleType.BLOCK_IP, payload, protectedServiceUrls)
+            ) {
+                return
+            }
             val (risk, reason) = RouterAutomationEngine.classifySafety(target, action, payload)
             if (risk == CommandRiskLevel.BLOCKED) return
             if (pendingActions.any { it.target == target && it.payload.equals(payload, ignoreCase = true) }) return
@@ -303,9 +313,24 @@ object OfflineRemediationEngine {
             addRuleSafe(RuleType.BLOCK_PORT, "23", "Chặn lưu lượng Telnet (23) không mã hóa")
         }
 
-        val riskyCameras = devices.filter {
-            it.isOnline && it.category == DeviceCategory.CAMERA_NVR &&
-                it.openPorts.any { p -> p.port in setOf(23, 554, 34567, 80) }
+        val riskyCameras = devices.filter { cam ->
+            cam.isOnline && cam.category == DeviceCategory.CAMERA_NVR && (
+                cam.openPorts.any { p -> p.port == 23 || p.port == 34567 } ||
+                    cam.openPorts.any { p ->
+                        (p.port == 554 || p.port == 8554) && (
+                            p.risk.weight >= RiskLevel.HIGH.weight ||
+                                DeviceFingerprintEngine.isConfirmedUnauthRtspBanner(p.banner) ||
+                                p.banner.contains("unauth", ignoreCase = true)
+                            )
+                    } ||
+                    cam.detectedFaults.any { f ->
+                        (f.contains("RTSP", ignoreCase = true) && (
+                            f.contains("không yêu cầu xác thực", ignoreCase = true) ||
+                                f.contains("không mật khẩu", ignoreCase = true) ||
+                                f.contains("NGUY HIỂM", ignoreCase = true)
+                            )) || f.contains("Telnet", ignoreCase = true)
+                    }
+                )
         }
         riskyCameras.take(3).forEach { cam ->
             addActionSafe(
@@ -349,7 +374,8 @@ object OfflineRemediationEngine {
         val activeDnsSet = localNet.dnsServers.map { it.trim().lowercase() }.toSet()
         for (al in alerts.filterNot { it.acknowledged }.take(8)) {
             val sevWeight = al.severity.ordinal
-            if (sevWeight >= AlertSeverity.HIGH.ordinal && al.category in blockableAlertCategories) {
+            val isFreshAlert = al.timestampMs <= 0L || (nowMs - al.timestampMs) <= 1_800_000L
+            if (isFreshAlert && sevWeight >= AlertSeverity.HIGH.ordinal && al.category in blockableAlertCategories) {
                 val targetVal = al.targetIp.trim()
                 if (targetVal.isNotBlank() &&
                     targetVal != localNet.gatewayIp &&
@@ -559,7 +585,7 @@ object OfflineRemediationEngine {
         }.trim()
 
         return AiFinalUserReport(
-            generatedAtMs = System.currentTimeMillis(),
+            generatedAtMs = nowMs,
             userRequest = userRequest.ifBlank { "Kiểm tra toàn bộ mạng" },
             status = status,
             headline = headline,
@@ -577,6 +603,141 @@ object OfflineRemediationEngine {
             overallScore = effectiveScore,
             pendingAppCommands = pendingAppCommands
         )
+    }
+
+    internal fun isProtectedServiceTarget(
+        type: RuleType,
+        rawValue: String,
+        protectedServiceUrls: Collection<String>
+    ): Boolean {
+        if (protectedServiceUrls.isEmpty()) return false
+        val clean = rawValue.trim()
+        if (clean.isEmpty()) return false
+
+        val protectedHosts = protectedServiceUrls.mapNotNull { extractHostFromUrl(it) }
+        if (protectedHosts.isEmpty()) return false
+
+        return when (type) {
+            RuleType.BLOCK_DOMAIN -> {
+                val domainClean = clean.removePrefix("*.").trimEnd('.').lowercase()
+                if (domainClean.isEmpty()) return false
+                protectedHosts.any { host ->
+                    PacketCodec.parseIpv4Bytes(host) == null &&
+                        PacketCodec.parseIpv6Bytes(host) == null &&
+                        (domainClean == host ||
+                            domainClean.endsWith(".$host") ||
+                            host.endsWith(".$domainClean"))
+                }
+            }
+            RuleType.BLOCK_IP -> {
+                val targetCidr = parseRuleCidr(clean) ?: return false
+                protectedHosts.any { host ->
+                    val infraCidr = parseRuleCidr(host) ?: return@any false
+                    cidrsOverlap(targetCidr, infraCidr)
+                }
+            }
+            else -> false
+        }
+    }
+
+    private fun extractHostFromUrl(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val uri = runCatching {
+            if (trimmed.contains("://")) URI(trimmed) else URI("https://$trimmed")
+        }.getOrNull() ?: return null
+        val host = uri.host?.trim()?.trim('[', ']')?.trimEnd('.')?.lowercase().orEmpty()
+        return host.takeIf { it.isNotEmpty() }
+    }
+
+    private sealed interface SimpleCidr {
+        data class V4(val net: Long, val prefix: Int) : SimpleCidr
+        data class V6(val bytes: ByteArray, val prefix: Int) : SimpleCidr
+    }
+
+    private fun parseRuleCidr(raw: String): SimpleCidr? {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return null
+        if (clean.startsWith('[')) {
+            val closeIdx = clean.indexOf(']')
+            if (closeIdx <= 1) return null
+            val addr = clean.substring(1, closeIdx).trim()
+            val after = clean.substring(closeIdx + 1).trim()
+            val v6 = PacketCodec.parseIpv6Bytes(addr) ?: return null
+            val prefix = if (after.startsWith('/')) {
+                after.substring(1).trim().toIntOrNull()?.takeIf { it in 0..128 } ?: return null
+            } else 128
+            return SimpleCidr.V6(maskV6(v6, prefix), prefix)
+        }
+        val slashIdx = clean.indexOf('/')
+        val addrPart = if (slashIdx >= 0) clean.substring(0, slashIdx).trim() else clean
+        val prefixPart = if (slashIdx >= 0) clean.substring(slashIdx + 1).trim() else null
+
+        val v4 = PacketCodec.parseIpv4Bytes(addrPart)
+        if (v4 != null) {
+            val prefix = prefixPart?.toIntOrNull()?.takeIf { it in 0..32 } ?: if (prefixPart != null) return null else 32
+            val u32 = (((v4[0].toLong() and 0xFFL) shl 24) or
+                ((v4[1].toLong() and 0xFFL) shl 16) or
+                ((v4[2].toLong() and 0xFFL) shl 8) or
+                (v4[3].toLong() and 0xFFL)) and 0xFFFFFFFFL
+            val mask = if (prefix <= 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+            return SimpleCidr.V4(u32 and mask, prefix)
+        }
+
+        val v6 = PacketCodec.parseIpv6Bytes(addrPart) ?: return null
+        val prefix = prefixPart?.toIntOrNull()?.takeIf { it in 0..128 } ?: if (prefixPart != null) return null else 128
+        return SimpleCidr.V6(maskV6(v6, prefix), prefix)
+    }
+
+    private fun maskV6(raw: ByteArray, prefix: Int): ByteArray {
+        val out = ByteArray(16)
+        val full = prefix / 8
+        for (i in 0 until full) out[i] = raw[i]
+        val rem = prefix % 8
+        if (rem > 0 && full < 16) {
+            out[full] = (raw[full].toInt() and ((0xFF shl (8 - rem)) and 0xFF)).toByte()
+        }
+        return out
+    }
+
+    private fun cidrsOverlap(a: SimpleCidr, b: SimpleCidr): Boolean = when {
+        a is SimpleCidr.V4 && b is SimpleCidr.V4 -> {
+            val minP = minOf(a.prefix, b.prefix)
+            val mask = if (minP <= 0) 0L else (0xFFFFFFFFL shl (32 - minP)) and 0xFFFFFFFFL
+            (a.net and mask) == (b.net and mask)
+        }
+        a is SimpleCidr.V6 && b is SimpleCidr.V6 -> ipv6Overlap(a.bytes, a.prefix, b.bytes, b.prefix)
+        a is SimpleCidr.V6 && b is SimpleCidr.V4 && isV4Mapped(a.bytes, a.prefix) -> {
+            if (a.prefix < 96) true else {
+                val u32 = (((a.bytes[12].toLong() and 0xFFL) shl 24) or
+                    ((a.bytes[13].toLong() and 0xFFL) shl 16) or
+                    ((a.bytes[14].toLong() and 0xFFL) shl 8) or
+                    (a.bytes[15].toLong() and 0xFFL)) and 0xFFFFFFFFL
+                val p4 = (a.prefix - 96).coerceIn(0, 32)
+                val mask = if (minOf(p4, b.prefix) <= 0) 0L else (0xFFFFFFFFL shl (32 - minOf(p4, b.prefix))) and 0xFFFFFFFFL
+                (u32 and mask) == (b.net and mask)
+            }
+        }
+        a is SimpleCidr.V4 && b is SimpleCidr.V6 && isV4Mapped(b.bytes, b.prefix) -> cidrsOverlap(b, a)
+        else -> false
+    }
+
+    private fun isV4Mapped(bytes: ByteArray, prefix: Int): Boolean {
+        val bits = minOf(prefix, 96)
+        val expected = ByteArray(16).apply { this[10] = 0xFF.toByte(); this[11] = 0xFF.toByte() }
+        return ipv6Overlap(bytes, prefix, expected, bits)
+    }
+
+    private fun ipv6Overlap(a: ByteArray, pa: Int, b: ByteArray, pb: Int): Boolean {
+        val bits = minOf(pa, pb)
+        val full = bits / 8
+        for (i in 0 until full) if (a[i] != b[i]) return false
+        val rem = bits % 8
+        if (rem > 0) {
+            val mask = (0xFF shl (8 - rem)) and 0xFF
+            if ((a[full].toInt() and mask) != (b[full].toInt() and mask)) return false
+        }
+        return true
     }
 
     private fun isRiskyUpnpPort(mapping: UpnpPortMapping): Boolean =

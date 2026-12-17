@@ -204,13 +204,14 @@ object AiUserReportParser {
     """.trimIndent()
 
     fun buildPlainUserQuestion(userRequest: String, autoFixEnabled: Boolean): String {
-        val cleanReq = userRequest.trim().ifBlank {
+        val rawOrDefault = userRequest.trim().ifBlank {
             "Kiểm tra toàn bộ mạng giúp mình, tìm mọi lỗi hoặc thiết bị lạ, tự xử lý lỗi an toàn và hướng dẫn cách khắc phục dễ hiểu nhất."
         }
+        val cleanReq = AiNetworkAnalyzer.sanitizeUntrustedPromptField(rawOrDefault, 1500)
         val autoNote = if (autoFixEnabled) {
-            "Chế độ 'AI tự động xử lý lỗi an toàn' đang BẬT: hãy xuất sẵn thẻ [ROUTER_CMD:...] và [RULE:...] cho những lỗi chắc chắn cần chặn/tắt để hệ thống tự áp dụng giúp người dùng."
+            "Chế độ 'AI tự động xử lý lỗi an toàn' đang BẬT: hãy xuất sẵn thẻ lệnh Router và tường lửa cho những lỗi chắc chắn cần chặn/tắt để hệ thống tự áp dụng giúp người dùng."
         } else {
-            "Chế độ tự động sửa đang TẮT: vẫn xuất thẻ [ROUTER_CMD:...] và [RULE:...] để ứng dụng hiện nút 1 chạm cho người dùng tự bấm duyệt."
+            "Chế độ tự động sửa đang TẮT: vẫn xuất thẻ lệnh Router và tường lửa để ứng dụng hiện nút 1 chạm cho người dùng tự bấm duyệt."
         }
         return "YÊU CẦU CỦA NGƯỜI DÙNG: \"$cleanReq\"\n$autoNote\nHãy trả về ĐÚNG các thẻ [STATUS:...], [HEADLINE:...], [SUMMARY:...], [ISSUE:...], [ADVICE:...] thật rõ ràng, không dùng thuật ngữ rườm rà."
     }

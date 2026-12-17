@@ -1,6 +1,7 @@
 package com.lanwan.sentinel.engine.mgmt
 
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.lan.DeviceFingerprintEngine
 import com.lanwan.sentinel.model.OnvifProbeResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -14,7 +15,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Base64
+import java.util.Calendar
 import java.util.Date
+import java.util.GregorianCalendar
 import java.util.Locale
 import java.util.TimeZone
 
@@ -29,12 +32,28 @@ object OnvifCameraClient {
     private const val MAX_RTSP_HEADER_BYTES = 4096
     private val RTSP_STATUS_REGEX = Regex("""^RTSP/\d\.\d\s+(\d{3})\b""")
 
+    internal fun resolveSafeServiceUrl(cleanIp: String, port: Int, serviceUrl: String): String? {
+        val trimmed = serviceUrl.trim()
+        if (trimmed.isEmpty()) return "http://$cleanIp:$port/onvif/device_service"
+        if (trimmed.any { it.isISOControl() }) return null
+        val u = runCatching { URL(trimmed) }.getOrNull() ?: return null
+        val scheme = u.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        if (!u.userInfo.isNullOrBlank()) return null
+        val urlHost = u.host.trim().trim('[', ']')
+        if (urlHost != cleanIp) return null
+        val urlPort = if (u.port != -1) u.port else u.defaultPort
+        if (urlPort !in 1..65535) return null
+        return trimmed
+    }
+
     suspend fun probeCamera(
         ip: String,
         port: Int = 80,
         username: String = "admin",
         password: String = "",
-        allowCleartextBasicFallback: Boolean = false
+        allowCleartextBasicFallback: Boolean = false,
+        serviceUrl: String = ""
     ): OnvifProbeResult = withContext(Dispatchers.IO) {
         val cleanIp = ip.trim()
         if (PacketCodec.parseIpv4Bytes(cleanIp) == null) {
@@ -44,60 +63,42 @@ object OnvifCameraClient {
                 error = "Địa chỉ IPv4 Camera/ONVIF không hợp lệ: $ip"
             )
         }
-        if (port !in 1..65535) {
+        val xAddr = resolveSafeServiceUrl(cleanIp, port, serviceUrl)
+            ?: return@withContext OnvifProbeResult(
+                ip = cleanIp,
+                port = port,
+                error = "URL dịch vụ ONVIF (XAddr) không hợp lệ hoặc khác IP mục tiêu: $serviceUrl"
+            )
+        val effectiveHttpPort = runCatching {
+            val u = URL(xAddr)
+            if (u.port != -1) u.port else port
+        }.getOrDefault(port)
+        if (effectiveHttpPort !in 1..65535) {
             return@withContext OnvifProbeResult(
                 ip = cleanIp,
                 port = port,
-                error = "Cổng ONVIF không hợp lệ (cần 1..65535): $port"
+                error = "Cổng ONVIF không hợp lệ (cần 1..65535): $effectiveHttpPort"
             )
         }
 
         val findings = mutableListOf<String>()
-        val xAddr = "http://$cleanIp:$port/onvif/device_service"
         var manufacturer = ""
         var model = ""
         var firmware = ""
         var serial = ""
         var errMsg: String? = null
 
+        // 0. Pre-auth GetSystemDateAndTime to compute camera UTC clock offset for WS-Security <Created>
+        val clockOffsetMs = fetchCameraClockOffsetMs(xAddr)
+
         // 1. ONVIF SOAP GetDeviceInformation (WS-Security SHA-1 PasswordDigest)
         try {
-            val soap = buildGetDeviceInformationSoap(username, password)
-            val conn = (URL(xAddr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                instanceFollowRedirects = false
-                connectTimeout = 3500
-                readTimeout = 4500
-                doOutput = true
-                setRequestProperty("Content-Type", "application/soap+xml; charset=utf-8")
-                setRequestProperty("SOAPAction", "\"http://www.onvif.org/ver10/device/wsdl/GetDeviceInformation\"")
-            }
-            val (code, body) = try {
-                conn.outputStream.use { it.write(soap.toByteArray(Charsets.UTF_8)) }
-                val c = conn.responseCode
-                val b = runCatching {
-                    val stream = if (c in 200..299) conn.inputStream else conn.errorStream
-                    stream?.use { inp ->
-                        val baos = ByteArrayOutputStream()
-                        val buf = ByteArray(4096)
-                        var total = 0
-                        while (true) {
-                            val r = inp.read(buf)
-                            if (r <= 0) break
-                            val take = minOf(r, MAX_SOAP_BYTES - total)
-                            if (take > 0) {
-                                baos.write(buf, 0, take)
-                                total += take
-                            }
-                            if (total >= MAX_SOAP_BYTES) break
-                        }
-                        baos.toString("UTF-8")
-                    }.orEmpty()
-                }.getOrDefault("")
-                c to b
-            } finally {
-                conn.disconnect()
-            }
+            val soap = buildGetDeviceInformationSoap(username, password, clockOffsetMs)
+            val (code, body) = postSoapBounded(
+                xAddr = xAddr,
+                soapXml = soap,
+                soapAction = "\"http://www.onvif.org/ver10/device/wsdl/GetDeviceInformation\""
+            )
 
             if (code in 200..299) {
                 manufacturer = extractXmlTag(body, "Manufacturer")
@@ -140,11 +141,11 @@ object OnvifCameraClient {
         }
 
         // 3. Try HTTP Snapshot grab (unauthenticated by default; cleartext HTTP Basic requires explicit opt-in)
-        val snapshot = tryFetchSnapshot(cleanIp, port, username, password, allowCleartextBasicFallback, findings)
+        val snapshot = tryFetchSnapshot(cleanIp, effectiveHttpPort, username, password, allowCleartextBasicFallback, findings)
 
         OnvifProbeResult(
             ip = cleanIp,
-            port = port,
+            port = effectiveHttpPort,
             manufacturer = manufacturer,
             model = model,
             firmware = firmware,
@@ -158,6 +159,94 @@ object OnvifCameraClient {
         )
     }
 
+    private fun postSoapBounded(
+        xAddr: String,
+        soapXml: String,
+        soapAction: String,
+        connectTimeoutMs: Int = 3500,
+        readTimeoutMs: Int = 4500
+    ): Pair<Int, String> {
+        val conn = (URL(xAddr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            instanceFollowRedirects = false
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            doOutput = true
+            setRequestProperty("Content-Type", "application/soap+xml; charset=utf-8")
+            setRequestProperty("SOAPAction", soapAction)
+        }
+        return try {
+            conn.outputStream.use { it.write(soapXml.toByteArray(Charsets.UTF_8)) }
+            val c = conn.responseCode
+            val b = runCatching {
+                val stream = if (c in 200..299) conn.inputStream else conn.errorStream
+                stream?.use { inp ->
+                    val baos = ByteArrayOutputStream()
+                    val buf = ByteArray(4096)
+                    var total = 0
+                    while (true) {
+                        val r = inp.read(buf)
+                        if (r <= 0) break
+                        val take = minOf(r, MAX_SOAP_BYTES - total)
+                        if (take > 0) {
+                            baos.write(buf, 0, take)
+                            total += take
+                        }
+                        if (total >= MAX_SOAP_BYTES) break
+                    }
+                    baos.toString("UTF-8")
+                }.orEmpty()
+            }.getOrDefault("")
+            c to b
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchCameraClockOffsetMs(xAddr: String): Long {
+        val soap = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+              <s:Body>
+                <GetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl"/>
+              </s:Body>
+            </s:Envelope>
+        """.trimIndent()
+        return try {
+            val (code, body) = postSoapBounded(
+                xAddr = xAddr,
+                soapXml = soap,
+                soapAction = "\"http://www.onvif.org/ver10/device/wsdl/GetSystemDateAndTime\"",
+                connectTimeoutMs = 1500,
+                readTimeoutMs = 1800
+            )
+            if (code in 200..299) parseSystemDateAndTimeOffsetMs(body) ?: 0L else 0L
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    internal fun parseSystemDateAndTimeOffsetMs(xml: String, localNowMs: Long = System.currentTimeMillis()): Long? {
+        val utcBlock = Regex(
+            """<(?:[A-Za-z_][\w.-]*:)?UTCDateTime\b[^>]*>(.*?)</(?:[A-Za-z_][\w.-]*:)?UTCDateTime>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        ).find(xml)?.groupValues?.get(1) ?: return null
+        val year = extractXmlTag(utcBlock, "Year").toIntOrNull()?.takeIf { it in 1970..2100 } ?: return null
+        val month = extractXmlTag(utcBlock, "Month").toIntOrNull()?.takeIf { it in 1..12 } ?: return null
+        val day = extractXmlTag(utcBlock, "Day").toIntOrNull()?.takeIf { it in 1..31 } ?: return null
+        val hour = extractXmlTag(utcBlock, "Hour").toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+        val minute = extractXmlTag(utcBlock, "Minute").toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+        val second = extractXmlTag(utcBlock, "Second").toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+        val cal = GregorianCalendar(TimeZone.getTimeZone("UTC")).apply {
+            isLenient = false
+            set(year, month - 1, day, hour, minute, second)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return runCatching { cal.timeInMillis - localNowMs }.getOrNull()
+    }
+
     internal fun parseRtspStatusLine(rawHeader: String): Pair<Int?, String> {
         val statusLine = rawHeader
             .lineSequence()
@@ -168,21 +257,28 @@ object OnvifCameraClient {
         return code to statusLine
     }
 
-    private fun readBoundedRtspHeaders(input: java.io.InputStream): String {
-        val baos = ByteArrayOutputStream()
-        val buf = ByteArray(512)
-        var total = 0
-        while (total < MAX_RTSP_HEADER_BYTES) {
-            val r = input.read(buf, 0, minOf(buf.size, MAX_RTSP_HEADER_BYTES - total))
-            if (r <= 0) break
-            baos.write(buf, 0, r)
-            total += r
-            val textSoFar = baos.toString("ISO-8859-1")
-            if (textSoFar.contains("\r\n\r\n") || textSoFar.contains("\n\n")) {
-                break
+    internal fun evaluateRtspDescribeResponse(
+        url: String,
+        rawResponse: String,
+        findings: MutableList<String> = mutableListOf()
+    ): String {
+        val (statusCode, statusLine) = parseRtspStatusLine(rawResponse)
+        return when {
+            statusCode == 200 -> {
+                if (DeviceFingerprintEngine.isConfirmedUnauthRtspBanner(rawResponse)) {
+                    findings += "NGUY HIỂM: Luồng RTSP $url mở KHÔNG CẦN MẬT KHẨU (200 OK, SDP xác thực)!"
+                    "MỞ KHÔNG XÁC THỰC: $statusLine"
+                } else {
+                    "Phản hồi 200 OK (chưa thấy SDP video v=0/m=video): $statusLine"
+                }
             }
+            statusCode == 401 -> {
+                findings += "RTSP bật xác thực (401 Unauthorized - Đạt chuẩn)"
+                "Đã bật xác thực: $statusLine"
+            }
+            statusLine.isNotBlank() -> statusLine.take(180)
+            else -> "Cổng RTSP mở (không có dòng trạng thái)"
         }
-        return baos.toString("ISO-8859-1")
     }
 
     private fun probeRtspStream(ip: String, port: Int, url: String, findings: MutableList<String>): String {
@@ -193,20 +289,11 @@ object OnvifCameraClient {
                 val req = "DESCRIBE $url RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n\r\n"
                 sock.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                 sock.getOutputStream().flush()
-                val rawHeader = readBoundedRtspHeaders(sock.getInputStream())
-                val (statusCode, statusLine) = parseRtspStatusLine(rawHeader)
-                when {
-                    statusCode == 200 -> {
-                        findings += "NGUY HIỂM: Luồng RTSP $url mở KHÔNG CẦN MẬT KHẨU (200 OK)!"
-                        "MỞ KHÔNG XÁC THỰC: $statusLine"
-                    }
-                    statusCode == 401 -> {
-                        findings += "RTSP bật xác thực (401 Unauthorized - Đạt chuẩn)"
-                        "Đã bật xác thực: $statusLine"
-                    }
-                    statusLine.isNotBlank() -> statusLine.take(180)
-                    else -> "Cổng RTSP $port mở (không có dòng trạng thái)"
-                }
+                val rawResponse = DeviceFingerprintEngine.readBannerEarlyTerminate(
+                    sock.getInputStream(),
+                    maxBytes = MAX_RTSP_HEADER_BYTES
+                )
+                evaluateRtspDescribeResponse(url, rawResponse, findings)
             }
         } catch (e: CancellationException) {
             throw e
@@ -288,9 +375,13 @@ object OnvifCameraClient {
         .replace("&apos;", "'")
         .replace("&amp;", "&")
 
-    fun buildGetDeviceInformationSoap(username: String, password: String): String {
+    fun buildGetDeviceInformationSoap(
+        username: String,
+        password: String,
+        clockOffsetMs: Long = 0L
+    ): String {
         val header = if (username.isNotBlank()) {
-            val (nonceB64, created, digest) = createWsSecurityDigest(password)
+            val (nonceB64, created, digest) = createWsSecurityDigest(password, clockOffsetMs)
             val safeUser = escapeXml(username)
             """
             <s:Header>
@@ -318,14 +409,15 @@ object OnvifCameraClient {
     }
 
     /**
-     * Computes WS-Security PasswordDigest = Base64(SHA-1(nonceBytes + createdUtf8 + passwordUtf8)).
+     * Computes WS-Security PasswordDigest = Base64(SHA-1(nonceBytes + createdUtf8 + passwordUtf8))
+     * synchronized with optional camera UTC [clockOffsetMs].
      */
-    fun createWsSecurityDigest(password: String): Triple<String, String, String> {
+    fun createWsSecurityDigest(password: String, clockOffsetMs: Long = 0L): Triple<String, String, String> {
         val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }
-        val created = fmt.format(Date())
+        val created = fmt.format(Date(System.currentTimeMillis() + clockOffsetMs))
         val md = MessageDigest.getInstance("SHA-1")
         md.update(nonce)
         md.update(created.toByteArray(Charsets.UTF_8))

@@ -40,7 +40,7 @@ object WebViewAiBridge {
             function attrEsc(v) {
               return String(v || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
             }
-            var secretRe = /(pass(word|phrase)?|pwd|psk|secret|token|wpa.*key|pre[-_ ]?shared|api[-_ ]?key|auth[-_ ]?key|(?:^|[^a-z])key(?:$|[^a-z]))/i;
+            var secretRe = /(pass(word|phrase)?|pwd|psk|secret|token|wpa.*key|wps[-_ ]?pin|wsc[-_ ]?pin|admin[-_ ]?pw|pre[-_ ]?shared|api[-_ ]?key|auth[-_ ]?key|(?:^|[^a-z])key\d*(?:$|[^a-z]))/i;
             function collectDocs(win, acc) {
               try {
                 if (win && win.document) acc.push(win.document);
@@ -49,42 +49,101 @@ object WebViewAiBridge {
                 }
               } catch (e) {}
             }
+            function isVisibleEl(el) {
+              try {
+                if (!el || el.disabled) return false;
+                var d = el.ownerDocument;
+                var w = (d && d.defaultView) || window;
+                var st = w.getComputedStyle ? w.getComputedStyle(el) : null;
+                if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+                return el.offsetParent !== null || (el.getClientRects && el.getClientRects().length > 0);
+              } catch (e) { return true; }
+            }
+            function inMainForm(el) {
+              try { return !!(el.closest && el.closest('form,main,[role="main"]')); } catch (e) { return false; }
+            }
+            function nthSelector(el) {
+              var segs = [];
+              var cur = el;
+              for (var depth = 0; cur && cur.nodeType === 1 && depth < 3; depth++) {
+                var tag = cur.tagName.toLowerCase();
+                if (cur.id) { segs.unshift('#' + cssEsc(cur.id)); break; }
+                var idx = 1, sib = cur.previousElementSibling;
+                while (sib) { if (sib.tagName === cur.tagName) idx++; sib = sib.previousElementSibling; }
+                segs.unshift(tag + ':nth-of-type(' + idx + ')');
+                cur = cur.parentElement;
+              }
+              return segs.join(' > ');
+            }
+            function buildSel(el) {
+              if (el.id) return '#' + cssEsc(el.id);
+              if (el.name) return '[name="' + attrEsc(el.name) + '"]';
+              var dataAttrs = ['data-testid', 'data-test', 'data-id', 'data-name', 'data-action', 'data-key'];
+              for (var i = 0; i < dataAttrs.length; i++) {
+                var dv = el.getAttribute && el.getAttribute(dataAttrs[i]);
+                if (dv) return el.tagName.toLowerCase() + '[' + dataAttrs[i] + '="' + attrEsc(dv) + '"]';
+              }
+              var aria = el.getAttribute && el.getAttribute('aria-label');
+              if (aria) return el.tagName.toLowerCase() + '[aria-label="' + attrEsc(aria) + '"]';
+              return nthSelector(el) || el.tagName.toLowerCase();
+            }
             var docs = [];
             collectDocs(window, docs);
             var headings = [], inputs = [], buttons = [], texts = [];
+            var rawInputs = [], rawActions = [], rawNavLinks = [];
             docs.forEach(function(doc) {
               doc.querySelectorAll('h1,h2,h3,h4,legend,.title,.tab,nav a').forEach(function(el) {
                 var t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
                 if (t && t.length <= 80 && headings.length < 24 && headings.indexOf(t) === -1) headings.push(t);
               });
               doc.querySelectorAll('input,select,textarea').forEach(function(el) {
-                if (inputs.length >= 40) return;
                 var type = (el.type || el.tagName).toLowerCase();
                 if (type === 'hidden') return;
-                var sel = el.id ? ('#' + cssEsc(el.id)) : (el.name ? ('[name="' + attrEsc(el.name) + '"]') : el.tagName.toLowerCase());
-                var label = el.placeholder || el.getAttribute('aria-label') || el.name || el.id || '';
-                if (!label && el.id) {
-                  try {
-                    var lb = doc.querySelector('label[for="' + attrEsc(el.id) + '"]');
-                    if (lb) label = (lb.innerText || '').trim();
-                  } catch (e) {}
-                }
-                var fieldMeta = [el.name || '', el.id || '', label || '', el.placeholder || ''].join(' ');
-                var isSensitive = (type === 'password') || secretRe.test(fieldMeta);
-                var val = isSensitive
-                  ? '***REDACTED***'
-                  : (type === 'checkbox' || type === 'radio' ? String(el.checked) : String(el.value || '').slice(0, 60));
-                inputs.push(sel + ' | type=' + type + ' | label=' + label.slice(0, 40) + ' | val=' + val);
+                rawInputs.push(el);
               });
-              doc.querySelectorAll('button,input[type="submit"],input[type="button"],a[href]').forEach(function(el) {
-                if (buttons.length >= 30) return;
-                var t = (el.innerText || el.value || el.title || '').replace(/\s+/g, ' ').trim();
+              doc.querySelectorAll('button,input[type="submit"],input[type="button"],[role="button"],a[href]').forEach(function(el) {
+                var t = (el.innerText || el.value || el.title || (el.getAttribute && el.getAttribute('aria-label')) || '').replace(/\s+/g, ' ').trim();
                 if (!t || t.length > 50) return;
-                var sel = el.id ? ('#' + cssEsc(el.id)) : (el.name ? ('[name="' + attrEsc(el.name) + '"]') : t);
-                buttons.push(sel + ' => ' + t);
+                var isNav = el.tagName.toLowerCase() === 'a' && el.getAttribute('role') !== 'button';
+                if (isNav) rawNavLinks.push(el); else rawActions.push(el);
               });
               var bodyTxt = (doc.body && doc.body.innerText) ? doc.body.innerText.replace(/\s+/g, ' ').trim() : '';
               if (bodyTxt) texts.push(bodyTxt.slice(0, 2200));
+            });
+            function prioSort(a, b) {
+              var va = isVisibleEl(a) ? 1 : 0, vb = isVisibleEl(b) ? 1 : 0;
+              if (va !== vb) return vb - va;
+              var fa = inMainForm(a) ? 1 : 0, fb = inMainForm(b) ? 1 : 0;
+              return fb - fa;
+            }
+            rawInputs.sort(prioSort);
+            rawActions.sort(prioSort);
+            rawNavLinks.sort(prioSort);
+            rawInputs.forEach(function(el) {
+              if (inputs.length >= 40) return;
+              var d = el.ownerDocument || document;
+              var type = (el.type || el.tagName).toLowerCase();
+              var sel = buildSel(el);
+              var label = el.placeholder || el.getAttribute('aria-label') || el.name || el.id || '';
+              if (!label && el.id) {
+                try {
+                  var lb = d.querySelector('label[for="' + attrEsc(el.id) + '"]');
+                  if (lb) label = (lb.innerText || '').trim();
+                } catch (e) {}
+              }
+              var fieldMeta = [el.name || '', el.id || '', label || '', el.placeholder || '', sel].join(' ');
+              var isSensitive = (type === 'password') || secretRe.test(fieldMeta);
+              var val = isSensitive
+                ? '***REDACTED***'
+                : (type === 'checkbox' || type === 'radio' ? String(el.checked) : String(el.value || '').slice(0, 60));
+              inputs.push(sel + ' | type=' + type + ' | label=' + label.slice(0, 40) + ' | val=' + val);
+            });
+            rawActions.concat(rawNavLinks).forEach(function(el) {
+              if (buttons.length >= 30) return;
+              var t = (el.innerText || el.value || el.title || (el.getAttribute && el.getAttribute('aria-label')) || '').replace(/\s+/g, ' ').trim();
+              if (!t || t.length > 50) return;
+              var sel = buildSel(el);
+              buttons.push(sel + ' => ' + t);
             });
             return JSON.stringify({
               url: String(location.href || ''),
@@ -260,10 +319,14 @@ object WebViewAiBridge {
 
     private val CAMEL_SPLIT_REGEX = Regex("([a-z])([A-Z])")
     private val NON_ALNUM_SPLIT_REGEX = Regex("[^a-z0-9]+")
+    private val KEY_TOKEN_REGEX = Regex("""(?:^|[^a-z])key\d*(?:$|[^a-z])""", RegexOption.IGNORE_CASE)
+    private val PW_TOKEN_REGEX = Regex("""(?:^|[^a-z])pw\d*(?:$|[^a-z])""", RegexOption.IGNORE_CASE)
+    private val TYPE_PASSWORD_REGEX = Regex("""(?i)\btype\s*=\s*["']?password\b""")
 
     private val SECURITY_SELECT_TOGGLE_KEYWORDS = listOf(
         "firewall", "wpa", "encrypt", "security", "open", "disable",
-        "dmz", "upnp", "remote", "wan", "telnet", "ssh", "admin", "dns"
+        "dmz", "upnp", "remote", "wan", "telnet", "ssh", "admin", "dns",
+        "secret", "token", "passphrase", "wps_pin", "wscpin", "wifi_key", "admin_pw"
     )
 
     /**
@@ -272,13 +335,18 @@ object WebViewAiBridge {
      */
     fun isHighRiskWebAction(action: WebDomAction): Boolean {
         val hay = "${action.selectorOrTarget} ${action.description}".lowercase()
+        val hasSecretWordOrKey = KEY_TOKEN_REGEX.containsMatchIn(hay) ||
+            PW_TOKEN_REGEX.containsMatchIn(hay) ||
+            TYPE_PASSWORD_REGEX.containsMatchIn(hay)
         return when (action.type) {
             WebDomActionType.FILL -> {
                 val fillRiskKeywords = listOf(
-                    "pass", "pwd", "psk", "wpa", "mat khau", "mật khẩu",
-                    "secret", "admin_key", "admin key", "pre-shared", "preshared"
+                    "pass", "passphrase", "pwd", "psk", "wpa", "mat khau", "mật khẩu",
+                    "secret", "token", "admin_key", "admin key", "admin_pw", "adminpw",
+                    "pre-shared", "preshared", "wps_pin", "wpspin", "wsc_pin", "wscpin",
+                    "wifi_key", "wep_key", "ssh_key", "pincode"
                 )
-                fillRiskKeywords.any { hay.contains(it) }
+                hasSecretWordOrKey || fillRiskKeywords.any { hay.contains(it) }
             }
             WebDomActionType.CLICK -> {
                 val clickRiskKeywords = listOf(
@@ -289,10 +357,14 @@ object WebViewAiBridge {
                 clickRiskKeywords.any { hay.contains(it) }
             }
             WebDomActionType.SELECT, WebDomActionType.TOGGLE -> {
+                if (hasSecretWordOrKey) return true
                 val expanded = CAMEL_SPLIT_REGEX.replace(
                     "${action.selectorOrTarget} ${action.value} ${action.description}",
                     "$1 $2"
                 ).lowercase()
+                if (listOf("wps_pin", "wscpin", "wifi_key", "admin_pw").any { expanded.contains(it) }) {
+                    return true
+                }
                 val tokens = expanded.split(NON_ALNUM_SPLIT_REGEX).filter { it.isNotEmpty() }
                 tokens.any { tok ->
                     SECURITY_SELECT_TOGGLE_KEYWORDS.any { kw ->

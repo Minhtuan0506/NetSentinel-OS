@@ -175,18 +175,23 @@ class TelemetryCollectorService : Service() {
     private val rateLimiter = TelemetryParsers.SourceTokenBucketLimiter(capacity = 30.0, refillPerSecond = 15.0)
     @Volatile
     private var allowedSourceIps: Set<String> = emptySet()
+    @Volatile
+    private var foregroundPromoted: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            if (!foregroundPromoted) {
+                startForegroundSafe()
+            }
             stopCollector()
-            stopSelf()
+            runCatching { stopSelfResult(startId) }.onFailure { runCatching { stopSelf() } }
             return START_NOT_STICKY
         }
-        val extraAllow = intent?.getStringArrayListExtra(EXTRA_ALLOWED_SOURCES)
+        val extraAllow = runCatching { intent?.getStringArrayListExtra(EXTRA_ALLOWED_SOURCES) }.getOrNull()
         allowedSourceIps = extraAllow?.map { it.trim() }?.filter { it.isNotBlank() }?.toSet().orEmpty()
-        startCollector()
+        startCollector(startId)
         return START_NOT_STICKY
     }
 
@@ -196,18 +201,22 @@ class TelemetryCollectorService : Service() {
         } else 0
         return try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgsType)
+            foregroundPromoted = true
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            foregroundPromoted = false
             false
         }
     }
 
-    private fun startCollector() {
-        val repo = SentinelApplication.instance.repository
-        if (!startForegroundSafe()) {
+    private fun startCollector(startId: Int = -1) {
+        val repo = runCatching { SentinelApplication.instance.repository }.getOrNull()
+        if (!startForegroundSafe() || repo == null) {
             running.set(false)
-            repo.setCollectorRunning(false, "Không đủ quyền khởi chạy Foreground Collector")
-            stopSelf()
+            repo?.setCollectorRunning(false, "Không đủ quyền khởi chạy Foreground Collector")
+            runCatching {
+                if (startId > 0) stopSelfResult(startId) else stopSelf()
+            }
             return
         }
         if (running.getAndSet(true)) return
@@ -400,8 +409,11 @@ class TelemetryCollectorService : Service() {
         pool = null
         val statusText = reason?.takeIf { it.isNotBlank() }
             ?: "Syslog UDP:$SYSLOG_PORT • NetFlow UDP:$NETFLOW_PORT (Tắt)"
-        SentinelApplication.instance.repository.setCollectorRunning(false, statusText)
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { SentinelApplication.instance.repository.setCollectorRunning(false, statusText) }
+        if (foregroundPromoted) {
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            foregroundPromoted = false
+        }
     }
 
     private fun buildNotification(): Notification {

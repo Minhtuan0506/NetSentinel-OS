@@ -2,9 +2,11 @@ package com.lanwan.sentinel.engine.lan
 
 import com.lanwan.sentinel.engine.dpi.DpiInspector
 import com.lanwan.sentinel.engine.dpi.PacketCodec
+import com.lanwan.sentinel.engine.mgmt.TlsAuditProbeHelper
 import com.lanwan.sentinel.engine.wan.DnsWhoisSubnetTools
 import com.lanwan.sentinel.engine.wan.WanMonitorEngine
 import com.lanwan.sentinel.model.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -29,8 +31,6 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 import kotlin.math.abs
 import kotlin.random.Random
 
@@ -885,9 +885,13 @@ object DeepNetworkForensicsEngine {
     }
 
     private suspend fun probeNatPathHops(): List<WanMonitorEngine.TracerouteHop> {
-        return runCatching {
+        return try {
             WanMonitorEngine.runTraceroute("1.1.1.1", maxHops = 4) {}
-        }.getOrDefault(emptyList())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun probeCaptivePortalAndHttps(): Pair<Boolean, Long> {
@@ -933,12 +937,7 @@ object DeepNetworkForensicsEngine {
 
     private fun probeGatewayTlsThumbprint(ip: String, port: Int): Quad<String, String, String, Boolean>? {
         return runCatching {
-            val tm = arrayOf<TrustManager>(object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            })
-            val ctx = SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
+            val ctx = TlsAuditProbeHelper.createInspectionSslContext()
             val sock = ctx.socketFactory.createSocket() as SSLSocket
             sock.use { s ->
                 s.connect(InetSocketAddress(ip, port), 450)

@@ -662,6 +662,37 @@ object AiCommandOsEngine {
         }
     }
 
+    private fun translateStateTokenVi(raw: String): String {
+        val t = raw.trim()
+        if (t.isBlank()) return ""
+        return when (t.uppercase()) {
+            "FULL_DPI" -> "Lọc gói tin sâu (Full DPI)"
+            "DNS_GUARD" -> "Bảo vệ DNS (DNS Guard)"
+            "PCAP:ON", "PCAP_ON" -> "Bật ghi chứng cứ gói tin (PCAP)"
+            "PCAP:OFF", "PCAP_OFF" -> "Tắt ghi chứng cứ gói tin (PCAP)"
+            "ON", "START", "ENABLE", "TRUE", "1" -> "Bật"
+            "OFF", "STOP", "DISABLE", "FALSE", "0" -> "Tắt"
+            "SYNC", "SYNC_NOW" -> "Đồng bộ ngay"
+            "CHECK", "STATUS", "CHECK_UPDATE" -> "Kiểm tra trạng thái"
+            else -> t.replace('_', ' ')
+        }
+    }
+
+    private fun humanizePlaybookTarget(arg: String, fallbackDesc: String): String {
+        val cleanArg = arg.trim()
+        ShieldPackId.entries.firstOrNull { it.name.equals(cleanArg, ignoreCase = true) }?.let {
+            return it.labelVi
+        }
+        when (cleanArg.lowercase()) {
+            "pb-dns-proxy-hijack" -> return "Chống chiếm quyền DNS / Proxy MITM"
+            "pb-wan-latency-drift" -> return "Cảnh báo suy hao mạng WAN kéo dài"
+            "pb-rogue-off-hours" -> return "Cách ly thiết bị lạ giờ khuya"
+            "pb-c2-scan-pcap" -> return "Ghi PCAP chứng cứ khi có quét cổng / C2"
+            "pb-audit-critical-shield" -> return "Bật Khiên Mã độc khi có lỗ hổng nghiêm trọng"
+        }
+        return fallbackDesc.trim().ifBlank { cleanArg.replace('_', ' ') }
+    }
+
     fun toPlainVietnameseAppCommandLabel(cmd: AiAppCommand): String = when (cmd.target) {
         AiAppCommandTarget.AI_MODEL_SCAN -> "Quét lại danh sách Model AI khả dụng"
         AiAppCommandTarget.AI_MODEL_SELECT -> "Chuyển sang Model AI ${cmd.payload.ifBlank { "mới" }}"
@@ -673,23 +704,81 @@ object AiCommandOsEngine {
             else "Chuyển sang giao diện Kỹ sư IT"
         AiAppCommandTarget.APP_NAVIGATE -> "Mở màn hình ${cmd.payload.ifBlank { cmd.description }}"
         AiAppCommandTarget.APP_OPEN_MODEM_BROWSER -> "Mở trình duyệt quản trị Modem/Router (${cmd.payload.ifBlank { "Gateway" }})"
-        AiAppCommandTarget.APP_VPN_CONTROL -> "Điều khiển lá chắn VPN DPI (${cmd.payload.ifBlank { cmd.action }})"
-        AiAppCommandTarget.APP_WATCHDOG_CONTROL -> "Watchdog bảo vệ nền 24/7: ${cmd.payload.ifBlank { cmd.action }}"
-        AiAppCommandTarget.APP_COLLECTOR_CONTROL -> "Thu thập Syslog/NetFlow: ${cmd.payload.ifBlank { cmd.action }}"
-        AiAppCommandTarget.APP_AI_OBSERVER_CONTROL -> "AI tự động quan sát nền: ${cmd.payload.ifBlank { cmd.action }}"
-        AiAppCommandTarget.APP_SLA_MONITOR_CONTROL -> "Đo SLA Ping liên tục: ${cmd.payload.ifBlank { cmd.action }}"
+        AiAppCommandTarget.APP_VPN_CONTROL -> {
+            val raw = cmd.payload.ifBlank { cmd.action }.trim()
+            when (raw.uppercase()) {
+                "FULL_DPI" -> "Chuyển lá chắn VPN sang lọc gói tin sâu (Full DPI)"
+                "DNS_GUARD" -> "Chuyển lá chắn VPN sang bảo vệ DNS (DNS Guard)"
+                "START", "ON", "ENABLE" -> "Bật lá chắn bảo vệ VPN"
+                "STOP", "OFF", "DISABLE" -> "Tắt lá chắn bảo vệ VPN"
+                "PCAP:ON", "PCAP_ON" -> "Bật ghi chứng cứ gói tin (PCAP)"
+                "PCAP:OFF", "PCAP_OFF" -> "Tắt ghi chứng cứ gói tin (PCAP)"
+                else -> "Điều khiển lá chắn VPN: ${translateStateTokenVi(raw)}"
+            }
+        }
+        AiAppCommandTarget.APP_WATCHDOG_CONTROL -> {
+            val st = translateStateTokenVi(cmd.payload.ifBlank { cmd.action })
+            if (st in setOf("Bật", "Tắt")) "$st dịch vụ Watchdog bảo vệ nền 24/7"
+            else "Watchdog bảo vệ nền 24/7: $st"
+        }
+        AiAppCommandTarget.APP_COLLECTOR_CONTROL -> {
+            val st = translateStateTokenVi(cmd.payload.ifBlank { cmd.action })
+            if (st in setOf("Bật", "Tắt")) "$st dịch vụ thu thập Syslog/NetFlow"
+            else "Thu thập Syslog/NetFlow: $st"
+        }
+        AiAppCommandTarget.APP_AI_OBSERVER_CONTROL -> {
+            val st = translateStateTokenVi(cmd.payload.ifBlank { cmd.action })
+            if (st in setOf("Bật", "Tắt")) "$st AI quan sát & tự động bảo vệ nền"
+            else "AI quan sát nền: $st"
+        }
+        AiAppCommandTarget.APP_SLA_MONITOR_CONTROL -> {
+            val st = translateStateTokenVi(cmd.payload.ifBlank { cmd.action })
+            if (st in setOf("Bật", "Tắt")) "$st đo kiểm SLA Ping liên tục"
+            else "Đo SLA Ping liên tục: $st"
+        }
         AiAppCommandTarget.APP_THEME_CONTROL -> {
             val p = cmd.payload.trim().uppercase()
             val isLight = p.contains("LIGHT") || p == "OFF" || p == "FALSE" || p == "0"
             "Đổi giao diện ${if (isLight) "Sáng" else "Tối"}"
         }
-        AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH -> "Tự động chuyển Hồ sơ mạng: ${cmd.payload.ifBlank { cmd.action }}"
+        AiAppCommandTarget.APP_AUTO_PROFILE_SWITCH -> {
+            val st = translateStateTokenVi(cmd.payload.ifBlank { cmd.action })
+            if (st in setOf("Bật", "Tắt")) "$st tự chuyển Hồ sơ mạng"
+            else "Tự chuyển Hồ sơ mạng: $st"
+        }
         AiAppCommandTarget.APP_DLP_THRESHOLD -> "Đặt ngưỡng cảnh báo rò rỉ dữ liệu: ${cmd.payload} MB"
-        AiAppCommandTarget.APP_FIREWALL_RULE -> "Áp dụng luật tường lửa DPI (${cmd.payload})"
-        AiAppCommandTarget.APP_SLA_TARGET -> "Cập nhật mục tiêu đo SLA (${cmd.payload})"
-        AiAppCommandTarget.APP_VPS_SYNC -> "Đồng bộ / Kiểm tra VPS SOC & OTA (${cmd.payload.ifBlank { cmd.action }})"
-        AiAppCommandTarget.PLAYBOOK_LIST -> "Xem danh sách Playbook phản ứng tự động"
-        AiAppCommandTarget.PLAYBOOK_MANAGE -> "Cập nhật Playbook tự động (${cmd.payload.ifBlank { cmd.action }})"
+        AiAppCommandTarget.APP_FIREWALL_RULE -> {
+            val act = translateStateTokenVi(cmd.action)
+            val ruleTarget = cmd.payload.substringAfter("::", cmd.payload)
+            if (act in setOf("Bật", "Tắt")) "$act luật tường lửa ($ruleTarget)"
+            else "Áp dụng luật tường lửa (${cmd.payload})"
+        }
+        AiAppCommandTarget.APP_SLA_TARGET -> "Cập nhật mục tiêu đo SLA (${translateStateTokenVi(cmd.payload.substringBefore(':'))}: ${cmd.payload.substringAfter(':', cmd.payload)})"
+        AiAppCommandTarget.APP_VPS_SYNC -> {
+            val st = translateStateTokenVi(cmd.payload.ifBlank { cmd.action })
+            "Đồng bộ / Kiểm tra VPS SOC & OTA ($st)"
+        }
+        AiAppCommandTarget.PLAYBOOK_LIST -> "Xem danh sách kịch bản phản ứng tự động"
+        AiAppCommandTarget.PLAYBOOK_MANAGE -> {
+            val (op, arg) = parseSafePlaybookOpArg(cmd.action, cmd.payload)
+            val packMatch = ShieldPackId.entries.firstOrNull { it.name.equals(arg.trim(), ignoreCase = true) }
+            when (op) {
+                "ENABLE_PACK", "SHIELD_PACK" ->
+                    "Bật gói bảo vệ: ${packMatch?.labelVi ?: humanizePlaybookTarget(arg, cmd.description)}"
+                "DISABLE_PACK" ->
+                    "Tắt gói bảo vệ: ${packMatch?.labelVi ?: humanizePlaybookTarget(arg, cmd.description)}"
+                "ENABLE", "ON" ->
+                    if (packMatch != null) "Bật gói bảo vệ: ${packMatch.labelVi}"
+                    else "Bật kịch bản bảo vệ: ${humanizePlaybookTarget(arg, cmd.description)}"
+                "DISABLE", "OFF" ->
+                    if (packMatch != null) "Tắt gói bảo vệ: ${packMatch.labelVi}"
+                    else "Tắt kịch bản bảo vệ: ${humanizePlaybookTarget(arg, cmd.description)}"
+                "TOGGLE" -> "Đổi trạng thái kịch bản bảo vệ: ${humanizePlaybookTarget(arg, cmd.description)}"
+                "UNDO" -> "Hoàn tác kịch bản bảo vệ: ${humanizePlaybookTarget(arg, cmd.description)}"
+                "CREATE_RULE" -> "Tạo luật chặn từ kịch bản (${arg.substringAfter("::", arg)})"
+                else -> "Cập nhật kịch bản bảo vệ (${translateStateTokenVi(cmd.payload.ifBlank { cmd.action })})"
+            }
+        }
         AiAppCommandTarget.PROFILE_SWITCH -> "Chuyển sang Hồ sơ mạng '${cmd.payload}'"
         AiAppCommandTarget.PROFILE_CREATE -> "Tạo Hồ sơ mạng mới '${cmd.payload}'"
         AiAppCommandTarget.PROFILE_RENAME -> "Đổi tên Hồ sơ mạng thành '${cmd.payload}'"

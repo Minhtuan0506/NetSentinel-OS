@@ -471,8 +471,15 @@ class RouterOpsController(
                         "Đã đổi mật khẩu Wi-Fi trên ${router.name} qua SSH!"
                     }
                     RouterConnectorType.OPENWRT_SSH -> MainViewModel.runSuspendCatching {
-                        val sqEscaped = RouterAutomationEngine.sanitizeQuotedCliValue(newPass, "wifiPassword").replace("'", "'\\''")
-                        sshExecutor(hostOnly, router.port, router.username, router.password, "uci set wireless.@wifi-iface[0].key='$sqEscaped' && uci commit wireless && wifi reload", profileId).getOrThrow()
+                        val uciShowOut = MainViewModel.runSuspendCatching {
+                            sshExecutor(hostOnly, router.port, router.username, router.password, "uci show wireless", profileId).getOrNull()
+                        }.getOrNull().orEmpty()
+                        val cmdText = buildOpenWrtWifiPasswordCommand(
+                            newPassword = newPass,
+                            scopeSectionOrSsid = scopeName,
+                            uciShowWirelessOutput = uciShowOut
+                        )
+                        sshExecutor(hostOnly, router.port, router.username, router.password, cmdText, profileId).getOrThrow()
                         "Đã đổi mật khẩu Wi-Fi OpenWrt & reload Wi-Fi!"
                     }
                     else -> Result.failure(IllegalStateException("Không hỗ trợ đổi mật khẩu Wi-Fi trên connector này"))
@@ -544,6 +551,83 @@ class RouterOpsController(
     }
 
     companion object {
+        private val OPENWRT_SAFE_SECTION_REGEX = Regex("^[A-Za-z0-9_.@\\[\\]-]{1,64}$")
+
+        /**
+         * Parses `uci show wireless` output to extract AP `wifi-iface` section identifiers
+         * (supporting OpenWrt 21.02–24.10 named sections such as `default_radio0`/`default_radio1`/
+         * `wifinet0` as well as legacy indexed sections `@wifi-iface[0]`/`@wifi-iface[1]`).
+         */
+        internal fun extractOpenWrtWifiSections(
+            uciShowWirelessOutput: String,
+            scopeSectionOrSsid: String = ""
+        ): List<String> {
+            val sectionHeaderRegex = Regex("""^wireless\.([A-Za-z0-9_.@\[\]-]+)=wifi-iface\s*$""")
+            val propRegex = Regex("""^wireless\.([A-Za-z0-9_.@\[\]-]+)\.(mode|ssid)=(.+)$""")
+            val sections = LinkedHashSet<String>()
+            val modes = HashMap<String, String>()
+            val ssids = HashMap<String, String>()
+
+            for (rawLine in uciShowWirelessOutput.lines()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                sectionHeaderRegex.matchEntire(line)?.let { m ->
+                    val sec = m.groupValues[1]
+                    if (OPENWRT_SAFE_SECTION_REGEX.matches(sec)) {
+                        sections += sec
+                    }
+                    return@let
+                }
+                propRegex.matchEntire(line)?.let { m ->
+                    val sec = m.groupValues[1]
+                    val prop = m.groupValues[2]
+                    val valClean = m.groupValues[3].trim().removeSurrounding("'").removeSurrounding("\"").trim()
+                    if (prop == "mode") modes[sec] = valClean.lowercase()
+                    else if (prop == "ssid") ssids[sec] = valClean
+                }
+            }
+
+            val apSections = sections.filter { sec ->
+                val mode = modes[sec]
+                mode.isNullOrBlank() || mode == "ap"
+            }
+            val cleanScope = scopeSectionOrSsid.trim()
+            if (cleanScope.isNotEmpty()) {
+                val matched = apSections.filter { sec ->
+                    sec.equals(cleanScope, ignoreCase = true) ||
+                        ssids[sec]?.equals(cleanScope, ignoreCase = true) == true
+                }
+                if (matched.isNotEmpty()) return matched
+            }
+            return apSections
+        }
+
+        /**
+         * Builds an OpenWrt SSH UCI command updating Wi-Fi PSK across all detected AP sections
+         * (named `default_radio0`/`default_radio1` on OpenWrt 21.02–24.10 or legacy `@wifi-iface[0]`/`@wifi-iface[1]`),
+         * with safe cross-version fallback probing both forms when `uci show wireless` output is empty.
+         */
+        internal fun buildOpenWrtWifiPasswordCommand(
+            newPassword: String,
+            scopeSectionOrSsid: String = "",
+            uciShowWirelessOutput: String = ""
+        ): String {
+            val sqEscaped = RouterAutomationEngine.sanitizeQuotedCliValue(newPassword, "wifiPassword")
+                .replace("'", "'\\''")
+            val discovered = extractOpenWrtWifiSections(uciShowWirelessOutput, scopeSectionOrSsid)
+            val setClauses = if (discovered.isNotEmpty()) {
+                discovered.joinToString(" && ") { sec ->
+                    "uci set wireless.$sec.key='$sqEscaped'"
+                }
+            } else {
+                listOf("default_radio0", "default_radio1", "@wifi-iface[0]", "@wifi-iface[1]")
+                    .joinToString(" && ") { sec ->
+                        "(uci -q get wireless.$sec >/dev/null 2>&1 && uci set wireless.$sec.key='$sqEscaped' || true)"
+                    }
+            }
+            return "$setClauses && uci commit wireless && wifi reload"
+        }
+
         internal fun resolveSshPort(router: RouterProfile): Int =
             if (router.connectorType == RouterConnectorType.SSH_CLI || router.connectorType == RouterConnectorType.OPENWRT_SSH) {
                 router.port.takeIf { it in 1..65535 } ?: 22

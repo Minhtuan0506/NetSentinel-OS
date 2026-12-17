@@ -14,6 +14,8 @@ object PacketCodec {
     const val PROTO_UDP = 17
     const val PROTO_IPV6_ROUTING = 43
     const val PROTO_IPV6_FRAG = 44
+    const val PROTO_IPV6_ESP = 50
+    const val PROTO_IPV6_AH = 51
     const val PROTO_ICMPV6 = 58
     const val PROTO_IPV6_NO_NEXT = 59
     const val PROTO_IPV6_DSTOPTS = 60
@@ -180,6 +182,16 @@ object PacketCodec {
                     off += extLen
                     extCount++
                 }
+                PROTO_IPV6_AH -> {
+                    // RFC 4302 §2.2: AH Payload Len is in 32-bit words minus 2 (min total 12 bytes)
+                    if (off + 2 > totalLen) return null
+                    val extLen = ((buf[off + 1].toInt() and 0xFF) + 2) * 4
+                    if (extLen < 12 || off + extLen > totalLen) return null
+                    nextHeader = buf[off].toInt() and 0xFF
+                    off += extLen
+                    extCount++
+                }
+                PROTO_IPV6_ESP, PROTO_IPV6_NO_NEXT -> break
                 PROTO_IPV6_FRAG -> {
                     if (sawFragHeader || off + 8 > totalLen) return null
                     sawFragHeader = true
@@ -585,7 +597,9 @@ object PacketCodec {
         dstPort: Int,
         payload: ByteArray,
         mtu: Int = 1500,
-        fragId: Int = 1
+        fragId: Int = 1,
+        hopLimit: Int = 64,
+        flowLabel: Int = 0
     ): List<ByteArray> = fragmentIpv6UdpPacket(
         srcIp = srcIp,
         dstIp = dstIp,
@@ -593,7 +607,9 @@ object PacketCodec {
         dstPort = dstPort,
         payload = payload,
         mtu = mtu,
-        fragId = fragId.toLong() and 0xFFFFFFFFL
+        fragId = fragId.toLong() and 0xFFFFFFFFL,
+        hopLimit = hopLimit,
+        flowLabel = flowLabel
     )
 
     fun fragmentIpv6UdpPacket(
@@ -603,13 +619,15 @@ object PacketCodec {
         dstPort: Int,
         payload: ByteArray,
         mtu: Int,
-        fragId: Long
+        fragId: Long,
+        hopLimit: Int = 64,
+        flowLabel: Int = 0
     ): List<ByteArray> {
         require(srcIp.size >= 16 && dstIp.size >= 16) { "IPv6 addresses must be 16 bytes" }
         require(mtu >= 128) { "IPv6 MTU must be >= 128" }
         val maxSinglePayload = mtu - 48
         if (payload.size <= maxSinglePayload) {
-            return listOf(buildIpv6UdpPacket(srcIp, srcPort, dstIp, dstPort, payload))
+            return listOf(buildIpv6UdpPacket(srcIp, srcPort, dstIp, dstPort, payload, payload.size, hopLimit, flowLabel))
         }
         val udpLen = 8 + payload.size
         require(udpLen <= 65535) { "IPv6 UDP payload length exceeds 65535" }
@@ -630,7 +648,7 @@ object PacketCodec {
             val fragLen = minOf(maxFragPayload, udpLen - offset)
             val isLast = offset + fragLen >= udpLen
             val pkt = ByteArray(48 + fragLen)
-            writeIpv6Header(pkt, 8 + fragLen, PROTO_IPV6_FRAG, 64, 0, srcIp, dstIp)
+            writeIpv6Header(pkt, 8 + fragLen, PROTO_IPV6_FRAG, hopLimit, flowLabel, srcIp, dstIp)
             pkt[40] = PROTO_UDP.toByte()
             pkt[41] = 0
             writeU16(pkt, 42, (offset and 0xFFF8) or (if (!isLast) 0x0001 else 0x0000))

@@ -4,6 +4,7 @@ import com.lanwan.sentinel.data.OuiDatabase
 import com.lanwan.sentinel.engine.dpi.DpiInspector
 import com.lanwan.sentinel.engine.dpi.PacketCodec
 import com.lanwan.sentinel.engine.mgmt.SnmpClient
+import com.lanwan.sentinel.engine.mgmt.TlsAuditProbeHelper
 import com.lanwan.sentinel.model.DeviceCategory
 import com.lanwan.sentinel.model.PortFinding
 import com.lanwan.sentinel.model.RiskLevel
@@ -20,13 +21,11 @@ import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.net.Socket
 import java.net.URL
-import java.security.SecureRandom
+import java.security.MessageDigest
 import java.security.cert.X509Certificate
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -51,7 +50,9 @@ object DeviceFingerprintEngine {
         val friendlyName: String = "",
         val manufacturer: String = "",
         val modelName: String = "",
-        val modelNumber: String = ""
+        val modelNumber: String = "",
+        val udnUuid: String = "",
+        val extractedMac: String = ""
     )
 
     data class HttpIdentityResult(
@@ -67,7 +68,8 @@ object DeviceFingerprintEngine {
         val commonName: String = "",
         val organization: String = "",
         val sans: List<String> = emptyList(),
-        val isSelfSigned: Boolean = false
+        val isSelfSigned: Boolean = false,
+        val certSha256: String = ""
     )
 
     data class SnmpQuickIdentity(
@@ -324,6 +326,9 @@ object DeviceFingerprintEngine {
                         } else if (lower.startsWith("fn=")) {
                             val v = kv.substringAfter("=").trim()
                             if (v.isNotBlank() && v.length <= 64) pendingTokens += ownerLower to "HOST:$v"
+                        } else if (lower.startsWith("deviceid=") || lower.startsWith("id=")) {
+                            val v = kv.substringAfter("=").trim()
+                            if (v.isNotBlank() && v.length <= 64) pendingTokens += ownerLower to "DEVID:$v"
                         }
                     }
                 }
@@ -396,6 +401,85 @@ object DeviceFingerprintEngine {
         }.getOrNull()
     }
 
+    private val UDN_TRAILING_HEX12_REGEX = Regex("""(?:^|[-:])([0-9a-fA-F]{12})$""")
+    private val UDN_DELIMITED_MAC_REGEX = Regex("""([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$""")
+
+    /**
+     * Extracts a normalized unicast MAC (`AA:BB:CC:DD:EE:FF`) from a UPnP `<UDN>` UUID suffix
+     * when present (e.g. `uuid:11223344-5566-11d1-8899-AABBCCDDEEFF`), validating against
+     * multicast (`b0 & 0x01 != 0`), all-zero (`00:00:00:00:00:00`), and broadcast (`FF:FF:...`).
+     */
+    fun extractMacFromUpnpUdn(rawUdn: String): String {
+        val cleaned = rawUdn.trim()
+            .replaceFirst(Regex("^uuid:", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (cleaned.isBlank()) return ""
+
+        val delimitedMatch = UDN_DELIMITED_MAC_REGEX.find(cleaned)?.value
+        val candidateMac = if (delimitedMatch != null) {
+            delimitedMatch.replace('-', ':').uppercase(Locale.US)
+        } else {
+            val hex12 = UDN_TRAILING_HEX12_REGEX.find(cleaned)?.groupValues?.get(1) ?: return ""
+            hex12.chunked(2).joinToString(":") { it.uppercase(Locale.US) }
+        }
+
+        if (candidateMac == "00:00:00:00:00:00" ||
+            candidateMac == "02:00:00:00:00:00" ||
+            candidateMac == "FF:FF:FF:FF:FF:FF"
+        ) {
+            return ""
+        }
+        val firstOctet = candidateMac.substring(0, 2).toIntOrNull(16) ?: return ""
+        // Reject multicast bit set
+        if ((firstOctet and 0x01) != 0) return ""
+        return candidateMac
+    }
+
+    /**
+     * Computes deterministic cross-scan identity key for a LAN host with strict stability priority:
+     * normalized real MAC > UPnP UDN UUID > TLS cert SHA-256 > SSH host key > mDNS deviceid/model.
+     */
+    fun computeStableFingerprintKey(
+        mac: String = "",
+        upnpUdnUuid: String = "",
+        tlsCertSha256: String = "",
+        sshHostKeySha256: String = "",
+        mdnsTokens: List<String> = emptyList(),
+        mdnsModelFallback: String = ""
+    ): String {
+        val normMac = mac.trim().replace('-', ':').uppercase(Locale.US)
+        val macValid = Regex("^[0-9A-F]{2}(:[0-9A-F]{2}){5}$").matches(normMac) &&
+            normMac != "00:00:00:00:00:00" &&
+            normMac != "02:00:00:00:00:00" &&
+            normMac != "FF:FF:FF:FF:FF:FF" &&
+            ((normMac.substring(0, 2).toIntOrNull(16) ?: 1) and 0x01) == 0
+        if (macValid) return "mac:$normMac"
+
+        val cleanUdn = upnpUdnUuid.trim()
+            .replaceFirst(Regex("^uuid:", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .lowercase(Locale.US)
+        if (cleanUdn.isNotBlank()) return "udn:$cleanUdn"
+
+        val cleanTls = tlsCertSha256.trim().replace(":", "").lowercase(Locale.US)
+        if (cleanTls.isNotBlank()) return "tls:$cleanTls"
+
+        val cleanSsh = sshHostKeySha256.trim()
+        if (cleanSsh.isNotBlank()) return "ssh:$cleanSsh"
+
+        val mdnsDevId = mdnsTokens.firstOrNull { it.startsWith("DEVID:") }
+            ?.removePrefix("DEVID:")?.trim()?.lowercase(Locale.US).orEmpty()
+        if (mdnsDevId.isNotBlank()) return "mdns-id:$mdnsDevId"
+
+        val mdnsModel = mdnsTokens.firstOrNull { it.startsWith("MODEL:") }
+            ?.removePrefix("MODEL:")?.trim()?.lowercase(Locale.US)
+            ?.takeIf { it.isNotBlank() }
+            ?: mdnsModelFallback.trim().lowercase(Locale.US)
+        if (mdnsModel.isNotBlank()) return "mdns-model:$mdnsModel"
+
+        return ""
+    }
+
     fun parseUpnpXml(xml: String): UpnpDeviceMeta? {
         fun tag(name: String): String =
             Regex("<(?:[a-zA-Z0-9_]+:)?$name[^>]*>([^<]+)</(?:[a-zA-Z0-9_]+:)?$name>", RegexOption.IGNORE_CASE)
@@ -405,8 +489,18 @@ object DeviceFingerprintEngine {
         val mfg = tag("manufacturer")
         val model = tag("modelName")
         val modelNum = tag("modelNumber")
-        if (friendly.isBlank() && mfg.isBlank() && model.isBlank()) return null
-        return UpnpDeviceMeta(friendly, mfg, model, modelNum)
+        val rawUdn = tag("UDN")
+        val udnUuid = rawUdn.replaceFirst(Regex("^uuid:", RegexOption.IGNORE_CASE), "").trim()
+        val extractedMac = if (rawUdn.isNotBlank()) extractMacFromUpnpUdn(rawUdn) else ""
+        if (friendly.isBlank() && mfg.isBlank() && model.isBlank() && udnUuid.isBlank()) return null
+        return UpnpDeviceMeta(
+            friendlyName = friendly,
+            manufacturer = mfg,
+            modelName = model,
+            modelNumber = modelNum,
+            udnUuid = udnUuid,
+            extractedMac = extractedMac
+        )
     }
 
     /**
@@ -548,12 +642,7 @@ object DeviceFingerprintEngine {
      */
     fun probeTlsCertificateIdentity(ip: String, port: Int, timeoutMs: Int = 650): TlsIdentityResult? {
         return runCatching {
-            val tm = arrayOf<TrustManager>(object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            })
-            val ctx = SSLContext.getInstance("TLS").apply { init(null, tm, SecureRandom()) }
+            val ctx = TlsAuditProbeHelper.createInspectionSslContext()
             val sslSock = (ctx.socketFactory.createSocket() as SSLSocket)
             sslSock.use { s ->
                 s.connect(InetSocketAddress(ip, port), timeoutMs)
@@ -570,12 +659,17 @@ object DeviceFingerprintEngine {
                         v.takeIf { it.isNotBlank() && it != ip && !it.startsWith("*") }
                     }.orEmpty().take(5)
                 }.getOrDefault(emptyList())
+                val certSha256 = runCatching {
+                    MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                        .joinToString("") { "%02x".format(it) }
+                }.getOrDefault("")
                 TlsIdentityResult(
                     port = port,
                     commonName = cn,
                     organization = org,
                     sans = sans,
-                    isSelfSigned = subject.equals(issuer, ignoreCase = true)
+                    isSelfSigned = subject.equals(issuer, ignoreCase = true),
+                    certSha256 = certSha256
                 )
             }
         }.getOrNull()

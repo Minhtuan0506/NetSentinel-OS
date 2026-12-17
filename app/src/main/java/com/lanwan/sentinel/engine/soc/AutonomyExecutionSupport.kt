@@ -5,6 +5,7 @@ import com.lanwan.sentinel.data.TofuPinStore
 import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiNetworkAnalyzer
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
+import com.lanwan.sentinel.engine.ai.OfflineRemediationEngine
 import com.lanwan.sentinel.engine.dpi.ShieldPackManager
 import com.lanwan.sentinel.engine.lan.DeepNetworkForensicsEngine
 import com.lanwan.sentinel.engine.lan.UpnpIgdAuditor
@@ -100,7 +101,22 @@ internal object AutonomyExecutionSupport {
         val epoch = repo.currentProfileEpoch()
         return when (cmdKey) {
             "APP_FIREWALL_RULE_ID", "APP_FIREWALL_RULE" -> {
-                val rule = repo.rules.value.firstOrNull { it.id == arg || it.value.equals(arg, ignoreCase = true) }
+                val payloadSpec = actionRecordOverride?.undoPayload
+                    ?.takeIf { it.contains("::") }
+                    ?.let { AiAutonomyOrchestrator.parseAppFirewallRuleSpec(it) }
+                val argSpec = AiAutonomyOrchestrator.parseAppFirewallRuleSpec(arg)
+                val expectedType = payloadSpec?.first ?: if (cmdKey == "APP_FIREWALL_RULE") argSpec?.first else null
+                val targetValue = argSpec?.second ?: payloadSpec?.second ?: arg
+
+                val byId = repo.rules.value.firstOrNull { it.id == arg }
+                val rule = when {
+                    byId != null && (expectedType == null || byId.type == expectedType) -> byId
+                    byId != null && cmdKey == "APP_FIREWALL_RULE_ID" && payloadSpec == null -> byId
+                    else -> repo.rules.value.firstOrNull { r ->
+                        r.value.equals(targetValue, ignoreCase = true) &&
+                            (expectedType == null || r.type == expectedType)
+                    }
+                }
                 if (rule == null) {
                     false to "Không tìm thấy luật tường lửa '$arg'"
                 } else {
@@ -117,6 +133,25 @@ internal object AutonomyExecutionSupport {
                     false to "Không tìm thấy gói bảo vệ '$arg'"
                 } else {
                     repo.setShieldPackEnabled(pack, false, expectedEpoch = epoch)
+                    val runIdFromOverride = actionRecordOverride?.undoPayload
+                        ?.takeIf { it.contains("::") }
+                        ?.substringAfter("::", "")
+                        ?.trim()
+                        .orEmpty()
+                    val matchingRunId = runIdFromOverride.ifBlank {
+                        repo.aiAutoActions.value.firstOrNull {
+                            it.undoToken.equals(token, ignoreCase = true) && !it.undone && it.undoPayload.contains("::")
+                        }?.undoPayload?.substringAfter("::", "")?.trim().orEmpty()
+                    }.ifBlank {
+                        repo.playbookRuns.value.firstOrNull { run ->
+                            !run.undone && run.undoPayload.split(';', ',').any { part ->
+                                part.trim().equals("PACK:${pack.name}", ignoreCase = true)
+                            }
+                        }?.id.orEmpty()
+                    }
+                    if (matchingRunId.isNotBlank()) {
+                        repo.markPlaybookRunUndone(matchingRunId, expectedEpoch = epoch)
+                    }
                     shieldPackManager.rebuildIndexAsync(repo.rules.value, repo.activeShieldPacks.value)
                     onNotifyVpnRulesChanged()
                     true to "Đã hoàn tác tắt gói '${pack.labelVi}'"
@@ -496,7 +531,14 @@ internal object AutonomyExecutionSupport {
                 val (rType, parsedVal) = AiAutonomyOrchestrator.parseAppFirewallRuleSpec(cmd.payload, cmd.action)
                     ?: return Triple(false, "Định dạng luật tường lửa không hợp lệ", "")
                 val cleanVal = parsedVal.trim()
-                val added = repo.addFirewallRule(rType, cleanVal, "[AI Tự động] ${cmd.description}", expectedEpoch = epoch, origin = "AI_AUTONOMOUS")
+                val added = repo.addFirewallRule(
+                    type = rType,
+                    value = cleanVal,
+                    description = "[AI Tự động] ${cmd.description}",
+                    scopeToCurrentProfile = (rType == RuleType.BLOCK_PORT),
+                    expectedEpoch = epoch,
+                    origin = "AI_AUTONOMOUS"
+                )
                 if (added) {
                     val savedId = repo.rules.value.firstOrNull {
                         it.type == rType && it.value.equals(cleanVal, ignoreCase = true)
@@ -562,9 +604,12 @@ internal object AutonomyExecutionSupport {
         val devices = repo.devices.value
         val enabledRules = repo.rules.value.filter { it.enabled }
 
+        val protectedServiceUrls = AiAutonomyOrchestrator.collectProtectedServiceUrls(repo)
+
         for (rule in report.pendingRules) {
             val cleanVal = rule.value.trim()
             if (!SentinelRepository.isValidFirewallRuleValue(rule.type, cleanVal)) continue
+            if (OfflineRemediationEngine.isProtectedServiceTarget(rule.type, cleanVal, protectedServiceUrls)) continue
             if (rule.type == RuleType.BLOCK_DOMAIN && ShieldPackManager.isProtectedCoreDomain(cleanVal)) continue
             if ((rule.type == RuleType.BLOCK_IP || rule.type == RuleType.BLOCK_DOMAIN) &&
                 AiAutonomyOrchestrator.isLocalLanOrDeviceTarget(cleanVal, devices, localNet)

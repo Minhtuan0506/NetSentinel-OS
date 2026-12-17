@@ -38,6 +38,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -205,10 +207,9 @@ class MainActivity : FragmentActivity() {
 
         internal fun savePendingInstallApkPath(ctx: Context, path: String) {
             runCatching {
-                ctx.getSharedPreferences(PREFS_OTA_INSTALL, Context.MODE_PRIVATE)
-                    .edit()
-                    .putString(KEY_PENDING_INSTALL_APK_PATH, path)
-                    .apply()
+                ctx.getSharedPreferences(PREFS_OTA_INSTALL, Context.MODE_PRIVATE).edit {
+                    putString(KEY_PENDING_INSTALL_APK_PATH, path)
+                }
             }
         }
 
@@ -222,7 +223,7 @@ class MainActivity : FragmentActivity() {
             val prefs = ctx.getSharedPreferences(PREFS_OTA_INSTALL, Context.MODE_PRIVATE)
             val path = prefs.getString(KEY_PENDING_INSTALL_APK_PATH, null)?.takeIf { it.isNotBlank() }
             if (path != null) {
-                prefs.edit().remove(KEY_PENDING_INSTALL_APK_PATH).apply()
+                prefs.edit { remove(KEY_PENDING_INSTALL_APK_PATH) }
             }
             path
         }.getOrNull()
@@ -322,9 +323,7 @@ private fun NetSentinelRoot(
         val persistedPath = MainActivity.consumePendingInstallApkPath(ctx) ?: pendingInstallApkPath
         pendingInstallApkPath = null
         val pending = persistedPath?.let { File(it) }
-        if (pending != null && pending.exists() &&
-            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx.packageManager.canRequestPackageInstalls())
-        ) {
+        if (pending != null && pending.exists() && ctx.packageManager.canRequestPackageInstalls()) {
             runCatching { launchApkInstallerIntent(pending) }
                 .onFailure { vm.postToast("Lỗi mở trình cài đặt APK: ${it.message}") }
         }
@@ -337,7 +336,7 @@ private fun NetSentinelRoot(
             val pendingFile = File(savedApkPath)
             if (!pendingFile.exists()) {
                 MainActivity.consumePendingInstallApkPath(ctx)
-            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx.packageManager.canRequestPackageInstalls()) {
+            } else if (ctx.packageManager.canRequestPackageInstalls()) {
                 MainActivity.consumePendingInstallApkPath(ctx)
                 pendingInstallApkPath = null
                 runCatching { launchApkInstallerIntent(pendingFile) }
@@ -574,13 +573,13 @@ private fun NetSentinelRoot(
 
     fun installDownloadedApk(apkFile: File) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.packageManager.canRequestPackageInstalls()) {
+            if (!ctx.packageManager.canRequestPackageInstalls()) {
                 pendingInstallApkPath = apkFile.absolutePath
                 MainActivity.savePendingInstallApkPath(ctx, apkFile.absolutePath)
                 vm.postToast("Hãy bật 'Cho phép cài từ nguồn này' rồi quay lại — trình cài đặt sẽ tự mở!")
                 val permIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${ctx.packageName}")
+                    "package:${ctx.packageName}".toUri()
                 )
                 unknownSourcesLauncher.launch(permIntent)
                 return

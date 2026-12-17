@@ -24,21 +24,89 @@ object LocalNetworkInfoProvider {
     @Volatile
     private var liveCallbackWifiInfo: WifiInfo? = null
 
+    @Volatile
+    private var activeWifiNetworkKey: String? = null
+
+    internal enum class WifiCacheDecision {
+        CLEAR_WIFI_LOST,
+        UPDATE_FROM_WIFI_CAPS,
+        PRESERVE_EXISTING
+    }
+
+    /**
+     * Pure decision helper for live Wi-Fi callback cache lifecycle.
+     * Ensures `TRANSPORT_VPN` capability changes and `null` default-callback events never wipe
+     * cached Wi-Fi transport telemetry; only explicit Wi-Fi callback `onLost` clears it.
+     */
+    internal fun evaluateWifiCacheDecision(
+        isWifiCallbackLost: Boolean,
+        hasWifiTransport: Boolean,
+        hasVpnTransport: Boolean,
+        incomingKeyMatchesActive: Boolean
+    ): WifiCacheDecision {
+        if (isWifiCallbackLost) {
+            return if (incomingKeyMatchesActive) WifiCacheDecision.CLEAR_WIFI_LOST else WifiCacheDecision.PRESERVE_EXISTING
+        }
+        if (hasVpnTransport && !hasWifiTransport) {
+            return WifiCacheDecision.PRESERVE_EXISTING
+        }
+        return if (hasWifiTransport) WifiCacheDecision.UPDATE_FROM_WIFI_CAPS else WifiCacheDecision.PRESERVE_EXISTING
+    }
+
     /**
      * Captures modern Android 12+ (API 31+) WifiInfo delivered via
      * NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) where legacy WifiManager.connectionInfo
      * often returns "<unknown ssid>" or stale BSSID.
+     * Never clears existing cached Wi-Fi info on VPN/null capability updates.
      */
     fun updateLiveTransportInfo(caps: NetworkCapabilities?) {
-        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-            liveCallbackWifiInfo = null
+        val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val decision = evaluateWifiCacheDecision(
+            isWifiCallbackLost = false,
+            hasWifiTransport = hasWifi,
+            hasVpnTransport = hasVpn,
+            incomingKeyMatchesActive = true
+        )
+        if (decision != WifiCacheDecision.UPDATE_FROM_WIFI_CAPS) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val info = caps?.transportInfo as? WifiInfo
+            if (info != null) {
+                liveCallbackWifiInfo = info
+            }
+        }
+    }
+
+    /**
+     * Receives capabilities strictly from the process-wide `TRANSPORT_WIFI` callback.
+     */
+    fun onWifiNetworkCapabilitiesChanged(networkKey: String, caps: NetworkCapabilities) {
+        val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        if (evaluateWifiCacheDecision(false, hasWifi, hasVpn, true) != WifiCacheDecision.UPDATE_FROM_WIFI_CAPS) {
             return
         }
+        activeWifiNetworkKey = networkKey
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val info = caps.transportInfo as? WifiInfo
             if (info != null) {
                 liveCallbackWifiInfo = info
             }
+        }
+    }
+
+    /**
+     * Clears [liveCallbackWifiInfo] ONLY when the dedicated `TRANSPORT_WIFI` callback fires `onLost`
+     * for the active Wi-Fi network handle.
+     */
+    fun onWifiNetworkLost(networkKey: String) {
+        val currentKey = activeWifiNetworkKey
+        val matches = currentKey == null || currentKey == networkKey
+        if (evaluateWifiCacheDecision(true, hasWifiTransport = false, hasVpnTransport = false, incomingKeyMatchesActive = matches) ==
+            WifiCacheDecision.CLEAR_WIFI_LOST
+        ) {
+            liveCallbackWifiInfo = null
+            activeWifiNetworkKey = null
         }
     }
 
@@ -136,7 +204,7 @@ object LocalNetworkInfoProvider {
             gatewayIp = intLeToIpv4(dhcp.gateway)
         }
         if (gatewayIp.isBlank() && transport != "CELLULAR" && localIp.contains(".")) {
-            gatewayIp = localIp.substringBeforeLast(".") + ".1"
+            gatewayIp = computeDefaultGatewayFallback(localIp, prefixLen)
         }
 
         val dnsV4Servers = mutableListOf<String>()
@@ -159,11 +227,10 @@ object LocalNetworkInfoProvider {
         }
         val dnsServers = filterLanDnsServers(dnsV4Servers + dnsV6Servers)
 
-        if (!isWifiTransport) {
-            liveCallbackWifiInfo = null
-        }
         // Android 12-16: caps.transportInfo is frequently a redacted WifiInfo (<unknown ssid> / 02:00:00:00:00:00).
         // Check liveCallbackWifiInfo (from FLAG_INCLUDE_LOCATION_INFO) FIRST, then caps.transportInfo, then legacy connectionInfo!
+        // Note: Do NOT clear liveCallbackWifiInfo here if transport briefly appears non-Wi-Fi (e.g. VPN transition);
+        // only the dedicated TRANSPORT_WIFI NetworkCallback.onLost clears it.
         val callbackWifiInfo: WifiInfo? = if (isWifiTransport) liveCallbackWifiInfo else null
         val capsWifiInfo: WifiInfo? = if (isWifiTransport && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             caps?.transportInfo as? WifiInfo
@@ -294,6 +361,24 @@ object LocalNetworkInfoProvider {
      */
     fun readArpTable(allowRootProbe: Boolean = false): Map<String, String> {
         return PrivilegedKernelBridge.readKernelArpNeighbors(allowRootProbe = allowRootProbe)
+    }
+
+    /**
+     * Computes the RFC subnet gateway fallback (`(ipLong and maskLong) + 1L`), ensuring `/22` and `/23`
+     * supernets resolve to their true network base + 1 (e.g. `192.168.5.42/22` -> `192.168.4.1`)
+     * instead of blindly taking `.1` of the host's octet.
+     */
+    fun computeDefaultGatewayFallback(localIp: String, prefixLength: Int): String {
+        val parts = localIp.trim().split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4 || parts.any { it !in 0..255 }) return ""
+        val ipLong = ((parts[0].toLong() shl 24) or
+            (parts[1].toLong() shl 16) or
+            (parts[2].toLong() shl 8) or
+            parts[3].toLong()) and 0xFFFF_FFFFL
+        val p = prefixLength.coerceIn(0, 32)
+        val maskLong = if (p == 0) 0L else ((0xFFFF_FFFFL shl (32 - p)) and 0xFFFF_FFFFL)
+        val gwLong = ((ipLong and maskLong) + 1L) and 0xFFFF_FFFFL
+        return "${(gwLong ushr 24) and 0xFF}.${(gwLong ushr 16) and 0xFF}.${(gwLong ushr 8) and 0xFF}.${gwLong and 0xFF}"
     }
 
     fun prefixToSubnetMask(prefix: Int): String {

@@ -21,7 +21,11 @@ import java.io.FileOutputStream
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.InvalidAlgorithmParameterException
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.KeyStoreException
+import java.security.ProviderException
 import java.security.UnrecoverableKeyException
 import java.util.UUID
 import javax.crypto.AEADBadTagException
@@ -417,7 +421,7 @@ class CredentialVault internal constructor(
     private val keyProvider: VaultKeyProvider
 ) : TofuPinStore {
     constructor(context: Context) : this(
-        vaultDirProvider = { context.noBackupFilesDir },
+        vaultDirProvider = { context.noBackupFilesDir ?: context.filesDir },
         keyProvider = AndroidKeystoreVaultKeyProvider()
     )
 
@@ -448,18 +452,32 @@ class CredentialVault internal constructor(
     @Synchronized
     fun lockedFiles(): Set<String> = corruptedOrLockedFiles.toSet()
 
-    private fun isKeyInvalidationError(err: Throwable): Boolean =
-        err is KeyPermanentlyInvalidatedException ||
-            err is UnrecoverableKeyException ||
-            err.cause is KeyPermanentlyInvalidatedException ||
-            err.cause is UnrecoverableKeyException
+    private fun hasCauseMatching(err: Throwable, predicate: (Throwable) -> Boolean): Boolean {
+        var cur: Throwable? = err
+        val visited = HashSet<Throwable>(6)
+        while (cur != null && visited.add(cur)) {
+            if (predicate(cur)) return true
+            cur = cur.cause
+        }
+        return false
+    }
 
-    private fun isPermanentCryptoError(err: Throwable): Boolean =
-        isKeyInvalidationError(err) ||
-            err is AEADBadTagException ||
-            err is BadPaddingException ||
-            err.cause is AEADBadTagException ||
-            err.cause is BadPaddingException
+    private fun isKeyInvalidationError(err: Throwable): Boolean = hasCauseMatching(err) {
+        it is KeyPermanentlyInvalidatedException ||
+            it is UnrecoverableKeyException ||
+            it is KeyStoreException ||
+            it is InvalidKeyException ||
+            it is ProviderException ||
+            it is InvalidAlgorithmParameterException
+    }
+
+    private fun isPermanentCryptoError(err: Throwable): Boolean = hasCauseMatching(err) {
+        it is KeyPermanentlyInvalidatedException ||
+            it is UnrecoverableKeyException ||
+            it is InvalidKeyException ||
+            it is AEADBadTagException ||
+            it is BadPaddingException
+    }
 
     private fun encryptAndWrite(file: File, keyAlias: String, plaintext: String) {
         if (file.name in corruptedOrLockedFiles) {
@@ -860,6 +878,33 @@ class CredentialVault internal constructor(
     }
 
     @Synchronized
+    fun degradedWarningSummary(): String {
+        if (corruptedOrLockedFiles.isEmpty()) return ""
+        return "Lỗi giải mã kho khóa Keystore ở ${corruptedOrLockedFiles.joinToString(", ")} — đã tạm khóa ghi đè để bảo vệ bí mật. Dùng Cài đặt để đặt lại file lỗi."
+    }
+
+    @Synchronized
+    fun resetCorruptedFile(fileName: String): Boolean {
+        val clean = fileName.trim()
+        if (clean !in KNOWN_VAULT_FILES) return false
+        val target = File(vaultDir, clean)
+        val wasLocked = corruptedOrLockedFiles.remove(clean)
+        val existed = target.exists()
+        val deleted = if (existed) runCatching { target.delete() }.getOrDefault(false) else true
+        runCatching {
+            vaultDir.listFiles()?.forEach { child ->
+                if (child.isFile && child.name.startsWith("$clean.") && child.name.endsWith(".tmp")) {
+                    runCatching { child.delete() }
+                }
+            }
+        }
+        if (corruptedOrLockedFiles.isEmpty()) {
+            lastVaultError = null
+        }
+        return (wasLocked || existed) && deleted
+    }
+
+    @Synchronized
     fun vaultStatusSummary(): String {
         val aiEnc = if (aiHubFile.exists()) FILE_AI_HUB else if (aiFile.exists()) FILE_AI else "chưa lưu AI"
         val rtrEnc = if (routersFile.exists()) FILE_ROUTERS else "chưa lưu Router"
@@ -883,6 +928,16 @@ class CredentialVault internal constructor(
         internal const val FILE_DEVCREDS = "device-creds.enc"
         internal const val FILE_SSH_PINS = "ssh-pins.enc"
         internal const val FILE_TLS_PINS = "tls-pins.enc"
+
+        internal val KNOWN_VAULT_FILES = setOf(
+            FILE_AI,
+            FILE_AI_HUB,
+            FILE_ROUTERS,
+            FILE_VPS,
+            FILE_DEVCREDS,
+            FILE_SSH_PINS,
+            FILE_TLS_PINS
+        )
 
         internal const val LEGACY_KEY_ALIAS = "netsentinel-vault-v1"
         internal const val KEY_ALIAS_AI = "netsentinel-vault-ai-v1"

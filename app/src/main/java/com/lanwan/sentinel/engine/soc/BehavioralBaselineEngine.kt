@@ -6,10 +6,12 @@ import com.lanwan.sentinel.model.HourlyTrendBucket
 import com.lanwan.sentinel.model.NetworkDevice
 import com.lanwan.sentinel.model.PlaybookTriggerType
 import com.lanwan.sentinel.model.ProfileBaseline
+import com.lanwan.sentinel.model.RiskLevel
 import com.lanwan.sentinel.model.RunningStat
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -65,6 +67,21 @@ object BehavioralBaselineEngine {
         return sqrt((stat.m2 / (stat.count - 1L).toDouble()).coerceAtLeast(0.0))
     }
 
+    internal fun isLocallyAdministeredUnicastMac(rawMac: String): Boolean {
+        val norm = rawMac.trim().uppercase(Locale.ROOT).replace('-', ':')
+        val firstOctet = norm.substringBefore(':').takeIf { it.length == 2 }?.toIntOrNull(16) ?: return false
+        return (firstOctet and 0x01) == 0 && (firstOctet and 0x02) != 0
+    }
+
+    private fun isRecognizableHostname(rawHostname: String, deviceIp: String): Boolean {
+        val h = rawHostname.trim()
+        if (h.isBlank()) return false
+        val low = h.lowercase(Locale.ROOT)
+        if (low == deviceIp.trim().lowercase(Locale.ROOT)) return false
+        if (low == "unknown" || low.startsWith("unknown")) return false
+        return true
+    }
+
     fun recordSample(
         baseline: ProfileBaseline?,
         profileId: String,
@@ -105,16 +122,26 @@ object BehavioralBaselineEngine {
             if (!sample.isFinite() || sample < minAllowed) return stat
             if (stat.count < WARMUP_SAMPLES) {
                 nextStreaks[key] = 0
-                return updateRunningStat(stat, sample)
+                val clampedSample = if (stat.count >= 2L) {
+                    val baseCenter = maxOf(stat.mean, stat.ewma)
+                    val baseStd = maxOf(stddev(stat), minStdFloor)
+                    minOf(sample, baseCenter + 4.0 * baseStd).coerceAtLeast(minAllowed)
+                } else {
+                    sample
+                }
+                return updateRunningStat(stat, clampedSample)
             }
-            val std = stddev(stat)
-            val effectiveStd = maxOf(std, minStdFloor)
-            val threshold = stat.mean + SIGMA_THRESHOLD * effectiveStd
+            val welfordStd = stddev(stat)
+            val ewmaDiff = abs(stat.ewma - stat.mean)
+            val blendedVar = 0.5 * (welfordStd * welfordStd) + 0.5 * (ewmaDiff * ewmaDiff)
+            val effectiveStd = maxOf(welfordStd, sqrt(blendedVar), minStdFloor)
+            val center = 0.65 * stat.ewma + 0.35 * stat.mean
+            val threshold = center + SIGMA_THRESHOLD * effectiveStd
             return if (sample > threshold) {
                 val streak = (nextStreaks[key] ?: 0) + 1
                 nextStreaks[key] = streak
                 if (streak >= REQUIRED_CONSECUTIVE_TICKS) {
-                    val computedSeverity = severityOverride ?: if (sample > stat.mean + 4.0 * effectiveStd) {
+                    val computedSeverity = severityOverride ?: if (sample > center + 4.0 * effectiveStd) {
                         AlertSeverity.CRITICAL
                     } else {
                         AlertSeverity.HIGH
@@ -122,8 +149,8 @@ object BehavioralBaselineEngine {
                     anomalies += BaselineAnomaly(
                         metricKey = key,
                         severity = computedSeverity,
-                        title = titleBuilder(sample, stat.mean),
-                        detail = detailBuilder(sample, stat.mean, threshold),
+                        title = titleBuilder(sample, center),
+                        detail = detailBuilder(sample, center, threshold),
                         triggerType = triggerType
                     )
                 }
@@ -206,8 +233,26 @@ object BehavioralBaselineEngine {
             if (!dev.isOnline) continue
             val key = dev.uniqueKey
             val prevRec = nextBehaviors[key]
+            val cleanHost = dev.hostname.trim()
+            val recognizableHost = isRecognizableHostname(cleanHost, dev.ip)
+            val hostLeaseKey = if (recognizableHost) "host:${cleanHost.lowercase(Locale.ROOT)}" else ""
+            val ipLeaseKey = dev.ip.trim().takeIf { it.isNotBlank() }?.let { "ip:$it" }.orEmpty()
+            val hasPriorHostOrIpHistory = (hostLeaseKey.isNotEmpty() && (current.deviceBehaviors[hostLeaseKey]?.seenCount ?: 0L) > 0L) ||
+                (recognizableHost && ipLeaseKey.isNotEmpty() && (current.deviceBehaviors[ipLeaseKey]?.seenCount ?: 0L) > 0L) ||
+                (dev.stableFingerprintKey.isNotBlank() && (current.deviceBehaviors["fp:${dev.stableFingerprintKey.trim().lowercase(Locale.ROOT)}"]?.seenCount ?: 0L) > 0L)
+            val hasDhcpLeaseHistory = recognizableHost && (
+                dev.discoveredServices.any { it.contains("dhcp", true) || it.contains("lease", true) } ||
+                    dev.identityEvidence.any { it.contains("dhcp", true) || it.contains("lease", true) }
+                )
+            val hasSuspiciousPortsOrTraffic = dev.riskLevel.weight >= RiskLevel.HIGH.weight ||
+                dev.openPorts.any { it.risk.weight >= RiskLevel.HIGH.weight } ||
+                dev.detectedFaults.isNotEmpty() ||
+                dev.riskReasons.isNotEmpty()
+            val randomizedMacWithHistory = isLocallyAdministeredUnicastMac(dev.mac) &&
+                (hasPriorHostOrIpHistory || hasDhcpLeaseHistory || (prevRec != null && prevRec.seenCount > 0L)) &&
+                !hasSuspiciousPortsOrTraffic
 
-            if (isOffHoursWindow && !dev.isTrusted && !dev.isGateway && !dev.isLocalDevice) {
+            if (isOffHoursWindow && !dev.isTrusted && !dev.isGateway && !dev.isLocalDevice && !randomizedMacWithHistory) {
                 val neverSeenOffHours = prevRec == null || (prevRec.hourlyPresenceBitmask and OFF_HOURS_BITMASK) == 0
                 if (neverSeenOffHours) {
                     anomalies += BaselineAnomaly(
@@ -224,7 +269,7 @@ object BehavioralBaselineEngine {
                 .distinct()
                 .sorted()
                 .take(32)
-            nextBehaviors[key] = DeviceBehaviorRecord(
+            val updatedRec = DeviceBehaviorRecord(
                 mac = dev.mac.ifBlank { key },
                 hourlyPresenceBitmask = (prevRec?.hourlyPresenceBitmask ?: 0) or hourBit,
                 dayOfWeekBitmask = (prevRec?.dayOfWeekBitmask ?: 0) or dowBit,
@@ -232,10 +277,40 @@ object BehavioralBaselineEngine {
                 typicalPorts = mergedPorts,
                 lastSeenMs = nowMs
             )
+            nextBehaviors[key] = updatedRec
+            if (hostLeaseKey.isNotEmpty()) {
+                val prevHost = nextBehaviors[hostLeaseKey]
+                nextBehaviors[hostLeaseKey] = updatedRec.copy(
+                    hourlyPresenceBitmask = (prevHost?.hourlyPresenceBitmask ?: 0) or hourBit,
+                    dayOfWeekBitmask = (prevHost?.dayOfWeekBitmask ?: 0) or dowBit,
+                    seenCount = (prevHost?.seenCount ?: 0L) + 1L
+                )
+            }
+            if (ipLeaseKey.isNotEmpty() && recognizableHost) {
+                val prevIp = nextBehaviors[ipLeaseKey]
+                nextBehaviors[ipLeaseKey] = updatedRec.copy(
+                    hourlyPresenceBitmask = (prevIp?.hourlyPresenceBitmask ?: 0) or hourBit,
+                    dayOfWeekBitmask = (prevIp?.dayOfWeekBitmask ?: 0) or dowBit,
+                    seenCount = (prevIp?.seenCount ?: 0L) + 1L
+                )
+            }
+            if (dev.stableFingerprintKey.isNotBlank()) {
+                val fpKey = "fp:${dev.stableFingerprintKey.trim().lowercase(Locale.ROOT)}"
+                val prevFp = nextBehaviors[fpKey]
+                nextBehaviors[fpKey] = updatedRec.copy(
+                    hourlyPresenceBitmask = (prevFp?.hourlyPresenceBitmask ?: 0) or hourBit,
+                    dayOfWeekBitmask = (prevFp?.dayOfWeekBitmask ?: 0) or dowBit,
+                    seenCount = (prevFp?.seenCount ?: 0L) + 1L
+                )
+            }
         }
         val boundedBehaviors = if (nextBehaviors.size > MAX_DEVICE_BEHAVIORS) {
             nextBehaviors.entries
-                .sortedByDescending { it.value.lastSeenMs }
+                .sortedWith(
+                    compareBy<Map.Entry<String, DeviceBehaviorRecord>> {
+                        it.key.startsWith("host:") || it.key.startsWith("ip:") || it.key.startsWith("fp:")
+                    }.thenByDescending { it.value.lastSeenMs }
+                )
                 .take(MAX_DEVICE_BEHAVIORS)
                 .associate { it.key to it.value }
         } else {

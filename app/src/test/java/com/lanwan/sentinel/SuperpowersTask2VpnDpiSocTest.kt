@@ -282,7 +282,7 @@ class SuperpowersTask2VpnDpiSocTest {
         // 2. Turkish locale safety (I -> ı bug)
         val prevLocale = Locale.getDefault()
         try {
-            Locale.setDefault(Locale("tr", "TR"))
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
             assertTrue("Turkish locale must not break domain matching on uppercase I", FirewallDlpEngine.matchesDomain("info.example.com", "INFO.EXAMPLE.COM"))
         } finally {
             Locale.setDefault(prevLocale)

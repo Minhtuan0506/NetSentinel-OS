@@ -1,11 +1,13 @@
 package com.lanwan.sentinel.engine.soc
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.os.Build
@@ -13,6 +15,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.lanwan.sentinel.BuildConfig
 import com.lanwan.sentinel.MainActivity
 import com.lanwan.sentinel.SentinelApplication
@@ -100,18 +103,26 @@ class BackgroundWatchdogService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val shieldPackManager: ShieldPackManager by lazy { ShieldPackManager.fromContext(applicationContext) }
+    private val shieldPackManager: ShieldPackManager by lazy {
+        runCatching { SentinelApplication.instance.shieldPackManager }
+            .getOrElse { ShieldPackManager.fromContext(applicationContext) }
+    }
     private var loopJob: Job? = null
+    @Volatile
+    private var foregroundPromoted: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            if (!foregroundPromoted) {
+                startForegroundSafe()
+            }
             stopWatchdog()
-            stopSelf()
+            runCatching { stopSelfResult(startId) }.onFailure { runCatching { stopSelf() } }
             return START_NOT_STICKY
         }
-        startWatchdog()
+        startWatchdog(startId)
         return START_NOT_STICKY
     }
 
@@ -126,14 +137,17 @@ class BackgroundWatchdogService : Service() {
                 buildForegroundNotification("Đang giám sát LAN/WAN & chống xâm nhập 24/7"),
                 fgsType
             )
+            foregroundPromoted = true
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            foregroundPromoted = false
             false
         }
     }
 
     private fun notifyVpnResetIfRunning(repo: com.lanwan.sentinel.data.SentinelRepository) {
         if (!repo.vpnRunning.value) return
+        if (NetSentinelVpnService.requestResetNetworkStateInProcess()) return
         runCatching {
             val resetIntent = Intent(this, NetSentinelVpnService::class.java).apply {
                 action = NetSentinelVpnService.ACTION_RESET_NETWORK_STATE
@@ -142,18 +156,18 @@ class BackgroundWatchdogService : Service() {
         }
     }
 
-    private fun isDeviceInDozeIdleMode(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
-        return runCatching {
+    private fun isDeviceInDozeIdleMode(): Boolean =
+        runCatching {
             getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
         }.getOrDefault(false)
-    }
 
-    private fun startWatchdog() {
-        val repo = SentinelApplication.instance.repository
-        if (!startForegroundSafe()) {
-            repo.setWatchdogRunning(false)
-            stopSelf()
+    private fun startWatchdog(startId: Int = -1) {
+        val repo = runCatching { SentinelApplication.instance.repository }.getOrNull()
+        if (!startForegroundSafe() || repo == null) {
+            repo?.setWatchdogRunning(false)
+            runCatching {
+                if (startId > 0) stopSelfResult(startId) else stopSelf()
+            }
             return
         }
         if (loopJob?.isActive == true) return
@@ -530,7 +544,7 @@ class BackgroundWatchdogService : Service() {
                                 },
                                 onStartTimedPcap60s = { captureEpoch ->
                                     if (repo.vpnRunning.value && repo.vpnMode.value == VpnInspectionMode.FULL_DPI && !repo.pcapRecording.value) {
-                                        val started = runCatching {
+                                        val started = NetSentinelVpnService.requestTogglePcapInProcess() || runCatching {
                                             startService(Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
                                                 action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
                                             })
@@ -541,10 +555,12 @@ class BackgroundWatchdogService : Service() {
                                             timedPcapStopJob = scope.launch {
                                                 delay(60_000L)
                                                 if (repo.vpnRunning.value && repo.pcapRecording.value && captureEpoch == repo.currentProfileEpoch()) {
-                                                    runCatching {
-                                                        startService(Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
-                                                            action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
-                                                        })
+                                                    if (!NetSentinelVpnService.requestTogglePcapInProcess()) {
+                                                        runCatching {
+                                                            startService(Intent(this@BackgroundWatchdogService, NetSentinelVpnService::class.java).apply {
+                                                                action = NetSentinelVpnService.ACTION_TOGGLE_PCAP
+                                                            })
+                                                        }
                                                     }
                                                 }
                                             }
@@ -572,9 +588,13 @@ class BackgroundWatchdogService : Service() {
                                             router.port.takeIf { it in 1..65535 } ?: 22
                                         } else 22
                                         val exportCmd = if (router.connectorType == RouterConnectorType.OPENWRT_SSH) "uci export" else "/export terse"
-                                        val cfg = runCatching {
+                                        val cfg = try {
                                             SshClientManager.executeCommand(hostOnly, sshPort, router.username, router.password, exportCmd, networkProfileId = profId, timeoutMs = 3_000).getOrNull()
-                                        }.getOrNull()
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (_: Exception) {
+                                            null
+                                        }
                                         if (!cfg.isNullOrBlank()) {
                                             repo.addConfigBackup(hostOnly, router.name, note, cfg, expectedEpoch = backupEpoch)
                                         }
@@ -704,8 +724,11 @@ class BackgroundWatchdogService : Service() {
     private fun stopWatchdog() {
         loopJob?.cancel()
         loopJob = null
-        SentinelApplication.instance.repository.setWatchdogRunning(false)
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { SentinelApplication.instance.repository.setWatchdogRunning(false) }
+        if (foregroundPromoted) {
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            foregroundPromoted = false
+        }
     }
 
     override fun onDestroy() {
@@ -877,24 +900,12 @@ class BackgroundWatchdogService : Service() {
                             nm.cancel(NOTIF_TAG_PROFILE_ALERT, id)
                         }
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        nm.activeNotifications?.forEach { sbn ->
-                            val isAlertChannel = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                                sbn.notification?.channelId == SentinelApplication.CHANNEL_ALERTS
-                            if (sbn.tag == NOTIF_TAG_PROFILE_ALERT || isAlertChannel) {
-                                if (cancelled.add(sbn.tag to sbn.id)) {
-                                    if (sbn.tag != null) nm.cancel(sbn.tag, sbn.id) else nm.cancel(sbn.id)
-                                }
+                    nm.activeNotifications?.forEach { sbn ->
+                        val isAlertChannel = sbn.notification?.channelId == SentinelApplication.CHANNEL_ALERTS
+                        if (sbn.tag == NOTIF_TAG_PROFILE_ALERT || isAlertChannel) {
+                            if (cancelled.add(sbn.tag to sbn.id)) {
+                                if (sbn.tag != null) nm.cancel(sbn.tag, sbn.id) else nm.cancel(sbn.id)
                             }
-                        }
-                    } else {
-                        for (id in listOf(
-                            NOTIF_WAN_OUTAGE, NOTIF_ROUTER_TELNET, NOTIF_EVIL_TWIN, NOTIF_AI_GUARDIAN,
-                            NOTIF_AUTOPILOT_ALERT, NOTIF_TLS_DRIFT, NOTIF_SYSTEM_PROXY,
-                            NOTIF_ARP_SPOOF, NOTIF_BASELINE_ANOMALY, NOTIF_PLAYBOOK_ACTION
-                        )) {
-                            nm.cancel(NOTIF_TAG_PROFILE_ALERT, id)
-                            nm.cancel(id)
                         }
                     }
                 }
@@ -913,6 +924,11 @@ class BackgroundWatchdogService : Service() {
         ) {
             synchronized(alertNotifLock) {
                 runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        return
+                    }
                     val repo = runCatching { SentinelApplication.instance.repository }.getOrNull()
                     if (expectedEpoch != null && repo != null && expectedEpoch != repo.currentProfileEpoch()) {
                         return

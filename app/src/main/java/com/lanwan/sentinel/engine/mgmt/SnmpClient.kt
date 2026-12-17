@@ -30,6 +30,7 @@ object SnmpClient {
         SYSTEM("Hệ thống (sysDescr/Uptime/Name)", "1.3.6.1.2.1.1"),
         INTERFACES("Cổng mạng (ifTable)", "1.3.6.1.2.1.2.2.1"),
         ARP_TABLE("Bảng ARP / Neighbor (ipNetToMedia)", "1.3.6.1.2.1.4.22.1.2"),
+        NEIGHBOR_DUAL_STACK("Bảng Neighbor Dual-Stack (ipNetToPhysical)", "1.3.6.1.2.1.4.35.1.4"),
         IP_ROUTES("Bảng định tuyến (ipRouteDest)", "1.3.6.1.2.1.4.21.1.1"),
         HOST_RESOURCES("CPU / RAM / Storage (hrSystem)", "1.3.6.1.2.1.25.1")
     }
@@ -177,6 +178,30 @@ object SnmpClient {
         }
     }
 
+    /**
+     * Walks both legacy IPv4 ARP table (`ipNetToMediaPhysAddress`) and RFC 4293 dual-stack
+     * neighbor table (`ipNetToPhysicalPhysAddress`) cleanly, tolerating agents implementing only one.
+     */
+    suspend fun walkArpAndNeighborTables(
+        host: String,
+        port: Int = 161,
+        community: String = "public",
+        maxEntriesPerTable: Int = 128,
+        version2c: Boolean = true,
+        timeoutMs: Int = 900
+    ): Result<List<SnmpVarBind>> {
+        val arpRes = snmpWalk(host, port, community, MibPreset.ARP_TABLE.rootOid, maxEntriesPerTable, version2c, timeoutMs)
+        val dualStackRes = snmpWalk(host, port, community, MibPreset.NEIGHBOR_DUAL_STACK.rootOid, maxEntriesPerTable, version2c, timeoutMs)
+        val merged = LinkedHashMap<String, SnmpVarBind>()
+        arpRes.getOrNull()?.forEach { merged[it.oid] = it }
+        dualStackRes.getOrNull()?.forEach { merged[it.oid] = it }
+        return if (merged.isNotEmpty() || arpRes.isSuccess || dualStackRes.isSuccess) {
+            Result.success(merged.values.toList())
+        } else {
+            arpRes
+        }
+    }
+
     fun encodeSnmpPacket(
         version: Int,
         community: String,
@@ -266,8 +291,10 @@ object SnmpClient {
     private fun formatValue(oidStr: String, tlv: BerTlv): Pair<String, String> = when (tlv.tag) {
         0x02 -> "Integer" to decodeSignedLong(tlv.value).toString()
         0x04 -> {
-            // Force HexString for 6-byte hardware MAC OIDs (ipNetToMediaPhysAddress / ifPhysAddress) so printable-ASCII OUIs (Apple/ASUS/Xiaomi) never decode as garbage text!
-            val isMacOid = oidStr.startsWith("1.3.6.1.2.1.4.22.1.2.") || oidStr.startsWith("1.3.6.1.2.1.2.2.1.6.")
+            // Force HexString for 6-byte hardware MAC OIDs (`ipNetToMediaPhysAddress`, `ipNetToPhysicalPhysAddress`, `ifPhysAddress`) so printable-ASCII OUIs never decode as text!
+            val isMacOid = oidStr.startsWith("1.3.6.1.2.1.4.22.1.2.") ||
+                oidStr.startsWith("1.3.6.1.2.1.4.35.1.4.") ||
+                oidStr.startsWith("1.3.6.1.2.1.2.2.1.6.")
             if (isMacOid && tlv.value.size == 6) {
                 "HexString" to tlv.value.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
             } else {

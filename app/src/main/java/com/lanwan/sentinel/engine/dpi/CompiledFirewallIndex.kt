@@ -46,6 +46,9 @@ class CompiledFirewallIndex private constructor(
     fun findRuleById(ruleId: String): FirewallRule? =
         if (ruleId.isEmpty()) null else ruleLookup[ruleId]
 
+    fun evaluateDomainOnly(domain: String?): FirewallMatchResult =
+        evaluate(dstIp = "", dstPort = 0, domain = domain)
+
     fun evaluate(dstIp: String, dstPort: Int, domain: String?): FirewallMatchResult {
         val cleanIp = dstIp.trim()
         var ipv4Init = false
