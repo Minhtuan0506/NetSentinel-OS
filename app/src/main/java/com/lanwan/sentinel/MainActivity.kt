@@ -2,6 +2,8 @@ package com.lanwan.sentinel
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,6 +17,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -69,6 +72,63 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import java.io.File
 import java.util.Locale
 
+/**
+ * Pure JVM-testable decision policy for Biometric / Device Credential authentication
+ * and lock settings transitions (prevents permanent self-lockout and handles API 26-29 fallback).
+ */
+object BiometricGatePolicy {
+    enum class AuthMethod { BIOMETRIC_PROMPT, DEVICE_CREDENTIAL_FALLBACK, UNAVAILABLE }
+    enum class LockToggleAction {
+        ALLOW_ENABLE,
+        BLOCK_ENABLE_NO_AUTH,
+        ALLOW_DISABLE_DIRECT,
+        REQUIRE_BIOMETRIC_TO_DISABLE,
+        ALLOW_DESTRUCTIVE_RECOVERY
+    }
+
+    fun allowedAuthenticators(sdkInt: Int): Int =
+        if (sdkInt >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        }
+
+    fun resolveAuthMethod(sdkInt: Int, biometricCanAuthResult: Int, isDeviceSecure: Boolean): AuthMethod =
+        when {
+            biometricCanAuthResult == BiometricManager.BIOMETRIC_SUCCESS -> AuthMethod.BIOMETRIC_PROMPT
+            sdkInt <= Build.VERSION_CODES.Q &&
+                (biometricCanAuthResult == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE ||
+                    biometricCanAuthResult == BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE) &&
+                isDeviceSecure -> AuthMethod.DEVICE_CREDENTIAL_FALLBACK
+            else -> AuthMethod.UNAVAILABLE
+        }
+
+    fun canAuthenticate(sdkInt: Int, biometricCanAuthResult: Int, isDeviceSecure: Boolean): Boolean =
+        resolveAuthMethod(sdkInt, biometricCanAuthResult, isDeviceSecure) != AuthMethod.UNAVAILABLE
+
+    fun evaluateToggleTransition(
+        currentlyEnabled: Boolean,
+        wantEnable: Boolean,
+        canAuthenticateNow: Boolean
+    ): LockToggleAction = when {
+        wantEnable && canAuthenticateNow -> LockToggleAction.ALLOW_ENABLE
+        wantEnable && !canAuthenticateNow -> LockToggleAction.BLOCK_ENABLE_NO_AUTH
+        !wantEnable && !currentlyEnabled -> LockToggleAction.ALLOW_DISABLE_DIRECT
+        !wantEnable && currentlyEnabled && canAuthenticateNow -> LockToggleAction.REQUIRE_BIOMETRIC_TO_DISABLE
+        else -> LockToggleAction.ALLOW_DESTRUCTIVE_RECOVERY
+    }
+}
+
+fun canAuthenticateBiometricOrCredential(ctx: Context): Boolean {
+    val authenticators = BiometricGatePolicy.allowedAuthenticators(Build.VERSION.SDK_INT)
+    val bmStatus = BiometricManager.from(ctx).canAuthenticate(authenticators)
+    val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    val isSecure = km?.isDeviceSecure == true
+    return BiometricGatePolicy.canAuthenticate(Build.VERSION.SDK_INT, bmStatus, isSecure)
+}
+
 private data class NotificationDeepLink(
     val tabName: String,
     val subTab: Int? = null
@@ -85,6 +145,23 @@ private fun <T : Enum<T>> enumNameSaver(
 class MainActivity : FragmentActivity() {
 
     private val deepLinkChannel = Channel<NotificationDeepLink>(Channel.BUFFERED)
+    private var pendingCredentialCallbacks: Pair<() -> Unit, () -> Unit>? = null
+    private var pendingCredentialError: ((String) -> Unit)? = null
+
+    private val deviceCredentialLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val callbacks = pendingCredentialCallbacks
+        val errorCb = pendingCredentialError
+        pendingCredentialCallbacks = null
+        pendingCredentialError = null
+        if (res.resultCode == Activity.RESULT_OK) {
+            callbacks?.first?.invoke()
+        } else {
+            errorCb?.invoke("Xác thực mã PIN/mật khẩu hệ thống bị hủy")
+            callbacks?.second?.invoke()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -163,18 +240,39 @@ class MainActivity : FragmentActivity() {
         onDenied: () -> Unit = {},
         onError: (String) -> Unit = {}
     ) {
-        val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        } else {
-            BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        }
-        val bm = BiometricManager.from(this)
-        if (bm.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
-            onError("Thiết bị chưa cài khóa màn hình / vân tay — hãy thiết lập PIN/Vân tay trong Cài đặt Android để dùng Khóa bảo mật")
-            onDenied()
-            return
+        val authenticators = BiometricGatePolicy.allowedAuthenticators(Build.VERSION.SDK_INT)
+        val bmStatus = BiometricManager.from(this).canAuthenticate(authenticators)
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val isSecure = km?.isDeviceSecure == true
+        when (BiometricGatePolicy.resolveAuthMethod(Build.VERSION.SDK_INT, bmStatus, isSecure)) {
+            BiometricGatePolicy.AuthMethod.UNAVAILABLE -> {
+                onError("Thiết bị chưa cài khóa màn hình / vân tay — hãy thiết lập PIN/Vân tay trong Cài đặt Android để dùng Khóa bảo mật")
+                onDenied()
+                return
+            }
+            BiometricGatePolicy.AuthMethod.DEVICE_CREDENTIAL_FALLBACK -> {
+                @Suppress("DEPRECATION")
+                val credIntent = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+                    km?.createConfirmDeviceCredentialIntent("NetSentinel OS • Kho Bảo mật", reason)
+                } else null
+                if (credIntent == null || credIntent.resolveActivity(packageManager) == null) {
+                    onError("Không thể mở màn hình xác thực mã PIN hệ thống")
+                    onDenied()
+                    return
+                }
+                pendingCredentialCallbacks = onSuccess to onDenied
+                pendingCredentialError = onError
+                try {
+                    deviceCredentialLauncher.launch(credIntent)
+                } catch (_: ActivityNotFoundException) {
+                    pendingCredentialCallbacks = null
+                    pendingCredentialError = null
+                    onError("Thiết bị không hỗ trợ xác thực mã PIN hệ thống")
+                    onDenied()
+                }
+                return
+            }
+            BiometricGatePolicy.AuthMethod.BIOMETRIC_PROMPT -> Unit
         }
         val executor = ContextCompat.getMainExecutor(this)
         val prompt = BiometricPrompt(
@@ -196,7 +294,12 @@ class MainActivity : FragmentActivity() {
             .setSubtitle(reason)
             .setAllowedAuthenticators(authenticators)
             .build()
-        prompt.authenticate(info)
+        try {
+            prompt.authenticate(info)
+        } catch (t: Throwable) {
+            onError("Không thể khởi chạy xác thực bảo mật: ${t.message}")
+            onDenied()
+        }
     }
 
     companion object {
@@ -308,13 +411,55 @@ private fun NetSentinelRoot(
         selectedDeviceIp = ip
     }
 
+    fun safeLaunchActivity(intent: Intent, unavailableMsg: String): Boolean {
+        if (intent.resolveActivity(ctx.packageManager) == null) {
+            vm.postToast(unavailableMsg)
+            return false
+        }
+        return try {
+            ctx.startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            vm.postToast(unavailableMsg)
+            false
+        } catch (t: Throwable) {
+            vm.postToast("$unavailableMsg: ${t.message}")
+            false
+        }
+    }
+
+    fun safeLaunchForResult(
+        launcher: ActivityResultLauncher<Intent>,
+        intent: Intent,
+        unavailableMsg: String,
+        onUnavailable: () -> Unit = {}
+    ): Boolean {
+        if (intent.resolveActivity(ctx.packageManager) == null) {
+            onUnavailable()
+            vm.postToast(unavailableMsg)
+            return false
+        }
+        return try {
+            launcher.launch(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            onUnavailable()
+            vm.postToast(unavailableMsg)
+            false
+        } catch (t: Throwable) {
+            onUnavailable()
+            vm.postToast("$unavailableMsg: ${t.message}")
+            false
+        }
+    }
+
     fun launchApkInstallerIntent(apkFile: File) {
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        ctx.startActivity(intent)
+        safeLaunchActivity(intent, "Thiết bị không có trình cài đặt gói APK")
     }
 
     val unknownSourcesLauncher = rememberLauncherForActivityResult(
@@ -489,7 +634,11 @@ private fun NetSentinelRoot(
                 val prep = VpnService.prepare(ctx)
                 if (prep != null) {
                     pendingVpnConsentMode = ev.desiredVpnMode?.name
-                    vpnPermissionLauncher.launch(prep)
+                    safeLaunchForResult(
+                        vpnPermissionLauncher,
+                        prep,
+                        "Thiết bị không hỗ trợ cấp quyền VPN cục bộ"
+                    ) { pendingVpnConsentMode = null }
                 } else {
                     ev.desiredVpnMode?.let { vm.setVpnModeAndNotify(it) }
                     vm.startVpnService()
@@ -537,7 +686,11 @@ private fun NetSentinelRoot(
             val prepIntent = VpnService.prepare(ctx)
             if (prepIntent != null) {
                 pendingVpnConsentMode = targetMode.name
-                vpnPermissionLauncher.launch(prepIntent)
+                safeLaunchForResult(
+                    vpnPermissionLauncher,
+                    prepIntent,
+                    "Thiết bị không hỗ trợ cấp quyền VPN cục bộ"
+                ) { pendingVpnConsentMode = null }
             } else {
                 if (preferredMode != null) {
                     vm.setVpnModeAndNotify(preferredMode)
@@ -565,7 +718,16 @@ private fun NetSentinelRoot(
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            ctx.startActivity(Intent.createChooser(intent, "Xuất / Chia sẻ tệp NetSentinel OS"))
+            if (intent.resolveActivity(ctx.packageManager) == null) {
+                vm.postToast("Không tìm thấy ứng dụng hỗ trợ chia sẻ tệp")
+                return
+            }
+            val chooser = Intent.createChooser(intent, "Xuất / Chia sẻ tệp NetSentinel OS")
+            try {
+                ctx.startActivity(chooser)
+            } catch (_: ActivityNotFoundException) {
+                vm.postToast("Không tìm thấy ứng dụng hỗ trợ chia sẻ tệp")
+            }
         } catch (e: Exception) {
             vm.postToast("Lỗi chia sẻ tệp: ${e.message}")
         }
@@ -581,7 +743,14 @@ private fun NetSentinelRoot(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     "package:${ctx.packageName}".toUri()
                 )
-                unknownSourcesLauncher.launch(permIntent)
+                safeLaunchForResult(
+                    unknownSourcesLauncher,
+                    permIntent,
+                    "Không thể mở cài đặt 'Nguồn không xác định' trên thiết bị này"
+                ) {
+                    MainActivity.consumePendingInstallApkPath(ctx)
+                    pendingInstallApkPath = null
+                }
                 return
             }
             MainActivity.consumePendingInstallApkPath(ctx)
@@ -628,13 +797,14 @@ private fun NetSentinelRoot(
                 hostState = snackbarHostState,
                 modifier = if (isSimple) {
                     Modifier
+                        .then(if (!showConsumerBottomBar) Modifier.navigationBarsPadding() else Modifier)
                         .imePadding()
                         .padding(bottom = 12.dp)
                 } else {
                     Modifier
                         .navigationBarsPadding()
                         .imePadding()
-                        .padding(bottom = if (activeDeviceIp != null || imeVisible) 16.dp else 92.dp)
+                        .padding(bottom = if (activeDeviceIp != null || imeVisible) 16.dp else 84.dp)
                 }
             )
         }
@@ -665,12 +835,15 @@ private fun NetSentinelRoot(
                 .background(p.background)
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding)
+                .displayCutoutPadding()
                 .imePadding()
         } else {
             Modifier
                 .fillMaxSize()
                 .background(p.background)
-                .padding(top = innerPadding.calculateTopPadding())
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .displayCutoutPadding()
                 .imePadding()
         }
         Box(modifier = contentModifier) {

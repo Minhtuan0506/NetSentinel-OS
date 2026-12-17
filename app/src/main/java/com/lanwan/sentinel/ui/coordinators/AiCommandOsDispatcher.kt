@@ -405,8 +405,20 @@ class AiCommandOsDispatcher(
         networkSweep.getFullSweepJobRef()?.cancel(); networkSweep.setFullSweepJobRef(newJob); newJob.start()
     }
 
-    fun analyzeSpecificAlertWithAi(alert: SecurityAlert) = runAiNetworkAnalysis(AiAnalysisMode.THREAT_HUNT, "Phân tích cảnh báo [${alert.severity.labelVi}] ${alert.title}: ${alert.detail} (src=${alert.sourceIp}, dst=${alert.targetIp})")
-    fun diagnoseSpecificDeviceWithAi(device: NetworkDevice) = runAiNetworkAnalysis(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX, "Phân tích ${device.displayName} (${device.ip}, ${device.vendor}, ports=${device.openPorts.joinToString { "${it.port}/${it.service}" }})")
+    fun analyzeSpecificAlertWithAi(alert: SecurityAlert) {
+        val sTitle = AiNetworkAnalyzer.sanitizeUntrustedPromptField(alert.title, 120)
+        val sDetail = AiNetworkAnalyzer.sanitizeUntrustedPromptField(alert.detail, 240)
+        val sSrc = AiNetworkAnalyzer.sanitizeUntrustedPromptField(alert.sourceIp, 64)
+        val sDst = AiNetworkAnalyzer.sanitizeUntrustedPromptField(alert.targetIp, 64)
+        runAiNetworkAnalysis(AiAnalysisMode.THREAT_HUNT, "Phân tích cảnh báo [${alert.severity.labelVi}] $sTitle: $sDetail (src=$sSrc, dst=$sDst)")
+    }
+    fun diagnoseSpecificDeviceWithAi(device: NetworkDevice) {
+        val sName = AiNetworkAnalyzer.sanitizeUntrustedPromptField(device.displayName, 80)
+        val sIp = AiNetworkAnalyzer.sanitizeUntrustedPromptField(device.ip, 64)
+        val sVendor = AiNetworkAnalyzer.sanitizeUntrustedPromptField(device.vendor, 80)
+        val sPorts = device.openPorts.joinToString { "${it.port}/${AiNetworkAnalyzer.sanitizeUntrustedPromptField(it.service, 40)}" }
+        runAiNetworkAnalysis(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX, "Phân tích $sName ($sIp, $sVendor, ports=$sPorts)")
+    }
 
     fun toggleAiAutoObserver(enabled: Boolean) {
         val curr = repo.aiAutoObserver.value
@@ -462,8 +474,10 @@ class AiCommandOsDispatcher(
 
     fun buildRedactedAppStateSummary(): String {
         val activeSlot = repo.resolveEffectiveAiHubConfig().effectiveActiveSlot()
-        val aiSummary = activeSlot?.let { "${it.model.ifBlank { it.dialect.name }}[${it.dialect.name}]" } ?: repo.aiConfig.value.selectedModel
-        return "- Mode=${repo.appMode.value.name} | AI=$aiSummary(${repo.aiAdvancedSettings.value.authorityLevel.name}) | VPN=${repo.vpnRunning.value} | Watchdog=${repo.watchdogRunning.value} | Profile=${repo.activeProfile()?.name ?: "-"} | Rules=${repo.rules.value.count { it.enabled }}/${repo.rules.value.size}"
+        val rawAi = activeSlot?.let { "${it.model.ifBlank { it.dialect.name }}[${it.dialect.name}]" } ?: repo.aiConfig.value.selectedModel
+        val aiSummary = AiNetworkAnalyzer.sanitizeUntrustedPromptField(rawAi, 80)
+        val profileName = AiNetworkAnalyzer.sanitizeUntrustedPromptField(repo.activeProfile()?.name ?: "-", 80)
+        return "- Mode=${repo.appMode.value.name} | AI=$aiSummary(${repo.aiAdvancedSettings.value.authorityLevel.name}) | VPN=${repo.vpnRunning.value} | Watchdog=${repo.watchdogRunning.value} | Profile=$profileName | Rules=${repo.rules.value.count { it.enabled }}/${repo.rules.value.size}"
     }
 
     fun isValidCurrentExecutionIdentity(sessionId: String, profileId: String, profileEpoch: Long): Boolean =

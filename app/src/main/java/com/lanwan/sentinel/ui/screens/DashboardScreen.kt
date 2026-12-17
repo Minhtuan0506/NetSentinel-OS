@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.ui.screens
 
+import android.content.ClipData
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -24,15 +25,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.soc.AutonomyExecutionSupport
 import com.lanwan.sentinel.model.AiAutoActionRecord
@@ -53,6 +54,7 @@ import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
@@ -199,7 +201,7 @@ fun DashboardScreen(
                 DashboardEmptyAlertsCard()
             }
         } else {
-            items(recentAlerts, key = { it.id }) { alert ->
+            items(recentAlerts, key = { it.id }, contentType = { "dashboard_alert" }) { alert ->
                 DashboardAlertItemCard(
                     alert = alert,
                     aiBusy = aiBusy,
@@ -244,8 +246,9 @@ private fun DashboardCrashAndOtaSection(
     onInstallApk: (File) -> Unit
 ) {
     val p = LocalHyperPalette.current
-    val clipboard = LocalClipboardManager.current
-    var lastCrashLog by remember { mutableStateOf(SentinelApplication.instance.readLastCrashReport()) }
+    val clipboard = LocalClipboard.current
+    val clipScope = rememberCoroutineScope()
+    val lastCrashLog by vm.lastCrashReport.collectAsStateWithLifecycle()
     val otaUpdate by vm.otaUpdateInfo.collectAsStateWithLifecycle()
     val otaBusy by vm.otaBusy.collectAsStateWithLifecycle()
     val otaDownloading by vm.otaDownloading.collectAsStateWithLifecycle()
@@ -280,7 +283,9 @@ private fun DashboardCrashAndOtaSection(
                         accentColor = HyperColors.HyperCrimson,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            clipboard.setText(AnnotatedString(crashText))
+                            clipScope.launch {
+                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("NetSentinel CrashLog", crashText)))
+                            }
                             vm.postToast("Đã copy Crash Log vào Clipboard")
                         }
                     )
@@ -288,10 +293,7 @@ private fun DashboardCrashAndOtaSection(
                         text = "Ẩn báo cáo",
                         compact = true,
                         modifier = Modifier.weight(1f),
-                        onClick = {
-                            SentinelApplication.instance.clearLastCrashReport()
-                            lastCrashLog = null
-                        }
+                        onClick = { vm.dismissLastCrashReport() }
                     )
                 }
             }
@@ -1912,14 +1914,40 @@ private fun DashboardTrafficSection(vm: MainViewModel) {
         )
         Spacer(Modifier.height(10.dp))
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            MetricMini("Gói kiểm tra", totalPackets.toString(), p.blueInk)
-            MetricMini("Đã chặn", blockedPackets.toString(), p.crimsonInk)
-            MetricMini("Đẩy ra (OUT)", formatBytes(bytesOut), HyperColors.HyperIndigo)
-            MetricMini("Nhận về (IN)", formatBytes(bytesIn), p.emeraldInk)
+        val metrics = listOf(
+            Triple("Gói kiểm tra", totalPackets.toString(), p.blueInk),
+            Triple("Đã chặn", blockedPackets.toString(), p.crimsonInk),
+            Triple("Đẩy ra (OUT)", formatBytes(bytesOut), HyperColors.HyperIndigo),
+            Triple("Nhận về (IN)", formatBytes(bytesIn), p.emeraldInk)
+        )
+        val fontScale = LocalDensity.current.fontScale
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            if (maxWidth < 400.dp || fontScale >= 1.25f) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    metrics.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            pair.forEach { (label, value, color) ->
+                                MetricMini(label, value, color, modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    metrics.forEach { (label, value, color) ->
+                        MetricMini(label, value, color)
+                    }
+                }
+            }
         }
     }
 }
@@ -2135,15 +2163,17 @@ fun SensorCoverageRow(items: List<SensorCoverageItem>) {
 }
 
 @Composable
-private fun MetricMini(label: String, value: String, color: Color) {
+private fun MetricMini(label: String, value: String, color: Color, modifier: Modifier = Modifier) {
     val p = LocalHyperPalette.current
-    Column {
-        Text(label, color = p.textMuted, fontSize = 10.5.sp)
+    Column(modifier = modifier) {
+        Text(label, color = p.textMuted, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
             text = value,
             color = color,
             style = HyperType.metricCompact,
-            fontSize = 13.5.sp
+            fontSize = 13.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

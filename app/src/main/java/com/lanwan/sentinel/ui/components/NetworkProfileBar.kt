@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -19,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +41,7 @@ import com.lanwan.sentinel.ui.theme.LocalHyperPalette
  * Visible on ALL tabs so the user always sees which isolated Network Profile is active
  * and can switch, create a clean blank profile, rename, or delete in 1 tap.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NetworkProfileStrip(
     vm: MainViewModel,
@@ -101,112 +104,68 @@ fun NetworkProfileStrip(
         border = BorderStroke(1.dp, accent.copy(alpha = 0.28f)),
         shadowElevation = if (p.isDark) 0.dp else 1.5.dp
     ) {
-        Row(
+        val fontScale = LocalDensity.current.fontScale
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(transportIcon, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+            val useStackedLayout = maxWidth < 380.dp || fontScale >= 1.3f
+            if (useStackedLayout) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = displayName,
-                        color = p.textPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (localNet.isConnected) HyperColors.HyperEmerald else p.textMuted)
-                    )
-                }
-                Text(
-                    text = subLine,
-                    color = p.textSecondary,
-                    fontSize = 10.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            if (onSwitchToSimpleMode != null) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f),
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .clip(RoundedCornerShape(50))
-                        .clickable(onClick = onSwitchToSimpleMode)
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)) {
-                        Text(
-                            text = "Phổ thông",
-                            color = HyperColors.HyperEmerald,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ProfileStripIdentity(
+                            transportIcon = transportIcon,
+                            accent = accent,
+                            displayName = displayName,
+                            subLine = subLine,
+                            isConnected = localNet.isConnected,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ProfileStripActions(
+                            onSwitchToSimpleMode = onSwitchToSimpleMode,
+                            onOpenManager = { showManager = true },
+                            onOpenCreate = { showCreateDialog = true }
                         )
                     }
                 }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = HyperColors.HyperBlue.copy(alpha = if (p.isDark) 0.22f else 0.11f),
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .clip(RoundedCornerShape(50))
-                    .clickable { showManager = true }
-            ) {
+            } else {
                 Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Rounded.SwapHoriz, contentDescription = "Đổi Profile", tint = HyperColors.HyperBlue, modifier = Modifier.size(14.dp))
-                    Text(
-                        "Profile",
-                        color = HyperColors.HyperBlue,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false
+                    ProfileStripIdentity(
+                        transportIcon = transportIcon,
+                        accent = accent,
+                        displayName = displayName,
+                        subLine = subLine,
+                        isConnected = localNet.isConnected,
+                        modifier = Modifier.weight(1f)
                     )
-                }
-            }
-
-            IconButton(
-                onClick = { showCreateDialog = true },
-                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Tạo Profile mới", tint = HyperColors.HyperEmerald, modifier = Modifier.size(16.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ProfileStripActions(
+                            onSwitchToSimpleMode = onSwitchToSimpleMode,
+                            onOpenManager = { showManager = true },
+                            onOpenCreate = { showCreateDialog = true }
+                        )
+                    }
                 }
             }
         }
@@ -262,6 +221,8 @@ internal fun NetworkProfileManagerDialog(
     ) {
         Surface(
             modifier = Modifier
+                .systemBarsPadding()
+                .imePadding()
                 .fillMaxWidth(0.94f)
                 .heightIn(max = 650.dp),
             shape = RoundedCornerShape(26.dp),
@@ -386,7 +347,7 @@ internal fun NetworkProfileManagerDialog(
                         .weight(1f, fill = false),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(profiles, key = { it.id }) { prof ->
+                    items(profiles, key = { it.id }, contentType = { "network_profile" }) { prof ->
                         val isActive = prof.id == activeProfileId
                         val boundRoutersCount = routers.count { it.networkProfileId == prof.id }
                         Surface(
@@ -542,13 +503,15 @@ internal fun NetworkProfileManagerDialog(
             onDismissRequest = { renamingProfile = null },
             title = { Text("Đổi tên Profile Mạng") },
             text = {
-                OutlinedTextField(
-                    value = draftName,
-                    onValueChange = { draftName = it },
-                    label = { Text("Tên gợi nhớ (VD: Nhà riêng, Văn phòng Q1)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = { draftName = it },
+                        label = { Text("Tên gợi nhớ (VD: Nhà riêng, Văn phòng Q1)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             },
             confirmButton = {
                 Button(
@@ -627,7 +590,10 @@ internal fun CreateNetworkProfileDialog(
         onDismissRequest = onDismiss,
         title = { Text("Tạo Profile Mạng mới") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = "Profile mới sẽ hoàn toàn trống sạch (0 thiết bị cũ, 0 cảnh báo cũ, 0 chat AI cũ) để bạn quản lý riêng mạng này.",
                     fontSize = 12.sp
@@ -664,6 +630,129 @@ internal fun CreateNetworkProfileDialog(
             TextButton(onClick = onDismiss) { Text("Hủy") }
         }
     )
+}
+
+@Composable
+private fun ProfileStripIdentity(
+    transportIcon: ImageVector,
+    accent: Color,
+    displayName: String,
+    subLine: String,
+    isConnected: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalHyperPalette.current
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(CircleShape)
+            .background(accent.copy(alpha = 0.14f)),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(transportIcon, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
+    }
+
+    Column(modifier = modifier) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = displayName,
+                color = p.textPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (isConnected) HyperColors.HyperEmerald else p.textMuted)
+            )
+        }
+        Text(
+            text = subLine,
+            color = p.textSecondary,
+            fontSize = 10.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun ProfileStripActions(
+    onSwitchToSimpleMode: (() -> Unit)?,
+    onOpenManager: () -> Unit,
+    onOpenCreate: () -> Unit
+) {
+    val p = LocalHyperPalette.current
+    if (onSwitchToSimpleMode != null) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f),
+            modifier = Modifier
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(RoundedCornerShape(50))
+                .clickable(onClick = onSwitchToSimpleMode)
+        ) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)) {
+                Text(
+                    text = "Phổ thông",
+                    color = HyperColors.HyperEmerald,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    softWrap = false
+                )
+            }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = HyperColors.HyperBlue.copy(alpha = if (p.isDark) 0.22f else 0.11f),
+        modifier = Modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onOpenManager)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(Icons.Rounded.SwapHoriz, contentDescription = "Đổi Profile", tint = HyperColors.HyperBlue, modifier = Modifier.size(14.dp))
+            Text(
+                "Profile",
+                color = HyperColors.HyperBlue,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                softWrap = false
+            )
+        }
+    }
+
+    IconButton(
+        onClick = onOpenCreate,
+        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(HyperColors.HyperEmerald.copy(alpha = if (p.isDark) 0.22f else 0.12f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Rounded.Add, contentDescription = "Tạo Profile mới", tint = HyperColors.HyperEmerald, modifier = Modifier.size(16.dp))
+        }
+    }
 }
 
 private fun profileTransportIcon(transportType: String, connected: Boolean): ImageVector {

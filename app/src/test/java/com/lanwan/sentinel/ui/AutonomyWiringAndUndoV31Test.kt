@@ -1228,7 +1228,14 @@ class AutonomyWiringAndUndoV31Test {
                     onRequestVpn = { requestedModes += it }
                 )
                 assertEquals(listOf(VpnInspectionMode.FULL_DPI), requestedModes)
+                assertTrue(
+                    "Wave 5 keeps ENABLE_VPN_SHIELD PENDING until VPN actually enters running state",
+                    repo.aiProposals.value.any { it.dedupKey == "VPN_SHIELD:ENABLE" && it.status == AiProposalStatus.PENDING }
+                )
+                repo.setVpnMode(VpnInspectionMode.FULL_DPI)
+                repo.setVpnRunning(true)
                 assertTrue(repo.aiProposals.value.none { it.dedupKey == "VPN_SHIELD:ENABLE" })
+                repo.setVpnRunning(false)
 
                 stack.autonomy.approveRepairProposal(
                     repo.aiProposals.value.first { it.dedupKey == "OPEN_MODEM_BROWSER:http://192.168.1.1" },

@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FactCheck
 import androidx.compose.material.icons.rounded.*
@@ -26,7 +27,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.engine.ai.AiUserReportParser
 import com.lanwan.sentinel.model.AiAppCommand
@@ -138,7 +138,7 @@ private fun SimpleAiAutopilotContent(
     val otaDownloading by vm.otaDownloading.collectAsStateWithLifecycle()
     val otaProgress by vm.otaDownloadProgress.collectAsStateWithLifecycle()
 
-    var lastCrashLog by remember { mutableStateOf(SentinelApplication.instance.readLastCrashReport()) }
+    val lastCrashLog by vm.lastCrashReport.collectAsStateWithLifecycle()
     var userRequest by remember(activeProfileId) { mutableStateOf("") }
     var showTechDetails by remember(activeProfileId) { mutableStateOf(false) }
     var confirmCleanWorkspace by remember { mutableStateOf(false) }
@@ -154,7 +154,7 @@ private fun SimpleAiAutopilotContent(
     ) {
         // OTA Online Update Banner right at the top when available
         otaUpdate?.let { upd ->
-            item {
+            item(key = "ota_banner", contentType = "ota_banner") {
                 HyperCard(padding = 14.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -208,7 +208,7 @@ private fun SimpleAiAutopilotContent(
 
         // Network Profile Switch Banner whenever phone switches network or user switches/creates profile
         networkSwitchNotice?.let { sw ->
-            item {
+            item(key = "switch_notice", contentType = "switch_notice") {
                 HyperCard(padding = 14.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -272,21 +272,18 @@ private fun SimpleAiAutopilotContent(
 
         // CrashGuard brief dismissible notice if prior crash happened
         if (lastCrashLog != null) {
-            item {
+            item(key = "crash_notice", contentType = "crash_notice") {
                 HyperCard(padding = 12.dp) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("Ứng dụng vừa khôi phục an toàn sau lỗi phiên trước.", color = HyperColors.HyperAmber, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                        TextButton(onClick = {
-                            SentinelApplication.instance.clearLastCrashReport()
-                            lastCrashLog = null
-                        }) { Text("Đã hiểu", fontSize = 12.sp) }
+                        TextButton(onClick = { vm.dismissLastCrashReport() }) { Text("Đã hiểu", fontSize = 12.sp) }
                     }
                 }
             }
         }
 
         // 1. Flagship HyperOS 4 Friendly Gradient Greeting & Status Hero
-        item {
+        item(key = "hero_greeting", contentType = "hero_greeting") {
             val heroBrush = when (finalReport?.status) {
                 SimpleHealthStatus.NGUY_HIEM -> Brush.linearGradient(listOf(Color(0xFFDC2626), Color(0xFFB91C1C)))
                 SimpleHealthStatus.CAN_CHU_Y -> Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
@@ -372,16 +369,21 @@ private fun SimpleAiAutopilotContent(
                             shape = RoundedCornerShape(50),
                             color = Color.White.copy(alpha = 0.18f),
                             modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(RoundedCornerShape(50))
                                 .clickable { confirmCleanWorkspace = true }
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
-                                Icon(Icons.Rounded.CleaningServices, contentDescription = "Làm sạch mạng này", tint = Color.White, modifier = Modifier.size(12.dp))
-                                Text("Làm sạch", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(Icons.Rounded.CleaningServices, contentDescription = "Làm sạch mạng này", tint = Color.White, modifier = Modifier.size(13.dp))
+                                    Text("Làm sạch", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         }
                     }
@@ -408,7 +410,7 @@ private fun SimpleAiAutopilotContent(
         }
 
         // 2. Simple AI Request Box + 4 Everyday 1-Tap Actions
-        item {
+        item(key = "ai_request_box", contentType = "ai_request_box") {
             HyperCard {
                 Text(
                     "Yêu cầu AI kiểm tra & xử lý giúp bạn",
@@ -584,7 +586,7 @@ private fun SimpleAiAutopilotContent(
 
         // HIGH-RISK APPROVAL GATE CARD (Destructive / Credential operations ALWAYS require explicit user approval)
         if (pendingHighRiskCommands.isNotEmpty()) {
-            item {
+            item(key = "high_risk_confirm", contentType = "high_risk_confirm") {
                 SimpleAiHighRiskConfirmCard(
                     commands = pendingHighRiskCommands,
                     busy = appCommandBusy,
@@ -607,7 +609,7 @@ private fun SimpleAiAutopilotContent(
 
         // Live SSE Streaming Preview
         if (streamingAiText.isNotBlank() && (aiBusy || fullSweepBusy)) {
-            item {
+            item(key = "streaming_preview", contentType = "streaming_preview") {
                 HyperCard(padding = 14.dp) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         HyperBadge("AI đang phân tích trực tiếp", HyperColors.HyperBlue)
@@ -622,7 +624,7 @@ private fun SimpleAiAutopilotContent(
         // 3. KẾT QUẢ CUỐI CÙNG — Zero-Jargon Final User Report Card
         val report = finalReport
         if (report != null) {
-            item {
+            item(key = "final_report_${report.generatedAtMs}", contentType = "final_report") {
                 val hasMatchingRouter = remember(routers, localNet, activeProfileId) {
                     vm.repo.findMatchingRouterForCurrentNetwork() != null
                 }
@@ -707,7 +709,7 @@ private fun SimpleAiAutopilotContent(
                     fontWeight = FontWeight.Bold
                 )
             },
-            text = { Text(fb.message, fontSize = 13.sp, lineHeight = 19.sp) },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(fb.message, fontSize = 13.sp, lineHeight = 19.sp) } },
             confirmButton = {
                 HyperPrimaryButton(
                     text = if (fb.isUpgradeFromDnsGuard) "Chuyển Full DPI" else "Bật Lá chắn",
@@ -735,7 +737,9 @@ private fun SimpleAiAutopilotContent(
             onDismissRequest = { confirmCleanWorkspace = false },
             title = { Text("Dọn sạch dữ liệu mạng hiện tại?") },
             text = {
-                Text("Thao tác này sẽ xóa toàn bộ danh sách thiết bị, cảnh báo, lịch sử chat AI và báo cáo cũ của Profile mạng đang mở để quét mới lại từ đầu. Các Profile mạng khác vẫn được giữ nguyên.")
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Thao tác này sẽ xóa toàn bộ danh sách thiết bị, cảnh báo, lịch sử chat AI và báo cáo cũ của Profile mạng đang mở để quét mới lại từ đầu. Các Profile mạng khác vẫn được giữ nguyên.")
+                }
             },
             confirmButton = {
                 HyperPrimaryButton(
@@ -801,17 +805,17 @@ private fun SimpleAiHighRiskConfirmCard(
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Text(
-                        AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd),
+                        ConsumerUiCompactLabels.sanitizeConsumerCopy(AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)),
                         color = p.textPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp
                     )
                     if (cmd.description.isNotBlank()) {
-                        Text(cmd.description, color = p.textSecondary, fontSize = 12.sp)
+                        Text(ConsumerUiCompactLabels.sanitizeConsumerCopy(cmd.description), color = p.textSecondary, fontSize = 12.sp)
                     }
                     if (cmd.safetyReason.isNotBlank()) {
                         Text(
-                            "⚠ ${cmd.safetyReason}",
+                            "⚠ ${ConsumerUiCompactLabels.sanitizeConsumerCopy(cmd.safetyReason)}",
                             color = HyperColors.HyperCrimson,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold
@@ -1051,7 +1055,7 @@ private fun FinalPlainResultCard(
                 extraAppCmds.forEach { cmd ->
                     val cmdValid = isCommandValid(cmd)
                     HyperPrimaryButton(
-                        text = if (cmdValid) AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd) else "Phiên cũ — quét lại để chạy",
+                        text = if (cmdValid) ConsumerUiCompactLabels.sanitizeConsumerCopy(AiCommandOsEngine.toPlainVietnameseAppCommandLabel(cmd)) else "Phiên cũ — quét lại để chạy",
                         icon = Icons.Rounded.AutoAwesome,
                         accentColor = if (cmd.requiresExplicitConfirm) HyperColors.HyperAmber else HyperColors.HyperIndigo,
                         compact = true,
@@ -1065,7 +1069,7 @@ private fun FinalPlainResultCard(
                     val canRun = act.target == RouterCommandTarget.LOCAL_DPI_RULE || hasRouterSaved
                     val actValid = isActionValid(act)
                     HyperPrimaryButton(
-                        text = if (actValid) AiUserReportParser.toPlainVietnameseActionLabel(act) else "Phiên cũ — quét lại để chạy",
+                        text = if (actValid) ConsumerUiCompactLabels.sanitizeConsumerCopy(AiUserReportParser.toPlainVietnameseActionLabel(act)) else "Phiên cũ — quét lại để chạy",
                         icon = Icons.Rounded.AutoFixHigh,
                         accentColor = if (act.riskLevel == CommandRiskLevel.HIGH_IMPACT) Color(0xFFFF6B00) else HyperColors.HyperIndigo,
                         compact = true,

@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.ui.components
 
+import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -20,8 +21,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,9 +39,11 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -82,6 +88,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +109,35 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@Composable
+fun rememberReducedMotion(): Boolean {
+    val ctx = LocalContext.current
+    return remember(ctx) {
+        runCatching {
+            Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
+}
+
+@Composable
+fun HyperAdaptiveContainer(
+    modifier: Modifier = Modifier,
+    maxContentWidth: Dp = 840.dp,
+    content: @Composable BoxScope.() -> Unit
+) {
+    BoxWithConstraints(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        val innerModifier = if (maxWidth >= 600.dp) {
+            Modifier.fillMaxWidth().widthIn(max = maxContentWidth)
+        } else {
+            Modifier.fillMaxWidth()
+        }
+        Box(modifier = innerModifier, content = content)
+    }
+}
+
 /**
  * Render-layer spring press feedback (`graphicsLayer` only — zero layout-phase invalidations).
  */
@@ -111,9 +147,11 @@ fun Modifier.hyperSpringPress(
     enabled: Boolean = true,
     pressedScale: Float = 0.96f
 ): Modifier {
+    val reducedMotion = rememberReducedMotion()
+    if (reducedMotion || !enabled) return this
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) pressedScale else 1f,
+        targetValue = if (pressed) pressedScale else 1f,
         animationSpec = spring(
             dampingRatio = 0.78f,
             stiffness = 600f
@@ -887,7 +925,8 @@ fun HyperSegmentedTabs(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .height(IntrinsicSize.Min)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(p.surfaceSubtle)
             .border(1.dp, p.border, RoundedCornerShape(16.dp))
@@ -1100,7 +1139,10 @@ fun AiRouterActionHighImpactDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
                     text = "Thiết bị đích: ${targetRouterLabel.ifBlank { action.target.labelVi }}",
                     color = p.blueInk,

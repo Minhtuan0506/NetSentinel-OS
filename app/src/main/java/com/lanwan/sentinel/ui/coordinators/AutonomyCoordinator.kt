@@ -17,6 +17,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Coordinates v3.1.0 Autonomous AI Network OS lifecycle:
@@ -58,10 +59,12 @@ class AutonomyCoordinator(
     },
     private val inDozeProvider: () -> Boolean = { false },
     private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
-    private val postToast: (String) -> Unit = {}
+    private val postToast: (String) -> Unit = {},
+    private val isAppInForeground: () -> Boolean = { true }
 ) {
     private var startupSweepJob: Job? = null
-    private var cycleJob: Job? = null
+    private val cycleJobRef = AtomicReference<Job?>(null)
+    private val cycleScheduleLock = Any()
     private var proposalExecJob: Job? = null
     private val proposalExecLock = Any()
     private val inFlightUndoIds = ConcurrentHashMap.newKeySet<String>()
@@ -70,13 +73,17 @@ class AutonomyCoordinator(
 
     fun cancelForProfileTransition(callerJob: Job?) {
         if (!startupSweepJob.isOrContainsJob(callerJob)) { startupSweepJob?.cancel(); startupSweepJob = null }
-        if (!cycleJob.isOrContainsJob(callerJob)) { cycleJob?.cancel(); cycleJob = null }
+        val curCycle = cycleJobRef.get()
+        if (!curCycle.isOrContainsJob(callerJob)) {
+            curCycle?.cancel()
+            cycleJobRef.compareAndSet(curCycle, null)
+        }
         if (!proposalExecJob.isOrContainsJob(callerJob)) { proposalExecJob?.cancel(); proposalExecJob = null }
     }
 
     fun onCleared() {
         startupSweepJob?.cancel()
-        cycleJob?.cancel()
+        cycleJobRef.getAndSet(null)?.cancel()
         proposalExecJob?.cancel()
     }
 
@@ -117,7 +124,7 @@ class AutonomyCoordinator(
         val hydratedNow = repo.isHydrated.value
         if (hydratedNow) {
             val obs = repo.aiAutoObserver.value
-            if (obs.enabled && repo.watchdogDesiredEnabled.value && !repo.watchdogRunning.value) {
+            if (obs.enabled && repo.watchdogDesiredEnabled.value && !repo.watchdogRunning.value && isAppInForeground()) {
                 startWatchdogSafely()
             }
             if (!obs.enabled || !obs.autonomousStartupSweepEnabled) return
@@ -126,13 +133,13 @@ class AutonomyCoordinator(
         startupSweepJob = scope.launch(Dispatchers.IO) {
             repo.awaitHydrated()
             val latestObs = repo.aiAutoObserver.value
-            if (!hydratedNow && latestObs.enabled && repo.watchdogDesiredEnabled.value && !repo.watchdogRunning.value) {
+            if (!hydratedNow && latestObs.enabled && repo.watchdogDesiredEnabled.value && !repo.watchdogRunning.value && isAppInForeground()) {
                 startWatchdogSafely()
             }
-            if (latestObs.enabled && latestObs.autonomousStartupSweepEnabled) {
+            if (latestObs.enabled && latestObs.autonomousStartupSweepEnabled && isAppInForeground()) {
                 profileCoordinator.awaitPendingNetworkRefresh()
                 val postRefreshObs = repo.aiAutoObserver.value
-                if (postRefreshObs.enabled && postRefreshObs.autonomousStartupSweepEnabled) {
+                if (postRefreshObs.enabled && postRefreshObs.autonomousStartupSweepEnabled && isAppInForeground()) {
                     runAutonomousCycleIfDue(AiAutonomyOrchestrator.TriggerSource.FOREGROUND_STARTUP, forceRun = false)
                 }
             }
@@ -199,15 +206,20 @@ class AutonomyCoordinator(
         trigger: AiAutonomyOrchestrator.TriggerSource,
         forceRun: Boolean = false
     ): Job {
-        val prev = cycleJob
-        if (!forceRun && prev?.isActive == true) return prev
-        val next = profileCoordinator.launchProfileJob(CoroutineStart.LAZY) { _ ->
-            withContext(Dispatchers.IO) {
-                runAutonomousCycleIfDue(trigger, forceRun = forceRun)
+        var prevToJoin: Job? = null
+        val next: Job
+        synchronized(cycleScheduleLock) {
+            val current = cycleJobRef.get()
+            if (!forceRun && current?.isActive == true) return current
+            if (forceRun) prevToJoin = current
+            next = profileCoordinator.launchProfileJob(CoroutineStart.LAZY) { _ ->
+                withContext(Dispatchers.IO) {
+                    prevToJoin?.cancelAndJoin()
+                    runAutonomousCycleIfDue(trigger, forceRun = forceRun)
+                }
             }
+            cycleJobRef.set(next)
         }
-        if (forceRun) prev?.cancel()
-        cycleJob = next
         next.start()
         return next
     }
@@ -326,10 +338,11 @@ class AutonomyCoordinator(
                 val targetMode = active.targetMode ?: proposal.targetMode ?: VpnInspectionMode.FULL_DPI
                 if (repo.vpnRunning.value) {
                     toolbox.setVpnModeAndNotify(targetMode)
+                    repo.resolveAiProposal(active.id, AiProposalStatus.APPROVED, expectedEpoch = epoch)
                 } else {
+                    // Keep PENDING until VPN transitions to running; SentinelRepository.setVpnRunning(true) resolves it.
                     onRequestVpn(targetMode)
                 }
-                repo.resolveAiProposal(active.id, AiProposalStatus.APPROVED, expectedEpoch = epoch)
             }
 
             AiProposalKind.OPEN_MODEM_BROWSER -> {

@@ -618,13 +618,21 @@ class ProfileLifecycleCoordinator(
                 if (name.isBlank()) return false to "Thiếu tên Site công ty"
                 val ssid = parts.getOrNull(1)?.trim().orEmpty().ifBlank { repo.localNetwork.value.wifiSsid }
                 val gw = parts.getOrNull(2)?.trim().orEmpty().ifBlank { repo.localNetwork.value.gatewayIp }
+                val curBssid = repo.localNetwork.value.wifiBssid.trim()
+                val existing = repo.sites.value.firstOrNull { it.name.equals(name, ignoreCase = true) }
+                val mergedBssids = (existing?.expectedBssids.orEmpty() + listOfNotNull(
+                    existing?.expectedBssid?.trim()?.takeIf { it.isNotBlank() },
+                    curBssid.takeIf { it.isNotBlank() }
+                )).distinct()
                 val site = CompanySiteProfile(
-                    id = "",
+                    id = existing?.id.orEmpty(),
                     name = name,
                     expectedSsid = ssid,
-                    expectedBssid = repo.localNetwork.value.wifiBssid,
+                    expectedBssid = curBssid,
                     expectedGatewayIp = gw,
-                    expectedSubnetCidr = repo.localNetwork.value.subnetCidr
+                    expectedSubnetCidr = repo.localNetwork.value.subnetCidr,
+                    notes = existing?.notes.orEmpty(),
+                    expectedBssids = mergedBssids
                 )
                 repo.saveCompanySite(site)
                 true to "Đã tạo & kích hoạt Company Site '$name' (SSID=$ssid, GW=$gw)"

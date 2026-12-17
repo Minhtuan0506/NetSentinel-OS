@@ -42,7 +42,7 @@ private fun ConsumerSheetFrame(
     ModalBottomSheet(onDismissRequest = onDismiss) {
         val base = Modifier.fillMaxWidth().let { if (scrollable) it.verticalScroll(rememberScrollState()) else it }
         Column(
-            modifier = base.padding(horizontal = 20.dp).padding(bottom = 28.dp),
+            modifier = base.navigationBarsPadding().imePadding().padding(horizontal = 20.dp).padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             content = content
         )

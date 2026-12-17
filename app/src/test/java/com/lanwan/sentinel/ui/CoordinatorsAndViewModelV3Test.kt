@@ -2086,8 +2086,14 @@ class CoordinatorsAndViewModelV3Test {
                 onRequestVpn = { requestedVpnMode = it }
             )
             assertNotNull("Approving ENABLE_VPN_SHIELD must invoke onRequestVpn callback", requestedVpnMode)
+            assertTrue(
+                "Wave 5 keeps ENABLE_VPN_SHIELD PENDING until VPN is confirmed running",
+                repo.aiProposals.value.any { it.id == vpnProposal.id && it.status == AiProposalStatus.PENDING }
+            )
+            repo.setVpnMode(requestedVpnMode!!)
+            repo.setVpnRunning(true)
             assertFalse(
-                "Approved VPN proposal must be removed from pending queue",
+                "Approved VPN proposal must be removed from pending queue once VPN is confirmed running",
                 repo.aiProposals.value.any { it.id == vpnProposal.id }
             )
 

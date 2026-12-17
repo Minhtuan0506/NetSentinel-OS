@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -134,6 +135,7 @@ fun DevicesScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LanAssetsTab(
     vm: MainViewModel,
@@ -179,44 +181,59 @@ private fun LanAssetsTab(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier.weight(1f),
-                    placeholder = { Text("Tìm IP, MAC, hãng, tên thiết bị...", fontSize = 13.sp) },
-                    leadingIcon = { Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp)) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(18.dp)
-                )
-                FilledTonalIconButton(
-                    onClick = { vm.startLanDiscovery() },
-                    enabled = !isScanning,
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    HyperAnimatedScanIcon(
-                        scanning = isScanning,
-                        icon = Icons.Rounded.Radar,
-                        tint = HyperColors.HyperBlue,
-                        contentDescription = "Quét LAN"
-                    )
-                }
-                FilledTonalIconButton(
-                    onClick = { showAddDialog = true },
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Thêm IP LAN/WAN", tint = HyperColors.HyperEmerald)
-                }
-                FilledTonalIconButton(
-                    onClick = { confirmResetWorkspace = true },
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Icon(Icons.Rounded.CleaningServices, contentDescription = "Xóa dữ liệu mạng cũ", tint = HyperColors.HyperAmber)
+        item(key = "lan_search_bar", contentType = "search_bar") {
+            val fontScale = LocalDensity.current.fontScale
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val useCompactBar = maxWidth < 380.dp || fontScale >= 1.25f
+                if (useCompactBar) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Tìm IP, MAC, hãng, tên thiết bị...", fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp)) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(18.dp)
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            LanAssetBarActions(
+                                isScanning = isScanning,
+                                onScan = { vm.startLanDiscovery() },
+                                onAdd = { showAddDialog = true },
+                                onReset = { confirmResetWorkspace = true }
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("Tìm IP, MAC, hãng, tên thiết bị...", fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp)) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(18.dp)
+                        )
+                        LanAssetBarActions(
+                            isScanning = isScanning,
+                            onScan = { vm.startLanDiscovery() },
+                            onAdd = { showAddDialog = true },
+                            onReset = { confirmResetWorkspace = true }
+                        )
+                    }
                 }
             }
         }
@@ -282,7 +299,7 @@ private fun LanAssetsTab(
                 }
             }
         } else {
-            items(filtered, key = { "${it.uniqueKey}_${it.ip}" }) { device ->
+            items(filtered, key = { "${it.uniqueKey}_${it.ip}" }, contentType = { "lan_device" }) { device ->
                 DeviceListCard(device = device, onClick = { onSelectDevice(device.ip) })
             }
         }
@@ -343,11 +360,7 @@ private fun RoutersAndSitesTab(
         routers.sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
     }
 
-    var pinRefreshTick by remember { mutableIntStateOf(0) }
-    val pinsVersion by vm.pinsVersion.collectAsStateWithLifecycle()
-    val routerPins = remember(activeProfileId, routers, pinRefreshTick, pinsVersion) {
-        vm.listRouterPinsForActiveProfile()
-    }
+    val (sshPins, tlsPins) = vm.activeProfileRouterPins.collectAsStateWithLifecycle().value
     var retrustTarget by remember { mutableStateOf<Pair<Boolean, String>?>(null) } // isSsh to targetKey
 
     var showAddRouter by remember { mutableStateOf(false) }
@@ -399,7 +412,7 @@ private fun RoutersAndSitesTab(
                             trailingIcon = {
                                 IconButton(
                                     onClick = { sitePendingDelete = site },
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 ) {
                                     Icon(Icons.Rounded.Close, "Xóa site", modifier = Modifier.size(14.dp))
                                 }
@@ -439,7 +452,7 @@ private fun RoutersAndSitesTab(
                 }
             }
         } else {
-            items(sortedRouters, key = { it.id }) { rtr ->
+            items(sortedRouters, key = { it.id }, contentType = { "router_profile" }) { rtr ->
                 val boundProfile = networkProfiles.firstOrNull { it.id == rtr.networkProfileId }
                 val isCurrentProfileRouter = activeProfileId.isNotBlank() && rtr.networkProfileId == activeProfileId
                 HyperCard(padding = 14.dp, cornerRadius = 20.dp) {
@@ -607,8 +620,7 @@ private fun RoutersAndSitesTab(
         }
 
         // Router TLS / SSH TOFU Pin Manager
-        item {
-            val (sshPins, tlsPins) = routerPins
+        item(key = "router_tofu_pins", contentType = "router_tofu_pins") {
             HyperCard(padding = 14.dp) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -662,7 +674,6 @@ private fun RoutersAndSitesTab(
                                             modifier = Modifier.weight(1f),
                                             onClick = {
                                                 vm.clearRouterPin(pin.targetKey, isSsh = false)
-                                                pinRefreshTick++
                                             }
                                         )
                                     }
@@ -696,7 +707,6 @@ private fun RoutersAndSitesTab(
                                             modifier = Modifier.weight(1f),
                                             onClick = {
                                                 vm.clearRouterPin(pin.targetKey, isSsh = true)
-                                                pinRefreshTick++
                                             }
                                         )
                                     }
@@ -721,7 +731,10 @@ private fun RoutersAndSitesTab(
             onDismissRequest = { retrustTarget = null },
             title = { Text("Tin cậy lại ${if (isSsh) "SSH" else "TLS"} Pin", fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text("Đích: $targetKey", style = HyperType.codeMono, color = p.blueInk)
                     if (matchingRouters.isNotEmpty()) {
                         Row(
@@ -753,7 +766,6 @@ private fun RoutersAndSitesTab(
                     enabled = selectedRouterId.isNotBlank() && newFp.trim().length >= 16,
                     onClick = {
                         if (vm.retrustRouterPin(selectedRouterId, newFp, isSsh = isSsh)) {
-                            pinRefreshTick++
                             retrustTarget = null
                         }
                     }
@@ -783,7 +795,10 @@ private fun RoutersAndSitesTab(
             onDismissRequest = { showAddSite = false },
             title = { Text("Lưu Hồ sơ Công ty / Site hiện tại") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedTextField(value = siteName, onValueChange = { siteName = it }, label = { Text("Tên Công ty / Chi nhánh") }, singleLine = true)
                     Text(
                         "Tự nhận diện qua:\n• SSID: ${localNet.wifiSsid.ifBlank { "—" }}\n• BSSID: ${localNet.wifiBssid.ifBlank { "—" }}\n• Gateway: ${localNet.gatewayIp}\n• Subnet: ${localNet.subnetCidr}",
@@ -1112,7 +1127,7 @@ private fun WifiSpectrumTab(
             }
         }
 
-        items(uniqueAps, key = { "${it.bssid}_${it.frequencyMhz}" }) { ap ->
+        items(uniqueAps, key = { "${it.bssid}_${it.frequencyMhz}" }, contentType = { "wifi_ap" }) { ap ->
             val rssiColor = when {
                 ap.rssiDbm >= -60 -> HyperColors.HyperEmerald
                 ap.rssiDbm >= -75 -> HyperColors.HyperBlue
@@ -1220,13 +1235,13 @@ private fun AddRouterProfileDialog(
                     singleLine = true
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("User") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("User") }, modifier = Modifier.weight(0.62f), singleLine = true)
                     OutlinedTextField(
                         value = portText,
                         onValueChange = { portText = it },
                         label = { Text("Port") },
                         isError = portError,
-                        modifier = Modifier.width(86.dp),
+                        modifier = Modifier.weight(0.38f),
                         singleLine = true
                     )
                 }
@@ -1403,7 +1418,10 @@ private fun AddManualDeviceDialog(
         onDismissRequest = onDismiss,
         title = { Text("Thêm Thiết bị LAN / VLAN / WAN", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = ip,
                     onValueChange = { ip = it },
@@ -1452,4 +1470,37 @@ private fun AddManualDeviceDialog(
             TextButton(onClick = onDismiss) { Text("Hủy") }
         }
     )
+}
+
+@Composable
+private fun LanAssetBarActions(
+    isScanning: Boolean,
+    onScan: () -> Unit,
+    onAdd: () -> Unit,
+    onReset: () -> Unit
+) {
+    FilledTonalIconButton(
+        onClick = onScan,
+        enabled = !isScanning,
+        modifier = Modifier.size(48.dp)
+    ) {
+        HyperAnimatedScanIcon(
+            scanning = isScanning,
+            icon = Icons.Rounded.Radar,
+            tint = HyperColors.HyperBlue,
+            contentDescription = "Quét LAN"
+        )
+    }
+    FilledTonalIconButton(
+        onClick = onAdd,
+        modifier = Modifier.size(48.dp)
+    ) {
+        Icon(Icons.Rounded.Add, contentDescription = "Thêm IP LAN/WAN", tint = HyperColors.HyperEmerald)
+    }
+    FilledTonalIconButton(
+        onClick = onReset,
+        modifier = Modifier.size(48.dp)
+    ) {
+        Icon(Icons.Rounded.CleaningServices, contentDescription = "Xóa dữ liệu mạng cũ", tint = HyperColors.HyperAmber)
+    }
 }

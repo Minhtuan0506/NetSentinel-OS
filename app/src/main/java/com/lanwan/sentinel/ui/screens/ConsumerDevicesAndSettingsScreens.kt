@@ -432,6 +432,7 @@ fun ConsumerSettingsScreen(
                     onSelect = { idx ->
                         val nextMode = if (idx == 1) VpnInspectionMode.FULL_DPI else VpnInspectionMode.DNS_GUARD
                         vm.setVpnModeAndNotify(nextMode)
+                        if (!vpnRunning) vm.postToast("Đã chọn ${nextMode.labelVi} — gạt công tắc Lá chắn Bảo vệ ở trên để bật")
                     }
                 )
                 Spacer(Modifier.height(10.dp))

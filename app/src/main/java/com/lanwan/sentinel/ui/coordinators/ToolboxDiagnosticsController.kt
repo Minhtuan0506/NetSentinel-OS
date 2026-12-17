@@ -242,7 +242,9 @@ class ToolboxDiagnosticsController(
     fun stopVpnService() { vpnStopAction().onFailure { repo.setVpnRunning(false) } }
     fun togglePcapRecording() {
         if (!repo.vpnRunning.value) { postToast("Hãy bật DPI Firewall Shield trước để ghi .pcap!"); return }
-        vpnTogglePcapAction().onFailure { postToast("Lỗi bật/tắt PCAP: ${it.message}") }; pruneAndListPcaps()
+        val res = if (NetSentinelVpnService.requestTogglePcapInProcess()) Result.success(Unit) else vpnTogglePcapAction()
+        res.onFailure { postToast("Lỗi bật/tắt PCAP: ${it.message}") }
+        scope.launch(Dispatchers.IO) { pruneAndListPcaps() }
     }
     fun toggleCollectorService() {
         val running = repo.collectorRunning.value
@@ -279,11 +281,20 @@ class ToolboxDiagnosticsController(
             }
         }
 
+    fun saveOnvifSnapshotFileOffMain(ip: String, outDir: File = exportDirProvider()) {
+        scope.launch(Dispatchers.IO) { saveOnvifSnapshotFile(ip, outDir) }
+    }
+
+    suspend fun saveOnvifSnapshotFileAsync(ip: String, outDir: File = exportDirProvider()): File? =
+        withContext(Dispatchers.IO) { saveOnvifSnapshotFile(ip, outDir) }
+
     fun saveOnvifSnapshotFile(ip: String, outDir: File = exportDirProvider()): File? {
         val snapBytes = _onvifResult.value?.snapshotBytes?.takeIf { it.isNotEmpty() } ?: return null
-        outDir.mkdirs()
-        val file = File(outDir, "onvif_snap_${ip.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")}_${System.currentTimeMillis()}.jpg")
-        file.writeBytes(snapBytes); postToast("Đã lưu ảnh Camera ${file.name}"); return file
+        return runCatching {
+            outDir.mkdirs()
+            val file = File(outDir, "onvif_snap_${ip.trim().replace(Regex("[^A-Za-z0-9._-]"), "_")}_${System.currentTimeMillis()}.jpg")
+            file.writeBytes(snapBytes); postToast("Đã lưu ảnh Camera ${file.name}"); file
+        }.onFailure { postToast("Lỗi lưu ảnh Camera: ${it.message}") }.getOrNull()
     }
 
     fun sendWakeOnLan(mac: String, targetIp: String = "") {
@@ -541,7 +552,9 @@ class ToolboxDiagnosticsController(
         private val VPN_START_TOKEN_REGEX = Regex("""\b(?:START|ON)\b""")
 
         private suspend fun defaultTcpProbe(host: String, port: Int): Boolean = withContext(Dispatchers.IO) {
-            runCatching { Socket().use { s -> s.connect(InetSocketAddress(host, port), 500); true } }.getOrDefault(false)
+            try { Socket().use { s -> s.connect(InetSocketAddress(host, port), 500); true } }
+            catch (ce: CancellationException) { throw ce }
+            catch (_: Throwable) { false }
         }
 
         /** M20: Probes HTTPS (443) BEFORE HTTP (80), wrapping bare IPv6 literals as `[host]`. */
@@ -549,7 +562,14 @@ class ToolboxDiagnosticsController(
             val clean = RouterAutomationEngine.extractHostFromUrlOrHost(gatewayIp)
             if (clean.isBlank()) return "https://192.168.1.1"
             val formattedHost = if (clean.contains(':')) "[$clean]" else clean
-            return if (runCatching { probeTcpFn(clean, 443) }.getOrDefault(false)) "https://$formattedHost" else "http://$formattedHost"
+            val httpsOk = try {
+                probeTcpFn(clean, 443)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                false
+            }
+            return if (httpsOk) "https://$formattedHost" else "http://$formattedHost"
         }
 
         /** M19: Concurrent SLA target probing via `coroutineScope { async }`. */

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -258,13 +259,13 @@ fun BezierTrafficSparkline(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
-                .heightIn(min = 66.dp),
+                .heightIn(min = 72.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(
                 modifier = Modifier
-                    .width(56.dp)
-                    .height(66.dp),
+                    .widthIn(min = 56.dp)
+                    .heightIn(min = 72.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(axisScale.topLabel, style = HyperType.codeMono, fontSize = 9.5.sp, color = p.textMuted, maxLines = 1)
@@ -275,7 +276,7 @@ fun BezierTrafficSparkline(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(66.dp)
+                    .heightIn(min = 72.dp)
             ) {
                 Canvas(
                     modifier = Modifier
@@ -632,7 +633,7 @@ fun WifiSpectrumCanvas(
     val textMeasurer = rememberTextMeasurer(cacheSize = 32)
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
-    var selectedApBssid by remember(normalizedSelected, snapshot.scannedAtMs) { mutableStateOf<String?>(null) }
+    var selectedApBssid by remember(normalizedSelected) { mutableStateOf<String?>(null) }
 
     val lineStroke = remember { Stroke(width = 3.2f, cap = StrokeCap.Round) }
     val optimalBorderStroke = remember {
@@ -767,7 +768,7 @@ fun WifiSpectrumCanvas(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(204.dp)
+                .heightIn(min = 204.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(p.surfaceSubtle)
                 .border(1.dp, p.border, RoundedCornerShape(16.dp))
@@ -1008,9 +1009,9 @@ object DiffLineParser {
 @Composable
 fun ConfigDiffViewer(
     backups: List<ConfigBackupRecord>,
+    modifier: Modifier = Modifier,
     initialBaseIdx: Int = -1,
     initialTargetIdx: Int = -1,
-    modifier: Modifier = Modifier,
     onSelectPair: ((base: ConfigBackupRecord, target: ConfigBackupRecord) -> Unit)? = null
 ) {
     val p = LocalHyperPalette.current

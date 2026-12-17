@@ -11,6 +11,8 @@ import android.net.VpnService
 import android.os.Build
 import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.viewModelScope
 import com.lanwan.sentinel.SentinelApplication
 import com.lanwan.sentinel.data.SecurityConfigValidator
@@ -51,6 +53,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -82,19 +85,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiEvents = MutableSharedFlow<AiUiEvent>(extraBufferCapacity = 8)
     val uiEvents: SharedFlow<AiUiEvent> = _uiEvents.asSharedFlow()
 
+    val vaultHealthWarning: StateFlow<String> = repo.vaultHealthWarning
+    private val _lastCrashReport = MutableStateFlow<String?>(null)
+    val lastCrashReport: StateFlow<String?> = _lastCrashReport.asStateFlow()
+    private val _vaultStatusSummary = MutableStateFlow("")
+    val vaultStatusSummary: StateFlow<String> = _vaultStatusSummary.asStateFlow()
+    private val _activeProfileRouterPins = MutableStateFlow<Pair<List<SshKnownHostPin>, List<LanTlsCertPin>>>(emptyList<SshKnownHostPin>() to emptyList())
+    val activeProfileRouterPins: StateFlow<Pair<List<SshKnownHostPin>, List<LanTlsCertPin>>> = _activeProfileRouterPins.asStateFlow()
+
     private var lastDetailDeviceIp: String = ""
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     private fun appCtx(): Application = getApplication()
 
-    private fun startForegroundOrService(intent: Intent): Result<Unit> = runCatching {
-        appCtx().startForegroundService(intent)
-        Unit
+    private fun startForegroundOrService(intent: Intent): Result<Unit> = runCatching { appCtx().startForegroundService(intent); Unit }
+
+    private fun dispatchResetVpnNetworkState() {
+        if (!NetSentinelVpnService.requestResetNetworkStateInProcess()) {
+            runCatching { appCtx().startService(Intent(appCtx(), NetSentinelVpnService::class.java).apply { action = NetSentinelVpnService.ACTION_RESET_NETWORK_STATE }) }
+        }
     }
 
     private fun notifyVpnRulesChanged() {
         if (!repo.vpnRunning.value) return
-        runCatching { appCtx().startService(Intent(appCtx(), NetSentinelVpnService::class.java).apply { action = NetSentinelVpnService.ACTION_RESET_NETWORK_STATE }) }
+        dispatchResetVpnNetworkState()
     }
 
     private fun toggleServiceCompat(enable: Boolean, serviceClass: Class<*>, startAction: String): Result<Unit> =
@@ -102,48 +116,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else runCatching { appCtx().stopService(Intent(appCtx(), serviceClass)); Unit }
 
     internal val profileCoord: ProfileLifecycleCoordinator = ProfileLifecycleCoordinator(
-        repo = repo,
-        scope = viewModelScope,
-        readSnapshot = { LocalNetworkInfoProvider.readSnapshot(appCtx()) },
-        postToast = ::postToast,
-        onCancelNotifications = { BackgroundWatchdogService.cancelAllAlertNotifications(appCtx()) },
-        onResetVpnState = {
-            runCatching {
-                appCtx().startService(
-                    Intent(appCtx(), NetSentinelVpnService::class.java).apply {
-                        action = NetSentinelVpnService.ACTION_RESET_NETWORK_STATE
-                    }
-                )
-            }
-        }
+        repo = repo, scope = viewModelScope, readSnapshot = { LocalNetworkInfoProvider.readSnapshot(appCtx()) },
+        postToast = ::postToast, onCancelNotifications = { BackgroundWatchdogService.cancelAllAlertNotifications(appCtx()) },
+        onResetVpnState = ::dispatchResetVpnNetworkState
     )
 
     internal val routerOps: RouterOpsController = RouterOpsController(
-        repo = repo,
-        scope = viewModelScope,
-        launchProfileJob = { start, block -> profileCoord.launchProfileJob(start, block) },
-        postToast = ::postToast,
-        setAiStatusNote = { aiDispatcher.setAiStatusNote(it) },
+        repo = repo, scope = viewModelScope, launchProfileJob = { start, block -> profileCoord.launchProfileJob(start, block) },
+        postToast = ::postToast, setAiStatusNote = { aiDispatcher.setAiStatusNote(it) },
         navigateBrowser = { url, reply ->
-            toolbox.setBrowserUrlDirect(url)
-            reply?.let { aiDispatcher.setBrowserReply(it) }
-            _uiEvents.tryEmit(
-                AiUiEvent(
-                    tabName = if (repo.appMode.value == AppExperienceMode.SIMPLE) "MODEM_BROWSER" else "BROWSER",
-                    browserUrl = url
-                )
-            )
+            toolbox.setBrowserUrlDirect(url); reply?.let { aiDispatcher.setBrowserReply(it) }
+            _uiEvents.tryEmit(AiUiEvent(tabName = if (repo.appMode.value == AppExperienceMode.SIMPLE) "MODEM_BROWSER" else "BROWSER", browserUrl = url))
         }
     )
 
     internal val networkSweep: NetworkSweepOrchestrator = NetworkSweepOrchestrator(
-        repo = repo,
-        scope = viewModelScope,
-        profileCoordinator = profileCoord,
-        shieldPackManager = runCatching { SentinelApplication.instance.shieldPackManager }
-            .getOrElse { ShieldPackManager.fromContext(appCtx()) },
-        postToast = ::postToast,
-        recomputeCorrelationOffMain = ::recomputeCorrelationOffMain,
+        repo = repo, scope = viewModelScope, profileCoordinator = profileCoord,
+        shieldPackManager = runCatching { SentinelApplication.instance.shieldPackManager }.getOrElse { ShieldPackManager.fromContext(appCtx()) },
+        postToast = ::postToast, recomputeCorrelationOffMain = ::recomputeCorrelationOffMain,
         networkSnapshotProvider = { LocalNetworkInfoProvider.readSnapshot(appCtx()) },
         discoverLan = { snap, onProg -> LanDiscoveryEngine.discoverSubnet(appCtx(), snap, onProg) },
         scanWifi = { bssid -> WifiSpectrumAnalyzer.scanWifiEnvironment(appCtx(), bssid) },
@@ -154,24 +144,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     internal val toolbox: ToolboxDiagnosticsController = ToolboxDiagnosticsController(
-        repo = repo,
-        scope = viewModelScope,
-        profileCoordinator = profileCoord,
-        postToast = ::postToast,
+        repo = repo, scope = viewModelScope, profileCoordinator = profileCoord, postToast = ::postToast,
         exportDirProvider = { File(appCtx().filesDir, "exports") },
-        auditReportExporter = {
-            DnsWhoisSubnetTools.exportSecurityAuditReport(
-                context = appCtx(),
-                localNet = repo.localNetwork.value,
-                wan = repo.wanTelemetry.value,
-                devices = repo.devices.value,
-                alerts = repo.alerts.value
-            )
-        },
+        auditReportExporter = { DnsWhoisSubnetTools.exportSecurityAuditReport(appCtx(), repo.localNetwork.value, repo.wanTelemetry.value, repo.devices.value, repo.alerts.value) },
         vpnStartAction = { startForegroundOrService(Intent(appCtx(), NetSentinelVpnService::class.java).apply { action = NetSentinelVpnService.ACTION_START }) },
         vpnStopAction = { runCatching { appCtx().startService(Intent(appCtx(), NetSentinelVpnService::class.java).apply { action = NetSentinelVpnService.ACTION_STOP }); Unit }.recoverCatching { appCtx().stopService(Intent(appCtx(), NetSentinelVpnService::class.java)); Unit } },
         vpnRestartModeAction = { startForegroundOrService(Intent(appCtx(), NetSentinelVpnService::class.java).apply { action = NetSentinelVpnService.ACTION_RESTART_MODE }) },
-        vpnTogglePcapAction = { runCatching { appCtx().startService(Intent(appCtx(), NetSentinelVpnService::class.java).apply { action = NetSentinelVpnService.ACTION_TOGGLE_PCAP }); Unit } },
+        vpnTogglePcapAction = { if (NetSentinelVpnService.requestTogglePcapInProcess()) Result.success(Unit) else runCatching { appCtx().startService(Intent(appCtx(), NetSentinelVpnService::class.java).apply { action = NetSentinelVpnService.ACTION_TOGGLE_PCAP }); Unit } },
         vpnConsentPrepared = { VpnService.prepare(appCtx()) == null },
         emitVpnConsentEvent = { _uiEvents.tryEmit(AiUiEvent(requestVpnConsent = true)) },
         watchdogToggleAction = { en -> toggleServiceCompat(en, BackgroundWatchdogService::class.java, BackgroundWatchdogService.ACTION_START) },
@@ -180,16 +159,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val epoch = repo.currentProfileEpoch()
             routerOps.executeAiRouterAction(
                 AiRouterAction(
-                    id = "cam-iso-${UUID.randomUUID().toString().take(8)}",
-                    target = RouterCommandTarget.MIKROTIK_ISOLATE_WAN,
-                    action = "ADD",
-                    payload = ip,
-                    description = "Cô lập Camera/IoT $ip khỏi Internet",
-                    rollbackHint = "/ip firewall filter remove [find src-address=\"$ip\"]",
-                    riskLevel = CommandRiskLevel.SAFE,
-                    sessionId = repo.sessionId,
-                    profileId = repo.activeProfileId.value,
-                    profileEpoch = epoch
+                    id = "cam-iso-${UUID.randomUUID().toString().take(8)}", target = RouterCommandTarget.MIKROTIK_ISOLATE_WAN,
+                    action = "ADD", payload = ip, description = "Cô lập Camera/IoT $ip khỏi Internet",
+                    rollbackHint = "/ip firewall filter remove [find src-address=\"$ip\"]", riskLevel = CommandRiskLevel.SAFE,
+                    sessionId = repo.sessionId, profileId = repo.activeProfileId.value, profileEpoch = epoch
                 ),
                 routerId = routerId
             )
@@ -197,29 +170,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     internal val fleetSync: FleetSyncOtaController = FleetSyncOtaController(
-        repo = repo,
-        scope = viewModelScope,
-        profileCoordinator = profileCoord,
-        recomputeCorrelationOffMain = ::recomputeCorrelationOffMain,
-        postToast = ::postToast,
+        repo = repo, scope = viewModelScope, profileCoordinator = profileCoord,
+        recomputeCorrelationOffMain = ::recomputeCorrelationOffMain, postToast = ::postToast,
         otaApkDownloader = { info, onProg -> OtaUpdater.downloadAndVerifyApk(appCtx(), info, onProg) },
         apkSigningVerifier = { file -> OtaUpdater.verifyApkSigningLineage(appCtx(), file) }
     )
 
     internal val aiDispatcher: AiCommandOsDispatcher = AiCommandOsDispatcher(
-        repo = repo,
-        scope = viewModelScope,
-        profileCoordinator = profileCoord,
-        networkSweep = networkSweep,
-        routerOps = routerOps,
-        toolbox = toolbox,
-        fleetSync = fleetSync,
-        recomputeCorrelationOffMain = ::recomputeCorrelationOffMain,
-        emitUiEvent = { _uiEvents.tryEmit(it) },
-        postToast = ::postToast,
-        postAlertNotif = { title, body, notifId, epoch ->
-            BackgroundWatchdogService.postAlertNotification(appCtx(), title, body, notifId = notifId, expectedEpoch = epoch)
-        },
+        repo = repo, scope = viewModelScope, profileCoordinator = profileCoord, networkSweep = networkSweep,
+        routerOps = routerOps, toolbox = toolbox, fleetSync = fleetSync,
+        recomputeCorrelationOffMain = ::recomputeCorrelationOffMain, emitUiEvent = { _uiEvents.tryEmit(it) }, postToast = ::postToast,
+        postAlertNotif = { title, body, notifId, epoch -> BackgroundWatchdogService.postAlertNotification(appCtx(), title, body, notifId = notifId, expectedEpoch = epoch) },
         networkSnapshotProvider = { LocalNetworkInfoProvider.readSnapshot(appCtx()) },
         scanWifi = { bssid -> WifiSpectrumAnalyzer.scanWifiEnvironment(appCtx(), bssid) },
         kernelProbe = { PrivilegedKernelBridge.probeSystemKernel(appCtx()) },
@@ -235,7 +196,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         undoPlaybookRunFn = { runId -> aiDispatcher.undoPlaybookRun(runId) },
         selectAiModelFn = { m -> aiDispatcher.selectAiModelQuick(m) },
         inDozeProvider = { runCatching { appCtx().getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true }.getOrDefault(false) },
-        postToast = ::postToast, onNotifyVpnRulesChanged = ::notifyVpnRulesChanged
+        postToast = ::postToast, onNotifyVpnRulesChanged = ::notifyVpnRulesChanged,
+        isAppInForeground = { runCatching { ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }.getOrDefault(true) }
     )
 
     // --- Delegated StateFlows (preserving existing ViewModel API + new v3 flows) ---
@@ -348,8 +310,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         registerLiveNetworkObserver()
         profileCoord.refreshNetworkAndWan(autoScanIfSwitched = true)
         fleetSync.checkOtaUpdate(silent = true)
-        viewModelScope.launch(Dispatchers.IO) { toolbox.pruneAndListPcaps() }
+        viewModelScope.launch(Dispatchers.IO) {
+            toolbox.pruneAndListPcaps()
+            _lastCrashReport.value = runCatching { SentinelApplication.instance.readLastCrashReport() }.getOrNull()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            combine(repo.aiConfig, repo.vpsConfig, repo.routers, routerOps.pinsVersion, repo.vaultHealthWarning) { _, _, _, _, _ -> Unit }
+                .collect { _vaultStatusSummary.value = runCatching { repo.vault.vaultStatusSummary() }.getOrDefault("") }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            combine(repo.activeProfileId, routerOps.pinsVersion, repo.routers) { _, _, _ -> Unit }
+                .collect { _activeProfileRouterPins.value = runCatching { routerOps.listRouterPinsForActiveProfile() }.getOrDefault(emptyList<SshKnownHostPin>() to emptyList()) }
+        }
     }
+
+    fun dismissLastCrashReport() { _lastCrashReport.value = null; viewModelScope.launch(Dispatchers.IO) { runCatching { SentinelApplication.instance.clearLastCrashReport() } } }
+    fun refreshVaultStatusSummary() { viewModelScope.launch(Dispatchers.IO) { _vaultStatusSummary.value = runCatching { repo.vault.vaultStatusSummary() }.getOrDefault("") } }
+    fun refreshActiveProfileRouterPins() { viewModelScope.launch(Dispatchers.IO) { _activeProfileRouterPins.value = runCatching { routerOps.listRouterPinsForActiveProfile() }.getOrDefault(emptyList<SshKnownHostPin>() to emptyList()) } }
 
     internal suspend fun recomputeCorrelationOffMain(expectedEpoch: Long): CorrelationReport =
         withContext(Dispatchers.Default) {
@@ -362,23 +339,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
                 override fun onAvailable(network: Network) = profileCoord.scheduleNetworkReconcile()
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = profileCoord.scheduleNetworkReconcile()
-                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    profileCoord.scheduleNetworkReconcile()
-                }
-                override fun onLost(network: Network) {
-                    profileCoord.scheduleNetworkReconcile()
-                }
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = profileCoord.scheduleNetworkReconcile()
+                override fun onLost(network: Network) = profileCoord.scheduleNetworkReconcile()
             }
         } else {
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) = profileCoord.scheduleNetworkReconcile()
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = profileCoord.scheduleNetworkReconcile()
-                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    profileCoord.scheduleNetworkReconcile()
-                }
-                override fun onLost(network: Network) {
-                    profileCoord.scheduleNetworkReconcile()
-                }
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = profileCoord.scheduleNetworkReconcile()
+                override fun onLost(network: Network) = profileCoord.scheduleNetworkReconcile()
             }
         }
         runCatching { cm.registerDefaultNetworkCallback(cb); defaultNetworkCallback = cb }
@@ -395,7 +364,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun bindCurrentNetworkToProfile(profileId: String) = profileCoord.bindCurrentNetworkToProfile(profileId)
     fun setAutoProfileSwitch(enabled: Boolean) = profileCoord.setAutoProfileSwitch(enabled)
     fun setAppExperienceMode(mode: AppExperienceMode) = profileCoord.setAppExperienceMode(mode)
-    fun resetCurrentNetworkWorkspace() = profileCoord.resetCurrentNetworkWorkspace()
+    fun resetCurrentNetworkWorkspace() { profileCoord.resetCurrentNetworkWorkspace(); refreshVaultStatusSummary(); refreshActiveProfileRouterPins() }
     fun refreshNetworkAndWan(autoScanIfSwitched: Boolean = false) = profileCoord.refreshNetworkAndWan(autoScanIfSwitched)
 
     fun prepareForDeviceDetail(ip: String) {
@@ -419,7 +388,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- Router Management & ConfigDiff & TOFU Pins ---
-    fun saveRouterProfileValidated(profile: RouterProfile): Boolean = routerOps.saveRouterProfileValidated(profile)
+    fun saveRouterProfileValidated(profile: RouterProfile): Boolean = routerOps.saveRouterProfileValidated(profile).also { if (it) refreshVaultStatusSummary() }
     fun fetchMikroTikRest(profile: RouterProfile) = routerOps.fetchMikroTikRest(profile)
     fun fetchEnterpriseConnector(profile: RouterProfile) = routerOps.fetchEnterpriseConnector(profile)
     fun queryMikroTik(ip: String, port: Int, user: String, pass: String, useTls: Boolean) = routerOps.queryMikroTik(ip, port, user, pass, useTls)
@@ -428,10 +397,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun backupDeviceConfigViaSsh(ip: String, deviceName: String, port: Int, user: String, pass: String, exportCmd: String) = routerOps.backupDeviceConfigViaSsh(ip, deviceName, port, user, pass, exportCmd)
     fun compareConfigBackups(older: ConfigBackupRecord, newer: ConfigBackupRecord) = routerOps.compareConfigBackups(older, newer)
     fun executeAiRouterAction(action: AiRouterAction, routerId: String? = null) = routerOps.executeAiRouterAction(action, routerId)
-    fun listRouterPinsForActiveProfile(): Pair<List<SshKnownHostPin>, List<LanTlsCertPin>> = routerOps.listRouterPinsForActiveProfile()
-    fun saveLanTlsPin(pin: LanTlsCertPin) = routerOps.saveLanTlsPin(pin)
-    fun clearRouterPin(targetKey: String, isSsh: Boolean) = routerOps.clearRouterPin(targetKey, isSsh)
-    fun retrustRouterPin(routerId: String, newFingerprint: String, isSsh: Boolean = false): Boolean = routerOps.retrustRouterPin(routerId, newFingerprint, isSsh)
+    fun listRouterPinsForActiveProfile(): Pair<List<SshKnownHostPin>, List<LanTlsCertPin>> = _activeProfileRouterPins.value
+    fun saveLanTlsPin(pin: LanTlsCertPin) { routerOps.saveLanTlsPin(pin); refreshActiveProfileRouterPins(); refreshVaultStatusSummary() }
+    fun clearRouterPin(targetKey: String, isSsh: Boolean) { routerOps.clearRouterPin(targetKey, isSsh); refreshActiveProfileRouterPins(); refreshVaultStatusSummary() }
+    fun retrustRouterPin(routerId: String, newFingerprint: String, isSsh: Boolean = false): Boolean = routerOps.retrustRouterPin(routerId, newFingerprint, isSsh).also { if (it) { refreshActiveProfileRouterPins(); refreshVaultStatusSummary() } }
 
     // --- Toolbox, SLA, VPN, PCAP, ONVIF, WoL, UPnP ---
     fun addCustomSlaTarget(label: String, host: String) = toolbox.addCustomSlaTarget(label, host)
@@ -445,7 +414,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleWatchdogService() = toolbox.toggleWatchdogService()
     fun runSnmpWalk(ip: String, port: Int, community: String, rootOid: String) = toolbox.runSnmpWalk(ip, port, community, rootOid)
     @JvmOverloads fun probeOnvifCamera(ip: String, port: Int, user: String, pass: String, allowCleartextBasicFallback: Boolean = false) = toolbox.probeOnvifCamera(ip, port, user, pass, allowCleartextBasicFallback)
-    fun saveOnvifSnapshotFile(ip: String): File? = toolbox.saveOnvifSnapshotFile(ip)
+    fun saveOnvifSnapshotFile(ip: String) { toolbox.saveOnvifSnapshotFileOffMain(ip) }
     @JvmOverloads fun sendWakeOnLan(mac: String, targetIp: String = "") = toolbox.sendWakeOnLan(mac, targetIp)
     fun runWanSpeedTest() = toolbox.runWanSpeedTest()
     fun auditSslCertificate(host: String, port: Int) = toolbox.auditSslCertificate(host, port)
@@ -470,7 +439,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun isolateCameraFromWan(ip: String, routerId: String? = null) = toolbox.isolateCameraFromWan(ip, routerId)
 
     // --- VPS Fleet Sync & OTA ---
-    fun saveVpsSettings(baseUrl: String, token: String, agentName: String, autoSync: Boolean): Boolean = fleetSync.saveVpsSettings(baseUrl, token, agentName, autoSync)
+    fun saveVpsSettings(baseUrl: String, token: String, agentName: String, autoSync: Boolean): Boolean = fleetSync.saveVpsSettings(baseUrl, token, agentName, autoSync).also { if (it) refreshVaultStatusSummary() }
     fun testVpsHealth(baseUrl: String, token: String, agentName: String, autoSync: Boolean) = fleetSync.testVpsHealth(baseUrl, token, agentName, autoSync)
     fun syncTelemetryToVpsNow() = fleetSync.syncTelemetryToVpsNow()
     fun pullFirewallPolicyFromVps() = fleetSync.pullFirewallPolicyFromVps()
@@ -481,8 +450,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun downloadAndInstallOta(onReadyToInstall: (File) -> Unit) = fleetSync.downloadAndInstallOta(onReadyToInstall)
 
     // --- AI Command OS, Playbooks & Hub ---
-    fun saveAiHubConfig(config: AiHubConfig): Boolean = aiDispatcher.saveAiHubConfig(config)
-    fun saveAiProviderSettings(baseUrl: String, apiKey: String, selectedModel: String): Boolean = aiDispatcher.saveAiProviderSettings(baseUrl, apiKey, selectedModel)
+    fun saveAiHubConfig(config: AiHubConfig): Boolean = aiDispatcher.saveAiHubConfig(config).also { if (it) refreshVaultStatusSummary() }
+    fun saveAiProviderSettings(baseUrl: String, apiKey: String, selectedModel: String): Boolean = aiDispatcher.saveAiProviderSettings(baseUrl, apiKey, selectedModel).also { if (it) refreshVaultStatusSummary() }
     fun scanAiModelsFromApi(baseUrl: String, apiKey: String) = aiDispatcher.scanAiModelsFromApi(baseUrl, apiKey)
     fun testAiProvider(baseUrl: String, apiKey: String, selectedModel: String) = aiDispatcher.testAiProvider(baseUrl, apiKey, selectedModel)
     fun runAiNetworkAnalysis(mode: AiAnalysisMode, customQuestion: String = "") = aiDispatcher.runAiNetworkAnalysis(mode, customQuestion)
@@ -497,8 +466,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleAiAutoFixSafe(enabled: Boolean) = aiDispatcher.toggleAiAutoFixSafe(enabled)
     fun updateAiAdvancedSettings(settings: AiAdvancedSettings) = aiDispatcher.updateAiAdvancedSettings(settings)
     fun selectAiModelQuick(model: String) = aiDispatcher.selectAiModelQuick(model)
-    fun clearConsumerAiKeys(defaultBaseUrl: String = AiProviderConfig.DEFAULT_AI_BASE_URL): Boolean = repo.clearAllAiKeys(defaultBaseUrl)
-    fun wipeAllEncryptedCredentials() = aiDispatcher.wipeAllEncryptedCredentials()
+    fun clearConsumerAiKeys(defaultBaseUrl: String = AiProviderConfig.DEFAULT_AI_BASE_URL): Boolean = repo.clearAllAiKeys(defaultBaseUrl).also { refreshVaultStatusSummary() }
+    fun wipeAllEncryptedCredentials() { aiDispatcher.wipeAllEncryptedCredentials(); refreshVaultStatusSummary(); refreshActiveProfileRouterPins() }
     fun togglePlaybook(playbookId: String, enabled: Boolean? = null): Boolean = aiDispatcher.togglePlaybook(playbookId, enabled)
     fun undoPlaybookRun(runId: String) { viewModelScope.launch { aiDispatcher.undoPlaybookRun(runId) } }
     fun buildRedactedAppStateSummary(): String = aiDispatcher.buildRedactedAppStateSummary()

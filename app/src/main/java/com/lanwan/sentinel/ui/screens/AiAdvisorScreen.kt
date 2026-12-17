@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -28,7 +29,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lanwan.sentinel.BiometricGatePolicy
 import com.lanwan.sentinel.BuildConfig
+import com.lanwan.sentinel.canAuthenticateBiometricOrCredential
 import com.lanwan.sentinel.engine.ai.AiCommandOsEngine
 import com.lanwan.sentinel.model.AiAnalysisMode
 import com.lanwan.sentinel.model.AiAppCommand
@@ -196,8 +199,15 @@ private fun AiAnalysisChatTab(
     }
     var selectedMode by remember { mutableStateOf(AiAnalysisMode.DEEP_ROOT_CAUSE_FIX) }
     var customQuestion by remember(activeProfileId) { mutableStateOf("") }
-    var selectedRouterId by remember(profileRouters, activeProfileId, localNet.gatewayIp) {
+    var selectedRouterId by rememberSaveable(activeProfileId) {
         mutableStateOf(vm.repo.findMatchingRouterForCurrentNetwork()?.id ?: profileRouters.firstOrNull()?.id)
+    }
+    val profileRouterIds = remember(profileRouters) { profileRouters.map { it.id } }
+    LaunchedEffect(activeProfileId, profileRouterIds, localNet.gatewayIp) {
+        val currentStillExists = selectedRouterId?.let { id -> profileRouters.any { it.id == id } } == true
+        if (!currentStillExists) {
+            selectedRouterId = vm.repo.findMatchingRouterForCurrentNetwork()?.id ?: profileRouters.firstOrNull()?.id
+        }
     }
     var confirmClearChat by remember { mutableStateOf(false) }
     var showModelQuickPicker by remember { mutableStateOf(false) }
@@ -211,7 +221,7 @@ private fun AiAnalysisChatTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. AI Command OS Master Console Header + 10-Sensor Coverage Card
-        item {
+        item(key = "ai_master_console", contentType = "ai_master_console") {
             HyperCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -551,7 +561,7 @@ private fun AiAnalysisChatTab(
 
         // 1B. High-Risk Confirmation Gate Section (Destructive / Credential operations)
         if (pendingHighRiskCommands.isNotEmpty()) {
-            item {
+            item(key = "high_risk_gate", contentType = "high_risk_gate") {
                 HighRiskGateSectionCard(
                     commands = pendingHighRiskCommands,
                     busy = appCommandBusy,
@@ -570,7 +580,7 @@ private fun AiAnalysisChatTab(
         }
 
         // 2. Deep Analysis Mode selector + Custom IT Question + Standardized Buttons
-        item {
+        item(key = "deep_analysis_controls", contentType = "deep_analysis_controls") {
             HyperCard {
                 Text("Chẩn đoán chuyên sâu theo yêu cầu IT", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
                 Spacer(Modifier.height(6.dp))
@@ -642,7 +652,7 @@ private fun AiAnalysisChatTab(
 
         // Live SSE Streaming Bubble
         if (streamingAiText.isNotBlank() && (aiBusy || fullSweepBusy)) {
-            item {
+            item(key = "streaming_ai_preview", contentType = "streaming_ai_preview") {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = p.blueContainer.copy(alpha = 0.72f),
@@ -672,7 +682,7 @@ private fun AiAnalysisChatTab(
 
         // 3. AI Responses & History
         if (aiMessages.isEmpty()) {
-            item {
+            item(key = "ai_messages_empty", contentType = "ai_messages_empty") {
                 HyperCard(padding = 16.dp) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Icon(Icons.Rounded.PrivacyTip, null, tint = HyperColors.HyperBlue, modifier = Modifier.size(24.dp))
@@ -689,7 +699,7 @@ private fun AiAnalysisChatTab(
                 }
             }
         } else {
-            items(reversedMessages, key = { it.id }) { msg ->
+            items(reversedMessages, key = { it.id }, contentType = { "ai_message" }) { msg ->
                 val isUser = msg.role == "user"
                 HyperCard(
                     padding = 14.dp,
@@ -736,17 +746,20 @@ private fun AiAnalysisChatTab(
                     } else {
                         HyperRichMarkdownView(markdown = msg.content)
                     }
-                    if (msg.suggestedAppCommands.isNotEmpty()) {
+                    val executableAppCommands = remember(msg.suggestedAppCommands) {
+                        msg.suggestedAppCommands.filter { it.riskLevel != CommandRiskLevel.BLOCKED }
+                    }
+                    if (executableAppCommands.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            "Lệnh Điều khiển App & Model AI đề xuất (${msg.suggestedAppCommands.size}):",
+                            "Lệnh Điều khiển App & Model AI đề xuất (${executableAppCommands.size}):",
                             color = HyperColors.HyperBlue,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
                         )
                         Spacer(Modifier.height(6.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            msg.suggestedAppCommands.filter { it.riskLevel != CommandRiskLevel.BLOCKED }.forEach { cmd ->
+                            executableAppCommands.forEach { cmd ->
                                 AiAppCommandCard(
                                     command = cmd,
                                     busy = appCommandBusy,
@@ -856,7 +869,7 @@ private fun AiAnalysisChatTab(
 
         // 4. Recent Router Execution Audit Log (when AI actions were applied)
         if (execLogs.isNotEmpty()) {
-            item {
+            item(key = "router_exec_logs", contentType = "router_exec_logs") {
                 HyperCard(padding = 14.dp) {
                     Text("Nhật ký AI Cấu hình Router gần nhất (${execLogs.size})", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     Spacer(Modifier.height(8.dp))
@@ -890,7 +903,7 @@ private fun AiAnalysisChatTab(
 
         // 5. Automation Playbooks + 1-Tap Undo
         if (playbooks.isNotEmpty() || playbookRuns.isNotEmpty()) {
-            item {
+            item(key = "automation_playbooks", contentType = "automation_playbooks") {
                 HyperCard(padding = 14.dp) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -964,7 +977,7 @@ private fun AiAnalysisChatTab(
 
         // 6. AI Command Audit Log & 1-Tap Undo
         if (aiCommandAuditLogs.isNotEmpty()) {
-            item {
+            item(key = "ai_command_audit_logs", contentType = "ai_command_audit_logs") {
                 AiCommandAuditLogCard(
                     entries = aiCommandAuditLogs.take(10),
                     totalCount = aiCommandAuditLogs.size,
@@ -980,7 +993,7 @@ private fun AiAnalysisChatTab(
             title = { Text("Chọn nhanh Model AI") },
             text = {
                 LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(uniqueModels, key = { it }) { m ->
+                    items(uniqueModels, key = { it }, contentType = { "ai_model_option" }) { m ->
                         val selected = m == aiConfig.selectedModel
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -1384,6 +1397,7 @@ fun AiSettingsAndVaultTab(
     onInstallApk: (File) -> Unit
 ) {
     val p = LocalHyperPalette.current
+    val ctx = LocalContext.current
     val aiConfig by vm.repo.aiConfig.collectAsStateWithLifecycle()
     val aiHubConfig by vm.aiHubConfig.collectAsStateWithLifecycle()
     val activeProfileId by vm.repo.activeProfileId.collectAsStateWithLifecycle()
@@ -1391,6 +1405,8 @@ fun AiSettingsAndVaultTab(
     val statusNote by vm.aiStatusNote.collectAsStateWithLifecycle()
     val flagSecure by vm.repo.flagSecureEnabled.collectAsStateWithLifecycle()
     val bioLock by vm.repo.biometricLockEnabled.collectAsStateWithLifecycle()
+    val vaultStatusSummary by vm.vaultStatusSummary.collectAsStateWithLifecycle()
+    val vaultHealthWarning by vm.vaultHealthWarning.collectAsStateWithLifecycle()
     val vpsConfig by vm.repo.vpsConfig.collectAsStateWithLifecycle()
     val vpsBusy by vm.vpsBusy.collectAsStateWithLifecycle()
     val vpsNote by vm.vpsStatusNote.collectAsStateWithLifecycle()
@@ -1403,10 +1419,11 @@ fun AiSettingsAndVaultTab(
     val otaDownloading by vm.otaDownloading.collectAsStateWithLifecycle()
     val otaProgress by vm.otaDownloadProgress.collectAsStateWithLifecycle()
     val advSettings by vm.repo.aiAdvancedSettings.collectAsStateWithLifecycle()
-    val routers by vm.repo.routers.collectAsStateWithLifecycle()
     val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
     val dlpThreshold by vm.repo.dlpThresholdMb.collectAsStateWithLifecycle()
     val watchdogRunning by vm.repo.watchdogRunning.collectAsStateWithLifecycle()
+    var confirmWipeVault by remember { mutableStateOf(false) }
+    var confirmDestructiveBioRecovery by remember { mutableStateOf(false) }
 
     var providerDraft by remember {
         mutableStateOf(
@@ -1487,7 +1504,7 @@ fun AiSettingsAndVaultTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. OpenAI-Compatible Provider Config (Pre-filled https://9r.nobihome.vn/v1)
-        item {
+        item(key = "ai_provider_config", contentType = "ai_provider_config") {
             HyperCard {
                 Text("Cấu hình API AI (OpenAI-Compatible)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Text(
@@ -1642,7 +1659,7 @@ fun AiSettingsAndVaultTab(
         }
 
         // 1A-2. Multi-Provider AI Hub (Gemini / Claude / OpenAI-Compat / OpenRouter Failover)
-        item {
+        item(key = "ai_hub_config", contentType = "ai_hub_config") {
             val activeSlot = remember(hubDraft.slots, selectedHubSlotId) {
                 hubDraft.slots.firstOrNull { it.id == selectedHubSlotId } ?: hubDraft.slots.firstOrNull()
             }
@@ -1829,7 +1846,7 @@ fun AiSettingsAndVaultTab(
         }
 
         // 1B. Full AI Authority, Brain Tuning, Browser & System Customization Center
-        item {
+        item(key = "ai_authority_tuning", contentType = "ai_authority_tuning") {
             HyperCard {
                 Text("Toàn quyền AI & Tùy chỉnh Chuyên sâu Toàn bộ", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Text(
@@ -2072,7 +2089,7 @@ fun AiSettingsAndVaultTab(
         }
 
         // 2. VPS Cloud Sync & Online OTA (soc.tuannguyenminh.com)
-        item {
+        item(key = "vps_cloud_sync", contentType = "vps_cloud_sync") {
             HyperCard {
                 Text("VPS Trung tâm & Cập nhật Online (OTA)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Text(
@@ -2098,7 +2115,7 @@ fun AiSettingsAndVaultTab(
                         onValueChange = { vpsToken = it; vpsDirty = true },
                         label = { Text("VPS Bearer Token") },
                         visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(0.62f),
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp)
                     )
@@ -2106,7 +2123,7 @@ fun AiSettingsAndVaultTab(
                         value = vpsAgent,
                         onValueChange = { vpsAgent = it; vpsDirty = true },
                         label = { Text("Tên máy IT") },
-                        modifier = Modifier.width(126.dp),
+                        modifier = Modifier.weight(0.38f),
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp)
                     )
@@ -2300,13 +2317,62 @@ fun AiSettingsAndVaultTab(
         }
 
         // 3. App Hardening & Hardware Keystore Vault Card
-        item {
-            val vaultSummary = remember(aiConfig, vpsConfig, routers) { vm.repo.vault.vaultStatusSummary() }
-            var confirmWipeVault by remember { mutableStateOf(false) }
+        item(key = "keystore_vault_security", contentType = "keystore_vault_security") {
             HyperCard {
                 Text("Kho Mã hóa & Bảo mật Ứng dụng", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(6.dp))
-                Text(vaultSummary, color = HyperColors.HyperEmerald, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                Text(
+                    text = vaultStatusSummary.ifBlank { "Đang kiểm tra trạng thái Android Keystore Vault..." },
+                    color = if (vaultHealthWarning.isNotBlank()) HyperColors.HyperAmber else HyperColors.HyperEmerald,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
+                if (vaultHealthWarning.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = HyperColors.HyperCrimson.copy(alpha = if (p.isDark) 0.16f else 0.08f),
+                        border = BorderStroke(1.dp, HyperColors.HyperCrimson.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = HyperColors.HyperCrimson,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    "Keystore Vault đang ở trạng thái suy giảm",
+                                    color = HyperColors.HyperCrimson,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            Text(
+                                text = "Không thể giải mã an toàn một hoặc nhiều khóa lưu trữ ($vaultHealthWarning). Có thể khóa Android Keystore đã bị đặt lại sau khi đổi bảo mật thiết bị. Bạn có thể khởi tạo lại sạch Vault và nhập lại khóa.",
+                                color = p.textSecondary,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp
+                            )
+                            HyperTonalButton(
+                                text = "Đặt lại & Khởi tạo lại Vault",
+                                icon = Icons.Rounded.RestartAlt,
+                                accentColor = HyperColors.HyperCrimson,
+                                compact = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { confirmWipeVault = true }
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
 
                 Row(
@@ -2334,13 +2400,27 @@ fun AiSettingsAndVaultTab(
                         Text("Yêu cầu BiometricPrompt hoặc mã PIN máy trước khi hiện/xóa API Key & mật khẩu Router.", color = p.textSecondary, fontSize = 11.5.sp)
                     }
                     Spacer(Modifier.width(8.dp))
-                    Switch(checked = bioLock, onCheckedChange = { next ->
-                        if (!next && bioLock) {
-                            onRequestBiometricGate("Xác thực để tắt Khóa Vân tay / PIN bảo vệ Kho Mã hóa") {
-                                vm.repo.setBiometricLock(false)
+                    Switch(checked = bioLock, onCheckedChange = { wantEnable ->
+                        val canAuthNow = canAuthenticateBiometricOrCredential(ctx)
+                        when (BiometricGatePolicy.evaluateToggleTransition(bioLock, wantEnable, canAuthNow)) {
+                            BiometricGatePolicy.LockToggleAction.ALLOW_ENABLE -> {
+                                vm.repo.setBiometricLockEnabled(true)
+                                vm.postToast("Đã bật Khóa Vân tay / PIN bảo vệ Kho Mã hóa")
                             }
-                        } else {
-                            vm.repo.setBiometricLock(next)
+                            BiometricGatePolicy.LockToggleAction.BLOCK_ENABLE_NO_AUTH -> {
+                                vm.postToast("Thiết bị chưa thiết lập Khóa màn hình (PIN / Mật khẩu / Vân tay) trong Cài đặt Android — hãy cài trước khi bật.")
+                            }
+                            BiometricGatePolicy.LockToggleAction.ALLOW_DISABLE_DIRECT -> {
+                                vm.repo.setBiometricLockEnabled(false)
+                            }
+                            BiometricGatePolicy.LockToggleAction.REQUIRE_BIOMETRIC_TO_DISABLE -> {
+                                onRequestBiometricGate("Xác thực để tắt Khóa Vân tay / PIN bảo vệ Kho Mã hóa") {
+                                    vm.repo.setBiometricLockEnabled(false)
+                                }
+                            }
+                            BiometricGatePolicy.LockToggleAction.ALLOW_DESTRUCTIVE_RECOVERY -> {
+                                confirmDestructiveBioRecovery = true
+                            }
                         }
                     })
                 }
@@ -2354,43 +2434,79 @@ fun AiSettingsAndVaultTab(
                     onClick = { confirmWipeVault = true }
                 )
             }
+        }
+    }
 
-            if (confirmWipeVault) {
-                AlertDialog(
-                    onDismissRequest = { confirmWipeVault = false },
-                    title = { Text("Xóa vĩnh viễn Kho Mã hóa?") },
-                    text = {
-                        Text("Thao tác này sẽ xóa toàn bộ AI API Key, VPS Token, tài khoản Router và mật khẩu SSH/Camera đang lưu trong Android Keystore. Không thể hoàn tác.")
-                    },
-                    confirmButton = {
-                        HyperPrimaryButton(
-                            text = "Xóa vĩnh viễn",
-                            accentColor = HyperColors.HyperCrimson,
-                            compact = true,
-                            onClick = {
-                                confirmWipeVault = false
-                                val doWipe = {
-                                    vm.wipeAllEncryptedCredentials()
-                                    providerDraft = AiProviderDraft()
-                                    providerDirty = false
-                                    hubDraft = vm.aiHubConfig.value
-                                    hubDirty = false
-                                    vpsToken = ""
-                                    vpsDirty = false
-                                }
-                                if (bioLock) {
-                                    onRequestBiometricGate("Xác thực để xóa toàn bộ Credential mã hóa", doWipe)
-                                } else {
-                                    doWipe()
-                                }
-                            }
-                        )
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { confirmWipeVault = false }) { Text("Hủy") }
+    if (confirmDestructiveBioRecovery) {
+        AlertDialog(
+            onDismissRequest = { confirmDestructiveBioRecovery = false },
+            title = { Text("Xóa Vault & Mở khóa", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Khóa màn hình / sinh trắc học trên thiết bị đã bị gỡ bỏ trong khi Khóa bảo vệ Vault đang bật. " +
+                        "Để đảm bảo bí mật không bị lộ mà vẫn không khóa vĩnh viễn ứng dụng, xác nhận thao tác này sẽ xóa toàn bộ AI API Key, VPS Token và mật khẩu Router trong Vault rồi tắt Khóa bảo mật."
+                )
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa Vault & Mở khóa",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        confirmDestructiveBioRecovery = false
+                        vm.wipeAllEncryptedCredentials()
+                        vm.repo.setBiometricLockEnabled(false)
+                        providerDraft = AiProviderDraft()
+                        providerDirty = false
+                        hubDraft = vm.aiHubConfig.value
+                        hubDirty = false
+                        vpsToken = ""
+                        vpsDirty = false
+                        vm.postToast("Đã xóa sạch Credential trong Vault và tắt Khóa bảo mật")
                     }
                 )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDestructiveBioRecovery = false }) { Text("Hủy") }
             }
-        }
+        )
+    }
+
+    if (confirmWipeVault) {
+        AlertDialog(
+            onDismissRequest = { confirmWipeVault = false },
+            title = { Text("Xóa vĩnh viễn Kho Mã hóa?") },
+            text = {
+                Text("Thao tác này sẽ xóa toàn bộ AI API Key, VPS Token, tài khoản Router và mật khẩu SSH/Camera đang lưu trong Android Keystore. Không thể hoàn tác.")
+            },
+            confirmButton = {
+                HyperPrimaryButton(
+                    text = "Xóa vĩnh viễn",
+                    accentColor = HyperColors.HyperCrimson,
+                    compact = true,
+                    onClick = {
+                        confirmWipeVault = false
+                        val doWipe = {
+                            vm.wipeAllEncryptedCredentials()
+                            providerDraft = AiProviderDraft()
+                            providerDirty = false
+                            hubDraft = vm.aiHubConfig.value
+                            hubDirty = false
+                            vpsToken = ""
+                            vpsDirty = false
+                        }
+                        if (bioLock && canAuthenticateBiometricOrCredential(ctx)) {
+                            onRequestBiometricGate("Xác thực để xóa toàn bộ Credential mã hóa", doWipe)
+                        } else {
+                            doWipe()
+                            if (bioLock) vm.repo.setBiometricLockEnabled(false)
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmWipeVault = false }) { Text("Hủy") }
+            }
+        )
     }
 }

@@ -16,12 +16,15 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -356,9 +359,9 @@ object TopologyLayoutEngine {
 @Composable
 fun InteractiveTopologyCanvas(
     devices: List<NetworkDevice>,
-    meshReport: MeshTopologyReport? = null,
     onNodeClick: (TopologyGraphNode) -> Unit,
     modifier: Modifier = Modifier,
+    meshReport: MeshTopologyReport? = null,
     wanLabel: String = "WAN",
     dnsIntegrityOk: Boolean = true,
     selectedNodeId: String? = null
@@ -379,17 +382,25 @@ fun InteractiveTopologyCanvas(
         )
     }
     val nodeById = remember(layout) { layout.nodes.associateBy { it.id } }
-
-    val transition = rememberInfiniteTransition(label = "topoPulse")
-    val pulseProgress by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "edgePulse"
-    )
+    val reducedMotion = rememberReducedMotion()
+    val shouldPulse = remember(layout.edges, reducedMotion) {
+        !reducedMotion && layout.edges.any { it.isActive }
+    }
+    val pulseProgress = if (shouldPulse) {
+        val transition = rememberInfiniteTransition(label = "topoPulse")
+        val anim by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "edgePulse"
+        )
+        anim
+    } else {
+        0f
+    }
 
     val backhaulDash = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f) }
     val gwRingStroke = remember { Stroke(width = 3.5f) }
@@ -525,6 +536,7 @@ fun InteractiveTopologyCanvas(
  * Interactive HyperOS 4 Live LAN/WAN Network Topology Map Card.
  * Preserves backward-compatible signature while upgrading internals to [InteractiveTopologyCanvas].
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HyperTopologyMapCard(
     localNet: LocalNetworkSnapshot,
@@ -534,7 +546,21 @@ fun HyperTopologyMapCard(
     meshReport: MeshTopologyReport? = null
 ) {
     val p = LocalHyperPalette.current
-    var inspectedNode by remember(devices, meshReport) { mutableStateOf<TopologyGraphNode?>(null) }
+    var inspectedNodeId by remember { mutableStateOf<String?>(null) }
+    var inspectedNodeFallback by remember { mutableStateOf<TopologyGraphNode?>(null) }
+    val liveLayout = remember(devices, meshReport, wan.publicIp, wan.dnsIntegrityOk) {
+        TopologyLayoutEngine.layoutNodes(
+            devices = devices,
+            meshReport = meshReport,
+            widthPx = 320f,
+            heightPx = 216f,
+            wanLabel = wan.publicIp.ifBlank { "WAN" },
+            dnsIntegrityOk = wan.dnsIntegrityOk
+        )
+    }
+    val inspectedNode = remember(inspectedNodeId, inspectedNodeFallback, liveLayout) {
+        inspectedNodeId?.let { id -> liveLayout.nodes.firstOrNull { it.id == id } ?: inspectedNodeFallback?.takeIf { it.id == id } }
+    }
 
     HyperCard(padding = 14.dp) {
         Row(
@@ -569,47 +595,42 @@ fun HyperTopologyMapCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(216.dp)
+                .heightIn(min = 216.dp)
                 .clip(RoundedCornerShape(18.dp))
                 .background(p.surfaceSubtle)
                 .border(1.dp, p.border, RoundedCornerShape(18.dp))
         ) {
             InteractiveTopologyCanvas(
                 devices = devices,
-                meshReport = meshReport,
-                wanLabel = wan.publicIp.ifBlank { "WAN" },
-                dnsIntegrityOk = wan.dnsIntegrityOk,
-                selectedNodeId = inspectedNode?.id,
                 onNodeClick = { node ->
-                    inspectedNode = node
+                    inspectedNodeId = node.id
+                    inspectedNodeFallback = node
                     val targetIp = node.device?.ip ?: node.ip
                     if (targetIp.isNotBlank() && node.role != TopologyNodeRole.WAN) {
                         onSelectDevice(targetIp)
                     }
                 },
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(10.dp)
+                    .fillMaxWidth()
+                    .heightIn(min = 216.dp)
+                    .padding(10.dp),
+                meshReport = meshReport,
+                wanLabel = wan.publicIp.ifBlank { "WAN" },
+                dnsIntegrityOk = wan.dnsIntegrityOk,
+                selectedNodeId = inspectedNode?.id
             )
+        }
 
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                HyperBadge("WAN", p.cyanInk)
-                HyperBadge("GW", p.blueInk)
-            }
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                HyperBadge("Mesh", HyperColors.HyperIndigo)
-                HyperBadge("Lạ/Rủi ro", p.crimsonInk)
-            }
+        Spacer(Modifier.height(8.dp))
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            HyperBadge("WAN", p.cyanInk)
+            HyperBadge("GW", p.blueInk)
+            HyperBadge("Mesh", HyperColors.HyperIndigo)
+            HyperBadge("Lạ/Rủi ro", p.crimsonInk)
         }
 
         val tapped = inspectedNode

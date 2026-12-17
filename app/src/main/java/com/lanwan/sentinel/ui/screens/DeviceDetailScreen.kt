@@ -1,10 +1,13 @@
 package com.lanwan.sentinel.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.http.SslError
-import android.webkit.CookieManager
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -16,9 +19,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -32,14 +35,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lanwan.sentinel.engine.lan.NetworkContextManager
 import com.lanwan.sentinel.engine.lan.PortVulnerabilityScanner
@@ -59,6 +66,7 @@ import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URL
 
@@ -127,9 +135,7 @@ fun DeviceDetailScreen(
     val vpnMode by vm.repo.vpnMode.collectAsStateWithLifecycle()
     val device = devices.firstOrNull { it.ip == deviceIp }
     val profileRouters = remember(routers, activeProfileId) {
-        routers
-            .filter { activeProfileId.isBlank() || it.networkProfileId.isBlank() || it.networkProfileId == activeProfileId }
-            .sortedByDescending { it.networkProfileId == activeProfileId && activeProfileId.isNotBlank() }
+        filterProfileRoutersForBrowser(routers, activeProfileId)
     }
     val creds = remember(deviceIp, credentialsMap, profileRouters, activeProfileId) {
         DeviceCredentialsResolver.resolveEffectiveCredentials(
@@ -162,6 +168,7 @@ fun DeviceDetailScreen(
             .background(p.background)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .displayCutoutPadding()
             .imePadding()
     ) {
         // HyperOS 4 Top Bar
@@ -179,9 +186,9 @@ fun DeviceDetailScreen(
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Quay lại", tint = p.textPrimary)
                 }
-                Column {
-                    Text(device.displayName, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1)
-                    Text("${device.ip} • ${device.mac.ifBlank { "MAC N/A" }} • ${device.vendor}", style = HyperType.codeMono, color = p.textSecondary, fontSize = 11.sp, maxLines = 1)
+                Column(modifier = Modifier.weight(1f, fill = false)) {
+                    Text(device.displayName, color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${device.ip} • ${device.mac.ifBlank { "MAC N/A" }} • ${device.vendor}", style = HyperType.codeMono, color = p.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             IconButton(
@@ -490,7 +497,7 @@ private fun DeviceAuditPortsTab(
             }
         }
 
-        items(device.openPorts, key = { it.port }) { pf ->
+        items(device.openPorts, key = { it.port }, contentType = { "port_finding" }) { pf ->
             HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -531,14 +538,16 @@ private fun DeviceWebAdminTab(
     var allowSelfSignedLan by remember(ip, defaultPort) { mutableStateOf(false) }
     var canGoBack by remember(ip, defaultPort) { mutableStateOf(false) }
     var webViewRef by remember(ip, defaultPort) { mutableStateOf<WebView?>(null) }
+    var webViewUnavailableMessage by remember(ip, defaultPort) { mutableStateOf<String?>(null) }
+    var webViewInitGeneration by remember(ip, defaultPort) { mutableIntStateOf(0) }
     var pendingSslTofu by remember(ip, defaultPort) { mutableStateOf<PendingSslTofuRequest?>(null) }
     val approvedSslFingerprints = remember(ip, defaultPort) { mutableStateMapOf<String, String>() }
-    val pinsVersion by vm.pinsVersion.collectAsStateWithLifecycle()
+    val activeRouterPins by vm.activeProfileRouterPins.collectAsStateWithLifecycle()
 
-    LaunchedEffect(ip, activeProfileId, pinsVersion, allowSelfSignedLan) {
+    LaunchedEffect(ip, activeProfileId, activeRouterPins, allowSelfSignedLan) {
         approvedSslFingerprints.clear()
         if (allowSelfSignedLan) {
-            val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
+            val (_, tlsPins) = activeRouterPins
             tlsPins.forEach { pin ->
                 val key = WebViewSecurityPolicy.normalizePinTargetKey(pin.targetKey)
                 if (key.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
@@ -556,10 +565,31 @@ private fun DeviceWebAdminTab(
         webViewRef?.goBack()
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, webViewRef) {
+        val observer = LifecycleEventObserver { _, event ->
+            val wv = webViewRef ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    wv.onPause()
+                    wv.pauseTimers()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    wv.onResume()
+                    wv.resumeTimers()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     DisposableEffect(ip, defaultPort) {
         onDispose {
             pendingSslTofu?.handlers?.forEach { it.cancel() }
             pendingSslTofu = null
+            WebViewSecurityPolicy.clearWebViewStorageAndCookies(webViewRef)
         }
     }
 
@@ -615,7 +645,7 @@ private fun DeviceWebAdminTab(
                         onToast("TLS Trust Shield TẮT: chỉ chấp nhận chứng chỉ CA chuẩn")
                     } else {
                         approvedSslFingerprints.clear()
-                        val (_, tlsPins) = vm.listRouterPinsForActiveProfile()
+                        val (_, tlsPins) = activeRouterPins
                         tlsPins.forEach { pin ->
                             val key = WebViewSecurityPolicy.normalizePinTargetKey(pin.targetKey)
                             if (key.isNotBlank() && pin.sha256Fingerprint.isNotBlank()) {
@@ -634,84 +664,128 @@ private fun DeviceWebAdminTab(
                 .weight(1f)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(18.dp))
-                .background(Color.White)
+                .background(if (webViewUnavailableMessage != null) p.surface else Color.White)
         ) {
-            key(ip, defaultPort) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.builtInZoomControls = true
-                            settings.displayZoomControls = false
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            val wvInstance = this
-                            CookieManager.getInstance().apply {
-                                setAcceptCookie(true)
-                                setAcceptThirdPartyCookies(wvInstance, false)
+            val unavailable = webViewUnavailableMessage
+            if (unavailable != null) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(20.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = HyperColors.HyperAmber, modifier = Modifier.size(34.dp))
+                    Spacer(Modifier.height(8.dp))
+                    Text("WebView không khả dụng tạm thời", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(unavailable, color = p.textSecondary, fontSize = 12.sp)
+                    Spacer(Modifier.height(12.dp))
+                    HyperPrimaryButton(
+                        text = "Thử lại",
+                        icon = Icons.Rounded.Refresh,
+                        compact = true,
+                        onClick = {
+                            webViewUnavailableMessage = null
+                            webViewInitGeneration++
+                        }
+                    )
+                }
+            } else {
+                key(ip, defaultPort, webViewInitGeneration) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            if (!WebViewSecurityPolicy.isWebViewAvailable(ctx)) {
+                                webViewUnavailableMessage = "Android System WebView đang cập nhật hoặc không có sẵn trên thiết bị này."
+                                return@AndroidView View(ctx)
                             }
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean {
-                                    val target = request?.url?.toString().orEmpty()
-                                    val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
-                                    if (!WebViewSecurityPolicy.shouldAllowNavigationUrl(target, committed, enforceAllowlist = false)) {
-                                        latestOnToast("Đã chặn liên kết không hỗ trợ (chỉ cho phép http/https)")
-                                        return true
+                            try {
+                                WebView(ctx).apply {
+                                    WebViewSecurityPolicy.configureHardenedWebSettings(this, isDarkTheme = p.isDark)
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): Boolean {
+                                            val target = request?.url?.toString().orEmpty()
+                                            val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
+                                            if (!WebViewSecurityPolicy.shouldAllowNavigationUrl(target, committed, enforceAllowlist = false)) {
+                                                latestOnToast("Đã chặn liên kết không hỗ trợ (chỉ cho phép http/https)")
+                                                return true
+                                            }
+                                            return false
+                                        }
+                                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                            if (!url.isNullOrBlank()) {
+                                                committedLoadedUrl = url
+                                                urlInput = url
+                                            }
+                                            canGoBack = view?.canGoBack() == true
+                                        }
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            if (!url.isNullOrBlank()) {
+                                                committedLoadedUrl = url
+                                                urlInput = url
+                                            }
+                                            canGoBack = view?.canGoBack() == true
+                                        }
+                                        @SuppressLint("WebViewClientOnReceivedSslError")
+                                        override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                                            val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
+                                            WebViewSecurityPolicy.handleSharedSslError(
+                                                committedUrl = committed,
+                                                error = error,
+                                                handler = handler,
+                                                allowSelfSignedLan = latestAllowSelfSigned,
+                                                approvedFingerprints = approvedSslFingerprints,
+                                                currentPending = pendingSslTofu,
+                                                onUpdatePending = { pendingSslTofu = it },
+                                                onToast = latestOnToast
+                                            )
+                                        }
+                                        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                                            val crashed = detail?.didCrash() == true
+                                            runCatching {
+                                                (view?.parent as? ViewGroup)?.removeView(view)
+                                                view?.destroy()
+                                            }
+                                            if (webViewRef === view) webViewRef = null
+                                            val msg = if (crashed) {
+                                                "Tiến trình WebView vừa gặp sự cố — bấm Thử lại để khôi phục an toàn."
+                                            } else {
+                                                "Hệ thống vừa thu hồi bộ nhớ WebView — bấm Thử lại để tải lại."
+                                            }
+                                            webViewUnavailableMessage = msg
+                                            latestOnToast(msg)
+                                            return true
+                                        }
                                     }
-                                    return false
-                                }
-                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                    if (!url.isNullOrBlank()) {
-                                        committedLoadedUrl = url
-                                        urlInput = url
+                                    webViewRef = this
+                                    if (WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialTargetUrl)) {
+                                        loadUrl(initialTargetUrl)
                                     }
-                                    canGoBack = view?.canGoBack() == true
                                 }
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (!url.isNullOrBlank()) {
-                                        committedLoadedUrl = url
-                                        urlInput = url
-                                    }
-                                    canGoBack = view?.canGoBack() == true
-                                }
-                                @SuppressLint("WebViewClientOnReceivedSslError")
-                                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                    val committed = view?.url?.takeIf { it.isNotBlank() } ?: latestCommittedUrl
-                                    WebViewSecurityPolicy.handleSharedSslError(
-                                        committedUrl = committed,
-                                        error = error,
-                                        handler = handler,
-                                        allowSelfSignedLan = latestAllowSelfSigned,
-                                        approvedFingerprints = approvedSslFingerprints,
-                                        currentPending = pendingSslTofu,
-                                        onUpdatePending = { pendingSslTofu = it },
-                                        onToast = latestOnToast
-                                    )
-                                }
+                            } catch (t: Throwable) {
+                                webViewUnavailableMessage = "Không thể khởi tạo WebView (${t.message ?: "lỗi hệ thống"})."
+                                View(ctx)
                             }
-                            webViewRef = this
-                            if (WebViewSecurityPolicy.isSafeHttpOrHttpsScheme(initialTargetUrl)) {
-                                loadUrl(initialTargetUrl)
+                        },
+                        onRelease = { v ->
+                            (v as? WebView)?.let { wv ->
+                                WebViewSecurityPolicy.clearWebViewStorageAndCookies(wv)
+                                runCatching {
+                                    wv.stopLoading()
+                                    wv.onPause()
+                                    wv.webViewClient = WebViewClient()
+                                    wv.webChromeClient = null
+                                    (wv.parent as? ViewGroup)?.removeView(wv)
+                                    wv.removeAllViews()
+                                    wv.destroy()
+                                }
+                                if (webViewRef === wv) webViewRef = null
                             }
                         }
-                    },
-                    onRelease = { wv ->
-                        wv.stopLoading()
-                        wv.onPause()
-                        wv.webViewClient = WebViewClient()
-                        wv.webChromeClient = null
-                        wv.removeAllViews()
-                        wv.destroy()
-                        if (webViewRef === wv) webViewRef = null
-                    }
-                )
+                    )
+                }
             }
         }
     }
@@ -782,7 +856,7 @@ private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfil
                         onValueChange = { portText = it },
                         label = { Text("Port") },
                         isError = portError,
-                        modifier = Modifier.width(96.dp),
+                        modifier = Modifier.widthIn(min = 84.dp, max = 124.dp),
                         singleLine = true
                     )
                 }
@@ -920,10 +994,12 @@ private fun DeviceMikroTikTab(ip: String, creds: DeviceCredentials, activeProfil
             onDismissRequest = { confirmBlockIp = null },
             title = { Text("Xác nhận chặn IP trên MikroTik?", fontWeight = FontWeight.Bold) },
             text = {
-                Text(
-                    "Thêm '$targetToBlock' vào Address-List chặn trên MikroTik '$ip'. Nếu đây là IP quản trị hoặc Gateway, kết nối tới Router có thể bị gián đoạn.",
-                    fontSize = 12.5.sp
-                )
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "Thêm '$targetToBlock' vào Address-List chặn trên MikroTik '$ip'. Nếu đây là IP quản trị hoặc Gateway, kết nối tới Router có thể bị gián đoạn.",
+                        fontSize = 12.5.sp
+                    )
+                }
             },
             confirmButton = {
                 HyperPrimaryButton(
@@ -974,7 +1050,7 @@ private fun DeviceSshTab(ip: String, creds: DeviceCredentials, activeProfileId: 
                         onValueChange = { portText = it },
                         label = { Text("Port") },
                         isError = portError,
-                        modifier = Modifier.width(88.dp),
+                        modifier = Modifier.widthIn(min = 84.dp, max = 120.dp),
                         singleLine = true
                     )
                 }
@@ -1022,7 +1098,8 @@ private fun DeviceSshTab(ip: String, creds: DeviceCredentials, activeProfileId: 
         }
 
         item {
-            val clipboard = LocalClipboardManager.current
+            val clipboard = LocalClipboard.current
+            val clipScope = rememberCoroutineScope()
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = Color(0xFF0C111B),
@@ -1043,16 +1120,18 @@ private fun DeviceSshTab(ip: String, creds: DeviceCredentials, activeProfileId: 
                         )
                         IconButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(output))
+                                clipScope.launch {
+                                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("NetSentinel", output)))
+                                }
                                 vm.postToast("Đã copy kết quả SSH vào Clipboard")
                             },
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(
                                 Icons.Rounded.ContentCopy,
                                 contentDescription = "Copy SSH output",
                                 tint = Color(0xFF93C5FD),
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -1137,7 +1216,7 @@ private fun DeviceBackupDiffTab(
             }
         }
 
-        items(deviceBackups, key = { it.id }) { bk ->
+        items(deviceBackups, key = { it.id }, contentType = { "config_backup" }) { bk ->
             val lineCount = remember(bk.id, bk.content) { bk.content.lineSequence().count() }
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1162,7 +1241,9 @@ private fun DeviceBackupDiffTab(
             onDismissRequest = { backupPendingDelete = null },
             title = { Text("Xóa bản sao lưu cấu hình?") },
             text = {
-                Text("Xóa bản sao lưu '${target.source}' (${formatTimestamp(target.createdAtMs)}) của thiết bị $deviceName? Thao tác này không thể hoàn tác.")
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Xóa bản sao lưu '${target.source}' (${formatTimestamp(target.createdAtMs)}) của thiết bị $deviceName? Thao tác này không thể hoàn tác.")
+                }
             },
             confirmButton = {
                 HyperPrimaryButton(
@@ -1213,7 +1294,7 @@ private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId:
                         onValueChange = { portText = it },
                         label = { Text("UDP Port") },
                         isError = portError,
-                        modifier = Modifier.width(96.dp),
+                        modifier = Modifier.widthIn(min = 84.dp, max = 124.dp),
                         singleLine = true
                     )
                 }
@@ -1256,7 +1337,7 @@ private fun DeviceSnmpTab(ip: String, creds: DeviceCredentials, activeProfileId:
             }
         }
 
-        items(uniqueResults, key = { it.oid }) { vb ->
+        items(uniqueResults, key = { it.oid }, contentType = { "snmp_varbind" }) { vb ->
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -1311,7 +1392,7 @@ private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activePro
                         onValueChange = { portText = it },
                         label = { Text("HTTP/ONVIF") },
                         isError = portError,
-                        modifier = Modifier.width(105.dp),
+                        modifier = Modifier.widthIn(min = 92.dp, max = 132.dp),
                         singleLine = true
                     )
                 }
@@ -1447,7 +1528,9 @@ private fun DeviceOnvifCameraTab(ip: String, creds: DeviceCredentials, activePro
             onDismissRequest = { confirmIsolateCamera = false },
             title = { Text("Cô lập Camera '$ip' khỏi WAN?", fontWeight = FontWeight.Bold) },
             text = {
-                Text("Tạo luật/chính sách chặn truy cập từ Internet bên ngoài vào Camera $ip mà vẫn cho phép xem nội bộ qua LAN/VPN.")
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Tạo luật/chính sách chặn truy cập từ Internet bên ngoài vào Camera $ip mà vẫn cho phép xem nội bộ qua LAN/VPN.")
+                }
             },
             confirmButton = {
                 HyperPrimaryButton(

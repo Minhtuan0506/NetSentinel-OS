@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.ui.screens
 
+import android.content.ClipData
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -15,8 +16,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -32,6 +33,7 @@ import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import kotlinx.coroutines.launch
 
 private enum class NetTool(val label: String) {
     DEEP_AUDIT("Deep Audit"),
@@ -481,7 +483,7 @@ private fun GatewayAuditToolView(vm: MainViewModel, defaultIp: String) {
                         icon = Icons.Rounded.VerifiedUser,
                         accentColor = HyperColors.HyperIndigo,
                         enabled = !busy && targetIp.isNotBlank(),
-                        modifier = Modifier.height(52.dp),
+                        modifier = Modifier.heightIn(min = 52.dp),
                         onClick = { vm.runToolboxGatewayAudit(targetIp) }
                     )
                 }
@@ -546,7 +548,7 @@ private fun PingToolView(vm: MainViewModel, defaultHost: String) {
                         icon = if (running) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                         accentColor = if (running) HyperColors.HyperCrimson else HyperColors.HyperBlue,
                         enabled = running || host.isNotBlank(),
-                        modifier = Modifier.height(52.dp),
+                        modifier = Modifier.heightIn(min = 52.dp),
                         onClick = { vm.togglePingTool(host) }
                     )
                 }
@@ -598,13 +600,13 @@ private fun TracerouteToolView(vm: MainViewModel) {
                         text = if (running) "Đang dò..." else "Trace",
                         icon = Icons.Rounded.Route,
                         enabled = !running && host.isNotBlank(),
-                        modifier = Modifier.height(52.dp),
+                        modifier = Modifier.heightIn(min = 52.dp),
                         onClick = { vm.runTracerouteTool(host) }
                     )
                 }
             }
         }
-        items(hops, key = { it.ttl }) { hop ->
+        items(hops, key = { it.ttl }, contentType = { "traceroute_hop" }) { hop ->
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Hop ${hop.ttl.toString().padStart(2, '0')}   ${hop.hopIp}", color = p.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
@@ -677,7 +679,7 @@ private fun PortScannerToolView(vm: MainViewModel, defaultIp: String) {
                 }
             }
         }
-        items(results, key = { it.port }) { pf ->
+        items(results, key = { it.port }, contentType = { "port_finding" }) { pf ->
             HyperCard(padding = 12.dp, cornerRadius = 16.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("TCP/${pf.port} • ${pf.service}", color = p.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -709,8 +711,8 @@ private fun DnsDigToolView(vm: MainViewModel) {
                 Text("DNS Dig (RFC 1035 Wire Protocol)", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("Domain") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = server, onValueChange = { server = it }, label = { Text("DNS Server") }, modifier = Modifier.width(120.dp), singleLine = true)
+                    OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("Domain") }, modifier = Modifier.weight(0.6f), singleLine = true)
+                    OutlinedTextField(value = server, onValueChange = { server = it }, label = { Text("DNS Server") }, modifier = Modifier.weight(0.4f), singleLine = true)
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -781,7 +783,7 @@ private fun WhoisToolView(vm: MainViewModel) {
                         text = if (busy) "..." else "Tra cứu",
                         icon = Icons.Rounded.Search,
                         enabled = !busy && query.isNotBlank(),
-                        modifier = Modifier.height(52.dp),
+                        modifier = Modifier.heightIn(min = 52.dp),
                         onClick = { vm.runWhoisTool(query) }
                     )
                 }
@@ -901,13 +903,13 @@ private fun RawSocketToolView(vm: MainViewModel, defaultHost: String) {
                 Text("Raw TCP / UDP Packet Crafter & Response Inspector", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, modifier = Modifier.weight(0.66f), singleLine = true)
                     OutlinedTextField(
                         value = port,
                         onValueChange = { port = it },
                         label = { Text("Port") },
                         isError = !portValid,
-                        modifier = Modifier.width(88.dp),
+                        modifier = Modifier.weight(0.34f),
                         singleLine = true
                     )
                 }
@@ -1064,7 +1066,7 @@ private fun OuiLookupToolView() {
                 }
             }
         }
-        items(allVendors.take(60), key = { it.first }) { (prefix, label) ->
+        items(allVendors.take(60), key = { it.first }, contentType = { "oui_vendor" }) { (prefix, label) ->
             HyperCard(padding = 11.dp, cornerRadius = 14.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text(prefix, color = HyperColors.HyperBlue, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
@@ -1084,7 +1086,8 @@ private fun CopyableTerminalBox(
     onCopied: () -> Unit,
     onClear: (() -> Unit)? = null
 ) {
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val clipScope = rememberCoroutineScope()
     Surface(shape = RoundedCornerShape(18.dp), color = Color(0xFF0C111B), modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -1107,7 +1110,9 @@ private fun CopyableTerminalBox(
                     }
                     IconButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(text))
+                            clipScope.launch {
+                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("NetSentinel", text)))
+                            }
                             onCopied()
                         },
                         modifier = Modifier.size(48.dp)

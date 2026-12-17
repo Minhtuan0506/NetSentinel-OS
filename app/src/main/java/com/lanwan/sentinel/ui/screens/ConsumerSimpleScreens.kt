@@ -291,14 +291,15 @@ object ConsumerHeroStateMapper {
         healthScore: Int,
         strangerCount: Int,
         finalReport: AiFinalUserReport?,
-        unackedHighAlerts: Int = 0
+        unackedHighAlerts: Int = 0,
+        criticalAlerts: Int = 0
     ): ConsumerHeroUiState {
         val safeScore = healthScore.coerceIn(0, 100)
         if (!localNet.isConnected) {
             return ConsumerHeroUiState(ConsumerHeroTone.DISCONNECTED_SLATE, "Chưa kết nối mạng", "Hãy bật Wi-Fi hoặc 4G/5G để AI kiểm tra bảo mật mạng giúp bạn.", safeScore)
         }
         val reportStatus = finalReport?.status
-        val isCritical = reportStatus == SimpleHealthStatus.NGUY_HIEM || safeScore < 55 || (strangerCount > 0 && safeScore < 70) || unackedHighAlerts >= 2
+        val isCritical = reportStatus == SimpleHealthStatus.NGUY_HIEM || safeScore < 55 || criticalAlerts > 0 || (strangerCount > 0 && (safeScore < 70 || unackedHighAlerts >= 2))
         if (isCritical) {
             val title = when {
                 strangerCount > 0 -> "Cảnh báo: Có $strangerCount thiết bị lạ"

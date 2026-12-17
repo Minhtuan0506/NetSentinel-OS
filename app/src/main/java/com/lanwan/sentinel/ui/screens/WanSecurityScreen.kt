@@ -1,5 +1,6 @@
 package com.lanwan.sentinel.ui.screens
 
+import android.content.ClipData
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,8 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -27,6 +28,7 @@ import com.lanwan.sentinel.ui.components.*
 import com.lanwan.sentinel.ui.theme.HyperColors
 import com.lanwan.sentinel.ui.theme.HyperType
 import com.lanwan.sentinel.ui.theme.LocalHyperPalette
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @Composable
@@ -59,7 +61,7 @@ fun WanSecurityScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. WAN & Perimeter Identity Card + Audit Report Export
-        item {
+        item(key = "wan_identity_card", contentType = "wan_identity_card") {
             HyperCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -110,7 +112,7 @@ fun WanSecurityScreen(
         }
 
         // 2. WAN Throughput SpeedTest Card
-        item {
+        item(key = "wan_speed_test", contentType = "wan_speed_test") {
             HyperCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -151,7 +153,7 @@ fun WanSecurityScreen(
         }
 
         // 3. Multi-Target Continuous SLA Monitor
-        item {
+        item(key = "wan_sla_monitor", contentType = "wan_sla_monitor") {
             HyperCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -175,7 +177,7 @@ fun WanSecurityScreen(
                         text = "Thêm",
                         icon = Icons.Rounded.Add,
                         enabled = customSlaHost.isNotBlank(),
-                        modifier = Modifier.height(52.dp),
+                        modifier = Modifier.heightIn(min = 52.dp),
                         onClick = {
                             if (customSlaHost.isNotBlank()) {
                                 vm.addCustomSlaTarget(customSlaHost, customSlaHost)
@@ -187,7 +189,7 @@ fun WanSecurityScreen(
             }
         }
 
-        items(uniquePingTargets, key = { it.host }) { t ->
+        items(uniquePingTargets, key = { it.host }, contentType = { "sla_target" }) { t ->
             val ok = t.lastRttMs >= 0 && t.lossPercent < 5.0
             val isDefaultTarget = t.label in setOf("LAN Gateway", "Company/ISP DNS", "Cloudflare WAN", "Google WAN")
             HyperCard(padding = 13.dp, cornerRadius = 18.dp) {
@@ -233,7 +235,7 @@ fun WanSecurityScreen(
         }
 
         // 4. SSL/TLS Certificate & Cipher Auditor
-        item {
+        item(key = "wan_ssl_auditor", contentType = "wan_ssl_auditor") {
             HyperCard {
                 Text("Kiểm tra Chứng chỉ SSL/TLS & Mã hóa HTTPS", color = p.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Spacer(Modifier.height(8.dp))
@@ -242,7 +244,7 @@ fun WanSecurityScreen(
                         value = sslHost,
                         onValueChange = { sslHost = it },
                         label = { Text("Domain / IP HTTPS") },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(0.68f),
                         singleLine = true
                     )
                     OutlinedTextField(
@@ -250,7 +252,7 @@ fun WanSecurityScreen(
                         onValueChange = { sslPort = it },
                         label = { Text("Port") },
                         isError = !sslPortValid,
-                        modifier = Modifier.width(84.dp),
+                        modifier = Modifier.weight(0.32f),
                         singleLine = true
                     )
                 }
@@ -298,8 +300,9 @@ fun WanSecurityScreen(
         }
 
         // 5. Company-wide Router Syslog & NetFlow Integration Recipe Card
-        item {
-            val clipboard = LocalClipboardManager.current
+        item(key = "wan_syslog_netflow", contentType = "wan_syslog_netflow") {
+            val clipboard = LocalClipboard.current
+            val clipScope = rememberCoroutineScope()
             val myIp = localNet.localIp.ifBlank { "<IP-DIEN-THOAI>" }
             val mikrotikSnippet = "# MikroTik RouterOS (Syslog + NetFlow v5):\n" +
                 "/system logging action add name=sentinel target=remote remote=$myIp remote-port=${TelemetryCollectorService.SYSLOG_PORT}\n" +
@@ -321,7 +324,9 @@ fun WanSecurityScreen(
                     )
                     IconButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(mikrotikSnippet))
+                            clipScope.launch {
+                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("NetSentinel MikroTik", mikrotikSnippet)))
+                            }
                             vm.postToast("Đã copy lệnh MikroTik Syslog/NetFlow vào Clipboard")
                         },
                         modifier = Modifier.size(48.dp)
@@ -355,7 +360,7 @@ fun WanSecurityScreen(
         }
 
         // Canonical deep-link card to Multi-Provider AI Hub & VPS Settings
-        item {
+        item(key = "wan_ai_hub_link", contentType = "wan_ai_hub_link") {
             HyperCard(padding = 14.dp) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {

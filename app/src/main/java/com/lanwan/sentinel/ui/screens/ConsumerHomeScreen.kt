@@ -8,8 +8,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
@@ -124,11 +126,10 @@ fun ConsumerHomeScreen(
 
     val (onlineCount, strangerCount) = remember(devices) { devices.count { it.isOnline } to devices.count { it.isOnline && !it.isTrusted } }
     val unackedHighAlerts = remember(alerts) { alerts.count { !it.acknowledged && (it.severity == AlertSeverity.HIGH || it.severity == AlertSeverity.CRITICAL) } }
-    val healthScore = remember(devices, wifiScan, alerts, vpnRunning, correlation, finalReport) {
-        finalReport?.overallScore ?: minOf(vm.repo.computeSecurityScore(), correlation.healthScore).coerceIn(0, 100)
-    }
-    val heroState = remember(localNet, healthScore, strangerCount, finalReport, unackedHighAlerts) {
-        ConsumerHeroStateMapper.resolve(localNet, healthScore, strangerCount, finalReport, unackedHighAlerts)
+    val criticalAlerts = remember(alerts) { alerts.count { !it.acknowledged && it.severity == AlertSeverity.CRITICAL } }
+    val liveScore = remember(devices, wifiScan, alerts, vpnRunning, correlation) { minOf(vm.repo.computeSecurityScore(), correlation.healthScore).coerceIn(0, 100) }
+    val heroState = remember(localNet, liveScore, strangerCount, finalReport, unackedHighAlerts, criticalAlerts) {
+        ConsumerHeroStateMapper.resolve(localNet, liveScore, strangerCount, finalReport, unackedHighAlerts, criticalAlerts)
     }
     val pendingProposals = remember(aiProposals) {
         aiProposals.filter { it.status == AiProposalStatus.PENDING }
@@ -364,7 +365,7 @@ fun ConsumerHomeScreen(
         AlertDialog(
             onDismissRequest = { pendingShieldEnablePrompt = null },
             title = { Text("Bật Lá chắn bảo vệ?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = { Text(ConsumerUiCompactLabels.sanitizeConsumerCopy(feedback.message.ifBlank { "Đã lưu mục chặn '$blockedValue'." }), fontSize = 13.sp, lineHeight = 18.sp) },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(ConsumerUiCompactLabels.sanitizeConsumerCopy(feedback.message.ifBlank { "Đã lưu mục chặn '$blockedValue'." }), fontSize = 13.sp, lineHeight = 18.sp) } },
             confirmButton = {
                 HyperPrimaryButton(
                     text = if (targetMode == VpnInspectionMode.FULL_DPI) "Bảo vệ toàn diện" else "Bật Lá chắn",
@@ -409,10 +410,14 @@ private fun ConsumerHeroBlock(
         ConsumerHeroTone.SAFE_EMERALD -> Brush.linearGradient(ConsumerHeroPalette.safeStops)
         ConsumerHeroTone.HEALTHY_BLUE -> Brush.linearGradient(listOf(Color(0xFF0A66FF), Color(0xFF2563EB)))
     }
-    val dotScale by rememberInfiniteTransition(label = "heroStatusPulse").animateFloat(
-        initialValue = 0.85f, targetValue = if (autonomyEnabled || isChecking) 1.25f else 0.85f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "pulseDot"
-    )
+    val reducedMotion = rememberReducedMotion()
+    val dotScale = if ((autonomyEnabled || isChecking) && !reducedMotion) {
+        val anim by rememberInfiniteTransition(label = "heroStatusPulse").animateFloat(
+            initialValue = 0.85f, targetValue = 1.25f,
+            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "pulseDot"
+        )
+        anim
+    } else if (autonomyEnabled || isChecking) 1.0f else 0.85f
     val pillLabel = ConsumerHeroPalette.statusPillText(isChecking, autonomyEnabled)
     val rawSummary = if (strangerCount > 0 || !isConnected || heroState.tone == ConsumerHeroTone.CRITICAL_RED) heroState.subtitle
     else autonomyStatus.lastSummaryVi.ifBlank { heroState.subtitle }
@@ -590,9 +595,11 @@ private fun ConsumerInteractiveQaCard(
                 report.bestAdvice.forEach { Text("• ${ConsumerUiCompactLabels.sanitizeConsumerCopy(it)}", color = p.textSecondary, fontSize = 12.sp) }
             }
         }
-        val executablePending = report.pendingActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED }
-        val safePendingAppCmds = report.pendingAppCommands.filter {
-            !it.requiresExplicitConfirm && it.riskLevel != CommandRiskLevel.HIGH_IMPACT && it.riskLevel != CommandRiskLevel.BLOCKED
+        val executablePending = remember(report.pendingActions) { report.pendingActions.filter { it.riskLevel != CommandRiskLevel.BLOCKED } }
+        val safePendingAppCmds = remember(report.pendingAppCommands) {
+            report.pendingAppCommands.filter {
+                !it.requiresExplicitConfirm && it.riskLevel != CommandRiskLevel.HIGH_IMPACT && it.riskLevel != CommandRiskLevel.BLOCKED
+            }
         }
         if (executablePending.isNotEmpty() || report.pendingRules.isNotEmpty() || safePendingAppCmds.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
